@@ -118,9 +118,11 @@ test('real provider captures are rendered as native Muninn cards, while site con
   const toolbarSites=all(refs['.toolbar']).find(e=>e.id==='pwa-toolbar-websites');
   assert.ok(toolbarSites,'website entry is present outside the Browse workspace and drawer');
   assert.equal(toolbarSites.attributes['aria-pressed'],'false');
+  assert.equal(toolbarSites.textContent,'Browse websites');
   toolbarSites.click();await flush();
   assert.equal(surface.hidden,true);
   assert.equal(toolbarSites.attributes['aria-pressed'],'true');
+  assert.equal(toolbarSites.textContent,'Captured videos');
   toolbarSites.click();await flush();
   assert.equal(surface.hidden,false);
   assert.equal(toolbarSites.attributes['aria-pressed'],'false');
