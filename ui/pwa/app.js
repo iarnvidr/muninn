@@ -42,6 +42,17 @@
     });
     recoveryAssets.add(url);
   }
+  // Explicit entry point for real provider websites, not the captured-card feed.
+  // Wait until both gateway scripts have mounted, including stale-shell recovery.
+  let websitesLinkPending = !!window.location?.search &&
+    new URLSearchParams(window.location.search).get('browse') === 'websites';
+  function openRequestedWebsites() {
+    if(!websitesLinkPending || !browseAssetsReady || !navigator.onLine)return;
+    const entry=$('#pwa-toolbar-websites');
+    if(!entry)return;
+    websitesLinkPending=false;
+    if(entry.getAttribute('aria-pressed')!=='true')entry.click();
+  }
   async function recoverBrowse() {
     if(browseAssetsReady || initialBrowsePending || !navigator.onLine || browserRecovery || !$('#browser-host')) return browserRecovery;
     browserRecovery=(async()=>{
@@ -76,6 +87,7 @@
       // Preserve a deliberate move to device copies or captured feeds.
       if(state.view==='server')state.view='browse';
       render();
+      openRequestedWebsites();
       if(!nativeMenu && state.view==='browse') document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:true}}));
     })().catch(()=>{
       // A blocked or expired owner session must not become a token prompt.
@@ -327,7 +339,7 @@
   $('#player').addEventListener('error',()=>notice('This browser cannot play this codec or the video is unavailable. Try another quality or download a device copy.',true));
   $('#player').addEventListener('timeupdate',()=>{if(state.playing&&Date.now()-progressWrite>5000){progressWrite=Date.now();const saved=state.device.find(d=>d.id===state.playing);if(saved)saved.position_seconds=$('#player').currentTime;DB.position(state.playing,$('#player').currentTime).catch(()=>{});}});
   addEventListener('offline',()=>{setConnection(false);notice('Offline. Device copies remain available.');});
-  addEventListener('online',()=>{refresh();recoverBrowse();});
+  addEventListener('online',()=>{refresh();recoverBrowse();openRequestedWebsites();});
   addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;$('#install').hidden=false;});
   $('#install').addEventListener('click',async()=>{await installPrompt?.prompt();installPrompt=null;$('#install').hidden=true;});
   if('serviceWorker' in navigator&&window.isSecureContext)navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(e=>notice('Offline app shell unavailable: '+e.message,true));
@@ -345,6 +357,7 @@
       browseAssetsReady=recoveryAssets.has('/app/browser.css') &&
         (!$('#pwa-discover-menu') || recoveryAssets.has('/app/discovery.js')) &&
         recoveryAssets.has('/app/browser.js');
+      openRequestedWebsites();
       recoverBrowse();
     };
     // The ordinary deferred app.js executes while readyState is interactive;

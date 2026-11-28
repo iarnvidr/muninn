@@ -52,7 +52,7 @@
   // Keep real website Browse one tap away, including on mobile where the
   // tab strip is hidden and the workspace may currently be Library/Device.
   const toolbar = $('.toolbar');
-  const toolbarSites = button('Websites',()=>setAdvanced(!state.advanced),'small muninn-toolbar-sites');
+  const toolbarSites = button('Browse websites',()=>setAdvanced(!state.advanced),'small muninn-toolbar-sites');
   toolbarSites.id='pwa-toolbar-websites';
   toolbarSites.setAttribute('aria-label','Browse YouTube and TikTok websites');
   toolbarSites.setAttribute('aria-controls','browser-host');
@@ -130,6 +130,7 @@
     advanced.setAttribute('aria-expanded',String(state.advanced));
     siteToggle.setAttribute('aria-expanded',String(state.advanced));
     toolbarSites.setAttribute('aria-pressed',String(state.advanced));
+    toolbarSites.textContent=state.advanced?'Captured videos':'Browse websites';
     toolbarSites.setAttribute('aria-label',state.advanced?'Return to captured videos':'Browse YouTube and TikTok websites');
     siteToggle.textContent=state.advanced?'Return to captured videos':'Browse YouTube / TikTok websites';
     surface.hidden=state.advanced;

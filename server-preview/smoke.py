@@ -238,6 +238,17 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
                                   'y': bounds['height'] * 100 / 800})
         await wait_for_address('https://www.youtube.com/watch?v=aaaaaaaaaaa')
         assert sum(a.get('action') == 'click' for a in navigations) == before_clicks + 1
+        # Direct URL selects real websites without hunting for a toolbar or drawer.
+        # It is one-shot: returning to native cards must survive subsequent polls.
+        await page.goto(origin + "/app/?browse=websites&utm_source=chatgpt.com", wait_until="domcontentloaded")
+        await remote.wait_for(state="visible")
+        assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
+        assert await toolbar_sites.text_content() == 'Captured videos'
+        await remote.locator('.remote-frame').wait_for(state='visible')
+        await toolbar_sites.tap()
+        await remote.wait_for(state='hidden')
+        await youtube.wait_for(state='visible')
+        assert await toolbar_sites.text_content() == 'Browse websites'
         print(f"Mobile {engine} DOM smoke passed: tracked URL, real gateway assets and captured feeds, direct website canvas, provider navigation, persistent failure and retry, return, touch cards, YouTube/TikTok menu and library return.")
     finally:
         try:
