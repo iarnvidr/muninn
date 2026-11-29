@@ -9,6 +9,7 @@ import re
 from collections import OrderedDict
 import ipaddress
 import secrets
+import shutil
 import socket
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -173,13 +174,15 @@ def upstream_headers(request):
     return headers
 
 
-def browser_worker(text: str) -> str:
-    # A fixed cache version does not trigger a ServiceWorker update when only
-    # the gateway's Browse JS/CSS changes. Bind the worker bytes and cache name
-    # to the exact shipped browser shell, without hashing private runtime data.
+def browser_worker(text: str, core_revision: bytes) -> str:
+    # Bind the worker to both the gateway assets and the immutable Rust binary
+    # that embeds app.js, HTML and the remaining base shell assets. A base-only
+    # UI release must also install a new worker, even if sw.js is unchanged.
+    # Never hash private runtime data.
     if "muninn-pwa-shell-v2" not in text or "const SHELL = [" not in text:
         raise web.HTTPInternalServerError(text="PWA shell version mismatch")
     revision = hashlib.sha256(text.encode("utf-8"))
+    revision.update(b"\x00embedded-shell\x00" + core_revision)
     for name in ("discovery.js", "client.js", "client.css"):
         revision.update(name.encode("ascii") + b"\x00")
         revision.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
@@ -215,7 +218,7 @@ async def proxy(request):
             text = await upstream.text()
             # The browser edition must have a distinct cache identity, and
             # only its static JS/CSS join the shell; screenshots stay private.
-            return web.Response(body=browser_worker(text).encode(), headers=copied)
+            return web.Response(body=browser_worker(text, request.app["core_revision"]).encode(), headers=copied)
         response = web.StreamResponse(status=upstream.status, headers=copied)
         if "Content-Length" in upstream.headers:
             response.headers["Content-Length"] = upstream.headers["Content-Length"]
@@ -246,7 +249,14 @@ async def lifecycle(app):
         if not token_file.is_file():
             raise RuntimeError("Missing Muninn access-token file")
         env.pop("MUNINN_WEB_GATEWAY_SECRET", None)
-    child = await asyncio.create_subprocess_exec("muninn-web", env=env)
+    core_executable = shutil.which("muninn-web")
+    if core_executable is None:
+        raise RuntimeError("Missing Muninn core executable")
+    # The executable is immutable in the image. Hash once, before serving,
+    # and launch the same executable; no per-request binary reads.
+    with open(core_executable, "rb") as core_file:
+        app["core_revision"] = hashlib.file_digest(core_file, "sha256").digest()
+    child = await asyncio.create_subprocess_exec(core_executable, env=env)
     http = ClientSession(timeout=ClientTimeout(total=None, connect=10, sock_read=60), auto_decompress=False)
     app["http"] = http
     thumb_http = ClientSession(connector=TCPConnector(resolver=PublicResolver(), limit_per_host=6),
