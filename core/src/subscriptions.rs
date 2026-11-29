@@ -48,13 +48,19 @@ fn sanitize_diagnostic(message: &str) -> String {
 
 fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     let status = message.split_once("status code ").and_then(|(_, rest)| {
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        (!digits.is_empty()).then(|| digits.parse::<u16>().ok()).flatten()
+        let digits = rest.as_bytes().get(..3)?;
+        if !digits.iter().all(u8::is_ascii_digit) || rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit) { return None; }
+        let code = ((digits[0] - b'0') as u16) * 100 + ((digits[1] - b'0') as u16) * 10 + (digits[2] - b'0') as u16;
+        (100..=599).contains(&code).then_some(code)
     });
-    let lower = message.to_lowercase();
-    let reason = if lower.contains("timed out") || lower.contains("timeout") {
+    let bounded = &message[..message.len().min(4096)];
+    let body = if let Some(url) = bounded.find("http") {
+        bounded[url..].find(": ").map_or("", |n| &bounded[url + n + 2..])
+    } else { bounded };
+    let contains = |needle: &str| body.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    let reason = if contains("timed out") || contains("timeout") {
         "timeout"
-    } else if lower.contains("connection") || lower.contains("dns") {
+    } else if contains("connection") || contains("dns") {
         "connection error"
     } else {
         "request failed"
@@ -118,7 +124,7 @@ mod tests {
         let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
         assert!(result["error"].as_str().is_some());
         assert!(result["reason"].as_str().unwrap().contains("404"));
-        assert!(result["diagnostic"].as_str().unwrap().contains("status code 404"));
+        assert_eq!(result["diagnostic"], "HTTP 404: request failed");
     }
 
     #[test]
@@ -239,6 +245,29 @@ mod tests {
     }
 
     #[test]
+    fn recovered_service_unavailable_does_not_cool_down_other_channels() {
+        struct Recover(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Recover {
+            fn get(&self, url: &str, _: u64) -> Result<Vec<u8>> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if url.contains(POLL_ID) && n == 0 { return Err(crate::Error::bad("status code 503")); }
+                Ok(b"<feed><entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Upload</title></entry></feed>".to_vec())
+            }
+        }
+        let fetcher = Arc::new(Recover(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        let mut second = channels[0].clone();
+        second.channel_id = "UCbbbbbbbbbbbbbbbbbbbbbb".into();
+        channels.push(second);
+        core.put_subscriptions(&channels).unwrap();
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 3);
+        assert_eq!(core.video.kv_get("channel-result:UCbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap().contains("provider cooldown"), false);
+        assert_eq!(core.video.kv_get("channel-check:UCbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap(), "10000000");
+    }
+
+    #[test]
     fn rate_limit_is_not_retried() {
         struct Limited(AtomicUsize);
         impl crate::ytdlp::Fetcher for Limited {
@@ -268,17 +297,19 @@ mod tests {
         assert!(classify_fetch_error("status code 408").2);
         assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", true));
         assert!(!classify_fetch_error("response was too large").2);
+        assert!(!classify_fetch_error("GET https://youtube.test/?channel_id=UCDNSabc: response larger than limit").2);
+        assert_eq!(classify_fetch_error("status code 99"), (None, "request failed", false));
     }
 
     #[test]
     fn diagnostic_is_sanitized_and_bounded() {
         assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/private/secret-token: timed out"), "timeout");
         assert_eq!(sanitize_diagnostic("Authorization: Bearer secret-token"), "request failed");
-        assert_eq!(sanitize_diagnostic("https://example.test/feed?token=abc@secret"), "https://example.test/feed");
+        assert_eq!(sanitize_diagnostic("https://example.test/feed?token=abc@secret"), "request failed");
         assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("abc"));
         assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("secret"));
-        assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "https://example.test/feed");
-        assert_eq!(sanitize_diagnostic("https://example.test/feed"), "https://example.test/feed");
+        assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "request failed");
+        assert_eq!(sanitize_diagnostic("https://example.test/feed"), "request failed");
         assert_eq!(sanitize_diagnostic(&"x".repeat(3_000_000)), "request failed");
         assert_eq!(sanitize_diagnostic(&"界".repeat(100_000)), "request failed");
     }
@@ -653,9 +684,6 @@ impl Core {
                     Ok(data) => break (Some(data), None),
                     Err(error) => {
                         let (status, reason, transient) = classify_fetch_error(&error.to_string());
-                        if matches!(status, Some(429 | 503)) {
-                            provider_cooldown = status;
-                        }
                         if transient && retries < FETCH_RETRIES && poll_retries < POLL_RETRIES {
                             retries += 1;
                             poll_retries += 1;
@@ -664,6 +692,7 @@ impl Core {
                         }
                         let diagnostic = sanitize_diagnostic(&error.to_string());
                         let reason = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
+                        if matches!(status, Some(429 | 503)) { provider_cooldown = status; }
                         break (None, Some((reason, status, diagnostic)));
                     }
                 }
