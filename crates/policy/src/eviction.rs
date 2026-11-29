@@ -304,10 +304,12 @@ mod tests {
 
     #[test]
     fn evictable_total_does_not_wrap() {
-        // sizes u64::MAX and 1 sum to 2^64: a one-byte free deficit is coverable and must not be treated as unfixable
+        // sizes u64::MAX and 1 sum to 2^64, which is exactly this deficit (min_free u64::MAX + incoming 1, nothing free):
+        // coverable only if the sum is kept wide (a u64 sum wraps to 0 and calls it unfixable) and nothing is clamped
+        // before the reclaimed bytes are subtracted. Both entries go and nothing is left over.
         let entries = vec![cand("big", u64::MAX, 1), cand("one", 1, 2)];
-        let p = plan(&entries, NOW, 0, Some(0), 1, caps(u64::MAX, 0));
-        assert_eq!(p.evict, vec!["big"]);
+        let p = plan(&entries, NOW, 0, Some(0), 1, caps(u64::MAX, u64::MAX));
+        assert_eq!(p.evict, vec!["big", "one"]);
         assert_eq!(p.shortfall, 0);
     }
 }
