@@ -81,25 +81,29 @@ class PolicyTests(unittest.TestCase):
 
     def test_browser_worker_revision_changes_with_every_browser_asset(self):
         worker = "const CACHE = 'muninn-pwa-shell-v2';\nconst SHELL = ['/app/'];"
+        core_revision = bytes(32)
         with tempfile.TemporaryDirectory() as directory, patch("gateway.ROOT", Path(directory)):
             root = Path(directory)
             names = ("discovery.js", "client.js", "client.css")
             for name in names:
                 (root / name).write_text("initial " + name)
-            initial = browser_worker(worker)
-            self.assertEqual(initial, browser_worker(worker))
+            initial = browser_worker(worker, core_revision)
+            self.assertEqual(initial, browser_worker(worker, core_revision))
             self.assertRegex(initial, r"muninn-pwa-shell-browser-v5-[0-9a-f]{64}")
             for url in ("/app/discovery.js", "/app/browser.js", "/app/browser.css"):
                 self.assertIn(url, initial)
             for name in names:
                 with self.subTest(asset=name):
                     (root / name).write_text("changed " + name)
-                    self.assertNotEqual(initial, browser_worker(worker))
+                    self.assertNotEqual(initial, browser_worker(worker, core_revision))
                     (root / name).write_text("initial " + name)
-                    self.assertEqual(initial, browser_worker(worker))
-            self.assertNotEqual(initial, browser_worker(worker + "\n// upstream change"))
+                    self.assertEqual(initial, browser_worker(worker, core_revision))
+            self.assertNotEqual(initial, browser_worker(worker + "\n// upstream change", core_revision))
+            # #113 changed embedded app.js but not the gateway assets or sw.js.
+            # An updated core must still produce a new worker and shell cache.
+            self.assertNotEqual(initial, browser_worker(worker, b"\x01" * 32))
             with self.assertRaises(web.HTTPInternalServerError):
-                browser_worker("unrecognized shell")
+                browser_worker("unrecognized shell", core_revision)
 
     def test_navigation_and_resource_boundary(self):
         for url in ['https://www.youtube.com/', 'https://accounts.google.com/ServiceLogin', 'https://youtu.be/aaaaaaaaaaa',

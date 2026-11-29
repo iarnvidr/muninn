@@ -40,6 +40,7 @@ const flush=async()=>{for(let i=0;i<12;i++)await new Promise(resolve=>setImmedia
 test('real provider captures are rendered as native Muninn cards, while site controls stay opt-in',async()=>{
   const refs={};for(const id of ['browser-host','pwa-discover-menu','app','pwa-nav-backdrop',
     'pwa-menu-toggle','pwa-advanced-toggle','pwa-discover-search','pwa-discover-query'])refs['#'+id]=new Element();
+  refs['.toolbar']=new Element();
   refs['#browser-host'].hidden=false;
   refs['#pwa-discover-menu'].hidden=true;
   const sources=['youtube-home','youtube-subscriptions','tiktok-foryou','tiktok-following']
@@ -47,7 +48,7 @@ test('real provider captures are rendered as native Muninn cards, while site con
   refs['#pwa-discover-menu'].querySelectorAll=selector=>selector==='[data-browse-source]'?sources:[];
   const browseButton=new Element('button');
   const events={},requests=[],dispatched=[],navigator={onLine:true,clipboard:{writeText:async()=>{}}};
-  const now=Date.now(),entries=[];let poll;
+  const now=Date.now(),entries=[];let poll,holdBrowserState;
   const TT2='tt_7668090902816017672', TT3='tt_7668090902816017673';
   const snapshots=[
     {id:1,kind:'home',captured_at:now,source_url:'https://www.youtube.com/'},
@@ -90,7 +91,11 @@ test('real provider captures are rendered as native Muninn cards, while site con
       {video_id:'ddddddddddd',title:'Exact parent recommendation'},
       {video_id:TT,title:'Wrong provider recommendation'}]};
     else if(url==='/api/entries')data=entries;
-    else if(url==='/browser/state')data={running:true,tabs:[{id:'a',url:'https://www.youtube.com/'}]};
+    else if(url==='/browser/state'){
+      const gate=holdBrowserState;holdBrowserState=null;
+      if(gate)await gate;
+      data={running:true,tabs:[{id:'a',url:'https://www.youtube.com/'}]};
+    }
     else if(url==='/browser/action')data={running:true,tabs:[]};
     else if(url==='/api/cache')data={ok:true,entry:{id:'queued'}};
     else throw new Error('Unexpected remote call '+url);
@@ -110,6 +115,17 @@ test('real provider captures are rendered as native Muninn cards, while site con
   const siteToggle=all(refs['#browser-host']).find(e=>e.id==='pwa-site-browser-toggle');
   const surface=all(refs['#browser-host']).find(e=>e.className==='muninn-discover');
   assert.ok(siteToggle,'direct website browsing is visible without opening the drawer');
+  const toolbarSites=all(refs['.toolbar']).find(e=>e.id==='pwa-toolbar-websites');
+  assert.ok(toolbarSites,'website entry is present outside the Browse workspace and drawer');
+  assert.equal(toolbarSites.attributes['aria-pressed'],'false');
+  assert.equal(toolbarSites.textContent,'Browse websites');
+  toolbarSites.click();await flush();
+  assert.equal(surface.hidden,true);
+  assert.equal(toolbarSites.attributes['aria-pressed'],'true');
+  assert.equal(toolbarSites.textContent,'Captured videos');
+  toolbarSites.click();await flush();
+  assert.equal(surface.hidden,false);
+  assert.equal(toolbarSites.attributes['aria-pressed'],'false');
   assert.equal(siteToggle.textContent,'Browse YouTube / TikTok websites');
   siteToggle.click();await flush();
   assert.equal(surface.hidden,true,'website browsing replaces rather than follows the potentially long feed');
@@ -174,6 +190,18 @@ test('real provider captures are rendered as native Muninn cards, while site con
   // An already open YouTube tab with no captured feed must not leave the
   // native view empty forever. Reload it once to acquire fresh responses.
   snapshots.splice(snapshots.findIndex(s=>s.kind==='home'),1);
+  // Hold a native feed state read while the owner switches to the actual
+  // website canvas. The stale read must not issue a reload/navigation there.
+  let releaseState;
+  holdBrowserState=new Promise(resolve=>{releaseState=resolve;});
+  const beforeRace=requests.filter(x=>x.url==='/browser/action').length;
+  sources[0].click();await flush();
+  assert.equal(holdBrowserState,null,'native state read reached the held request');
+  siteToggle.click();await flush();
+  releaseState();await flush();
+  assert.equal(surface.hidden,true);
+  assert.equal(requests.filter(x=>x.url==='/browser/action').length,beforeRace,'native feed must not navigate the website canvas after mode switch');
+  siteToggle.click();await flush();
   sources[0].click();await flush();
   assert.ok(requests.some(x=>x.url==='/browser/action'&&
     JSON.parse(x.options.body).action==='reload'&&JSON.parse(x.options.body).tab==='a'));

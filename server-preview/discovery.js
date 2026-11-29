@@ -49,6 +49,14 @@
   const siteActions=el('div',undefined,'muninn-discover-head');
   siteActions.append(siteToggle);
   host.prepend(siteActions,surface);
+  // Keep real website Browse one tap away, including on mobile where the
+  // tab strip is hidden and the workspace may currently be Library/Device.
+  const toolbar = $('.toolbar');
+  const toolbarSites = button('Browse websites',()=>setAdvanced(!state.advanced),'small muninn-toolbar-sites');
+  toolbarSites.id='pwa-toolbar-websites';
+  toolbarSites.setAttribute('aria-label','Browse YouTube and TikTok websites');
+  toolbarSites.setAttribute('aria-controls','browser-host');
+  if(toolbar)toolbar.prepend(toolbarSites);
   function openMenu(open) {
     shell.dataset.menu = open ? 'open' : 'closed';
     backdrop.hidden = !open;
@@ -121,6 +129,9 @@
     const advanced = $('#pwa-advanced-toggle');
     advanced.setAttribute('aria-expanded',String(state.advanced));
     siteToggle.setAttribute('aria-expanded',String(state.advanced));
+    toolbarSites.setAttribute('aria-pressed',String(state.advanced));
+    toolbarSites.textContent=state.advanced?'Captured videos':'Browse websites';
+    toolbarSites.setAttribute('aria-label',state.advanced?'Return to captured videos':'Browse YouTube and TikTok websites');
     siteToggle.textContent=state.advanced?'Return to captured videos':'Browse YouTube / TikTok websites';
     surface.hidden=state.advanced;
   }
@@ -165,10 +176,21 @@
   });
   function setAdvanced(open) {
     state.advanced=open;
+    if(open){
+      // Native capture and the interactive website share the same remote tabs.
+      // Invalidate queued/background feed navigation before handing them to
+      // the owner; a delayed state read must not navigate the active tab.
+      state.routeEpoch++;state.pending=false;
+    }
     renderNav();
     openMenu(false);
     if(!state.visible)browseView();
     document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:state.advanced}}));
+    if(!open && state.visible && !state.snapshot){
+      loadSnapshot().then(()=>{
+        if(state.visible&&!state.advanced&&!state.snapshot)navigateSource(false);
+      }).catch(showError);
+    }
   }
   $('#pwa-advanced-toggle').addEventListener('click',()=>setAdvanced(!state.advanced));
   function creatorButton(item) {
@@ -360,14 +382,14 @@
   // Actual remote Chromium navigation is used to *produce* provider captures,
   // never as the primary screen or Safari iframe.
   async function navigateSource(force=false) {
-    if(!state.visible||!navigator.onLine)return;
+    if(!state.visible||state.advanced||!navigator.onLine)return;
     const route=++state.routeEpoch,target=sourceUrl();
     const execute=async()=>{
-      if(route!==state.routeEpoch || !state.visible)return;
+      if(route!==state.routeEpoch || !state.visible || state.advanced)return;
       state.pending=true;draw();
       try{
         const remote=await request('/browser/state');
-        if(route!==state.routeEpoch||!state.visible)return;
+        if(route!==state.routeEpoch||!state.visible||state.advanced)return;
         const tabs=Array.isArray(remote.tabs)?remote.tabs:[];
         const match=tabs.find(tab=>tab.url===target);
         if(match) {
@@ -399,7 +421,7 @@
     }else {
       draw();
       loadSnapshot().then(()=>{
-        if(state.visible&&!state.snapshot)navigateSource(false);
+        if(state.visible&&!state.advanced&&!state.snapshot)navigateSource(false);
       }).catch(showError);
     }
   }

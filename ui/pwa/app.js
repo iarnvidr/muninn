@@ -14,7 +14,7 @@
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',
     transfer:null,playerURL:null,playing:null,epoch:0,refreshing:false};
-  let installPrompt, progressWrite = 0, browserRecovery = null;
+  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
     browserEnabled=true;
@@ -41,6 +41,22 @@
       document.head.append(asset);
     });
     recoveryAssets.add(url);
+  }
+  // Online Browse opens the real provider websites by default. Keep the
+  // captured-card feed explicitly addressable and preserve offline startup.
+  // Wait until both gateway scripts have mounted, including stale-shell recovery.
+  const requestedBrowse = window.location?.search
+    ? new URLSearchParams(window.location.search).get('browse') : null;
+  let websitesLinkPending = requestedBrowse === 'websites' ||
+    (requestedBrowse !== 'captured' && navigator.onLine);
+  function openRequestedWebsites() {
+    if(!websitesLinkPending || !browseAssetsReady || !navigator.onLine)return;
+    // Do not redirect a deliberate workspace selection on a slow startup.
+    if(requestedBrowse!=='websites' && state.view!=='browse'){websitesLinkPending=false;return;}
+    const entry=$('#pwa-toolbar-websites');
+    if(!entry)return;
+    websitesLinkPending=false;
+    if(entry.getAttribute('aria-pressed')!=='true')entry.click();
   }
   async function recoverBrowse() {
     if(browseAssetsReady || initialBrowsePending || !navigator.onLine || browserRecovery || !$('#browser-host')) return browserRecovery;
@@ -73,9 +89,10 @@
       }
       if(!revealBrowse())return;
       browseAssetsReady=true;
-      // Preserve a deliberate move to device copies or captured feeds.
-      if(state.view==='server')state.view='browse';
+      // Only replace the initial library fallback, never a deliberate selection.
+      if(state.view==='server'&&!workspaceChosen)state.view='browse';
       render();
+      openRequestedWebsites();
       if(!nativeMenu && state.view==='browse') document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:true}}));
     })().catch(()=>{
       // A blocked or expired owner session must not become a token prompt.
@@ -301,7 +318,11 @@
     try{await api('/api/session',{method:'POST',body:{token}});notice('Connected.');await refresh();}catch(e){notice(e.message,true);}
   });
   $('#queue-form').addEventListener('submit',event=>{event.preventDefault();queue(M.videoId($('#url').value)).catch(e=>notice(e.message,true));});
-  for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{state.view=b.dataset.view;render();});
+  for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
+    workspaceChosen=true;
+    if(b.dataset.view!=='browse' && requestedBrowse!=='websites')websitesLinkPending=false;
+    state.view=b.dataset.view;render();
+  });
   // Mobile keeps the native rail visible; desktop can collapse the sidebar.
   $('#side-toggle').addEventListener('click',()=>{
     const shell=$('#app'),collapsed=shell.dataset.sidebar==='collapsed';
@@ -327,7 +348,7 @@
   $('#player').addEventListener('error',()=>notice('This browser cannot play this codec or the video is unavailable. Try another quality or download a device copy.',true));
   $('#player').addEventListener('timeupdate',()=>{if(state.playing&&Date.now()-progressWrite>5000){progressWrite=Date.now();const saved=state.device.find(d=>d.id===state.playing);if(saved)saved.position_seconds=$('#player').currentTime;DB.position(state.playing,$('#player').currentTime).catch(()=>{});}});
   addEventListener('offline',()=>{setConnection(false);notice('Offline. Device copies remain available.');});
-  addEventListener('online',()=>{refresh();recoverBrowse();});
+  addEventListener('online',()=>{refresh();recoverBrowse();openRequestedWebsites();});
   addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;$('#install').hidden=false;});
   $('#install').addEventListener('click',async()=>{await installPrompt?.prompt();installPrompt=null;$('#install').hidden=true;});
   if('serviceWorker' in navigator&&window.isSecureContext)navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(e=>notice('Offline app shell unavailable: '+e.message,true));
@@ -345,6 +366,7 @@
       browseAssetsReady=recoveryAssets.has('/app/browser.css') &&
         (!$('#pwa-discover-menu') || recoveryAssets.has('/app/discovery.js')) &&
         recoveryAssets.has('/app/browser.js');
+      openRequestedWebsites();
       recoverBrowse();
     };
     // The ordinary deferred app.js executes while readyState is interactive;

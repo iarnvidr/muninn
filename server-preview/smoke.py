@@ -11,20 +11,82 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from aiohttp import ClientSession, web
 from browser import Browser
+from gateway import boundary, browser_state, browser_action, browser_frame
+
+async def launch_frontend(browser, engine):
+    """Use the same isolated frontend engine for DOM and worker fixtures."""
+    if engine != "WebKit":
+        frontend = await browser.driver.chromium.launch(
+            headless=True, chromium_sandbox=True,
+            args=["--disable-dev-shm-usage", "--disable-background-networking"])
+        return frontend, None
+    # Official Playwright supplies a separate frontend engine in the
+    # disposable CI-only image. Patchright still controls provider Chromium.
+    from playwright.async_api import async_playwright
+    previous = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "/opt/webkit"
+    try:
+        driver = await async_playwright().start()
+    finally:
+        if previous is None:
+            os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+        else:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = previous
+    try:
+        return await driver.webkit.launch(headless=True), driver
+    except BaseException:
+        await driver.stop()
+        raise
+
 
 async def mobile_browse_smoke(browser, http, base, origin, headers):
-    """Exercise shipped PWA HTML/CSS/JS in a real, fresh touch-enabled Chromium.
+    """Exercise shipped PWA HTML/CSS/JS in a fresh touch-enabled frontend engine.
 
     The isolated test origin is mapped to the actual gateway's HTTP listener;
-    authentication uses the synthetic pairing session. Only provider-browser
-    control is redirected to the already-fixtured Browser, so there is no
-    external provider traffic, owner profile or live download. This is not
+    authentication uses the synthetic pairing session. Provider-browser control
+    goes through a loopback instance of the real gateway handlers and middleware
+    with the already-fixtured Browser. No external provider traffic, owner profile
+    or live download. This is not
     installed Safari, service-worker lifecycle or live Authelia acceptance.
     """
-    frontend = await browser.driver.chromium.launch(
-        headless=True, chromium_sandbox=True,
-        args=["--disable-dev-shm-usage", "--disable-background-networking"])
+    frontend = None
+    webkit_driver = None
+    engine = "WebKit" if os.environ.get("MUNINN_FRONTEND_WEBKIT") == "1" else "Chromium"
+    runner = None
     try:
+        frontend, webkit_driver = await launch_frontend(browser, engine)
+        # Exercise the production HTTP boundary against the real Core pairing
+        # session, but bind only the disposable fixture Browser to these routes.
+        fixture_gateway = web.Application(middlewares=[boundary])
+        fixture_gateway['origin'] = origin
+        fixture_gateway['authority'] = urlsplit(origin).netloc.lower()
+        fixture_gateway['auth_mode'] = 'token'
+        fixture_gateway['http'] = http
+        fixture_gateway['browser'] = browser
+        fixture_gateway.router.add_get('/browser/state', browser_state)
+        fixture_gateway.router.add_post('/browser/action', browser_action)
+        fixture_gateway.router.add_get('/browser/frame', browser_frame)
+        runner = web.AppRunner(fixture_gateway)
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        gateway_base = 'http://127.0.0.1:' + str(runner.addresses[0][1])
+        async with http.get(gateway_base + '/browser/state', headers={k:v for k,v in headers.items() if k != 'Cookie'}) as response:
+            assert response.status == 401
+        async with http.post(gateway_base + '/browser/action', headers={**headers, 'Origin':'https://evil.test'}, json={'action':'reload'}) as response:
+            assert response.status == 403
+        async def forward_browser(route, path, action=None):
+            async with http.request(route.request.method, gateway_base + path,
+                                    headers=headers, json=action, allow_redirects=False) as response:
+                assert response.headers.get('Cache-Control') == 'no-store'
+                assert response.headers.get('X-Content-Type-Options') == 'nosniff'
+                body = await response.read()
+                if route.request.method == 'GET' and path.startswith('/browser/frame?') and response.status == 200:
+                    assert response.content_type == 'image/jpeg'
+                    assert body.startswith(b'\xff\xd8') and body.endswith(b'\xff\xd9'), "Fixture returned invalid JPEG bytes"
+                await route.fulfill(status=response.status, headers={k:v for k,v in response.headers.items()
+                                    if k.lower() in {'content-type','cache-control','x-content-type-options','referrer-policy'}},
+                                    body=body)
         context = await frontend.new_context(
             viewport={"width":390,"height":844}, is_mobile=True, has_touch=True,
             device_scale_factor=2, service_workers="block")
@@ -41,16 +103,15 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
             path = url.path + ("?" + url.query if url.query else "")
             if url.path == "/browser/state" and req.method == "GET":
                 state_reads += 1
-                await route.fulfill(status=200, json=await browser.state())
+                await forward_browser(route, path)
             elif url.path == "/browser/frame" and req.method == "GET":
-                tab = parse_qs(url.query).get('tab', [''])[0]
-                await route.fulfill(status=200, content_type='image/jpeg', body=await browser.frame(tab))
+                await forward_browser(route, path)
             elif url.path == "/browser/action" and req.method == "POST":
                 action = json.loads(req.post_data or "{}")
-                if action.get("action") not in {"new", "navigate", "reload"}:
+                if action.get("action") not in {"new", "navigate", "reload", "click"}:
                     await route.fulfill(status=400, json={"error":"Unexpected fixture action"})
                     return
-                if action.get("action") != "reload" and action.get("url") not in {
+                if action.get("action") in {"new", "navigate"} and action.get("url") not in {
                     "https://www.youtube.com/", "https://www.tiktok.com/foryou"
                 }:
                     await route.fulfill(status=400, json={"error":"Unexpected fixture destination"})
@@ -60,7 +121,7 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
                     await route.fulfill(status=503, json={"error":"Fixture navigation failure"})
                     return
                 navigations.append(action)
-                await route.fulfill(status=200, json=await browser.action(action))
+                await forward_browser(route, path, action)
             elif req.method in {"GET", "HEAD"}:
                 async with http.request(req.method, base + path, headers=headers,
                                         allow_redirects=False) as response:
@@ -73,19 +134,42 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
                                         body=await response.read())
             else:
                 await route.fulfill(status=405)
-        await context.route("**/*", serve)
+        # Intercept network requests only. A WebKit blob: image is local
+        # to the document, not a foreign HTTP origin to abort.
+        await context.route(re.compile(r"^https?://"), serve)
         page = await context.new_page()
         page.set_default_timeout(15000)
         await page.goto(origin + "/app/?utm_source=chatgpt.com", wait_until="domcontentloaded")
         youtube = page.locator(".muninn-discover-card").filter(has_text="Server browser fixture").first
-        await youtube.wait_for(state="visible")
-        # The real website canvas must be discoverable directly, not buried
-        # under a sign-in tool or below a long captured feed.
         site_toggle = page.locator('#pwa-site-browser-toggle')
+        toolbar_sites = page.locator('#pwa-toolbar-websites')
         remote = page.locator('.remote-browser')
+        # The normal tracked URL must open regular website Browse, not cards.
+        await remote.wait_for(state='visible')
+        assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
+        assert await toolbar_sites.text_content() == 'Captured videos'
+        await youtube.wait_for(state='hidden')
+        # The native captured feed remains accessible and switching back is one-shot.
+        await toolbar_sites.tap()
+        await remote.wait_for(state='hidden')
+        await youtube.wait_for(state='visible')
         await site_toggle.tap()
         await remote.wait_for(state='visible')
-        await page.locator('.remote-browser .remote-frame').wait_for(state='visible')
+        try:
+            frame_image = page.locator('.remote-browser .remote-frame')
+            await frame_image.wait_for(state='visible')
+            for _ in range(100):
+                if await frame_image.evaluate("(image) => image.complete && image.naturalWidth > 0"):
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                raise AssertionError("Visible fixture frame never decoded")
+        except Exception:
+            # Synthetic fixture only: report the actual UI failure, not a
+            # generic visibility timeout. No owner page, cookies or screenshots.
+            print("Fixture canvas status:", await remote.locator('[role=status]').text_content())
+            print("Fixture canvas action error:", await remote.locator('.remote-action-error').text_content())
+            raise
         await youtube.wait_for(state='hidden')
         assert await site_toggle.get_attribute('aria-expanded') == 'true'
         # Exercise actual website controls, not just native provider menus.
@@ -138,9 +222,57 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
         await page.locator('[data-browse-source="youtube-home"]').tap()
         await youtube.wait_for(state="visible")
         assert await page.locator("#login-panel").is_hidden()
-        print("Mobile Chromium DOM smoke passed: tracked URL, real gateway assets and captured feeds, direct website canvas, provider navigation, persistent failure and retry, return, touch cards, YouTube/TikTok menu and library return.")
+        # From the Library, use the always-visible toolbar, without the drawer.
+        await page.locator("#pwa-menu-toggle").tap()
+        await page.locator('#sidebar [data-view="server"]').last.tap()
+        await page.locator("#browser-host").wait_for(state="hidden")
+        toolbar_sites = page.locator('#pwa-toolbar-websites')
+        await toolbar_sites.wait_for(state='visible')
+        await toolbar_sites.tap()
+        await remote.wait_for(state="visible")
+        assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
+        await remote.get_by_role('button', name='YouTube Home', exact=True).tap()
+        await wait_for_address('https://www.youtube.com/')
+        await error.wait_for(state='hidden')
+        frame = remote.locator('.remote-frame')
+        await frame.wait_for(state='visible')
+        # The synthetic page has a fixed target at (100,100) in the 1280x800
+        # screenshot. Tap the real canvas and require a provider URL change.
+        bounds = await frame.bounding_box()
+        assert bounds, 'Expected a visible interactive browser frame'
+        before_clicks = sum(a.get('action') == 'click' for a in navigations)
+        await frame.tap(position={'x': bounds['width'] * 100 / 1280,
+                                  'y': bounds['height'] * 100 / 800})
+        await wait_for_address('https://www.youtube.com/watch?v=aaaaaaaaaaa')
+        assert sum(a.get('action') == 'click' for a in navigations) == before_clicks + 1
+        # Direct URL selects real websites without hunting for a toolbar or drawer.
+        # It is one-shot: returning to native cards must survive subsequent polls.
+        await page.goto(origin + "/app/?browse=websites&utm_source=chatgpt.com", wait_until="domcontentloaded")
+        await remote.wait_for(state="visible")
+        assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
+        assert await toolbar_sites.text_content() == 'Captured videos'
+        await remote.locator('.remote-frame').wait_for(state='visible')
+        await toolbar_sites.tap()
+        await remote.wait_for(state='hidden')
+        await youtube.wait_for(state='visible')
+        assert await toolbar_sites.text_content() == 'Browse websites'
+        # An explicit captured-feed URL opts out of the default website entry.
+        await page.goto(origin + "/app/?browse=captured", wait_until="domcontentloaded")
+        await youtube.wait_for(state='visible')
+        await remote.wait_for(state='hidden')
+        assert await toolbar_sites.text_content() == 'Browse websites'
+        print(f"Mobile {engine} DOM smoke passed: tracked URL defaults to website canvas, explicit captured feed, real gateway assets, provider navigation, persistent failure and retry, return, touch cards, YouTube/TikTok menu and library return.")
     finally:
-        await frontend.close()
+        try:
+            if frontend is not None:
+                await frontend.close()
+        finally:
+            try:
+                if webkit_driver is not None:
+                    await webkit_driver.stop()
+            finally:
+                if runner is not None:
+                    await runner.cleanup()
 
 
 async def installed_worker_smoke(browser, http, base, headers):
@@ -204,13 +336,13 @@ async def installed_worker_smoke(browser, http, base, headers):
     runner = web.AppRunner(app)
     await runner.setup()
     frontend = None
+    webkit_driver = None
+    engine = "WebKit" if os.environ.get("MUNINN_FRONTEND_WEBKIT") == "1" else "Chromium"
     try:
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         address = "http://127.0.0.1:" + str(runner.addresses[0][1])
-        frontend = await browser.driver.chromium.launch(
-            headless=True, chromium_sandbox=True,
-            args=["--disable-dev-shm-usage", "--disable-background-networking"])
+        frontend, webkit_driver = await launch_frontend(browser, engine)
         context = await frontend.new_context(service_workers="allow")
         page = await context.new_page()
         await page.goto(address + "/app/worker-harness")
@@ -275,12 +407,18 @@ async def installed_worker_smoke(browser, http, base, headers):
         assert [row[0] for row in results] == list(browse_assets), results
         assert all(row[1] and row[2] > 0 for row in results), results
         assert not await observer.evaluate("caches.match('/api/session').then(Boolean)")
-        print("Installed-worker Chromium smoke passed: stale generation waits for old client, activates after close, retains unrelated cache and IndexedDB, serves Browse assets offline.")
+        print(f"Installed-worker {engine} smoke passed: stale generation waits for old client, activates after close, retains unrelated cache and IndexedDB, serves Browse assets offline.")
     finally:
-        if frontend is not None:
-            await frontend.close()
-        if runner is not None:
-            await runner.cleanup()
+        try:
+            if frontend is not None:
+                await frontend.close()
+        finally:
+            try:
+                if webkit_driver is not None:
+                    await webkit_driver.stop()
+            finally:
+                if runner is not None:
+                    await runner.cleanup()
 
 
 async def main():
@@ -306,7 +444,7 @@ async def main():
             try:
                 await browser.start()
                 fixture={'contents':{'items':[{'videoRenderer':{'videoId':'aaaaaaaaaaa','title':{'simpleText':'Server browser fixture'}}}]}}
-                html='<html><title>Fixture home</title><script>var ytInitialData = '+json.dumps(fixture)+';</script><h1>Fixture home</h1></html>'
+                html='<html><title>Fixture home</title><script>var ytInitialData = '+json.dumps(fixture)+';</script><h1>Fixture home</h1><a style="position:absolute;left:50px;top:70px;width:150px;height:80px;display:block" href="https://www.youtube.com/watch?v=aaaaaaaaaaa">Open fixture video</a></html>'
                 async def fulfill(route):await route.fulfill(status=200,content_type='text/html',body=html)
                 await browser.context.route('https://www.youtube.com/**',fulfill)
                 state=await browser.action({'action':'start'})
@@ -333,6 +471,8 @@ async def main():
                     feeds=await r.json()
                     assert any(f['kind']=='tiktok-for-you' for f in feeds),feeds
                 await mobile_browse_smoke(browser,http,base,origin,headers)
+                # Both engines must upgrade a stale worker and preserve offline
+                # data; Linux WebKit still is not Safari installed-PWA acceptance.
                 await installed_worker_smoke(browser,http,base,headers)
                 await browser.action({'action':'reset'})
                 assert not (Path(d)/'profile').exists()
