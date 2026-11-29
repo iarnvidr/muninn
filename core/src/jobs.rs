@@ -469,7 +469,7 @@ impl Core {
         }
         let (lock, cv) = &self.thumbs;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.1.insert(video_id.to_string()) && q.0.len() < 2000 {
+        if q.0.len() < 2000 && q.1.insert(video_id.to_string()) {
             q.0.push_back(video_id.to_string());
             cv.notify_one();
         }
@@ -754,6 +754,26 @@ mod tests {
             assert!(url.starts_with("https://i.ytimg.com/vi/"), "{url}");
             Ok(vec![0xff, 0xd8, 0xff, 0xe0])
         }
+    }
+
+    #[test]
+    fn rejected_thumbnail_can_be_retried_after_queue_drains() {
+        let (_d, core) = test_core(None, Some(Arc::new(FakeThumbs)));
+        {
+            let mut q = core.thumbs.0.lock().unwrap();
+            for i in 0..2000 {
+                let id = format!("queued{i}");
+                q.0.push_back(id.clone());
+                q.1.insert(id);
+            }
+        }
+        core.queue_thumb("retryme00000");
+        assert!(!core.thumbs.0.lock().unwrap().1.contains("retryme00000"));
+        assert!(core.fetch_one_thumb());
+        core.queue_thumb("retryme00000");
+        let q = core.thumbs.0.lock().unwrap();
+        assert_eq!(q.0.iter().filter(|id| id.as_str() == "retryme00000").count(), 1);
+        assert!(q.1.contains("retryme00000"));
     }
 
     #[test]
