@@ -13,7 +13,7 @@
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -210,47 +210,40 @@ fn body_stream(
     start: u64,
     end: u64,
     media: MediaFile,
-) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
+) -> impl futures_util::Stream<Item = Result<Vec<u8>, io::Error>> {
     let state = StreamState { file, pos: start, end, media, last_growth: Instant::now(), seeked: false };
-    futures_util::stream::unfold(state, |mut st| async move {
+    futures_util::stream::try_unfold(state, |mut st| async move {
         loop {
             if st.pos > st.end {
-                return None;
+                return Ok(None);
             }
-            let available = std::fs::metadata(&st.media.path).map(|m| m.len()).unwrap_or(0);
+            // Keep/Release may move the old path. Measure the same open file we read from.
+            let available = st.file.metadata().await?.len();
             if st.pos < available {
                 if !st.seeked {
-                    if let Err(e) = st.file.seek(SeekFrom::Start(st.pos)).await {
-                        return Some((Err(e), st));
-                    }
+                    st.file.seek(SeekFrom::Start(st.pos)).await?;
                     st.seeked = true;
                 }
                 let want = ((available - st.pos).min(st.end - st.pos + 1)).min(CHUNK as u64) as usize;
                 let mut buf = vec![0u8; want];
-                match st.file.read_exact(&mut buf).await {
-                    Ok(_) => {
-                        st.pos += want as u64;
-                        st.last_growth = Instant::now();
-                        return Some((Ok(buf), st));
-                    }
-                    Err(e) => return Some((Err(e), st)),
-                }
+                st.file.read_exact(&mut buf).await?;
+                st.pos += want as u64;
+                st.last_growth = Instant::now();
+                return Ok(Some((buf, st)));
             }
             // Need bytes the writer has not produced yet.
             if !(st.media.growing)() {
                 // The writer finished; re-check once to close the race with its last write.
-                let available = std::fs::metadata(&st.media.path).map(|m| m.len()).unwrap_or(0);
-                if st.pos < available {
+                if st.pos < st.file.metadata().await?.len() {
                     continue;
                 }
-                let e = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "download ended before the advertised size");
-                st.pos = st.end + 1;
-                return Some((Err(e), st));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "download ended before the advertised size",
+                ));
             }
             if st.last_growth.elapsed() > st.media.stall_timeout {
-                let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "download stalled");
-                st.pos = st.end + 1;
-                return Some((Err(e), st));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "download stalled"));
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
@@ -359,6 +352,36 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "requires Unix rename semantics with an open reader")]
+    async fn open_range_survives_backing_file_rename() {
+        let start = 17;
+        let stop = start + CHUNK + 31; // Exclusive; leave extra bytes beyond the range.
+        let len = stop + 100;
+        let (dir, media) = complete_file(len);
+        let old_path = media.path.clone();
+        let new_path = dir.path().join("moved.mp4");
+        let range = format!("bytes={start}-{}", stop - 1);
+        let r = serve(&Method::GET, &headers(Some(&range)), media).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), format!("bytes {start}-{}/{len}", stop - 1));
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), (stop - start).to_string());
+
+        let mut body = r.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(!first.is_empty() && first.len() < stop - start);
+        let split = start + first.len();
+        assert_eq!(&first[..], pattern(start, split).as_slice());
+
+        // Both paths are in the same temp directory. On Unix the rename must
+        // succeed with the response's reader still open.
+        std::fs::rename(&old_path, &new_path).expect("rename while the response is open");
+        assert!(!old_path.try_exists().unwrap());
+
+        let rest = body.collect().await.expect("finish the range after rename").to_bytes();
+        assert_eq!(&rest[..], pattern(split, stop).as_slice());
+    }
+
+    #[tokio::test]
     async fn unsatisfiable_invalid_and_head() {
         let (_d, media) = complete_file(1000);
         let r = serve(&Method::GET, &headers(Some("bytes=1000-")), media.clone()).await;
@@ -404,19 +427,41 @@ mod tests {
         let mut media = MediaFile::complete(path.clone(), "video/mp4");
         media.final_size = Some(5000);
         media.growing = Arc::new(move || flag.load(Ordering::SeqCst));
-        let writer = spawn_writer(path, 1000, 5000, growing, 60);
 
         // Total is the final size even though only 1000 bytes exist.
-        let r = serve(&Method::GET, &headers(Some("bytes=500-")), media.clone()).await;
+        let r = serve(&Method::GET, &headers(Some("bytes=500-")), media).await;
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 500-4999/5000");
         assert_eq!(header_str(&r, header::CONTENT_LENGTH), "4500");
-        // The body arrives complete and correct although most of it was not on disk yet.
-        assert_eq!(body(r).await.unwrap(), pattern(500, 5000));
+        // Read just what exists, then append the remaining bytes with the body still open.
+        let mut body = r.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], pattern(500, 1000).as_slice());
+        let writer = spawn_writer(path, 1000, 5000, growing, 60);
+        let rest = body.collect().await.unwrap().to_bytes();
+        assert_eq!(&rest[..], pattern(1000, 5000).as_slice());
         writer.join().unwrap();
+    }
 
-        // A seek past the written part waits for it rather than failing.
-        let r = serve(&Method::GET, &headers(Some("bytes=4990-4999")), media.clone()).await;
+    #[tokio::test]
+    async fn growing_range_rechecks_for_the_final_write() {
+        let (_dir, mut media) = complete_file(1000);
+        let path = media.path.clone();
+        let checked_at_headers = AtomicBool::new(false);
+        media.final_size = Some(5000);
+        media.growing = Arc::new(move || {
+            if !checked_at_headers.swap(true, Ordering::SeqCst) {
+                return true;
+            }
+            // Append after the body's first size check but before reporting completion.
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&pattern(1000, 5000)).unwrap();
+            false
+        });
+
+        let r = serve(&Method::GET, &headers(Some("bytes=4990-4999")), media).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 4990-4999/5000");
         assert_eq!(body(r).await.unwrap(), pattern(4990, 5000));
     }
 
@@ -431,13 +476,32 @@ mod tests {
         media.final_size = Some(5000);
         media.growing = Arc::new(move || flag.load(Ordering::SeqCst));
         let r = serve(&Method::GET, &headers(Some("bytes=0-")), media).await;
-        let killer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            growing.store(false, Ordering::SeqCst);
-        });
-        let result = body(r).await;
-        killer.join().unwrap();
-        assert!(result.is_err(), "a truncated download must not look like a complete body");
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "5000");
+        let mut body = r.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], pattern(0, 1000).as_slice());
+
+        growing.store(false, Ordering::SeqCst);
+        let err = body.frame().await.expect("a truncated body must report an error").unwrap_err();
+        assert_eq!(err.to_string(), "download ended before the advertised size");
+        assert!(body.frame().await.is_none(), "the stream must end after the error");
+    }
+
+    #[tokio::test]
+    async fn growing_file_that_stalls_aborts_the_body() {
+        let (_dir, mut media) = complete_file(1000);
+        media.final_size = Some(5000);
+        media.growing = Arc::new(|| true);
+        media.stall_timeout = Duration::ZERO;
+        let r = serve(&Method::GET, &headers(None), media).await;
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "5000");
+        let mut body = r.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], pattern(0, 1000).as_slice());
+
+        let err = body.frame().await.expect("a stalled body must report an error").unwrap_err();
+        assert_eq!(err.to_string(), "download stalled");
+        assert!(body.frame().await.is_none(), "the stream must end after the error");
     }
 
     #[tokio::test]
