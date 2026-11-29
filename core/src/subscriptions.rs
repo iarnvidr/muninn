@@ -34,6 +34,7 @@ pub struct DiscoveredChannel {
 }
 
 const FETCH_RETRIES: usize = 2;
+const POLL_RETRIES: usize = 6;
 #[cfg(not(test))]
 const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 #[cfg(test)]
@@ -42,12 +43,14 @@ const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_milli
 fn sanitize_diagnostic(message: &str) -> String {
     let one_line = message.replace(['\n', '\r'], " ");
     let sanitized = one_line.split_whitespace().map(|part| {
+        // A URL followed by ": reason" arrives as one token ending in ':'; keep that separator.
+        let (part, trailing) = part.strip_suffix(':').map_or((part, ""), |url| (url, ":"));
         if let Some((scheme, rest)) = part.split_once("://") {
             let clean = rest.split(['?', '#']).next().unwrap_or(rest);
             let (authority, path) = clean.split_once('/').unwrap_or((clean, ""));
             let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-            format!("{scheme}://{host}{}", if path.is_empty() { String::new() } else { format!("/{path}") })
-        } else { part.to_owned() }
+            format!("{scheme}://{host}{}{trailing}", if path.is_empty() { String::new() } else { format!("/{path}") })
+        } else { format!("{part}{trailing}") }
     }).collect::<Vec<_>>().join(" ");
     sanitized.chars().take(200).collect()
 }
@@ -57,7 +60,10 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         (!digits.is_empty()).then(|| digits.parse::<u16>().ok()).flatten()
     });
-    let lower = message.to_lowercase();
+    // Fetcher errors may prefix the cause with a URL. Never classify text from
+    // that URL (in particular, a channel ID containing "dns").
+    let cause = message.rsplit_once(": ").map_or(message, |(_, cause)| cause);
+    let lower = cause.to_lowercase();
     let reason = if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
     } else if lower.contains("connection") || lower.contains("dns") {
@@ -151,15 +157,18 @@ mod tests {
         impl crate::ytdlp::Fetcher for Oversized {
             fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Err(crate::Error::bad("YouTube search response was too large"))
+                Err(crate::Error::bad("GET https://www.youtube.com/feeds/videos.xml?channel_id=UCDNSaaaaaaaaaaaaaaaaaaa: response larger than 1048576 bytes"))
             }
         }
         let fetcher = Arc::new(Oversized(AtomicUsize::new(0)));
         let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        channels[0].channel_id = "UCDNSaaaaaaaaaaaaaaaaaaa".into();
+        core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
         let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
-        assert!(result["diagnostic"].as_str().unwrap().contains("YouTube search response was too large"));
+        assert!(result["diagnostic"].as_str().unwrap().contains("response larger than 1048576 bytes"));
     }
 
     #[test]
@@ -175,6 +184,50 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["reason"].as_str().unwrap().contains("501"));
+    }
+
+    #[test]
+    fn bad_gateway_retries_once_then_records_success() {
+        struct Retry(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Retry {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(crate::Error::bad("status code 502"))
+                } else {
+                    Ok(b"<feed><entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Upload</title></entry></feed>".to_vec())
+                }
+            }
+        }
+        let fetcher = Arc::new(Retry(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert_eq!(result["queued"], 1);
+    }
+
+    #[test]
+    fn poll_retry_budget_bounds_many_bad_gateway_channels() {
+        struct Busy(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Busy {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 502"))
+            }
+        }
+        let fetcher = Arc::new(Busy(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        for n in 0..19 {
+            let mut channel = channels[0].clone();
+            channel.channel_id = format!("UC{:022}", n);
+            channels.push(channel);
+        }
+        core.put_subscriptions(&channels).unwrap();
+        core.poll_channels().unwrap();
+        assert!(fetcher.0.load(Ordering::SeqCst) <= channels.len() + POLL_RETRIES);
     }
 
     #[test]
@@ -579,6 +632,7 @@ impl Core {
         let settings=self.video.settings();
         let favourites=self.favourite_channels();
         let mut provider_cooldown: Option<u16> = None;
+        let mut poll_retries = 0;
         for c in self.effective_subscriptions().into_iter().filter(|c| (c.enabled&&settings.auto_prefetch) || (settings.favourite_carousel&&favourites.contains(&c.channel_id))) {
             if self.is_offline() {break;}
             let key = format!("channel-check:{}", c.channel_id);
@@ -611,8 +665,9 @@ impl Core {
                         if matches!(status, Some(429 | 503)) {
                             provider_cooldown = status;
                         }
-                        if transient && !matches!(status, Some(503)) && retries < FETCH_RETRIES {
+                        if transient && !matches!(status, Some(503)) && retries < FETCH_RETRIES && poll_retries < POLL_RETRIES {
                             retries += 1;
+                            poll_retries += 1;
                             std::thread::sleep(FETCH_RETRY_BACKOFF);
                             continue;
                         }
