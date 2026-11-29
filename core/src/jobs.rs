@@ -392,6 +392,7 @@ impl Core {
                 let watched = self.content.get_progress(&e.video_id).ok().flatten().map(|p| p.fraction().unwrap_or(0.5));
                 Candidate {
                     active: self.is_running(&e.id) || self.playback_active(&e.video_id),
+                    queued: e.status == STATUS_QUEUED,
                     complete: e.is_complete(),
                     id: e.id,
                     protected: e.protected,
@@ -727,11 +728,11 @@ mod tests {
 
         let mut completed = EntryRow::new("aaaaaaaaaaa", "audio", "audio", "rule", 1);
         let path = core.paths.video_dir.join("completed.audio.m4a");
-        std::fs::write(&path, vec![0; 220_000_000]).unwrap();
+        std::fs::write(&path, vec![0; 260_000_000]).unwrap();
         completed.id = "completed.audio".into();
         completed.file_path = Some(path.display().to_string());
         completed.status = STATUS_COMPLETE.into();
-        completed.size_bytes = 220_000_000;
+        completed.size_bytes = 260_000_000;
         completed.expires_at = Some(core.now() + crate::util::DAY_MS);
         core.video.insert_entry(&completed).unwrap();
 
