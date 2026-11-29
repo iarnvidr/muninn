@@ -41,18 +41,9 @@ const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_milli
 const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn sanitize_diagnostic(message: &str) -> String {
-    let one_line = message.replace(['\n', '\r'], " ");
-    let sanitized = one_line.split_whitespace().map(|part| {
-        // A URL followed by ": reason" arrives as one token ending in ':'; keep that separator.
-        let (part, trailing) = part.strip_suffix(':').map_or((part, ""), |url| (url, ":"));
-        if let Some((scheme, rest)) = part.split_once("://") {
-            let clean = rest.split(['?', '#']).next().unwrap_or(rest);
-            let (authority, path) = clean.split_once('/').unwrap_or((clean, ""));
-            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-            format!("{scheme}://{host}{}{trailing}", if path.is_empty() { String::new() } else { format!("/{path}") })
-        } else { format!("{part}{trailing}") }
-    }).collect::<Vec<_>>().join(" ");
-    sanitized.chars().take(200).collect()
+    let (status, reason, _) = classify_fetch_error(message);
+    let diagnostic = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
+    diagnostic.chars().take(200).collect()
 }
 
 fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
@@ -60,10 +51,7 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         (!digits.is_empty()).then(|| digits.parse::<u16>().ok()).flatten()
     });
-    // Fetcher errors may prefix the cause with a URL. Never classify text from
-    // that URL (in particular, a channel ID containing "dns").
-    let cause = message.rsplit_once(": ").map_or(message, |(_, cause)| cause);
-    let lower = cause.to_lowercase();
+    let lower = message.to_lowercase();
     let reason = if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
     } else if lower.contains("connection") || lower.contains("dns") {
@@ -73,7 +61,7 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     };
     let transient = status.map_or_else(
         || reason == "timeout" || reason == "connection error",
-        |code| matches!(code, 500 | 502 | 503 | 504),
+        |code| code == 408 || code == 429 || (500..=599).contains(&code),
     );
     (status, reason, transient)
 }
@@ -167,8 +155,8 @@ mod tests {
         core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
-        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
-        assert!(result["diagnostic"].as_str().unwrap().contains("response larger than 1048576 bytes"));
+        let result: Value = serde_json::from_str(&core.video.kv_get("channel-result:UCDNSaaaaaaaaaaaaaaaaaaa").unwrap().unwrap()).unwrap();
+        assert!(result["diagnostic"].as_str().unwrap().contains("request failed"));
     }
 
     #[test]
@@ -183,7 +171,7 @@ mod tests {
         let fetcher = Arc::new(Permanent(AtomicUsize::new(0)));
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
-        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
         let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
         assert!(result["reason"].as_str().unwrap().contains("501"));
     }
@@ -227,7 +215,7 @@ mod tests {
         }
         core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
-        assert!(fetcher.0.load(Ordering::SeqCst) <= channels.len() + POLL_RETRIES);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), channels.len() + POLL_RETRIES);
     }
 
     #[test]
@@ -247,7 +235,7 @@ mod tests {
         channels.push(second);
         core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
-        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
     }
 
     #[test]
@@ -263,7 +251,7 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         std::thread::sleep(FETCH_RETRY_BACKOFF);
-        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
         let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
         assert!(result["reason"].as_str().unwrap().contains("429"));
     }
@@ -275,21 +263,24 @@ mod tests {
         assert_eq!(classify_fetch_error("Connection Failed"), (None, "connection error", true));
         assert_eq!(classify_fetch_error("Network Error: timed out reading response"), (None, "timeout", true));
         assert_eq!(classify_fetch_error("status code 503"), (Some(503), "request failed", true));
-        assert!(!classify_fetch_error("status code 501").2);
-        assert!(!classify_fetch_error("status code 505").2);
-        assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", false));
+        assert!(classify_fetch_error("status code 501").2);
+        assert!(classify_fetch_error("status code 505").2);
+        assert!(classify_fetch_error("status code 408").2);
+        assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", true));
         assert!(!classify_fetch_error("response was too large").2);
     }
 
     #[test]
     fn diagnostic_is_sanitized_and_bounded() {
-        assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/feed?token=secret: too large"), "GET https://example.test/feed: too large");
+        assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/private/secret-token: timed out"), "timeout");
+        assert_eq!(sanitize_diagnostic("Authorization: Bearer secret-token"), "request failed");
         assert_eq!(sanitize_diagnostic("https://example.test/feed?token=abc@secret"), "https://example.test/feed");
         assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("abc"));
         assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("secret"));
         assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "https://example.test/feed");
         assert_eq!(sanitize_diagnostic("https://example.test/feed"), "https://example.test/feed");
-        assert_eq!(sanitize_diagnostic(&"x".repeat(300)).len(), 200);
+        assert_eq!(sanitize_diagnostic(&"x".repeat(3_000_000)), "request failed");
+        assert_eq!(sanitize_diagnostic(&"界".repeat(100_000)), "request failed");
     }
     #[test]
     fn signed_in_channel_renderers_become_named_candidates_without_enabling_downloads() {
@@ -665,7 +656,7 @@ impl Core {
                         if matches!(status, Some(429 | 503)) {
                             provider_cooldown = status;
                         }
-                        if transient && !matches!(status, Some(503)) && retries < FETCH_RETRIES && poll_retries < POLL_RETRIES {
+                        if transient && retries < FETCH_RETRIES && poll_retries < POLL_RETRIES {
                             retries += 1;
                             poll_retries += 1;
                             std::thread::sleep(FETCH_RETRY_BACKOFF);
