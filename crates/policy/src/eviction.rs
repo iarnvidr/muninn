@@ -73,14 +73,26 @@ pub struct Plan {
     pub shortfall: u64,
 }
 
-/// Bytes that must be freed so that `incoming` more bytes fit under both caps.
-pub fn bytes_needed(used_cache: u64, free: Option<u64>, incoming: u64, caps: Caps) -> u64 {
-    let over_cap = (used_cache + incoming).saturating_sub(caps.max_disk_bytes);
+/// The two deficits, computed in u128 so sums of u64 inputs can never wrap or panic:
+/// bytes over the cache cap (always curable by evicting cache) and bytes under the free-space
+/// floor (curable only if enough evictable cache exists).
+fn deficits(used_cache: u64, free: Option<u64>, incoming: u64, caps: Caps) -> (u128, u128) {
+    let over_cap = (used_cache as u128 + incoming as u128).saturating_sub(caps.max_disk_bytes as u128);
     let over_free = match free {
-        Some(free) => (caps.min_free_bytes + incoming).saturating_sub(free),
+        Some(free) => (caps.min_free_bytes as u128 + incoming as u128).saturating_sub(free as u128),
         None => 0,
     };
-    over_cap.max(over_free)
+    (over_cap, over_free)
+}
+
+fn clamp(bytes: u128) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// Bytes that must be freed so that `incoming` more bytes fit under both caps.
+pub fn bytes_needed(used_cache: u64, free: Option<u64>, incoming: u64, caps: Caps) -> u64 {
+    let (over_cap, over_free) = deficits(used_cache, free, incoming, caps);
+    clamp(over_cap.max(over_free))
 }
 
 /// Decides what to evict. Expired entries always go; beyond that entries go in
@@ -94,18 +106,19 @@ pub fn plan(candidates: &[Candidate], now: i64, used_cache: u64, free: Option<u6
             .then(b.size_bytes.cmp(&a.size_bytes))
             .then(a.id.cmp(&b.id))
     });
-    let over_cap = (used_cache + incoming).saturating_sub(caps.max_disk_bytes);
-    let over_free = free.map_or(0, |free| (caps.min_free_bytes + incoming).saturating_sub(free));
-    let evictable_total: u64 = ranked.iter().map(|(_, c)| c.size_bytes).sum();
+    let (over_cap, over_free) = deficits(used_cache, free, incoming, caps);
+    let evictable_total: u128 = ranked.iter().map(|(_, c)| c.size_bytes as u128).sum();
+    // A free-space deficit that all evictable cache together cannot cover is caused by files outside the
+    // cache: evicting for it would only destroy the cache, so it is reported as shortfall instead.
     let free_uncoverable = over_free > evictable_total;
-    let mut needed = over_cap.max(if free_uncoverable { 0 } else { over_free });
+    let mut needed: u128 = over_cap.max(if free_uncoverable { 0 } else { over_free });
     let mut evict = Vec::new();
-    let mut freed = 0u64;
+    let mut freed: u128 = 0;
     for (class, c) in ranked {
         if class == Class::Expired {
             evict.push(c.id.clone());
-            needed = needed.saturating_sub(c.size_bytes);
-            freed = freed.saturating_add(c.size_bytes);
+            needed = needed.saturating_sub(c.size_bytes as u128);
+            freed += c.size_bytes as u128;
             continue;
         }
         if needed == 0 {
@@ -113,11 +126,11 @@ pub fn plan(candidates: &[Candidate], now: i64, used_cache: u64, free: Option<u6
             break;
         }
         evict.push(c.id.clone());
-        needed = needed.saturating_sub(c.size_bytes);
-        freed = freed.saturating_add(c.size_bytes);
+        needed = needed.saturating_sub(c.size_bytes as u128);
+        freed += c.size_bytes as u128;
     }
     let free_shortfall = if free_uncoverable { over_free.saturating_sub(freed) } else { 0 };
-    Plan { evict, shortfall: needed.max(free_shortfall) }
+    Plan { evict, shortfall: clamp(needed.max(free_shortfall)) }
 }
 
 #[cfg(test)]
@@ -277,5 +290,24 @@ mod tests {
         assert_eq!(classify(&c, NOW), Some(Class::Junk));
         c.protected = true;
         assert_eq!(classify(&c, NOW), None);
+    }
+
+    #[test]
+    fn deficits_do_not_overflow_u64() {
+        // u64::MAX + 10 - u64::MAX must be 10, not 0 (and must not panic with overflow checks).
+        assert_eq!(bytes_needed(0, Some(u64::MAX), 10, caps(u64::MAX, u64::MAX)), 10);
+        assert_eq!(bytes_needed(u64::MAX, None, 10, caps(u64::MAX, 0)), 10);
+        let p = plan(&[], NOW, 0, Some(0), 1, caps(u64::MAX, u64::MAX));
+        assert!(p.evict.is_empty());
+        assert_eq!(p.shortfall, u64::MAX); // clamped, never wrapped to zero
+    }
+
+    #[test]
+    fn evictable_total_does_not_wrap() {
+        // sizes u64::MAX and 1 sum to 2^64: a one-byte free deficit is coverable and must not be treated as unfixable
+        let entries = vec![cand("big", u64::MAX, 1), cand("one", 1, 2)];
+        let p = plan(&entries, NOW, 0, Some(0), 1, caps(u64::MAX, 0));
+        assert_eq!(p.evict, vec!["big"]);
+        assert_eq!(p.shortfall, 0);
     }
 }
