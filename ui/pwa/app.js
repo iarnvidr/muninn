@@ -14,7 +14,7 @@
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',
     transfer:null,playerURL:null,playing:null,epoch:0,refreshing:false};
-  let installPrompt, progressWrite = 0, browserRecovery = null;
+  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
     browserEnabled=true;
@@ -42,12 +42,17 @@
     });
     recoveryAssets.add(url);
   }
-  // Explicit entry point for real provider websites, not the captured-card feed.
+  // Online Browse opens the real provider websites by default. Keep the
+  // captured-card feed explicitly addressable and preserve offline startup.
   // Wait until both gateway scripts have mounted, including stale-shell recovery.
-  let websitesLinkPending = !!window.location?.search &&
-    new URLSearchParams(window.location.search).get('browse') === 'websites';
+  const requestedBrowse = window.location?.search
+    ? new URLSearchParams(window.location.search).get('browse') : null;
+  let websitesLinkPending = requestedBrowse === 'websites' ||
+    (requestedBrowse !== 'captured' && navigator.onLine);
   function openRequestedWebsites() {
     if(!websitesLinkPending || !browseAssetsReady || !navigator.onLine)return;
+    // Do not redirect a deliberate workspace selection on a slow startup.
+    if(requestedBrowse!=='websites' && state.view!=='browse'){websitesLinkPending=false;return;}
     const entry=$('#pwa-toolbar-websites');
     if(!entry)return;
     websitesLinkPending=false;
@@ -84,8 +89,8 @@
       }
       if(!revealBrowse())return;
       browseAssetsReady=true;
-      // Preserve a deliberate move to device copies or captured feeds.
-      if(state.view==='server')state.view='browse';
+      // Only replace the initial library fallback, never a deliberate selection.
+      if(state.view==='server'&&!workspaceChosen)state.view='browse';
       render();
       openRequestedWebsites();
       if(!nativeMenu && state.view==='browse') document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:true}}));
@@ -313,7 +318,11 @@
     try{await api('/api/session',{method:'POST',body:{token}});notice('Connected.');await refresh();}catch(e){notice(e.message,true);}
   });
   $('#queue-form').addEventListener('submit',event=>{event.preventDefault();queue(M.videoId($('#url').value)).catch(e=>notice(e.message,true));});
-  for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{state.view=b.dataset.view;render();});
+  for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
+    workspaceChosen=true;
+    if(b.dataset.view!=='browse' && requestedBrowse!=='websites')websitesLinkPending=false;
+    state.view=b.dataset.view;render();
+  });
   // Mobile keeps the native rail visible; desktop can collapse the sidebar.
   $('#side-toggle').addEventListener('click',()=>{
     const shell=$('#app'),collapsed=shell.dataset.sidebar==='collapsed';
