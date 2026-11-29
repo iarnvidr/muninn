@@ -43,8 +43,10 @@ fn sanitize_diagnostic(message: &str) -> String {
     let one_line = message.replace(['\n', '\r'], " ");
     let sanitized = one_line.split_whitespace().map(|part| {
         if let Some((scheme, rest)) = part.split_once("://") {
-            let host_path = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
-            format!("{scheme}://{}", host_path.split('?').next().unwrap_or(host_path))
+            let clean = rest.split(['?', '#']).next().unwrap_or(rest);
+            let (authority, path) = clean.split_once('/').unwrap_or((clean, ""));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            format!("{scheme}://{host}{}", if path.is_empty() { String::new() } else { format!("/{path}") })
         } else { part.to_owned() }
     }).collect::<Vec<_>>().join(" ");
     sanitized.chars().take(200).collect()
@@ -65,7 +67,7 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     };
     let transient = status.map_or_else(
         || reason == "timeout" || reason == "connection error",
-        |code| code >= 500,
+        |code| matches!(code, 500 | 502 | 503 | 504),
     );
     (status, reason, transient)
 }
@@ -149,11 +151,48 @@ mod tests {
         impl crate::ytdlp::Fetcher for Oversized {
             fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Err(crate::Error::bad("response was too large"))
+                Err(crate::Error::bad("YouTube search response was too large"))
             }
         }
         let fetcher = Arc::new(Oversized(AtomicUsize::new(0)));
         let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["diagnostic"].as_str().unwrap().contains("YouTube search response was too large"));
+    }
+
+    #[test]
+    fn permanent_server_error_is_not_retried() {
+        struct Permanent(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Permanent {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 501"))
+            }
+        }
+        let fetcher = Arc::new(Permanent(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn overload_cools_down_provider_for_remaining_channels() {
+        struct Busy(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Busy {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 503"))
+            }
+        }
+        let fetcher = Arc::new(Busy(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        let mut second = channels[0].clone();
+        second.channel_id = "UCbbbbbbbbbbbbbbbbbbbbbb".into();
+        channels.push(second);
+        core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
     }
@@ -172,6 +211,8 @@ mod tests {
         core.poll_channels().unwrap();
         std::thread::sleep(FETCH_RETRY_BACKOFF);
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["reason"].as_str().unwrap().contains("429"));
     }
 
     #[test]
@@ -181,6 +222,8 @@ mod tests {
         assert_eq!(classify_fetch_error("Connection Failed"), (None, "connection error", true));
         assert_eq!(classify_fetch_error("Network Error: timed out reading response"), (None, "timeout", true));
         assert_eq!(classify_fetch_error("status code 503"), (Some(503), "request failed", true));
+        assert!(!classify_fetch_error("status code 501").2);
+        assert!(!classify_fetch_error("status code 505").2);
         assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", false));
         assert!(!classify_fetch_error("response was too large").2);
     }
@@ -188,6 +231,11 @@ mod tests {
     #[test]
     fn diagnostic_is_sanitized_and_bounded() {
         assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/feed?token=secret: too large"), "GET https://example.test/feed: too large");
+        assert_eq!(sanitize_diagnostic("https://example.test/feed?token=abc@secret"), "https://example.test/feed");
+        assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("abc"));
+        assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("secret"));
+        assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "https://example.test/feed");
+        assert_eq!(sanitize_diagnostic("https://example.test/feed"), "https://example.test/feed");
         assert_eq!(sanitize_diagnostic(&"x".repeat(300)).len(), 200);
     }
     #[test]
@@ -530,6 +578,7 @@ impl Core {
         if self.is_offline() { return Ok(()); }
         let settings=self.video.settings();
         let favourites=self.favourite_channels();
+        let mut provider_cooldown: Option<u16> = None;
         for c in self.effective_subscriptions().into_iter().filter(|c| (c.enabled&&settings.auto_prefetch) || (settings.favourite_carousel&&favourites.contains(&c.channel_id))) {
             if self.is_offline() {break;}
             let key = format!("channel-check:{}", c.channel_id);
@@ -547,13 +596,22 @@ impl Core {
                 "https://www.youtube.com/feeds/videos.xml?channel_id={}",
                 c.channel_id
             );
+            if let Some(status) = provider_cooldown {
+                let reason = format!("HTTP {status}: provider cooldown");
+                let diagnostic = reason.clone();
+                self.video.kv_put(&format!("channel-result:{}", c.channel_id), &json!({"error":"Could not fetch channel uploads", "reason":reason, "diagnostic":diagnostic}).to_string())?;
+                continue;
+            }
             let mut retries = 0;
             let (data, failure) = loop {
                 match self.fetcher.get(&url, 1024 * 1024) {
                     Ok(data) => break (Some(data), None),
                     Err(error) => {
                         let (status, reason, transient) = classify_fetch_error(&error.to_string());
-                        if transient && retries < FETCH_RETRIES {
+                        if matches!(status, Some(429 | 503)) {
+                            provider_cooldown = status;
+                        }
+                        if transient && !matches!(status, Some(503)) && retries < FETCH_RETRIES {
                             retries += 1;
                             std::thread::sleep(FETCH_RETRY_BACKOFF);
                             continue;
