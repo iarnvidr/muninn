@@ -39,6 +39,17 @@ const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_milli
 #[cfg(test)]
 const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
 
+fn sanitize_diagnostic(message: &str) -> String {
+    let one_line = message.replace(['\n', '\r'], " ");
+    let sanitized = one_line.split_whitespace().map(|part| {
+        if let Some((scheme, rest)) = part.split_once("://") {
+            let host_path = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
+            format!("{scheme}://{}", host_path.split('?').next().unwrap_or(host_path))
+        } else { part.to_owned() }
+    }).collect::<Vec<_>>().join(" ");
+    sanitized.chars().take(200).collect()
+}
+
 fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     let status = message.split_once("status code ").and_then(|(_, rest)| {
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -52,7 +63,10 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     } else {
         "request failed"
     };
-    let transient = status.map_or(true, |code| code == 429 || code >= 500);
+    let transient = status.map_or_else(
+        || reason == "timeout" || reason == "connection error",
+        |code| code >= 500,
+    );
     (status, reason, transient)
 }
 
@@ -63,14 +77,14 @@ mod tests {
 
     const POLL_ID: &str = "UCaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn poll_core(fetcher: Arc<dyn crate::ytdlp::Fetcher>) -> Arc<Core> {
-        let (_, core) = crate::engine::testutil::test_core(None, Some(fetcher));
+    fn poll_core(fetcher: Arc<dyn crate::ytdlp::Fetcher>) -> (tempfile::TempDir, Arc<Core>) {
+        let (dir, core) = crate::engine::testutil::test_core(None, Some(fetcher));
         core.set_now_for_tests(Some(10_000_000));
         core.put_subscriptions(&[Channel {
             channel_id: POLL_ID.into(), name: "Creator".into(), quality: Quality::P1080,
             retention_days: 0, keep: false, enabled: true, poll_minutes: 60, max_per_poll: 3,
         }]).unwrap();
-        core
+        (dir, core)
     }
 
     #[test]
@@ -86,7 +100,7 @@ mod tests {
             }
         }
         let fetcher = Arc::new(Retry(AtomicUsize::new(0)));
-        let core = poll_core(fetcher.clone());
+        let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
         assert_eq!(core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap()["queued"], 1);
@@ -102,12 +116,13 @@ mod tests {
             }
         }
         let fetcher = Arc::new(Missing(AtomicUsize::new(0)));
-        let core = poll_core(fetcher.clone());
+        let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
         let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
         assert!(result["error"].as_str().is_some());
         assert!(result["reason"].as_str().unwrap().contains("404"));
+        assert!(result["diagnostic"].as_str().unwrap().contains("status code 404"));
     }
 
     #[test]
@@ -120,7 +135,7 @@ mod tests {
             }
         }
         let fetcher = Arc::new(Timeout(AtomicUsize::new(0)));
-        let core = poll_core(fetcher.clone());
+        let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
         let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
@@ -129,12 +144,51 @@ mod tests {
     }
 
     #[test]
+    fn oversized_response_is_not_retried() {
+        struct Oversized(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Oversized {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("response was too large"))
+            }
+        }
+        let fetcher = Arc::new(Oversized(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rate_limit_is_not_retried() {
+        struct Limited(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Limited {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 429"))
+            }
+        }
+        let fetcher = Arc::new(Limited(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        std::thread::sleep(FETCH_RETRY_BACKOFF);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn fetch_error_classification_ignores_numbers_in_urls() {
-        assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC404abcdefghijklmnopqrstuv: ok"), (None, "request failed", true));
+        assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC404abcdefghijklmnopqrstuv: ok"), (None, "request failed", false));
         assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC500abcdefghijklmnopqrstuv: status code 404"), (Some(404), "request failed", false));
         assert_eq!(classify_fetch_error("Connection Failed"), (None, "connection error", true));
         assert_eq!(classify_fetch_error("Network Error: timed out reading response"), (None, "timeout", true));
         assert_eq!(classify_fetch_error("status code 503"), (Some(503), "request failed", true));
+        assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", false));
+        assert!(!classify_fetch_error("response was too large").2);
+    }
+
+    #[test]
+    fn diagnostic_is_sanitized_and_bounded() {
+        assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/feed?token=secret: too large"), "GET https://example.test/feed: too large");
+        assert_eq!(sanitize_diagnostic(&"x".repeat(300)).len(), 200);
     }
     #[test]
     fn signed_in_channel_renderers_become_named_candidates_without_enabling_downloads() {
@@ -504,23 +558,24 @@ impl Core {
                             std::thread::sleep(FETCH_RETRY_BACKOFF);
                             continue;
                         }
+                        let diagnostic = sanitize_diagnostic(&error.to_string());
                         let reason = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
-                        break (None, Some((reason, status)));
+                        break (None, Some((reason, status, diagnostic)));
                     }
                 }
             };
             let data = match data {
                 Some(data) => data,
                 None => {
-                    let (reason, status) = failure.unwrap_or_else(|| ("request failed".into(), None));
+                    let (reason, status, diagnostic) = failure.unwrap_or_else(|| ("request failed".into(), None, "request failed".into()));
                     self.video.kv_put(
                         &format!("channel-result:{}", c.channel_id),
-                        &json!({"error":"Could not fetch channel uploads", "reason":reason}).to_string(),
+                        &json!({"error":"Could not fetch channel uploads", "reason":reason, "diagnostic":diagnostic}).to_string(),
                     )?;
                     self.log_event(
                         "error",
                         "channel.fetch_failed",
-                        json!({"channel_id":c.channel_id, "error":reason, "status":status}),
+                        json!({"channel_id":c.channel_id, "error":reason, "status":status, "diagnostic":diagnostic}),
                     );
                     continue;
                 }
