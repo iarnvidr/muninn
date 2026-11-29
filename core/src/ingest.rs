@@ -300,6 +300,18 @@ impl Core {
         let expires = if protect { None } else { self.retention_expiry(now, decision.retention_days) };
 
         if let Some(mut e) = existing.iter().find(|e| e.id == id).cloned() {
+            if origin == "manual"
+                && matches!(e.origin.as_str(), "rule" | "prefetch" | "subscription")
+                && matches!(e.status.as_str(), STATUS_QUEUED | STATUS_FAILED | STATUS_CANCELED)
+            {
+                // Claim this intent before retrying or waking the scheduler so
+                // automatic-download gates don't apply to the manual request.
+                // A worker may be registered before its row says downloading.
+                let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+                if !running.contains_key(&e.id) {
+                    self.video.set_origin(&e.id, origin)?;
+                }
+            }
             if matches!(e.status.as_str(), STATUS_FAILED | STATUS_CANCELED) {
                 self.video.set_status(&e.id, STATUS_QUEUED, None, now)?;
                 e.status = STATUS_QUEUED.into();

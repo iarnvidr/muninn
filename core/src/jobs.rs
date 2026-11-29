@@ -612,6 +612,136 @@ mod tests {
     }
 
     #[test]
+    fn manual_request_completes_only_the_requested_rule_variant_with_prefetch_off() {
+        let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
+        core.set_now_for_tests(Some(1_000_000));
+        let mut rules = core.video.rules();
+        rules
+            .iter_mut()
+            .find(|r| r.id == "seed-everything-else")
+            .unwrap()
+            .retention_days = 2;
+        core.video.put_rules(&rules).unwrap();
+        let mut requested = EntryRow::new("aaaaaaaaaaa", "360", "360", "rule", core.now() - 1);
+        requested.retention_days = Some(7);
+        requested.expires_at = core.retention_expiry(core.now(), 7);
+        requested.duration_seconds = Some(1);
+        // Another variant of the same video must stay rule-owned.
+        let untouched = EntryRow::new("aaaaaaaaaaa", "audio", "audio", "rule", core.now());
+        core.video.insert_entry(&requested).unwrap();
+        core.video.insert_entry(&untouched).unwrap();
+
+        queue(&core, &requested.video_id, &requested.variant);
+        let mut settings = core.video.settings();
+        settings.auto_prefetch = false;
+        settings.download_concurrency = 2;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+
+        core.start_queued();
+        let get_requested = || core.video.get_entry(&requested.id).unwrap().unwrap();
+        let status = get_requested().status;
+        assert!(
+            matches!(status.as_str(), STATUS_DOWNLOADING | STATUS_COMPLETE),
+            "manual request should start with prefetch off, got {status}"
+        );
+        wait_until(&core, "manually requested rule download", || {
+            get_requested().is_complete() && core.running_count() == 0
+        });
+        let finished = get_requested();
+        assert_eq!(finished.origin, "manual");
+        assert_eq!(finished.created_at, requested.created_at);
+        assert_eq!(finished.expires_at, requested.expires_at);
+        assert_eq!(finished.retention_days, requested.retention_days);
+        assert_eq!(core.video.entries_with_status(STATUS_COMPLETE).unwrap(), vec![finished]);
+        assert_eq!(core.video.get_entry(&untouched.id).unwrap(), Some(untouched));
+        assert_eq!(core.video.list_entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn manual_request_completes_only_the_requested_download_from_a_disabled_subscription() {
+        let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
+        let channel = "UCabcdefghijklmnopqrstuv";
+        core.put_subscriptions(&[crate::subscriptions::Channel {
+            channel_id: channel.into(),
+            name: "Disabled channel".into(),
+            quality: Quality::P360,
+            retention_days: 0,
+            keep: true,
+            enabled: false,
+            poll_minutes: 60,
+            max_per_poll: 3,
+        }])
+        .unwrap();
+        let mut settings = core.video.settings();
+        // Leave the master switch on to exercise the per-channel gate.
+        settings.auto_prefetch = true;
+        settings.download_concurrency = 2;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        let subscription_entry = |id: &str| {
+            let mut entry = EntryRow::new(id, "360", "360", "subscription", core.now());
+            entry.rule = Some(format!("channel:{channel}"));
+            entry.duration_seconds = Some(1);
+            entry.protected = true;
+            entry
+        };
+        let requested = subscription_entry("aaaaaaaaaaa");
+        let untouched = subscription_entry("bbbbbbbbbbb");
+        core.video.insert_entry(&requested).unwrap();
+        core.video.insert_entry(&untouched).unwrap();
+
+        queue(&core, &requested.video_id, &requested.variant);
+        core.start_queued();
+        let get_requested = || core.video.get_entry(&requested.id).unwrap().unwrap();
+        let status = get_requested().status;
+        assert!(
+            matches!(status.as_str(), STATUS_DOWNLOADING | STATUS_COMPLETE),
+            "manual request should start for a disabled channel, got {status}"
+        );
+        wait_until(&core, "manually requested subscription download", || {
+            get_requested().is_complete() && core.running_count() == 0
+        });
+        let finished = get_requested();
+        assert_eq!(finished.origin, "manual");
+        assert_eq!(finished.rule, requested.rule);
+        assert!(finished.protected && finished.expires_at.is_none());
+        assert!(Path::new(finished.file_path.as_deref().unwrap()).starts_with(&core.paths.library_dir));
+        assert_eq!(core.video.get_entry(&untouched.id).unwrap(), Some(untouched));
+        assert_eq!(core.video.list_entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn manual_request_only_takes_ownership_of_stopped_automatic_intents() {
+        let (_d, core) = test_core(None, None);
+        for (id, origin, status, registered, expected_origin, expected_status) in [
+            ("aaaaaaaaaaa", "rule", STATUS_DOWNLOADING, true, "rule", STATUS_DOWNLOADING),
+            ("bbbbbbbbbbb", "rule", STATUS_COMPLETE, false, "rule", STATUS_COMPLETE),
+            ("ccccccccccc", "background-tab", STATUS_QUEUED, false, "background-tab", STATUS_QUEUED),
+            ("ddddddddddd", "prefetch", STATUS_FAILED, false, "manual", STATUS_QUEUED),
+            ("eeeeeeeeeee", "subscription", STATUS_CANCELED, false, "manual", STATUS_QUEUED),
+            ("fffffffffff", "rule", STATUS_QUEUED, true, "rule", STATUS_QUEUED),
+            ("ggggggggggg", "background-tab", STATUS_CANCELED, false, "background-tab", STATUS_QUEUED),
+        ] {
+            let mut entry = EntryRow::new(id, "360", "360", origin, core.now());
+            entry.status = status.into();
+            core.video.insert_entry(&entry).unwrap();
+            if registered {
+                let job = RunningJob { cancel: false.into(), started_at: core.now() };
+                core.running.lock().unwrap().insert(entry.id.clone(), Arc::new(job));
+            }
+            queue(&core, id, "360");
+            let reused = core.video.get_entry(&entry.id).unwrap().unwrap();
+            assert_eq!(
+                (reused.origin.as_str(), reused.status.as_str()),
+                (expected_origin, expected_status),
+                "{origin}/{status}, worker registered: {registered}"
+            );
+        }
+        assert_eq!(core.video.list_entries().unwrap().len(), 7);
+    }
+
+    #[test]
     fn worker_respects_the_concurrency_limit_and_completes_jobs() {
         let runner = FakeRunner::new(4000, 60);
         let (_d, core) = test_core(Some(runner.clone()), None);
