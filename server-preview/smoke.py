@@ -141,11 +141,18 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
         page.set_default_timeout(15000)
         await page.goto(origin + "/app/?utm_source=chatgpt.com", wait_until="domcontentloaded")
         youtube = page.locator(".muninn-discover-card").filter(has_text="Server browser fixture").first
-        await youtube.wait_for(state="visible")
-        # The real website canvas must be discoverable directly, not buried
-        # under a sign-in tool or below a long captured feed.
         site_toggle = page.locator('#pwa-site-browser-toggle')
+        toolbar_sites = page.locator('#pwa-toolbar-websites')
         remote = page.locator('.remote-browser')
+        # The normal tracked URL must open regular website Browse, not cards.
+        await remote.wait_for(state='visible')
+        assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
+        assert await toolbar_sites.text_content() == 'Captured videos'
+        await youtube.wait_for(state='hidden')
+        # The native captured feed remains accessible and switching back is one-shot.
+        await toolbar_sites.tap()
+        await remote.wait_for(state='hidden')
+        await youtube.wait_for(state='visible')
         await site_toggle.tap()
         await remote.wait_for(state='visible')
         try:
@@ -249,7 +256,12 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
         await remote.wait_for(state='hidden')
         await youtube.wait_for(state='visible')
         assert await toolbar_sites.text_content() == 'Browse websites'
-        print(f"Mobile {engine} DOM smoke passed: tracked URL, real gateway assets and captured feeds, direct website canvas, provider navigation, persistent failure and retry, return, touch cards, YouTube/TikTok menu and library return.")
+        # An explicit captured-feed URL opts out of the default website entry.
+        await page.goto(origin + "/app/?browse=captured", wait_until="domcontentloaded")
+        await youtube.wait_for(state='visible')
+        await remote.wait_for(state='hidden')
+        assert await toolbar_sites.text_content() == 'Browse websites'
+        print(f"Mobile {engine} DOM smoke passed: tracked URL defaults to website canvas, explicit captured feed, real gateway assets, provider navigation, persistent failure and retry, return, touch cards, YouTube/TikTok menu and library return.")
     finally:
         try:
             if frontend is not None:
