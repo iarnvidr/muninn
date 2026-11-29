@@ -14,7 +14,7 @@
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',
     transfer:null,playerURL:null,playing:null,epoch:0,refreshing:false};
-  let installPrompt, progressWrite = 0, browserRecovery = null;
+  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
     browserEnabled=true;
@@ -89,8 +89,8 @@
       }
       if(!revealBrowse())return;
       browseAssetsReady=true;
-      // Preserve a deliberate move to device copies or captured feeds.
-      if(state.view==='server')state.view='browse';
+      // Only replace the initial library fallback, never a deliberate selection.
+      if(state.view==='server'&&!workspaceChosen)state.view='browse';
       render();
       openRequestedWebsites();
       if(!nativeMenu && state.view==='browse') document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:true}}));
@@ -319,6 +319,7 @@
   });
   $('#queue-form').addEventListener('submit',event=>{event.preventDefault();queue(M.videoId($('#url').value)).catch(e=>notice(e.message,true));});
   for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
+    workspaceChosen=true;
     if(b.dataset.view!=='browse' && requestedBrowse!=='websites')websitesLinkPending=false;
     state.view=b.dataset.view;render();
   });
