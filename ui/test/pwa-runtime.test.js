@@ -190,6 +190,14 @@ test('normal tracked URL opens websites, explicit captured URL and offline start
     if(!online)assert.equal(h.get('#browser-host').hidden,true);
   }
 });
+test('delayed Browse recovery respects a deliberate library selection',async()=>{
+  const h=await app({browseProbe:true,failAssetOnce:'/app/browser.css'});
+  await h.tabs.find(t=>t.dataset.view==='server').emit('click');
+  await h.get('#refresh').emit('click');await h.flush();
+  assert.equal(h.tabs.find(t=>t.dataset.view==='browse').hidden,false);
+  assert.notEqual(h.get('#view-title').textContent,'Browse');
+  assert.equal(h.get('#pwa-toolbar-websites').clickCount||0,0);
+});
 test('marked gateway shell can retry failed recovery again on Refresh',async()=>{
   const h=await app({marked:true,browseProbe:true,missingInitial:['browser'],failAssetOnce:'/app/browser.js'});
   assert.match(h.get('#notice').textContent,/Browse assets could not load/);
