@@ -41,7 +41,7 @@ pub enum Class {
 
 /// `None` means "never evict this".
 pub fn classify(c: &Candidate, now: i64) -> Option<Class> {
-    if c.protected || c.active {
+    if c.protected || c.active || (!c.complete && c.expires_at.is_none()) {
         return None;
     }
     if c.expires_at.is_some_and(|t| t <= now) {
@@ -180,6 +180,7 @@ mod tests {
         expired.expires_at = Some(NOW - 1);
         let mut junk = cand("junk", 10, 999);
         junk.complete = false;
+        junk.expires_at = None;
         let spec = cand("spec", 10, 1);
         // Under the cap: only the expired entry is removed.
         let p = plan(&[spec.clone(), junk.clone(), expired.clone()], NOW, 30, None, 0, caps(1_000, 0));
