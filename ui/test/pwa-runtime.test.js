@@ -9,6 +9,7 @@ class Element {
   append(...nodes){this.children.push(...nodes);}
   replaceChildren(...nodes){this.children=nodes;}
   setAttribute(k,v){this.attrs[k]=String(v);}
+  getAttribute(k){return this.attrs[k]??null;}
   removeAttribute(k){delete this.attrs[k];if(k==='src')this.src=undefined;}
   addEventListener(name,fn){(this.listeners[name]??=[]).push(fn);}
   pause(){} load(){} focus(){} select(){}
@@ -16,9 +17,12 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[]}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
+  const siteButton=get('#pwa-toolbar-websites');
+  siteButton.setAttribute('aria-pressed','false');
+  siteButton.click=()=>{siteButton.clickCount=(siteButton.clickCount||0)+1;siteButton.setAttribute('aria-pressed','true');};
   const tabs=['browse','server','device','feeds'].map(view=>{const b=new Element('button');b.dataset.view=view;b.hidden=view==='browse';return b;});
   const head=new Element('head');
   head.append=(...elements)=>{
@@ -40,7 +44,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
     save:async(e,blob)=>{saved.push(e.id);stored.set(e.id,{meta:{...e},blob});},
     clear:async()=>stored.clear(),remove:async id=>stored.delete(id),position:async()=>{}
   };
-  const navigator={onLine:true,storage:{estimate:async()=>({quota:1000000000,usage:0}),persist:async()=>true},clipboard:{writeText:async url=>copied.push(url)}};
+  const navigator={onLine:online,storage:{estimate:async()=>({quota:1000000000,usage:0}),persist:async()=>true},clipboard:{writeText:async url=>copied.push(url)}};
   const context={document:{hidden:false,head,readyState:'interactive',
       querySelector:selector=>{
         if(selector==='meta[name="muninn-source-browser"]')return marked?{content:'enabled'}:null;
@@ -51,7 +55,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       },
       querySelectorAll:()=>tabs,createElement:tag=>new Element(tag),dispatchEvent:()=>{},
       addEventListener:(name,fn)=>{events[name]=fn;}},
-    navigator,MuninnWebModel:M,MuninnWebStore:DB,Blob,AbortController,DOMException,
+    navigator,location:{search},URLSearchParams,MuninnWebModel:M,MuninnWebStore:DB,Blob,AbortController,DOMException,
     CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},
     URL:class extends URL{static createObjectURL(blob){assert.ok(blob instanceof Blob);return 'blob:device-copy';}static revokeObjectURL(){}},
     isSecureContext:true,confirm:()=>true,setInterval:()=>0,
@@ -175,6 +179,16 @@ test('healthy gateway-stamped shell neither probes nor reloads mounted Browse as
   assert.equal(h.get('#view-title').textContent,'Browse');
   assert.equal(h.head.children.length,0);
   assert.ok(!h.requests.some(req=>req.url==='/browser/state'));
+  assert.equal(h.get('#pwa-toolbar-websites').clickCount,1,'healthy online startup opens websites once');
+  await h.get('#refresh').emit('click');await h.flush();
+  assert.equal(h.get('#pwa-toolbar-websites').clickCount,1,'Refresh does not reopen website mode');
+});
+test('normal tracked URL opens websites, explicit captured URL and offline startup do not',async()=>{
+  for(const [search,online,expected] of [['?utm_source=chatgpt.com',true,1],['?browse=websites',true,1],['?browse=captured',true,0],['',false,0]]) {
+    const h=await app({marked:true,browseProbe:true,search,online});
+    assert.equal(h.get('#pwa-toolbar-websites').clickCount||0,expected);
+    if(!online)assert.equal(h.get('#browser-host').hidden,true);
+  }
 });
 test('marked gateway shell can retry failed recovery again on Refresh',async()=>{
   const h=await app({marked:true,browseProbe:true,missingInitial:['browser'],failAssetOnce:'/app/browser.js'});
