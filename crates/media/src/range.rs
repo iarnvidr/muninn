@@ -445,8 +445,11 @@ mod tests {
 
     #[tokio::test]
     async fn growing_range_rechecks_for_the_final_write() {
-        let (_dir, mut media) = complete_file(1000);
-        let path = media.path.clone();
+        let (dir, mut media) = complete_file(1000);
+        let old_path = media.path.clone();
+        // Unix can rename an open reader's file; elsewhere still check the final write.
+        let final_path = if cfg!(unix) { dir.path().join("moved.mp4") } else { old_path.clone() };
+        let path = final_path.clone();
         let checked_at_headers = AtomicBool::new(false);
         media.final_size = Some(5000);
         media.growing = Arc::new(move || {
@@ -462,6 +465,11 @@ mod tests {
         let r = serve(&Method::GET, &headers(Some("bytes=4990-4999")), media).await;
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 4990-4999/5000");
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "10");
+        if cfg!(unix) {
+            std::fs::rename(&old_path, &final_path).expect("rename while the response is open");
+            assert!(!old_path.try_exists().unwrap());
+        }
         assert_eq!(body(r).await.unwrap(), pattern(4990, 5000));
     }
 

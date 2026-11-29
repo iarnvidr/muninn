@@ -300,24 +300,18 @@ impl Core {
         let expires = if protect { None } else { self.retention_expiry(now, decision.retention_days) };
 
         if let Some(mut e) = existing.iter().find(|e| e.id == id).cloned() {
-            if origin == "manual"
-                && matches!(e.origin.as_str(), "rule" | "prefetch" | "subscription")
-                && matches!(e.status.as_str(), STATUS_QUEUED | STATUS_FAILED | STATUS_CANCELED)
-            {
-                // Claim this intent before retrying or waking the scheduler so
-                // automatic-download gates don't apply to the manual request.
-                // A worker may be registered before its row says downloading.
-                let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-                if !running.contains_key(&e.id) {
-                    self.video.set_origin(&e.id, origin)?;
+            let kept_on_queue = if origin == "manual" {
+                self.queue_explicit_download(&e.id, protect, false)? && protect
+            } else {
+                if matches!(e.status.as_str(), STATUS_FAILED | STATUS_CANCELED) {
+                    self.video.set_status(&e.id, STATUS_QUEUED, None, now)?;
+                    e.status = STATUS_QUEUED.into();
                 }
-            }
-            if matches!(e.status.as_str(), STATUS_FAILED | STATUS_CANCELED) {
-                self.video.set_status(&e.id, STATUS_QUEUED, None, now)?;
-                e.status = STATUS_QUEUED.into();
-            }
-            // A new request extends retention, never shortens it.
-            if !e.protected {
+                false
+            };
+            // A new request extends retention, never shortens it. A Keep
+            // applied at queue time already cleared expiry; leave its policy intact.
+            if !e.protected && !kept_on_queue {
                 let later = match (e.expires_at, expires) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     _ => None,
@@ -327,7 +321,9 @@ impl Core {
                 }
             }
             self.video.touch(&e.id, now)?;
-            if protect {
+            if kept_on_queue {
+                self.log_event("info", "entry.keep", json!({"entry_id":e.id}));
+            } else if protect {
                 self.promote(&e.id)?;
             }
             self.wake_scheduler();

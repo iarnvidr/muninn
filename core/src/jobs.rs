@@ -319,15 +319,42 @@ impl Core {
         self.video.get_entry(id)?.ok_or_else(||Error::not_found("no such entry"))
     }
 
-    pub fn retry(&self, id: &str) -> Result<()> {
+    /// Hand a stopped entry to an explicit request without racing worker teardown.
+    /// Returns whether the row was updated (including Keep, if requested).
+    /// Cache requests can reuse active or completed entries without updating ownership.
+    pub(crate) fn queue_explicit_download(
+        &self,
+        id: &str,
+        protect: bool,
+        retry_only: bool,
+    ) -> Result<bool> {
+        // Keep uses the same lock order as release/evict so an in-flight
+        // deletion cannot miss protection being applied to a stopped row.
+        let _entry_guard = protect.then(|| self.entry_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let entry = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
-        if matches!(entry.status.as_str(), STATUS_FAILED | STATUS_CANCELED) {
-            self.video.set_status(id, STATUS_QUEUED, None, self.now())?;
-            self.wake_scheduler();
-            Ok(())
-        } else {
-            Err(Error::Conflict(format!("entry is {}, not failed or canceled", entry.status)))
+        let terminal = matches!(entry.status.as_str(), STATUS_FAILED | STATUS_CANCELED);
+        let registered = running.contains_key(id);
+        if terminal && registered {
+            return Err(Error::Conflict("download is still stopping; retry in a moment".into()));
         }
+        if retry_only && !terminal {
+            return Err(Error::Conflict(format!("entry is {}, not failed or canceled", entry.status)));
+        }
+        if registered || !(terminal || entry.status == STATUS_QUEUED) {
+            return Ok(false);
+        }
+        let queued = self.video.queue_manual_download(id, protect)?;
+        if retry_only && !queued {
+            return Err(Error::Conflict("download changed; refresh and retry if it has stopped".into()));
+        }
+        Ok(queued)
+    }
+
+    pub fn retry(&self, id: &str) -> Result<()> {
+        self.queue_explicit_download(id, false, true)?;
+        self.wake_scheduler();
+        Ok(())
     }
 
     /// Deletes an entry's files and row. Library entries need `force`.
@@ -660,6 +687,15 @@ mod tests {
 
     #[test]
     fn manual_request_completes_only_the_requested_download_from_a_disabled_subscription() {
+        assert_disabled_subscription_download(false);
+    }
+
+    #[test]
+    fn exact_retry_completes_only_the_requested_download_from_a_disabled_subscription() {
+        assert_disabled_subscription_download(true);
+    }
+
+    fn assert_disabled_subscription_download(retry: bool) {
         let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
         let channel = "UCabcdefghijklmnopqrstuv";
         core.put_subscriptions(&[crate::subscriptions::Channel {
@@ -679,27 +715,41 @@ mod tests {
         settings.download_concurrency = 2;
         settings.min_free_bytes = 0;
         core.video.put_settings(&settings).unwrap();
-        let subscription_entry = |id: &str| {
-            let mut entry = EntryRow::new(id, "360", "360", "subscription", core.now());
+        let subscription_entry = |id: &str, variant: &str| {
+            let mut entry = EntryRow::new(id, variant, variant, "subscription", core.now());
             entry.rule = Some(format!("channel:{channel}"));
             entry.duration_seconds = Some(1);
             entry.protected = true;
             entry
         };
-        let requested = subscription_entry("aaaaaaaaaaa");
-        let untouched = subscription_entry("bbbbbbbbbbb");
+        let mut requested = subscription_entry("aaaaaaaaaaa", "360");
+        if retry {
+            requested.status = STATUS_FAILED.into();
+            requested.error = Some("previous attempt failed".into());
+        }
+        let untouched = [
+            subscription_entry("aaaaaaaaaaa", "audio"),
+            subscription_entry("bbbbbbbbbbb", "360"),
+        ];
         core.video.insert_entry(&requested).unwrap();
-        core.video.insert_entry(&untouched).unwrap();
+        for entry in &untouched {
+            core.video.insert_entry(entry).unwrap();
+        }
 
-        queue(&core, &requested.video_id, &requested.variant);
-        core.start_queued();
+        if retry {
+            core.retry(&requested.id).unwrap();
+        } else {
+            queue(&core, &requested.video_id, &requested.variant);
+        }
         let get_requested = || core.video.get_entry(&requested.id).unwrap().unwrap();
+        assert!(get_requested().error.is_none(), "accepted request should clear any prior failure");
+        core.start_queued();
         let status = get_requested().status;
         assert!(
             matches!(status.as_str(), STATUS_DOWNLOADING | STATUS_COMPLETE),
-            "manual request should start for a disabled channel, got {status}"
+            "explicit request should start for a disabled channel, got {status}"
         );
-        wait_until(&core, "manually requested subscription download", || {
+        wait_until(&core, "explicitly requested subscription download", || {
             get_requested().is_complete() && core.running_count() == 0
         });
         let finished = get_requested();
@@ -707,8 +757,10 @@ mod tests {
         assert_eq!(finished.rule, requested.rule);
         assert!(finished.protected && finished.expires_at.is_none());
         assert!(Path::new(finished.file_path.as_deref().unwrap()).starts_with(&core.paths.library_dir));
-        assert_eq!(core.video.get_entry(&untouched.id).unwrap(), Some(untouched));
-        assert_eq!(core.video.list_entries().unwrap().len(), 2);
+        for entry in untouched {
+            assert_eq!(core.video.get_entry(&entry.id).unwrap(), Some(entry));
+        }
+        assert_eq!(core.video.list_entries().unwrap().len(), 3);
     }
 
     #[test]
@@ -742,6 +794,108 @@ mod tests {
     }
 
     #[test]
+    fn manual_keep_protects_before_making_the_entry_runnable() {
+        let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
+        let mut settings = core.video.settings();
+        settings.auto_prefetch = false;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        // Check the eligibility write itself: a scheduler could observe every committed
+        // queued/manual row. Checking only the final row would miss the race.
+        let db = rusqlite::Connection::open(core.paths.db_dir.join("video.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER protect_before_manual_queue BEFORE UPDATE OF origin, status ON entries
+             WHEN NEW.status = 'queued' AND NEW.origin = 'manual'
+               AND (NEW.protected = 0 OR NEW.expires_at IS NOT NULL)
+             BEGIN SELECT RAISE(ABORT, 'manual Keep published before protection'); END;",
+        ).unwrap();
+
+        for (video_id, status) in [("aaaaaaaaaaa", STATUS_QUEUED), ("bbbbbbbbbbb", STATUS_FAILED)] {
+            let mut entry = EntryRow::new(video_id, "360", "360", "rule", core.now());
+            entry.status = status.into();
+            entry.duration_seconds = Some(1);
+            entry.rule = Some("Original automatic rule".into());
+            entry.retention_days = Some(7);
+            entry.expires_at = core.retention_expiry(core.now(), 7);
+            core.video.insert_entry(&entry).unwrap();
+            core.start_queued();
+            assert_eq!(core.video.get_entry(&entry.id).unwrap(), Some(entry.clone()));
+
+            let (kept, _) = core.request_cache(CacheRequest {
+                video_id: video_id.into(), quality: Some("360".into()), protect: true,
+                ..CacheRequest::default()
+            }).unwrap();
+            let kept = kept.unwrap();
+            assert_eq!(kept.id, entry.id);
+            assert_eq!(kept.origin, "manual");
+            assert!(kept.protected && kept.expires_at.is_none());
+            assert_eq!(kept.rule, entry.rule);
+            assert_eq!(kept.retention_days, entry.retention_days);
+            wait_until(&core, "kept automatic download", || {
+                core.video.get_entry(&entry.id).unwrap().unwrap().is_complete() && !core.is_running(&entry.id)
+            });
+            let finished = core.video.get_entry(&entry.id).unwrap().unwrap();
+            let file = Path::new(finished.file_path.as_deref().unwrap());
+            assert!(finished.protected && file.starts_with(&core.paths.library_dir) && file.exists());
+            assert!(!core.paths.video_dir.join(file.file_name().unwrap()).exists());
+        }
+    }
+
+    #[test]
+    fn terminal_worker_teardown_conflicts_until_the_worker_unregisters() {
+        let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
+        let mut settings = core.video.settings();
+        settings.auto_prefetch = false;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        for (video_id, status) in [("aaaaaaaaaaa", STATUS_FAILED), ("bbbbbbbbbbb", STATUS_CANCELED)] {
+            let mut entry = EntryRow::new(video_id, "360", "360", "rule", core.now());
+            entry.status = status.into();
+            entry.duration_seconds = Some(1);
+            core.video.insert_entry(&entry).unwrap();
+            let job = RunningJob { cancel: false.into(), started_at: core.now() };
+            core.running.lock().unwrap().insert(entry.id.clone(), Arc::new(job));
+            let request = || core.request_cache(CacheRequest {
+                video_id: video_id.into(), quality: Some("360".into()), ..CacheRequest::default()
+            });
+            assert!(matches!(request(), Err(Error::Conflict(_))), "{status}: cache during teardown");
+            assert!(matches!(core.retry(&entry.id), Err(Error::Conflict(_))), "{status}: retry during teardown");
+            assert_eq!(core.video.get_entry(&entry.id).unwrap().unwrap(), entry);
+
+            core.running.lock().unwrap().remove(&entry.id);
+            if status == STATUS_FAILED {
+                let (accepted, _) = request().unwrap();
+                assert_eq!(accepted.unwrap().id, entry.id);
+            } else {
+                core.retry(&entry.id).unwrap();
+            }
+            wait_until(&core, "explicit download after teardown", || {
+                core.video.get_entry(&entry.id).unwrap().unwrap().is_complete() && !core.is_running(&entry.id)
+            });
+            assert_eq!(core.video.get_entry(&entry.id).unwrap().unwrap().origin, "manual");
+        }
+    }
+
+    #[test]
+    fn exact_retry_preserves_background_tab_ownership() {
+        let (_d, core) = test_core(None, None);
+        let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "background-tab", core.now());
+        entry.status = STATUS_FAILED.into();
+        entry.error = Some("previous attempt failed".into());
+        entry.speed_bps = Some(1000);
+        entry.started_at = Some(core.now());
+        entry.retention_days = Some(7);
+        entry.expires_at = core.retention_expiry(core.now(), 7);
+        core.video.insert_entry(&entry).unwrap();
+        core.retry(&entry.id).unwrap();
+        let revived = core.video.get_entry(&entry.id).unwrap().unwrap();
+        entry.status = STATUS_QUEUED.into();
+        entry.error = None;
+        entry.speed_bps = None;
+        assert_eq!(revived, entry);
+    }
+
+    #[test]
     fn worker_respects_the_concurrency_limit_and_completes_jobs() {
         let runner = FakeRunner::new(4000, 60);
         let (_d, core) = test_core(Some(runner.clone()), None);
@@ -766,7 +920,9 @@ mod tests {
         let runner = Arc::new(FakeRunner { size: 400, delay_ms: 1, concurrent: AtomicUsize::new(0), max_concurrent: AtomicUsize::new(0), fail_for: Some("aaaaaaaaaaa") });
         let (_d, core) = test_core(Some(runner), None);
         queue(&core, "aaaaaaaaaaa", "audio");
-        wait_until(&core, "failure", || core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap().status == STATUS_FAILED);
+        wait_until(&core, "failure", || {
+            core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap().status == STATUS_FAILED && !core.is_running("aaaaaaaaaaa.audio")
+        });
         let e = core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap();
         assert!(e.error.unwrap().contains("Video unavailable"));
         core.retry("aaaaaaaaaaa.audio").unwrap();

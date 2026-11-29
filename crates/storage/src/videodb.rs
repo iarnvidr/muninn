@@ -284,6 +284,25 @@ impl VideoDb {
         Ok(())
     }
 
+    /// Publish an explicit download of a stopped entry. Check the current owner
+    /// here: a concurrent background-tab request may already have revived it.
+    /// Apply Keep in the same write that makes the row runnable. Clear failure
+    /// details on revival, not diagnostics on an already queued download.
+    pub fn queue_manual_download(&self, id: &str, protect: bool) -> Result<bool> {
+        let changed = self.lock().execute(
+            "UPDATE entries SET
+               origin = CASE WHEN origin IN ('rule', 'prefetch', 'subscription') THEN 'manual' ELSE origin END,
+               status = 'queued',
+               error = CASE WHEN status = 'queued' THEN error ELSE NULL END,
+               speed_bps = CASE WHEN status = 'queued' THEN speed_bps ELSE NULL END,
+               protected = CASE WHEN ?2 THEN 1 ELSE protected END,
+               expires_at = CASE WHEN ?2 THEN NULL ELSE expires_at END
+             WHERE id = ?1 AND status IN ('queued', 'failed', 'canceled')",
+            params![id, protect],
+        )?;
+        Ok(changed != 0)
+    }
+
     pub fn set_status(&self, id: &str, status: &str, error: Option<&str>, now: i64) -> Result<()> {
         let started = if status == STATUS_DOWNLOADING { Some(now) } else { None };
         self.lock().execute(
@@ -448,6 +467,23 @@ mod tests {
         assert_eq!(db.requeue_interrupted().unwrap(), 0);
         db.delete_entry(&e.id).unwrap();
         assert!(db.get_entry(&e.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn manual_takeover_preserves_a_requeued_background_intent() {
+        let db = VideoDb::in_memory().unwrap();
+        let mut e = EntryRow::new("dQw4w9WgXcQ", "360", "360", "rule", 1);
+        e.status = STATUS_FAILED.into();
+        db.insert_entry(&e).unwrap();
+        let stale = db.get_entry(&e.id).unwrap().unwrap();
+        assert_eq!((stale.origin.as_str(), stale.status.as_str()), ("rule", STATUS_FAILED));
+
+        // The background request revives the same variant before the manual write.
+        db.set_origin(&e.id, "background-tab").unwrap();
+        db.set_status(&e.id, STATUS_QUEUED, None, 2).unwrap();
+        let background = db.get_entry(&e.id).unwrap().unwrap();
+        assert!(db.queue_manual_download(&stale.id, false).unwrap());
+        assert_eq!(db.get_entry(&e.id).unwrap(), Some(background));
     }
 
     #[test]
