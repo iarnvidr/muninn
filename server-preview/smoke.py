@@ -208,7 +208,7 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
         await page.locator("#browser-host").wait_for(state="hidden")
         assert await toolbar_sites.text_content() == 'Browse websites'
         await page.locator("#pwa-menu-toggle").tap()
-        await page.locator('#sidebar [data-view="browse"]').tap()
+        await page.locator('#sidebar').get_by_role('button', name='Browse', exact=True).tap()
         await remote.wait_for(state="visible")
         assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
         await wait_for_address('https://www.tiktok.com/foryou')
