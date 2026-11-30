@@ -201,6 +201,18 @@ async def mobile_browse_smoke(browser, http, base, origin, headers):
         await error.wait_for(state='hidden')
         await remote.locator('.remote-frame').wait_for(state='visible')
         assert any(a.get('url') == 'https://www.tiktok.com/foryou' for a in navigations)
+        # Leaving website Browse for a downloaded video must not silently
+        # change the selected Browse mode when the owner returns via the rail.
+        await page.locator("#pwa-menu-toggle").tap()
+        await page.locator('#sidebar [data-view="server"]').last.tap()
+        await page.locator("#browser-host").wait_for(state="hidden")
+        assert await toolbar_sites.text_content() == 'Browse websites'
+        await page.locator("#pwa-menu-toggle").tap()
+        await page.locator('#sidebar [data-view="browse"]').tap()
+        await remote.wait_for(state="visible")
+        assert await toolbar_sites.get_attribute('aria-pressed') == 'true'
+        await wait_for_address('https://www.tiktok.com/foryou')
+        await remote.locator('.remote-frame').wait_for(state='visible')
         await site_toggle.tap()
         await remote.wait_for(state='hidden')
         await youtube.wait_for(state='visible')
