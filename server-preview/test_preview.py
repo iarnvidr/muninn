@@ -339,6 +339,53 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             created[-1][1].close.assert_not_awaited()
             existing.close.assert_not_awaited()
 
+    async def test_closed_persistent_context_can_restart_without_reset(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            browser = Browser(root, None, 'http://127.0.0.1:47873', 'test')
+            profile = root / 'profile'
+            profile.mkdir()
+            marker = profile / 'session-fixture'
+            marker.write_text('keep')
+            cookie = root / 'youtube-cookies.json'
+            cookie.write_text('[]')
+            old_context = SimpleNamespace(close=AsyncMock(), cookies=AsyncMock())
+            old_driver = SimpleNamespace(stop=AsyncMock())
+            browser.context, browser.driver = old_context, old_driver
+            browser.pages['dead'] = SimpleNamespace(is_closed=lambda: True)
+            browser._context_closed(old_context)
+            state = await browser.state()
+            self.assertFalse(state['running'])
+            self.assertEqual(state['tabs'], [])
+            await browser.sync_cookies()
+            old_context.cookies.assert_not_awaited()
+            events = {}
+            replacement = SimpleNamespace(
+                on=lambda event, callback: events.update({event: callback}),
+                route=AsyncMock(), add_init_script=AsyncMock(), pages=[],
+                close=AsyncMock(), cookies=AsyncMock(return_value=[]))
+            launch = AsyncMock(return_value=replacement)
+            driver = SimpleNamespace(chromium=SimpleNamespace(launch_persistent_context=launch),
+                                     stop=AsyncMock())
+            with patch('patchright.async_api.async_playwright',
+                       return_value=SimpleNamespace(start=AsyncMock(return_value=driver))):
+                try:
+                    await browser.start()
+                    self.assertTrue((await browser.state())['running'])
+                    launch.assert_awaited_once()
+                    self.assertEqual(launch.call_args.args[0], str(profile))
+                    self.assertTrue(launch.call_args.kwargs['chromium_sandbox'])
+                    old_driver.stop.assert_awaited_once()
+                    old_context.close.assert_not_awaited()
+                    self.assertEqual(marker.read_text(), 'keep')
+                    self.assertTrue(cookie.exists())
+                    browser._context_closed(old_context)
+                    self.assertTrue((await browser.state())['running'])
+                    events['close'](replacement)
+                    self.assertFalse((await browser.state())['running'])
+                finally:
+                    await browser.close()
+
     async def test_browser_access_requires_real_muninn_session(self):
         class Response:
             status=401

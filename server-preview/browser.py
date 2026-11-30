@@ -26,6 +26,7 @@ class Browser:
     def __init__(self, root: Path, http, capture_origin: str, token: str):
         self.root, self.http, self.capture_origin, self.token = root, http, capture_origin, token
         self.context = self.driver = None
+        self.context_closed = False
         self.pages = {}
         self.lock = asyncio.Lock()
         self.cookie_lock = asyncio.Lock()
@@ -40,8 +41,11 @@ class Browser:
         os.chmod(self.root, 0o700)
 
     async def start(self):
-        if self.context:
+        if self.context and not self.context_closed:
             return
+        if self.context_closed:
+            # Chromium can die after startup. Do not require a destructive reset.
+            await self.close()
         from patchright.async_api import async_playwright
         self.driver = await async_playwright().start()
         try:
@@ -49,7 +53,9 @@ class Browser:
                 str(self.root / "profile"), headless=True, viewport={"width": WIDTH, "height": HEIGHT},
                 accept_downloads=False, service_workers="block", chromium_sandbox=True,
                 args=["--disable-dev-shm-usage", "--mute-audio", "--disable-background-networking"])
-            await self.context.route("**/*", self._route)
+            context = self.context
+            context.on("close", lambda *_: self._context_closed(context))
+            await context.route("**/*", self._route)
             await self.context.add_init_script(STOP_MEDIA)
             self.context.on("response", self._response)
             self.context.on("page", lambda page: asyncio.create_task(self._register(page)))
@@ -60,6 +66,11 @@ class Browser:
         except BaseException:
             await self.close()
             raise
+
+    def _context_closed(self, context):
+        # Late events from an old generation must not invalidate its replacement.
+        if self.context is context:
+            self.context_closed = True
 
     async def _route(self, route, request):
         if request_allowed(request.url, request.resource_type, request.is_navigation_request()):
@@ -164,7 +175,7 @@ class Browser:
             await self._sync_cookies()
 
     async def _sync_cookies(self):
-        if not self.context:
+        if not self.context or self.context_closed:
             return
         for domain, file_name in (("youtube.com", "youtube-cookies.json"), ("tiktok.com", "tiktok-cookies.json")):
             rows = await self.context.cookies(["https://www." + domain, "https://" + domain])
@@ -191,14 +202,14 @@ class Browser:
 
     async def state(self):
         tabs = []
-        for ident, page in list(self.pages.items()):
+        for ident, page in ([] if self.context_closed else list(self.pages.items())):
             if page.is_closed():
                 continue
             # Sign-in page titles can contain identity; keep them generic.
             url = public_url(page.url)
             title = "Google sign-in" if "google.com" in url else (await page.title())[:200]
             tabs.append({"id": ident, "url": url, "title": title or "New tab", "video_id": video_id(page.url)})
-        return {"running": bool(self.context), "tabs": tabs, "width": WIDTH, "height": HEIGHT,
+        return {"running": bool(self.context) and not self.context_closed, "tabs": tabs, "width": WIDTH, "height": HEIGHT,
                 "captured": self.captured, "dropped": self.dropped, "failures": self.failures, "last_capture": self.last_capture}
 
     def page(self, ident):
@@ -290,10 +301,15 @@ class Browser:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-        if self.context:
-            await self.context.close()
-        if self.driver:
-            await self.driver.stop()
-        self.context = self.driver = self.consumer = self.cookie_task = None
-        self.pages.clear()
-        self.queue = asyncio.Queue(maxsize=16)
+        try:
+            if self.context and not self.context_closed:
+                await self.context.close()
+        finally:
+            try:
+                if self.driver:
+                    await self.driver.stop()
+            finally:
+                self.context = self.driver = self.consumer = self.cookie_task = None
+                self.context_closed = False
+                self.pages.clear()
+                self.queue = asyncio.Queue(maxsize=16)
