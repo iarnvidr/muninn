@@ -105,13 +105,30 @@ async def authenticated(request):
             raise web.HTTPUnauthorized(text="Connect to Muninn before using the server browser")
 
 
+async def client_capture_status(request):
+    await authenticated(request)
+    if not request.app.get("client_proxy"):
+        raise web.HTTPNotFound()
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 47874), 2)
+        writer.close()
+        await writer.wait_closed()
+    except (OSError, TimeoutError):
+        return web.json_response({"mode": "client-proxy", "ready": False}, status=503)
+    return web.json_response({"mode": "client-proxy", "ready": True})
+
+
 async def browser_state(request):
     await authenticated(request)
+    if request.app.get("client_proxy"):
+        raise web.HTTPGone(text="Remote browser retired")
     return web.json_response(await request.app["browser"].state())
 
 
 async def browser_action(request):
     await authenticated(request)
+    if request.app.get("client_proxy"):
+        raise web.HTTPGone(text="Remote browser retired")
     value = await request.json()
     if not isinstance(value, dict):
         raise ValueError("Expected an action object")
@@ -120,6 +137,8 @@ async def browser_action(request):
 
 async def browser_frame(request):
     await authenticated(request)
+    if request.app.get("client_proxy"):
+        raise web.HTTPGone(text="Remote browser retired")
     image = await request.app["browser"].frame(request.query.get("tab", ""))
     return web.Response(body=image, content_type="image/jpeg")
 
@@ -156,6 +175,8 @@ async def cover_art(request):
 async def asset(request):
     files = {"browser.js": ("client.js", "text/javascript"), "browser.css": ("client.css", "text/css"),
              "discovery.js": ("discovery.js", "text/javascript")}
+    if request.app.get("client_proxy") and request.match_info["asset"] == "browser.js":
+        raise web.HTTPGone(text="Remote browser retired")
     name, mime = files[request.match_info["asset"]]
     return web.Response(body=(ROOT / name).read_bytes(), content_type=mime)
 
@@ -174,7 +195,7 @@ def upstream_headers(request):
     return headers
 
 
-def browser_worker(text: str, core_revision: bytes) -> str:
+def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) -> str:
     # Bind the worker to both the gateway assets and the immutable Rust binary
     # that embeds app.js, HTML and the remaining base shell assets. A base-only
     # UI release must also install a new worker, even if sw.js is unchanged.
@@ -183,12 +204,13 @@ def browser_worker(text: str, core_revision: bytes) -> str:
         raise web.HTTPInternalServerError(text="PWA shell version mismatch")
     revision = hashlib.sha256(text.encode("utf-8"))
     revision.update(b"\x00embedded-shell\x00" + core_revision)
-    for name in ("discovery.js", "client.js", "client.css"):
+    names = ("discovery.js", "client.css") if client_proxy else ("discovery.js", "client.js", "client.css")
+    for name in names:
         revision.update(name.encode("ascii") + b"\x00")
         revision.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
-    cache = "muninn-pwa-shell-browser-v5-" + revision.hexdigest()
-    return text.replace("muninn-pwa-shell-v2", cache).replace(
-        "const SHELL = [", "const SHELL = ['/app/discovery.js','/app/browser.js','/app/browser.css',")
+    cache = ("muninn-pwa-shell-client-proxy-v1-" if client_proxy else "muninn-pwa-shell-browser-v5-") + revision.hexdigest()
+    shell = "const SHELL = ['/app/discovery.js','/app/browser.css'," if client_proxy else "const SHELL = ['/app/discovery.js','/app/browser.js','/app/browser.css',"
+    return text.replace("muninn-pwa-shell-v2", cache).replace("const SHELL = [", shell)
 
 
 async def proxy(request):
@@ -201,7 +223,11 @@ async def proxy(request):
         copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP]
         if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
             text = await upstream.text()
-            text = text.replace("</head>", '<meta name="muninn-source-browser" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script><script src="/app/browser.js" defer></script></head>')
+            if request.app.get("client_proxy"):
+                bootstrap = '<meta name="muninn-source-browser" content="enabled"><meta name="muninn-client-proxy" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script>'
+            else:
+                bootstrap = '<meta name="muninn-source-browser" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script><script src="/app/browser.js" defer></script>'
+            text = text.replace("</head>", bootstrap + "</head>")
             return web.Response(body=text.encode(), status=upstream.status, headers=copied)
         if (request.method == "GET" and upstream.status == 200
                 and re.fullmatch(r"/api/feeds/[1-9][0-9]*", request.path)):
@@ -218,7 +244,7 @@ async def proxy(request):
             text = await upstream.text()
             # The browser edition must have a distinct cache identity, and
             # only its static JS/CSS join the shell; screenshots stay private.
-            return web.Response(body=browser_worker(text, request.app["core_revision"]).encode(), headers=copied)
+            return web.Response(body=browser_worker(text, request.app["core_revision"], request.app.get("client_proxy", False)).encode(), headers=copied)
         response = web.StreamResponse(status=upstream.status, headers=copied)
         if "Content-Length" in upstream.headers:
             response.headers["Content-Length"] = upstream.headers["Content-Length"]
@@ -233,10 +259,17 @@ async def proxy(request):
 async def lifecycle(app):
     data = Path(os.environ.get("MUNINN_DATA_DIR", "/var/lib/muninn"))
     private = data / "browser"
-    private.mkdir(parents=True, exist_ok=True, mode=0o700)
-    env = {**os.environ, "MUNINN_WEB_BIND": "127.0.0.1:47872", "MUNINN_BROWSER_CAPTURE": "1",
-           "MUNINN_BROWSER_COOKIE_FILE": str(private / "youtube-cookies.json"),
-           "MUNINN_BROWSER_TIKTOK_COOKIE_FILE": str(private / "tiktok-cookies.json")}
+    env = {**os.environ, "MUNINN_WEB_BIND": "127.0.0.1:47872"}
+    if app["client_proxy"]:
+        env["MUNINN_CLIENT_CAPTURE_PROXY"] = "1"
+        for key in ("MUNINN_BROWSER_CAPTURE", "MUNINN_BROWSER_COOKIE_FILE", "MUNINN_BROWSER_TIKTOK_COOKIE_FILE"):
+            env.pop(key, None)
+    else:
+        private.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env.update({"MUNINN_BROWSER_CAPTURE": "1",
+                    "MUNINN_BROWSER_COOKIE_FILE": str(private / "youtube-cookies.json"),
+                    "MUNINN_BROWSER_TIKTOK_COOKIE_FILE": str(private / "tiktok-cookies.json")})
+        env.pop("MUNINN_CLIENT_CAPTURE_PROXY", None)
     if app["auth_mode"] == "authelia":
         # Do not mint or mount another user-facing access token. The gateway
         # pins the Traefik socket peer; a fresh secret binds it to loopback Rust.
@@ -277,9 +310,14 @@ async def lifecycle(app):
             await asyncio.sleep(.2)
         else:
             raise RuntimeError("Muninn core did not become healthy")
-        core_token = (data / "token").read_text().strip()
-        browser = Browser(private, http, "http://127.0.0.1:47873", core_token)
-        app["browser"] = browser
+        if app["client_proxy"]:
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 47874), 5)
+            writer.close()
+            await writer.wait_closed()
+        else:
+            core_token = (data / "token").read_text().strip()
+            browser = Browser(private, http, "http://127.0.0.1:47873", core_token)
+            app["browser"] = browser
         async def watch_core():
             await child.wait()
             # PID 1 exits nonzero and Compose restarts the complete unit.
@@ -313,8 +351,11 @@ def create_app():
     if mode not in {"token", "authelia"}:
         raise RuntimeError("MUNINN_WEB_AUTH must be token or authelia")
     app["auth_mode"] = mode
+    # The rejected remote browser is retained only for migration regression tests.
+    app["client_proxy"] = os.environ.get("MUNINN_PREVIEW_LEGACY_BROWSER") != "1"
     app["covers"] = OrderedDict()
     app.cleanup_ctx.append(lifecycle)
+    app.router.add_get("/capture/status", client_capture_status)
     app.router.add_get("/browser/state", browser_state)
     app.router.add_post("/browser/action", browser_action)
     app.router.add_get("/browser/frame", browser_frame)
