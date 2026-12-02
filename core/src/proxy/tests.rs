@@ -27,6 +27,7 @@ fn feed_json() -> String {
 struct Upstream {
     addr: SocketAddr,
     root_der: Vec<u8>,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
     _dir: tempfile::TempDir,
 }
 
@@ -38,9 +39,12 @@ async fn upstream() -> Upstream {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = TlsAcceptor::from(config);
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_task = accepted.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else { continue };
+            accepted_task.fetch_add(1, Ordering::Relaxed);
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else { return };
@@ -81,7 +85,7 @@ async fn upstream() -> Upstream {
             });
         }
     });
-    Upstream { addr, root_der: ca.cert_der().to_vec(), _dir: dir }
+    Upstream { addr, root_der: ca.cert_der().to_vec(), accepted, _dir: dir }
 }
 
 struct Harness {
@@ -93,15 +97,19 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_mode(false).await
+}
+
+async fn harness_mode(client: bool) -> Harness {
     let (data, core) = test_core(None, None);
     let up = upstream().await;
     let dir = tempfile::tempdir().unwrap();
-    let proxy = Proxy::spawn(
-        core.clone(),
-        &tokio::runtime::Handle::current(),
-        ProxyConfig { ca_dir: dir.path().to_path_buf(), upstream_override: Some(up.addr), extra_roots: vec![up.root_der.clone()] },
-    )
-    .unwrap();
+    let cfg = ProxyConfig { ca_dir: dir.path().to_path_buf(), upstream_override: Some(up.addr), extra_roots: vec![up.root_der.clone()] };
+    let proxy = if client {
+        Proxy::spawn_client(core.clone(), &tokio::runtime::Handle::current(), cfg, 0)
+    } else {
+        Proxy::spawn(core.clone(), &tokio::runtime::Handle::current(), cfg)
+    }.unwrap();
     Harness { core, proxy, up, _dir: dir, _data: data }
 }
 
@@ -163,6 +171,16 @@ async fn wait_for_with<F: Fn() -> bool, D: Fn() -> String>(what: &str, f: F, dbg
         assert!(t.elapsed() < Duration::from_secs(5), "timed out waiting for {what}: {}", dbg());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn client_provider_connect_ignores_upstream_override() {
+    let h = harness_mode(true).await;
+    let (status, _client) = connect(&h, "www.youtube.com").await;
+    assert_eq!(status, 200, "unexpected CONNECT status: {status}");
+    // The CONNECT response is sent only after the proxy has chosen its route. Count
+    // connections accepted by the upstream itself, rather than probing its listener.
+    assert_eq!(h.up.accepted.load(Ordering::Relaxed), 0, "provider-only CONNECT was sent to upstream_override");
 }
 
 #[test]
@@ -303,4 +321,28 @@ async fn plain_http_proxying_is_refused() {
     let mut out = String::new();
     let _ = s.read_to_string(&mut out).await;
     assert!(out.starts_with("HTTP/1.1 501"), "{out}");
+}
+
+#[tokio::test]
+async fn client_proxy_captures_real_tls_responses_and_cannot_reach_arbitrary_targets() {
+    let h = harness_mode(true).await;
+    assert!(h.proxy.addr.ip().is_loopback());
+    for host in ["127.0.0.1", "localhost", "youtube.com.evil.example", "www.example.com", "accounts.google.com"] {
+        let (status, _) = connect(&h, host).await;
+        assert_eq!(status, 403, "{host}");
+    }
+    let (status, _) = connect(&h, "rr1---sn-aaaa.googlevideo.com").await;
+    assert_eq!(status, 403);
+    let mut plain = TcpStream::connect(h.proxy.addr).await.unwrap();
+    plain.write_all(b"GET http://127.0.0.1:47872/health HTTP/1.1\r\nHost: 127.0.0.1:47872\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut response = Vec::new();
+    plain.read_to_end(&mut response).await.unwrap();
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 403"));
+    let mut tx = tls_client(&h, "www.youtube.com", &h.proxy.ca.cert_der().to_vec()).await.unwrap();
+    let r = tx.send_request(req("GET", "www.youtube.com", "/", "", &[("accept", "text/html")])).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("ytInitialData"));
+    wait_for("client proxy snapshot", || h.core.content.latest_snapshot("home").unwrap().is_some()).await;
+    assert_eq!(h.core.content.latest_snapshot("home").unwrap().unwrap().items.len(), 2);
 }

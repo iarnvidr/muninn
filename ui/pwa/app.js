@@ -11,6 +11,7 @@
   // The gateway stamps this marker into a fresh response. Safari may launch
   // an older, authenticated offline shell that lacks it even while the server
   // already supports Browse. Recover through a real protected capability probe.
+  const clientProxy = document.querySelector('meta[name="muninn-client-proxy"]')?.content === 'enabled';
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',
     transfer:null,playerURL:null,playing:null,epoch:0,refreshing:false};
@@ -50,7 +51,7 @@
   let websitesLinkPending = requestedBrowse === 'websites' ||
     (requestedBrowse !== 'captured' && navigator.onLine);
   function openRequestedWebsites() {
-    if(!websitesLinkPending || !browseAssetsReady || !navigator.onLine)return;
+    if(clientProxy || !websitesLinkPending || !browseAssetsReady || !navigator.onLine)return;
     // Do not redirect a deliberate workspace selection on a slow startup.
     if(requestedBrowse!=='websites' && state.view!=='browse'){websitesLinkPending=false;return;}
     const entry=$('#pwa-toolbar-websites');
@@ -59,7 +60,7 @@
     if(entry.getAttribute('aria-pressed')!=='true')entry.click();
   }
   async function recoverBrowse() {
-    if(browseAssetsReady || initialBrowsePending || !navigator.onLine || browserRecovery || !$('#browser-host')) return browserRecovery;
+    if(clientProxy || browseAssetsReady || initialBrowsePending || !navigator.onLine || browserRecovery || !$('#browser-host')) return browserRecovery;
     browserRecovery=(async()=>{
       // A standalone Rust PWA returns 404 here. Never show a nonfunctional
       // browser, and never turn an Authelia redirect into another login prompt.
@@ -137,6 +138,7 @@
   // video can play immediately from Muninn without storing a second local copy.
   // Offline playback remains the explicit IndexedDB path in play().
   async function playServer(record) {
+    if(clientProxy)return saveAndPlay(record);
     if(!state.signedIn||!M.complete(record)||!record.id)
       throw new Error('A completed server video and an active session are required.');
     stopPlayer();
@@ -180,7 +182,8 @@
     if(record.error)info.append(el('p',record.error,'error'));
     const actions=el('div',undefined,'pwa-card-actions');
     const saved=state.device.find(d=>d.id===record.id);
-    if(!device&&M.complete(record))actions.append(button('Play from server',()=>playServer(record)));
+    if(!device&&M.complete(record)&&!clientProxy)actions.append(button('Play from server',()=>playServer(record)));
+    if(!device&&M.complete(record)&&clientProxy&&!saved)actions.append(button('Save and play locally',()=>saveAndPlay(record)));
     if(device||saved)actions.append(button('Play local copy',()=>play(device?record:saved)));
     else if(M.complete(record))actions.append(button('Save to device',()=>saveDevice(record)));
     if(device)actions.append(button('Remove copy',async()=>{
@@ -207,7 +210,7 @@
     const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds';
     $('#view-title').textContent=browsing?'Browse':device?'On this device':feeds?'Feeds':'Library';
     $('#view-hint').textContent=browsing?
-      'Explore YouTube and TikTok through Muninn’s private server browser, not an embedded video player.':
+      (clientProxy?'Browse the real providers on your device. Muninn captures through your configured private proxy.':'Explore YouTube and TikTok through Muninn’s private server browser, not an embedded video player.'):
       device?'Your complete offline video copies, with playback positions saved locally.':feeds?
       'Explore captured sources from YouTube and TikTok.':
       'Downloads, saved videos and provider captures from your Muninn server.';
@@ -305,6 +308,29 @@
     }catch(error){notice(error.name==='AbortError'?'Device transfer cancelled; no partial copy retained.':error.message,true);}
     finally{state.transfer=null;$('#transfer-panel').hidden=true;}
   }
+  async function saveAndPlay(record) {
+    let saved=state.device.find(d=>d.id===record.id);
+    if(!saved){
+      await saveDevice(record);
+      saved=state.device.find(d=>d.id===record.id);
+    }
+    if(saved)await play(saved);
+    else throw new Error('No complete device copy. Playback remains local-only.');
+  }
+  document.addEventListener('muninn:play-local',event=>{
+    if(!clientProxy)return;
+    const record=state.entries.find(e=>e.id===event.detail?.entryId&&M.complete(e));
+    if(record)saveAndPlay(record).catch(e=>notice(e.message,true));
+  });
+  // An explicit provider handoff may prefill a video, but a URL alone never
+  // authorizes a download. The user confirms through the existing queue form.
+  if(clientProxy&&navigator.onLine){
+    const handoff=new URLSearchParams(window.location.search).get('open');
+    if(handoff&&M.videoId(handoff)){
+      state.view='server';workspaceChosen=true;$('#url').value=handoff;
+      notice('Video selected. Download it into Muninn to play from your device cache.');
+    }
+  }
   if(!tokenLogin) {
     // An Authelia session is the only login. No redundant password form is
     // present, even when the API responds with 401 or 403.
@@ -357,7 +383,7 @@
   // scripts run after app.js. A failed initial request must not leave the
   // marker permanently suppressing recovery. Wait for the parser's scripts,
   // then reuse only assets that actually mounted; never duplicate handlers.
-  if(initialBrowsePending) {
+  if(initialBrowsePending&&!clientProxy) {
     const inspectInitialBrowse=()=>{
       initialBrowsePending=false;
       if(document.querySelector('link[href="/app/browser.css"]')?.sheet)recoveryAssets.add('/app/browser.css');

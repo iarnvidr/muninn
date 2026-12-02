@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           dagger -m ci/dagger/server-preview api call image --revision "$GITHUB_SHA" export --path "$RUNNER_TEMP/muninn-preview.tar"
-      - name: Exercise the exact image with sandboxed Chromium and the real Core
+      - name: Legacy browser migration regression (not product acceptance)
         run: |
           set -euo pipefail
           docker load -i "$RUNNER_TEMP/muninn-preview.tar"
@@ -66,7 +66,7 @@ jobs:
             --security-opt no-new-privileges --security-opt "seccomp=$PWD/server-preview/chromium-seccomp.json" \
             --pids-limit 512 --memory 3g --shm-size 512m --tmpfs /tmp:size=1g,mode=1777 \
             --mount "type=bind,src=$RUNNER_TEMP/muninn-preview-secrets/token,dst=/run/secrets/muninn-token,readonly" \
-            -e MUNINN_WEB_ORIGIN=https://muninn-preview.test -e MUNINN_WEB_TOKEN_FILE=/run/secrets/muninn-token \
+            -e MUNINN_PREVIEW_LEGACY_BROWSER=1 -e MUNINN_WEB_ORIGIN=https://muninn-preview.test -e MUNINN_WEB_TOKEN_FILE=/run/secrets/muninn-token \
             --mount type=volume,dst=/var/lib/muninn "$image"
           trap 'docker rm -fv muninn-preview-smoke; rm -rf "$RUNNER_TEMP/muninn-preview-secrets"' EXIT
           for i in $(seq 1 60); do
@@ -76,7 +76,7 @@ jobs:
           done
           test "$state" = healthy
           docker exec muninn-preview-smoke python3 /opt/muninn-preview/smoke.py
-      - name: Exercise real gateway Browse with a Linux WebKit frontend (test only)
+      - name: Legacy WebKit migration regression (test only)
         run: |
           set -euo pipefail
           image="$(docker image ls --no-trunc --filter "label=org.opencontainers.image.revision=$GITHUB_SHA" --format '{{.ID}}' | head -n1)"
@@ -105,7 +105,7 @@ jobs:
             --security-opt no-new-privileges --security-opt "seccomp=$PWD/server-preview/chromium-seccomp.json" \
             --pids-limit 512 --memory 3g --shm-size 512m --tmpfs /tmp:size=1g,mode=1777 \
             --mount "type=bind,src=$RUNNER_TEMP/muninn-webkit-secrets/token,dst=/run/secrets/muninn-token,readonly" \
-            -e MUNINN_WEB_ORIGIN=https://muninn-preview.test -e MUNINN_WEB_TOKEN_FILE=/run/secrets/muninn-token \
+            -e MUNINN_PREVIEW_LEGACY_BROWSER=1 -e MUNINN_WEB_ORIGIN=https://muninn-preview.test -e MUNINN_WEB_TOKEN_FILE=/run/secrets/muninn-token \
             --mount type=volume,dst=/var/lib/muninn muninn-preview-webkit-test:ci
           for i in $(seq 1 60); do
             state=$(docker inspect -f '{{.State.Health.Status}}' muninn-webkit-smoke)
@@ -140,13 +140,16 @@ jobs:
           done
           test "$state" = healthy || { echo 'Authelia gateway did not pass container healthcheck'; exit 1; }
           docker exec -i muninn-sso-smoke python3 - <<'PY'
-          import json, urllib.request, urllib.error
+          import json, socket, urllib.request, urllib.error
           base = 'http://127.0.0.1:8080'
+          with socket.create_connection(('127.0.0.1',47874),timeout=5) as conn:
+              conn.sendall(b'CONNECT 127.0.0.1:47872 HTTP/1.1\r\nHost: 127.0.0.1:47872\r\n\r\n')
+              assert b'403' in conn.recv(4096).split(b'\r\n',1)[0]
           host = {'Host': 'muninn-preview.example.test'}
           with urllib.request.urlopen(urllib.request.Request(base+'/health', headers=host), timeout=5) as r:
               assert json.load(r)['ok'] is True
           # Even forged owner headers from an untrusted socket must fail.
-          for path in ('/api/session','/api/entries','/app/'):
+          for path in ('/api/session','/api/entries','/app/','/capture/status'):
               h = {**host, 'Remote-User':'esben', 'X-Forwarded-Proto':'https'}
               try: urllib.request.urlopen(urllib.request.Request(base+path, headers=h), timeout=5)
               except urllib.error.HTTPError as e: assert e.code == 403, (path,e.code)
@@ -162,7 +165,20 @@ jobs:
               sess=json.load(r)
               assert sess['ok'] is True and sess['auth_mode']=='authelia' and sess['login_required'] is False
           with get('/app/') as r:
-              assert '<meta name="muninn-auth-mode" content="authelia">' in r.read(500000).decode()
+              html=r.read(500000).decode()
+              assert '<meta name="muninn-auth-mode" content="authelia">' in html
+              assert '<meta name="muninn-client-proxy" content="enabled">' in html
+              assert '/app/browser.js' not in html
+          with get('/app/sw.js') as r:
+              worker=r.read(500000).decode()
+              assert 'muninn-pwa-shell-client-proxy-v1-' in worker
+              assert '/app/browser.js' not in worker
+          with get('/capture/status') as r:
+              assert json.load(r)=={'mode':'client-proxy','ready':True}
+          for path in ('/browser/state','/browser/frame','/app/browser.js'):
+              try: get(path)
+              except urllib.error.HTTPError as e: assert e.code == 410, (path,e.code)
+              else: raise AssertionError('Remote browser route still active: '+path)
           with get('/api/entries') as r: assert isinstance(json.load(r), list)
           for wrong in ({**host,'Remote-User':'alice'}, {'Host':host['Host'],'X-Forwarded-Proto':'https'}):
               try: get('/api/session', wrong)

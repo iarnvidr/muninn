@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* /tmp/requirements.txt \
     && useradd --uid 10001 --create-home --home-dir /var/lib/muninn muninn
 COPY . /opt/muninn-preview/
-RUN cd /opt/muninn-preview && python3 -m unittest test_preview -v
+RUN cd /opt/muninn-preview && python3 -m unittest test_preview test_client_proxy -v
 USER 10001:10001
 WORKDIR /opt/muninn-preview
 EXPOSE 8080
