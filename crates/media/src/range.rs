@@ -359,6 +359,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_file_ranges_use_disk_length_not_stale_final_size() {
+        let (_d, mut media) = complete_file(1000);
+        media.final_size = Some(1500);
+
+        let r = serve(&Method::GET, &headers(Some("bytes=900-")), media.clone()).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 900-999/1000");
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "100");
+        assert_eq!(body(r).await.unwrap(), pattern(900, 1000));
+
+        let r = serve(&Method::GET, &headers(Some("bytes=-10")), media.clone()).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 990-999/1000");
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "10");
+        assert_eq!(body(r).await.unwrap(), pattern(990, 1000));
+
+        let r = serve(&Method::GET, &headers(Some("bytes=1000-")), media).await;
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes */1000");
+    }
+
+    #[tokio::test]
     async fn unsatisfiable_invalid_and_head() {
         let (_d, media) = complete_file(1000);
         let r = serve(&Method::GET, &headers(Some("bytes=1000-")), media.clone()).await;
