@@ -52,7 +52,7 @@
   // Keep real website Browse one tap away, including on mobile where the
   // tab strip is hidden and the workspace may currently be Library/Device.
   const toolbar = $('.toolbar');
-  const toolbarSites = button('Browse websites',()=>setAdvanced(!state.advanced),'small muninn-toolbar-sites');
+  const toolbarSites = button('Browse websites',()=>setAdvanced(!state.visible||!state.advanced),'small muninn-toolbar-sites');
   toolbarSites.id='pwa-toolbar-websites';
   toolbarSites.setAttribute('aria-label','Browse YouTube and TikTok websites');
   toolbarSites.setAttribute('aria-controls','browser-host');
@@ -129,9 +129,10 @@
     const advanced = $('#pwa-advanced-toggle');
     advanced.setAttribute('aria-expanded',String(state.advanced));
     siteToggle.setAttribute('aria-expanded',String(state.advanced));
-    toolbarSites.setAttribute('aria-pressed',String(state.advanced));
-    toolbarSites.textContent=state.advanced?'Captured videos':'Browse websites';
-    toolbarSites.setAttribute('aria-label',state.advanced?'Return to captured videos':'Browse YouTube and TikTok websites');
+    const showingWebsites=state.visible&&state.advanced;
+    toolbarSites.setAttribute('aria-pressed',String(showingWebsites));
+    toolbarSites.textContent=showingWebsites?'Captured videos':'Browse websites';
+    toolbarSites.setAttribute('aria-label',showingWebsites?'Return to captured videos':'Browse YouTube and TikTok websites');
     siteToggle.textContent=state.advanced?'Return to captured videos':'Browse YouTube / TikTok websites';
     surface.hidden=state.advanced;
   }
@@ -412,13 +413,24 @@
   }
   // The Refresh button is wired by button() above.
   function onView(visible) {
+    const wasVisible=state.visible;
     state.visible=visible;
     if(!visible) {
       state.readEpoch++;state.routeEpoch++;
-      showCollection();state.advanced=false;renderNav();
+      // Hide the canvas while away, but remember the owner's Browse mode.
+      // Returning from Library must not silently switch websites to cards.
+      showCollection();renderNav();
       document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:false}}));
       openMenu(false);
     }else {
+      renderNav();
+      if(state.advanced) {
+        if(!wasVisible) {
+          openMenu(false);
+          document.dispatchEvent(new CustomEvent('muninn:advanced-browser',{detail:{open:true}}));
+        }
+        return;
+      }
       draw();
       loadSnapshot().then(()=>{
         if(state.visible&&!state.advanced&&!state.snapshot)navigateSource(false);
