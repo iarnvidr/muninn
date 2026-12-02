@@ -1444,6 +1444,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$cookies" -eq 1 ] && [ "$1" = '{source}' ] || exit 9
 [ "$(grep -c '^' "$jar")" -eq 5 ] || exit 8
+cp "$jar" "$(dirname "$0")/jar.actual"
 printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000	secure	value-secure' '#HttpOnly_.youtube.com	TRUE	/	TRUE	0	http	value-http' 'www.youtube.com	FALSE	/	TRUE	0	host	value-host' '.youtube.com	TRUE	/	TRUE	0	session	value-session' '.youtube.com	TRUE	/	TRUE	1800200000	future	value-future' | cmp - "$jar" || exit 7
 cat "$jar"
 {json}
@@ -1466,7 +1467,7 @@ cat "$jar"
         ]);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
-        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert_eq!(phase(&job), "done", "{}; actual jar: {:?}", r.log_text(), std::fs::read_to_string(r.bin.path().join("jar.actual")).unwrap_or_default().replace('\t', "\\t"));
         assert!(!r.log_text().contains("value-"));
     }
 
