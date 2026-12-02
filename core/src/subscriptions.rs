@@ -53,7 +53,11 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
         let code = ((digits[0] - b'0') as u16) * 100 + ((digits[1] - b'0') as u16) * 10 + (digits[2] - b'0') as u16;
         (100..=599).contains(&code).then_some(code)
     });
-    let bounded = &message[..message.len().min(4096)];
+    let mut end = message.len().min(4096);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = &message[..end];
     let body = if let Some(url) = bounded.find("http") {
         bounded[url..].find(": ").map_or("", |n| &bounded[url + n + 2..])
     } else { bounded };
@@ -311,7 +315,9 @@ mod tests {
         assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "request failed");
         assert_eq!(sanitize_diagnostic("https://example.test/feed"), "request failed");
         assert_eq!(sanitize_diagnostic(&"x".repeat(3_000_000)), "request failed");
-        assert_eq!(sanitize_diagnostic(&"界".repeat(100_000)), "request failed");
+        let multibyte = "界".repeat(100_000);
+        assert_eq!(classify_fetch_error(&multibyte), (None, "request failed", false));
+        assert_eq!(sanitize_diagnostic(&multibyte), "request failed");
     }
     #[test]
     fn signed_in_channel_renderers_become_named_candidates_without_enabling_downloads() {
