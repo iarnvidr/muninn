@@ -202,7 +202,7 @@ mod tests {
     fn zero_expiry_is_session_cookie_but_positive_expired_rows_are_excluded() {
         use std::sync::Arc;
         let (_d, core) = test_core(None, None);
-        core.set_now_for_tests(Some(1_000));
+        core.set_now_for_tests(Some(1_000_000));
         let mut zero = cookie("youtube.com"); zero.name = "ZERO".into(); zero.expires = Some(0);
         let mut negative = cookie("youtube.com"); negative.name = "NEGATIVE".into(); negative.expires = Some(-1);
         let mut one = cookie("youtube.com"); one.name = "ONE".into(); one.expires = Some(1);
