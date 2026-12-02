@@ -192,9 +192,10 @@ mod tests {
         // Under the cap: only the expired entry is removed.
         let p = plan(&[spec.clone(), junk.clone(), queued.clone(), expired.clone()], NOW, 40, None, 0, caps(1_000, 0));
         assert_eq!(p.evict, vec!["expired"]);
-        // Over the cap by one entry: junk goes next, before the older speculative one.
+        // Queued entries are ineligible even when older than candidates that must be evicted.
+        // After expired and junk, the speculative entry goes; the queued entry stays.
         let p = plan(&[spec, junk, queued, expired], NOW, 40, None, 0, caps(15, 0));
-        assert_eq!(p.evict, vec!["expired", "junk"]);
+        assert_eq!(p.evict, vec!["expired", "junk", "spec"]);
     }
 
     #[test]
