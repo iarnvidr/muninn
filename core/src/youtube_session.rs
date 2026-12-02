@@ -215,8 +215,8 @@ mod tests {
         }).collect())));
         let jar = core.youtube_cookie_file().unwrap().unwrap();
         let text = std::fs::read_to_string(jar.path()).unwrap();
-        assert!(text.contains("\\t0\\tZERO\\t") && text.contains("\\t-1\\tNEGATIVE\\t"));
-        assert!(!text.contains("\\t1\\tONE\\t") && !text.contains("\\t1000\\tNOW\\t"));
+        assert!(text.contains("\t0\tZERO\t") && text.contains("\t-1\tNEGATIVE\t"));
+        assert!(!text.contains("\t1\tONE\t") && !text.contains("\t1000\tNOW\t"));
     }
 
     #[test]

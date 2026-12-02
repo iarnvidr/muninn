@@ -1446,7 +1446,6 @@ done
 [ "$(grep -c '^' "$jar")" -eq 6 ] || exit 8
 cp "$jar" "$(dirname "$0")/jar.actual"
 printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000	secure	value-secure' '#HttpOnly_.youtube.com	TRUE	/	TRUE	0	http	value-http' 'www.youtube.com	FALSE	/	TRUE	0	host	value-host' '.youtube.com	TRUE	/	TRUE	0	session	value-session' '.youtube.com	TRUE	/	TRUE	1800200000	future	value-future' | cmp - "$jar" || exit 7
-cat "$jar"
 {json}
 "#, json = ytdlp_json("http://127.0.0.1:9/v", true));
         let r = rig(&body, FFMPEG_OK, None);
