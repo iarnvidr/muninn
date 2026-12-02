@@ -27,6 +27,7 @@ fn feed_json() -> String {
 struct Upstream {
     addr: SocketAddr,
     root_der: Vec<u8>,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
     _dir: tempfile::TempDir,
 }
 
@@ -38,9 +39,12 @@ async fn upstream() -> Upstream {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = TlsAcceptor::from(config);
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_task = accepted.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else { continue };
+            accepted_task.fetch_add(1, Ordering::Relaxed);
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else { return };
@@ -81,7 +85,7 @@ async fn upstream() -> Upstream {
             });
         }
     });
-    Upstream { addr, root_der: ca.cert_der().to_vec(), _dir: dir }
+    Upstream { addr, root_der: ca.cert_der().to_vec(), accepted, _dir: dir }
 }
 
 struct Harness {
@@ -173,10 +177,10 @@ async fn wait_for_with<F: Fn() -> bool, D: Fn() -> String>(what: &str, f: F, dbg
 async fn client_provider_connect_ignores_upstream_override() {
     let h = harness_mode(true).await;
     let (status, _client) = connect(&h, "www.youtube.com").await;
-    assert!(status == 200 || status == 502, "unexpected CONNECT status: {status}");
-    let accepted = tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(h.up.addr)).await;
-    // The test upstream is also the configured override. It must not be dialled.
-    assert!(accepted.is_err(), "provider-only CONNECT was sent to upstream_override");
+    assert_eq!(status, 200, "unexpected CONNECT status: {status}");
+    // The CONNECT response is sent only after the proxy has chosen its route. Count
+    // connections accepted by the upstream itself, rather than probing its listener.
+    assert_eq!(h.up.accepted.load(Ordering::Relaxed), 0, "provider-only CONNECT was sent to upstream_override");
 }
 
 #[test]
