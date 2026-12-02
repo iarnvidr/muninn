@@ -651,6 +651,28 @@ mod tests {
     }
 
     #[test]
+    fn cookie_argument_is_optional_single_pair_before_separator() {
+        let mut spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(),
+            selector: "18/b".into(), merge: false, out_dir: PathBuf::from("/tmp/out"),
+            limit_rate_kbps: None, ffmpeg_dir: None,
+            js_runtime: Some(("deno".into(), "/bin/deno".into())),
+            cookie_file: Some(PathBuf::from("/private/jar")),
+        };
+        let args = build_args(&spec);
+        assert_eq!(args.windows(2).filter(|p| p[0] == "--cookies").count(), 1);
+        let cookies = args.iter().position(|a| a == "--cookies").unwrap();
+        let separator = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&args[cookies..cookies + 2], ["--cookies", "/private/jar"]);
+        assert!(cookies + 2 < separator);
+        assert!(args.windows(2).any(|p| p == ["--js-runtimes", "deno:/bin/deno"]));
+        assert!(args.contains(&"--ignore-config".into()));
+        spec.cookie_file = None;
+        let args = build_args(&spec);
+        assert!(!args.iter().any(|a| a == "--cookies"));
+    }
+
+    #[test]
     fn parses_progress_protocol() {
         assert_eq!(
             parse_line("MUNINN_INFO\t18\t360\tmp4\t1234567"),
