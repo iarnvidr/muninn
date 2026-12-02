@@ -16,6 +16,8 @@ pub struct Candidate {
     pub protected: bool,
     /// A download is running right now.
     pub active: bool,
+    /// Waiting in the durable download queue.
+    pub queued: bool,
     /// Download finished and the file is whole.
     pub complete: bool,
     /// "rule", "manual", "prefetch" or "capture".
@@ -41,7 +43,7 @@ pub enum Class {
 
 /// `None` means "never evict this".
 pub fn classify(c: &Candidate, now: i64) -> Option<Class> {
-    if c.protected || c.active {
+    if c.protected || c.active || c.queued {
         return None;
     }
     if c.expires_at.is_some_and(|t| t <= now) {
@@ -144,6 +146,7 @@ mod tests {
             id: id.into(),
             protected: false,
             active: false,
+            queued: false,
             complete: true,
             origin: "rule".into(),
             size_bytes: size,
@@ -201,13 +204,19 @@ mod tests {
         expired.expires_at = Some(NOW - 1);
         let mut junk = cand("junk", 10, 999);
         junk.complete = false;
+        junk.expires_at = None;
+        let mut queued = cand("queued", 10, 998);
+        queued.queued = true;
+        queued.complete = false;
+        queued.expires_at = None;
         let spec = cand("spec", 10, 1);
         // Under the cap: only the expired entry is removed.
-        let p = plan(&[spec.clone(), junk.clone(), expired.clone()], NOW, 30, None, 0, caps(1_000, 0));
+        let p = plan(&[spec.clone(), junk.clone(), queued.clone(), expired.clone()], NOW, 40, None, 0, caps(1_000, 0));
         assert_eq!(p.evict, vec!["expired"]);
-        // Over the cap by one entry: junk goes next, before the older speculative one.
-        let p = plan(&[spec, junk, expired], NOW, 30, None, 0, caps(15, 0));
-        assert_eq!(p.evict, vec!["expired", "junk"]);
+        // Queued entries are ineligible even when older than candidates that must be evicted.
+        // After expired and junk, the speculative entry goes; the queued entry stays.
+        let p = plan(&[spec, junk, queued, expired], NOW, 40, None, 0, caps(15, 0));
+        assert_eq!(p.evict, vec!["expired", "junk", "spec"]);
     }
 
     #[test]

@@ -33,9 +33,292 @@ pub struct DiscoveredChannel {
     pub name: String,
 }
 
+const FETCH_RETRIES: usize = 2;
+const POLL_RETRIES: usize = 6;
+#[cfg(not(test))]
+const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+#[cfg(test)]
+const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn sanitize_diagnostic(message: &str) -> String {
+    let (status, reason, _) = classify_fetch_error(message);
+    let diagnostic = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
+    diagnostic.chars().take(200).collect()
+}
+
+fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
+    let status = message.split_once("status code ").and_then(|(_, rest)| {
+        let digits = rest.as_bytes().get(..3)?;
+        if !digits.iter().all(u8::is_ascii_digit) || rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit) { return None; }
+        let code = ((digits[0] - b'0') as u16) * 100 + ((digits[1] - b'0') as u16) * 10 + (digits[2] - b'0') as u16;
+        (100..=599).contains(&code).then_some(code)
+    });
+    let mut end = message.len().min(4096);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = &message[..end];
+    let body = if let Some(url) = bounded.find("http") {
+        bounded[url..].find(": ").map_or("", |n| &bounded[url + n + 2..])
+    } else { bounded };
+    let contains = |needle: &str| body.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    let reason = if contains("timed out") || contains("timeout") {
+        "timeout"
+    } else if contains("connection") || contains("dns") {
+        "connection error"
+    } else {
+        "request failed"
+    };
+    let transient = status.map_or_else(
+        || reason == "timeout" || reason == "connection error",
+        |code| code == 408 || code == 429 || (500..=599).contains(&code),
+    );
+    (status, reason, transient)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const POLL_ID: &str = "UCaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn poll_core(fetcher: Arc<dyn crate::ytdlp::Fetcher>) -> (tempfile::TempDir, Arc<Core>) {
+        let (dir, core) = crate::engine::testutil::test_core(None, Some(fetcher));
+        core.set_now_for_tests(Some(10_000_000));
+        core.put_subscriptions(&[Channel {
+            channel_id: POLL_ID.into(), name: "Creator".into(), quality: Quality::P1080,
+            retention_days: 0, keep: false, enabled: true, poll_minutes: 60, max_per_poll: 3,
+        }]).unwrap();
+        (dir, core)
+    }
+
+    #[test]
+    fn transient_fetch_error_retries_and_records_success() {
+        struct Retry(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Retry {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(crate::Error::bad("GET https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa: Network Error: timed out reading response"))
+                } else {
+                    Ok(b"<feed><entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Upload</title></entry></feed>".to_vec())
+                }
+            }
+        }
+        let fetcher = Arc::new(Retry(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+        assert_eq!(core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap()["queued"], 1);
+    }
+
+    #[test]
+    fn not_found_fetch_error_is_not_retried_and_is_recorded() {
+        struct Missing(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Missing {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("GET https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa: status code 404"))
+            }
+        }
+        let fetcher = Arc::new(Missing(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["error"].as_str().is_some());
+        assert!(result["reason"].as_str().unwrap().contains("404"));
+        assert_eq!(result["diagnostic"], "HTTP 404: request failed");
+    }
+
+    #[test]
+    fn persistent_timeout_retries_then_records_failure() {
+        struct Timeout(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Timeout {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("GET https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa: Network Error: timed out reading response"))
+            }
+        }
+        let fetcher = Arc::new(Timeout(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["error"].as_str().is_some());
+        assert_eq!(result["reason"], "timeout");
+    }
+
+    #[test]
+    fn oversized_response_is_not_retried() {
+        struct Oversized(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Oversized {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("GET https://www.youtube.com/feeds/videos.xml?channel_id=UCDNSaaaaaaaaaaaaaaaaaaa: response larger than 1048576 bytes"))
+            }
+        }
+        let fetcher = Arc::new(Oversized(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        channels[0].channel_id = "UCDNSaaaaaaaaaaaaaaaaaaa".into();
+        core.put_subscriptions(&channels).unwrap();
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
+        let result: Value = serde_json::from_str(&core.video.kv_get("channel-result:UCDNSaaaaaaaaaaaaaaaaaaa").unwrap().unwrap()).unwrap();
+        assert!(result["diagnostic"].as_str().unwrap().contains("request failed"));
+    }
+
+    #[test]
+    fn permanent_server_error_is_not_retried() {
+        struct Permanent(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Permanent {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 501"))
+            }
+        }
+        let fetcher = Arc::new(Permanent(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["reason"].as_str().unwrap().contains("501"));
+    }
+
+    #[test]
+    fn bad_gateway_retries_once_then_records_success() {
+        struct Retry(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Retry {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(crate::Error::bad("status code 502"))
+                } else {
+                    Ok(b"<feed><entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Upload</title></entry></feed>".to_vec())
+                }
+            }
+        }
+        let fetcher = Arc::new(Retry(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert_eq!(result["queued"], 1);
+    }
+
+    #[test]
+    fn poll_retry_budget_bounds_many_bad_gateway_channels() {
+        struct Busy(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Busy {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 502"))
+            }
+        }
+        let fetcher = Arc::new(Busy(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        for n in 0..19 {
+            let mut channel = channels[0].clone();
+            channel.channel_id = format!("UC{:022}", n);
+            channels.push(channel);
+        }
+        core.put_subscriptions(&channels).unwrap();
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), channels.len() + POLL_RETRIES);
+    }
+
+    #[test]
+    fn overload_cools_down_provider_for_remaining_channels() {
+        struct Busy(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Busy {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 503"))
+            }
+        }
+        let fetcher = Arc::new(Busy(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        let mut second = channels[0].clone();
+        second.channel_id = "UCbbbbbbbbbbbbbbbbbbbbbb".into();
+        channels.push(second);
+        core.put_subscriptions(&channels).unwrap();
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
+    }
+
+    #[test]
+    fn recovered_service_unavailable_does_not_cool_down_other_channels() {
+        struct Recover(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Recover {
+            fn get(&self, url: &str, _: u64) -> Result<Vec<u8>> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if url.contains(POLL_ID) && n == 0 { return Err(crate::Error::bad("status code 503")); }
+                Ok(b"<feed><entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Upload</title></entry></feed>".to_vec())
+            }
+        }
+        let fetcher = Arc::new(Recover(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        let mut channels = core.subscriptions();
+        let mut second = channels[0].clone();
+        second.channel_id = "UCbbbbbbbbbbbbbbbbbbbbbb".into();
+        channels.push(second);
+        core.put_subscriptions(&channels).unwrap();
+        core.poll_channels().unwrap();
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 3);
+        assert_eq!(core.video.kv_get("channel-result:UCbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap().contains("provider cooldown"), false);
+        assert_eq!(core.video.kv_get("channel-check:UCbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap(), "10000000");
+    }
+
+    #[test]
+    fn rate_limit_is_not_retried() {
+        struct Limited(AtomicUsize);
+        impl crate::ytdlp::Fetcher for Limited {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::bad("status code 429"))
+            }
+        }
+        let fetcher = Arc::new(Limited(AtomicUsize::new(0)));
+        let (_dir, core) = poll_core(fetcher.clone());
+        core.poll_channels().unwrap();
+        std::thread::sleep(FETCH_RETRY_BACKOFF);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
+        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        assert!(result["reason"].as_str().unwrap().contains("429"));
+    }
+
+    #[test]
+    fn fetch_error_classification_ignores_numbers_in_urls() {
+        assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC404abcdefghijklmnopqrstuv: ok"), (None, "request failed", false));
+        assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC500abcdefghijklmnopqrstuv: status code 404"), (Some(404), "request failed", false));
+        assert_eq!(classify_fetch_error("Connection Failed"), (None, "connection error", true));
+        assert_eq!(classify_fetch_error("Network Error: timed out reading response"), (None, "timeout", true));
+        assert_eq!(classify_fetch_error("status code 503"), (Some(503), "request failed", true));
+        assert!(classify_fetch_error("status code 501").2);
+        assert!(classify_fetch_error("status code 505").2);
+        assert!(classify_fetch_error("status code 408").2);
+        assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", true));
+        assert!(!classify_fetch_error("response was too large").2);
+        assert!(!classify_fetch_error("GET https://youtube.test/?channel_id=UCDNSabc: response larger than limit").2);
+        assert_eq!(classify_fetch_error("status code 99"), (None, "request failed", false));
+    }
+
+    #[test]
+    fn diagnostic_is_sanitized_and_bounded() {
+        assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/private/secret-token: timed out"), "timeout");
+        assert_eq!(sanitize_diagnostic("Authorization: Bearer secret-token"), "request failed");
+        assert_eq!(sanitize_diagnostic("https://example.test/feed?token=abc@secret"), "request failed");
+        assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("abc"));
+        assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("secret"));
+        assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "request failed");
+        assert_eq!(sanitize_diagnostic("https://example.test/feed"), "request failed");
+        assert_eq!(sanitize_diagnostic(&"x".repeat(3_000_000)), "request failed");
+        let multibyte = "界".repeat(100_000);
+        assert_eq!(classify_fetch_error(&multibyte), (None, "request failed", false));
+        assert_eq!(sanitize_diagnostic(&multibyte), "request failed");
+    }
     #[test]
     fn signed_in_channel_renderers_become_named_candidates_without_enabling_downloads() {
         let (_d, core) = crate::engine::testutil::test_core(None, None);
@@ -376,6 +659,8 @@ impl Core {
         if self.is_offline() { return Ok(()); }
         let settings=self.video.settings();
         let favourites=self.favourite_channels();
+        let mut provider_cooldown: Option<u16> = None;
+        let mut poll_retries = 0;
         for c in self.effective_subscriptions().into_iter().filter(|c| (c.enabled&&settings.auto_prefetch) || (settings.favourite_carousel&&favourites.contains(&c.channel_id))) {
             if self.is_offline() {break;}
             let key = format!("channel-check:{}", c.channel_id);
@@ -393,17 +678,43 @@ impl Core {
                 "https://www.youtube.com/feeds/videos.xml?channel_id={}",
                 c.channel_id
             );
-            let data = match self.fetcher.get(&url, 1024 * 1024) {
-                Ok(b) => b,
-                Err(_) => {
+            if let Some(status) = provider_cooldown {
+                let reason = format!("HTTP {status}: provider cooldown");
+                let diagnostic = reason.clone();
+                self.video.kv_put(&format!("channel-result:{}", c.channel_id), &json!({"error":"Could not fetch channel uploads", "reason":reason, "diagnostic":diagnostic}).to_string())?;
+                continue;
+            }
+            let mut retries = 0;
+            let (data, failure) = loop {
+                match self.fetcher.get(&url, 1024 * 1024) {
+                    Ok(data) => break (Some(data), None),
+                    Err(error) => {
+                        let (status, reason, transient) = classify_fetch_error(&error.to_string());
+                        if transient && retries < FETCH_RETRIES && poll_retries < POLL_RETRIES {
+                            retries += 1;
+                            poll_retries += 1;
+                            std::thread::sleep(FETCH_RETRY_BACKOFF);
+                            continue;
+                        }
+                        let diagnostic = sanitize_diagnostic(&error.to_string());
+                        let reason = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
+                        if matches!(status, Some(429 | 503)) { provider_cooldown = status; }
+                        break (None, Some((reason, status, diagnostic)));
+                    }
+                }
+            };
+            let data = match data {
+                Some(data) => data,
+                None => {
+                    let (reason, status, diagnostic) = failure.unwrap_or_else(|| ("request failed".into(), None, "request failed".into()));
                     self.video.kv_put(
                         &format!("channel-result:{}", c.channel_id),
-                        &json!({"error":"Could not fetch channel uploads"}).to_string(),
+                        &json!({"error":"Could not fetch channel uploads", "reason":reason, "diagnostic":diagnostic}).to_string(),
                     )?;
                     self.log_event(
                         "error",
                         "channel.fetch_failed",
-                        json!({"channel_id":c.channel_id}),
+                        json!({"channel_id":c.channel_id, "error":reason, "status":status, "diagnostic":diagnostic}),
                     );
                     continue;
                 }

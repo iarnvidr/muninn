@@ -39,7 +39,7 @@ class DaggerContract(unittest.TestCase):
             "domainTests", "policyTests", "captureTests", "storageTests",
             "mediaTests", "navigationTests", "protocolTests", "clientTests",
             "coreTests", "uiAssetsTests", "serverTests", "cliTests",
-            "desktopTests", "javascript", "packaging",
+            "desktopTests", "javascript", "packaging", "lint",
         ])
         self.assertNotIn("@check", self.source.split("pub exportCargoCache", 1)[1])
 
