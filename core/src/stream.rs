@@ -1444,7 +1444,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$cookies" -eq 1 ] && [ "$1" = '{source}' ] || exit 9
 [ "$(grep -c '^' "$jar")" -eq 5 ] || exit 8
-printf '%s\\n' '# Netscape HTTP Cookie File' '.youtube.com\tTRUE\t/\tTRUE\t1800100000\tsecure\tvalue-secure' '#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\thttp\tvalue-http' 'youtube.com\tFALSE\t/\tTRUE\t0\thost\tvalue-host' '.youtube.com\tTRUE\t/\tTRUE\t0\tsession\tvalue-session' '.youtube.com\tTRUE\t/\tTRUE\t1800200000\tfuture\tvalue-future' | cmp - "$jar" || exit 7
+printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000	secure	value-secure' '#HttpOnly_.youtube.com	TRUE	/	TRUE	0	http	value-http' 'youtube.com	FALSE	/	TRUE	0	host	value-host' '.youtube.com	TRUE	/	TRUE	0	session	value-session' '.youtube.com	TRUE	/	TRUE	1800200000	future	value-future' | cmp - "$jar" || exit 7
 cat "$jar"
 {json}
 "#, json = ytdlp_json("http://127.0.0.1:9/v", true));
