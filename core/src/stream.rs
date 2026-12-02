@@ -1443,7 +1443,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ "$cookies" -eq 1 ] && [ "$1" = '{source}' ] || exit 9
-[ "$(grep -c '^' "$jar")" -eq 5 ] || exit 8
+[ "$(grep -c '^' "$jar")" -eq 6 ] || exit 8
 cp "$jar" "$(dirname "$0")/jar.actual"
 printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000	secure	value-secure' '#HttpOnly_.youtube.com	TRUE	/	TRUE	0	http	value-http' 'www.youtube.com	FALSE	/	TRUE	0	host	value-host' '.youtube.com	TRUE	/	TRUE	0	session	value-session' '.youtube.com	TRUE	/	TRUE	1800200000	future	value-future' | cmp - "$jar" || exit 7
 cat "$jar"

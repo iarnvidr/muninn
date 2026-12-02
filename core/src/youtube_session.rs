@@ -106,7 +106,7 @@ impl Core {
         // account-bound subscription actions, and may not exist at startup.
         let reader = self.youtube_cookie_reader.read().unwrap_or_else(|e| e.into_inner()).clone();
         let now_seconds = self.now().div_euclid(1000);
-        let current = |c: &YoutubeCookie| c.expires.map_or(true, |expiry| expiry > now_seconds);
+        let current = |c: &YoutubeCookie| c.expires.map_or(true, |expiry| expiry <= 0 || expiry > now_seconds);
         let (text, login_cookies, source) = if let Some(reader) = reader {
             let cookies = reader().map_err(|_| {
                 self.log_event("warn", "youtube.session", serde_json::json!({"source":"native_browser","state":"unavailable"}));
@@ -198,6 +198,27 @@ mod tests {
         assert!(core.youtube_cookie_file().is_err(), "a failed native read must not silently start anonymously");
         assert!(!core.logs(100).to_string().contains("fixture-private-error"));
     }
+    #[test]
+    fn zero_expiry_is_session_cookie_but_positive_expired_rows_are_excluded() {
+        use std::sync::Arc;
+        let (_d, core) = test_core(None, None);
+        core.set_now_for_tests(Some(1_000));
+        let mut zero = cookie("youtube.com"); zero.name = "ZERO".into(); zero.expires = Some(0);
+        let mut negative = cookie("youtube.com"); negative.name = "NEGATIVE".into(); negative.expires = Some(-1);
+        let mut one = cookie("youtube.com"); one.name = "ONE".into(); one.expires = Some(1);
+        let mut now = cookie("youtube.com"); now.name = "NOW".into(); now.expires = Some(1_000);
+        let rows = Arc::new(vec![zero, negative, one, now]);
+        let copy = rows.clone();
+        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || Ok(copy.iter().map(|c| YoutubeCookie {
+            domain:c.domain.clone(), path:c.path.clone(), name:c.name.clone(), value:c.value.clone(),
+            secure:c.secure, http_only:c.http_only, expires:c.expires,
+        }).collect())));
+        let jar = core.youtube_cookie_file().unwrap().unwrap();
+        let text = std::fs::read_to_string(jar.path()).unwrap();
+        assert!(text.contains("\\t0\\tZERO\\t") && text.contains("\\t-1\\tNEGATIVE\\t"));
+        assert!(!text.contains("\\t1\\tONE\\t") && !text.contains("\\t1000\\tNOW\\t"));
+    }
+
     #[test]
     fn live_reader_excludes_expired_rows_at_one_fixed_time() {
         use std::sync::Arc;
