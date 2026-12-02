@@ -340,7 +340,7 @@ async fn handle_outer(state: Arc<State>, req: Request<Incoming>) -> std::result:
             Ok(text_response(StatusCode::FORBIDDEN, "blocked by Muninn: video plays in Muninn's own player"))
         }
         HostClass::Tunnel => {
-            let target = match state.upstream_override {
+            let target = match (!state.provider_only).then_some(state.upstream_override).flatten() {
                 Some(a) => TcpStream::connect(a).await,
                 None => TcpStream::connect((host.as_str(), port)).await,
             };

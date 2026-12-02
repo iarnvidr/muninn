@@ -169,6 +169,16 @@ async fn wait_for_with<F: Fn() -> bool, D: Fn() -> String>(what: &str, f: F, dbg
     }
 }
 
+#[tokio::test]
+async fn client_provider_connect_ignores_upstream_override() {
+    let h = harness_mode(true).await;
+    let (status, _client) = connect(&h, "www.youtube.com").await;
+    assert!(status == 200 || status == 502, "unexpected CONNECT status: {status}");
+    let accepted = tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(h.up.addr)).await;
+    // The test upstream is also the configured override. It must not be dialled.
+    assert!(accepted.is_err(), "provider-only CONNECT was sent to upstream_override");
+}
+
 #[test]
 fn host_classes() {
     use HostClass::*;
