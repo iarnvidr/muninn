@@ -177,6 +177,7 @@ struct State {
     /// Plain HTTP to loopback only (a web view that shares this proxy and talks to Muninn's own server).
     local: Client<HttpConnector, RespBody>,
     upstream_override: Option<SocketAddr>,
+    provider_only: bool,
 }
 
 /// DNS resolver that can pin every host to one address (tests).
@@ -219,10 +220,21 @@ fn text_response(status: StatusCode, text: &str) -> Response<RespBody> {
 impl Proxy {
     /// Binds 127.0.0.1:<random> and serves on `rt`.
     pub fn spawn(core: Arc<Core>, rt: &tokio::runtime::Handle, cfg: ProxyConfig) -> Result<Proxy> {
+        Self::spawn_inner(core, rt, cfg, 0, false)
+    }
+
+    /// The private client-capture transport. Never binds a public interface;
+    /// only provider HTTPS CONNECTs are accepted, not arbitrary tunnels or
+    /// access to the Core's loopback HTTP services.
+    pub fn spawn_client(core: Arc<Core>, rt: &tokio::runtime::Handle, cfg: ProxyConfig, port: u16) -> Result<Proxy> {
+        Self::spawn_inner(core, rt, cfg, port, true)
+    }
+
+    fn spawn_inner(core: Arc<Core>, rt: &tokio::runtime::Handle, cfg: ProxyConfig, port: u16, provider_only: bool) -> Result<Proxy> {
         let ca = Arc::new(Ca::load_or_create(&cfg.ca_dir)?);
         let tiktok_ca_dir = cfg.ca_dir.join("tiktok");
         let tiktok_ca = Arc::new(Ca::load_or_create_for(&tiktok_ca_dir, crate::ca::TIKTOK_DNS)?);
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let stats = Arc::new(ProxyStats::default());
@@ -246,7 +258,7 @@ impl Proxy {
 
         let local = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
         let state = Arc::new(State { core: core.clone(), ca: ca.clone(), tiktok_ca: tiktok_ca.clone(),
-            stats: stats.clone(), client, local, upstream_override: cfg.upstream_override });
+            stats: stats.clone(), client, local, upstream_override: cfg.upstream_override, provider_only });
         rt.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(l) => l,
@@ -279,11 +291,22 @@ fn split_authority(uri: &Uri) -> Option<(String, u16)> {
     Some((a.host().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(), a.port_u16().unwrap_or(443)))
 }
 
+// Match only provider DNS subtrees. In client mode all other browser traffic
+// travels directly; never turn this transport into a general-purpose proxy.
+fn client_provider_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["youtube.com", "ytimg.com", "googlevideo.com", "tiktok.com", "tiktokv.com", "byteoversea.com"]
+        .iter().any(|domain| host_is(&host, domain))
+}
+
 async fn handle_outer(state: Arc<State>, req: Request<Incoming>) -> std::result::Result<Response<RespBody>, Infallible> {
     if state.core.is_offline() && req.method() == Method::CONNECT {
         return Ok(text_response(StatusCode::SERVICE_UNAVAILABLE, "Muninn offline mode"));
     }
     if req.method() != Method::CONNECT {
+        if state.provider_only {
+            return Ok(text_response(StatusCode::FORBIDDEN, "Client capture requires provider HTTPS CONNECT"));
+        }
         // Only plain HTTP to this machine is forwarded (Muninn's own UI server); the rest is refused.
         let local_host = req.uri().host().is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "::1"));
         if local_host {
@@ -305,6 +328,9 @@ async fn handle_outer(state: Arc<State>, req: Request<Incoming>) -> std::result:
     let Some((host, port)) = split_authority(req.uri()) else {
         return Ok(text_response(StatusCode::BAD_REQUEST, "bad CONNECT target"));
     };
+    if state.provider_only && (port != 443 || !client_provider_host(&host)) {
+        return Ok(text_response(StatusCode::FORBIDDEN, "Not a client capture provider"));
+    }
     state.stats.connects.fetch_add(1, Ordering::Relaxed);
     state.stats.bump_host(&host);
     match classify_host(&host) {
@@ -314,7 +340,7 @@ async fn handle_outer(state: Arc<State>, req: Request<Incoming>) -> std::result:
             Ok(text_response(StatusCode::FORBIDDEN, "blocked by Muninn: video plays in Muninn's own player"))
         }
         HostClass::Tunnel => {
-            let target = match state.upstream_override {
+            let target = match (!state.provider_only).then_some(state.upstream_override).flatten() {
                 Some(a) => TcpStream::connect(a).await,
                 None => TcpStream::connect((host.as_str(), port)).await,
             };

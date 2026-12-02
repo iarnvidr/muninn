@@ -6,6 +6,7 @@
   const menu = document.querySelector('#pwa-discover-menu');
   if (!host || !menu || document.querySelector('meta[name="muninn-source-browser"]')?.content !== 'enabled') return;
   const M = window.MuninnWebModel;
+  const clientProxy = document.querySelector('meta[name="muninn-client-proxy"]')?.content === 'enabled';
   const sources = {
     'youtube-home': {label:'YouTube Home',kind:'home',url:'https://www.youtube.com/'},
     'youtube-subscriptions': {label:'Subscriptions',kind:'subscriptions',url:'https://www.youtube.com/feed/subscriptions'},
@@ -44,7 +45,13 @@
   const watch = el('section',undefined,'muninn-discover-watch');
   watch.hidden = true;
   surface.append(heading,message,grid,watch);
-  const siteToggle = button('Browse YouTube / TikTok websites',()=>setAdvanced(!state.advanced),'muninn-discover-refresh');
+  const providerLink = cls => {
+    const link=el('a','Open provider in browser',cls);
+    link.target='_blank';link.rel='noopener noreferrer';
+    return link;
+  };
+  const siteToggle = clientProxy ? providerLink('muninn-discover-refresh') :
+    button('Browse YouTube / TikTok websites',()=>setAdvanced(!state.advanced),'muninn-discover-refresh');
   siteToggle.id='pwa-site-browser-toggle';
   const siteActions=el('div',undefined,'muninn-discover-head');
   siteActions.append(siteToggle);
@@ -52,7 +59,8 @@
   // Keep real website Browse one tap away, including on mobile where the
   // tab strip is hidden and the workspace may currently be Library/Device.
   const toolbar = $('.toolbar');
-  const toolbarSites = button('Browse websites',()=>setAdvanced(!state.visible||!state.advanced),'small muninn-toolbar-sites');
+  const toolbarSites = clientProxy ? providerLink('small muninn-toolbar-sites') :
+    button('Browse websites',()=>setAdvanced(!state.visible||!state.advanced),'small muninn-toolbar-sites');
   toolbarSites.id='pwa-toolbar-websites';
   toolbarSites.setAttribute('aria-label','Browse YouTube and TikTok websites');
   toolbarSites.setAttribute('aria-controls','browser-host');
@@ -127,6 +135,16 @@
       if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
     }
     const advanced = $('#pwa-advanced-toggle');
+    if(clientProxy){
+      advanced.hidden=true;
+      for(const link of [siteToggle,toolbarSites]){
+        link.href=sourceUrl();
+        link.textContent=state.source.startsWith('tiktok')?'Open TikTok':'Open YouTube';
+        link.setAttribute('aria-label','Open '+sourceLabel()+' in your device browser');
+      }
+      surface.hidden=false;
+      return;
+    }
     advanced.setAttribute('aria-expanded',String(state.advanced));
     siteToggle.setAttribute('aria-expanded',String(state.advanced));
     const showingWebsites=state.visible&&state.advanced;
@@ -163,7 +181,10 @@
     renderNav();showCollection();openMenu(false);browseView();draw();
     // Entering Browse triggers its own initial capture; switching providers
     // inside an already visible view issues exactly one navigation.
-    if(wasVisible) await Promise.allSettled([loadSnapshot(),navigateSource(false)]);
+    if(wasVisible) {
+      if(clientProxy)await loadSnapshot();
+      else await Promise.allSettled([loadSnapshot(),navigateSource(false)]);
+    }
   }
   for (const b of menu.querySelectorAll('[data-browse-source]')) {
     b.addEventListener('click',()=>switchSource(b.dataset.browseSource).catch(showError));
@@ -176,6 +197,7 @@
     switchSource(provider,query).catch(showError);
   });
   function setAdvanced(open) {
+    if(clientProxy)return;
     state.advanced=open;
     if(open){
       // Native capture and the interactive website share the same remote tabs.
@@ -237,7 +259,7 @@
     const action=watch.querySelector('.muninn-watch-primary');
     if(!action || !state.selected)return;
     const ready=cachedEntry(state.selected), pending=!ready&&downloadPending(state.selected);
-    action.textContent=ready?'Play in Muninn':pending?'Download in progress':'Save video to Muninn';
+    action.textContent=ready?(clientProxy?'Save and play locally':'Play in Muninn'):pending?'Download in progress':'Save video to Muninn';
     action.disabled=pending;
   }
   async function save(item) {
@@ -253,6 +275,10 @@
     await loadSnapshot();
   }
   function play(item,entry) {
+    if(clientProxy){
+      document.dispatchEvent(new CustomEvent('muninn:play-local',{detail:{entryId:entry.id}}));
+      return;
+    }
     showDetail(item);
     let video=watch.querySelector('video');
     if(!video) {
@@ -296,13 +322,13 @@
     title.textContent=sourceLabel();
     subtitle.textContent=state.source==='search'||state.source==='tiktok-search'
       ? 'Captured search results, presented in Muninn'
-      : 'Videos captured by your private '+(state.source.startsWith('tiktok')?'TikTok':'YouTube')+' browser';
+      : (clientProxy?'Captured from normal device browsing through the Muninn proxy':'Videos captured by your private '+(state.source.startsWith('tiktok')?'TikTok':'YouTube')+' browser');
     renderNav();
     if(state.selected){updateWatchAction();return;}
     const items=(state.snapshot?.items||[]).filter(isValidItem).slice(0,100);
     const emptyText=state.loading ? 'Reading captured videos from your server…'
       : state.pending ? 'Opening '+sourceLabel()+' in the private browser and collecting videos…'
-        : state.lastError || 'No captured videos yet. Refresh to load this provider; private account sign-in is under Site controls.';
+        : state.lastError || (clientProxy?'No captured videos yet. Configure your private capture proxy, open the provider in your device browser, then return to refresh.':'No captured videos yet. Refresh to load this provider; private account sign-in is under Site controls.');
     // Unchanged poll results must not replace focused/touched card controls,
     // restart thumbnail loading or disrupt a Safari scroll gesture.
     const gridKey=JSON.stringify([state.source,state.query,items.length
@@ -383,6 +409,7 @@
   // Actual remote Chromium navigation is used to *produce* provider captures,
   // never as the primary screen or Safari iframe.
   async function navigateSource(force=false) {
+    if(clientProxy){await loadSnapshot();return;}
     if(!state.visible||state.advanced||!navigator.onLine)return;
     const route=++state.routeEpoch,target=sourceUrl();
     const execute=async()=>{
@@ -415,6 +442,11 @@
   function onView(visible) {
     const wasVisible=state.visible;
     state.visible=visible;
+    if(clientProxy){
+      if(!visible){state.readEpoch++;showCollection();openMenu(false);}
+      else{draw();loadSnapshot().catch(showError);}
+      return;
+    }
     if(!visible) {
       state.readEpoch++;state.routeEpoch++;
       // Hide the canvas while away, but remember the owner's Browse mode.

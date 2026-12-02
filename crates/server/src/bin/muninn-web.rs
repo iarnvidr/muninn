@@ -94,6 +94,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // public, even when the public PWA listener is explicitly non-loopback.
     let socket = std::net::TcpListener::bind(addr)?;
     socket.set_nonblocking(true)?;
+    let client_proxy = std::env::var("MUNINN_CLIENT_CAPTURE_PROXY").as_deref() == Ok("1");
+    if client_proxy && std::env::var("MUNINN_BROWSER_CAPTURE").as_deref() == Ok("1") {
+        return Err("client capture proxy and legacy browser capture are mutually exclusive".into());
+    }
     let capture_socket = if std::env::var("MUNINN_BROWSER_CAPTURE").as_deref() == Ok("1") {
         let socket = std::net::TcpListener::bind("127.0.0.1:47873")?;
         socket.set_nonblocking(true)?;
@@ -106,6 +110,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = web::router(core.clone(), config);
     let capture_app = browser_capture::router(core.clone());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    // The local client (not a server browser) uses this existing Rust proxy
+    // through a private, authenticated transport. No public CONNECT route.
+    let _capture_proxy = if client_proxy {
+        Some(muninn_core::proxy::Proxy::spawn_client(
+            core.clone(), runtime.handle(), muninn_core::proxy::ProxyConfig {
+                ca_dir: core.paths.data_dir.join("ca"),
+                ..Default::default()
+            }, 47874)?)
+    } else { None };
     println!("Muninn server PWA: {}/app/ (listener {addr})", origin.trim_end_matches('/'));
     let result = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(socket)?;

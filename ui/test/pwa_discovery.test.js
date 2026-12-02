@@ -260,3 +260,49 @@ test('PWA mobile keeps provider navigation in a drawer, not a remote screenshot 
   assert.match(gateway,/muninn-pwa-shell-browser-v5/);
   assert.doesNotMatch(source,/innerHTML|eval\(|document\.cookie|localStorage/);
 });
+
+test('client proxy mode uses real provider links and never contacts a remote browser',async()=>{
+  const refs={};
+  for(const id of ['browser-host','pwa-discover-menu','app','pwa-nav-backdrop','pwa-menu-toggle','pwa-advanced-toggle','pwa-discover-search','pwa-discover-query'])
+    refs['#'+id]=new Element();
+  refs['.toolbar']=new Element();
+  const sources=['youtube-home','tiktok-foryou'].map(key=>Object.assign(new Element('button'),{dataset:{browseSource:key}}));
+  refs['#pwa-discover-menu'].querySelectorAll=sel=>sel==='[data-browse-source]'?sources:[];
+  const events={},requests=[],dispatched=[];
+  const document={
+    hidden:false,
+    querySelector:sel=>sel==='meta[name="muninn-source-browser"]'||sel==='meta[name="muninn-client-proxy"]'?{content:'enabled'}:refs[sel]||null,
+    createElement:tag=>new Element(tag),
+    addEventListener:(name,fn)=>{(events[name]??=[]).push(fn);},
+    dispatchEvent:event=>{dispatched.push(event);for(const fn of events[event.type]||[])fn(event);}
+  };
+  const fetch=async(url)=>{
+    requests.push(url);
+    if(url.startsWith('/browser/'))throw Error('remote browser request forbidden');
+    let data;
+    if(url.startsWith('/api/feeds?kind='))data=[{id:1,kind:'home',captured_at:Date.now(),source_url:'https://www.youtube.com/'}];
+    else if(url==='/api/feeds/1')data={items:[{video_id:ID,title:'Proxy captured item'}]};
+    else if(url==='/api/entries')data=[{id:'complete',video_id:ID,status:'complete'}];
+    else throw Error('unexpected '+url);
+    return {ok:true,status:200,json:async()=>data};
+  };
+  vm.runInNewContext(source,{document,navigator:{onLine:true},window:{MuninnWebModel:model},fetch,
+    setInterval:()=>0,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},
+    Date,Promise,console});
+  await flush();
+  const toolbar=all(refs['.toolbar']).find(e=>e.id==='pwa-toolbar-websites');
+  assert.equal(toolbar.tag,'a');
+  assert.equal(toolbar.href,'https://www.youtube.com/');
+  assert.equal(toolbar.rel,'noopener noreferrer');
+  assert.equal(refs['#pwa-advanced-toggle'].hidden,true);
+  assert.ok(textIn(refs['#browser-host']).includes('Proxy captured item'));
+  all(refs['#browser-host']).find(e=>e.className==='muninn-discover-art-button').click();
+  await flush();
+  all(refs['#browser-host']).find(e=>e.className==='muninn-watch-primary').click();
+  await flush();
+  assert.ok(dispatched.some(e=>e.type==='muninn:play-local'&&e.detail.entryId==='complete'));
+  assert.ok(!all(refs['#browser-host']).some(e=>e.tag==='video'));
+  sources[1].click();await flush();
+  assert.equal(toolbar.href,'https://www.tiktok.com/foryou');
+  assert.ok(requests.every(url=>!url.startsWith('/browser/')));
+});
