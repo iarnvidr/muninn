@@ -392,6 +392,7 @@ impl Core {
                 let watched = self.content.get_progress(&e.video_id).ok().flatten().map(|p| p.fraction().unwrap_or(0.5));
                 Candidate {
                     active: self.is_running(&e.id) || self.playback_active(&e.video_id),
+                    queued: e.status == STATUS_QUEUED,
                     complete: e.is_complete(),
                     id: e.id,
                     protected: e.protected,
@@ -714,6 +715,32 @@ mod tests {
         let caps = Caps { max_disk_bytes: 2000, min_free_bytes: 0 };
         let plan = eviction::plan(&core.eviction_candidates(), core.now(), core.video.cache_bytes(), None, 0, caps);
         assert_eq!(plan.evict, vec!["bbbbbbbbbbb.audio"], "speculative unplayed goes first, though the partially watched one is older");
+    }
+
+    #[test]
+    fn cap_eviction_preserves_pending_request_until_it_can_start() {
+        let runner = FakeRunner::new(60, 1);
+        let (_d, core) = test_core(Some(runner.clone()), None);
+        let mut settings = core.video.settings();
+        settings.max_disk_bytes = 250_000_000;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+
+        let mut completed = EntryRow::new("aaaaaaaaaaa", "audio", "audio", "rule", 1);
+        let path = core.paths.video_dir.join("completed.audio.m4a");
+        std::fs::write(&path, vec![0; 260_000_000]).unwrap();
+        completed.id = "completed.audio".into();
+        completed.file_path = Some(path.display().to_string());
+        completed.status = STATUS_COMPLETE.into();
+        completed.size_bytes = 260_000_000;
+        completed.expires_at = Some(core.now() + crate::util::DAY_MS);
+        core.video.insert_entry(&completed).unwrap();
+
+        queue(&core, "bbbbbbbbbbb", "audio");
+        core.start_queued();
+        wait_until(&core, "incoming download", || core.video.get_entry("bbbbbbbbbbb.audio").unwrap().unwrap().is_complete());
+        assert!(core.video.get_entry("completed.audio").unwrap().is_none());
+        assert!(core.video.get_entry("bbbbbbbbbbb.audio").unwrap().unwrap().is_complete());
     }
 
     #[test]
