@@ -2,11 +2,23 @@ import socket
 import sys
 import threading
 import unittest
+from pathlib import Path
 
 from client_proxy import ProxyServer, pac, ssh_command
+from gateway import child_environment
 
 
 class ClientProxyTests(unittest.TestCase):
+    def test_child_environment_drops_browser_cookie_files_in_client_proxy_mode(self):
+        inherited = {
+            "MUNINN_BROWSER_COOKIE_FILE": "/secret/youtube.json",
+            "MUNINN_BROWSER_TIKTOK_COOKIE_FILE": "/secret/tiktok.json",
+        }
+        env = child_environment(True, inherited, Path("/tmp/browser"))
+        self.assertNotIn("MUNINN_BROWSER_COOKIE_FILE", env)
+        self.assertNotIn("MUNINN_BROWSER_TIKTOK_COOKIE_FILE", env)
+        self.assertEqual(env["MUNINN_CLIENT_CAPTURE_PROXY"], "1")
+
     def test_pac_scope_and_no_direct_fallback(self):
         text = pac(47874)
         self.assertIn("accounts.youtube.com", text)

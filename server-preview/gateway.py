@@ -256,20 +256,28 @@ async def proxy(request):
         return response
 
 
-async def lifecycle(app):
-    data = Path(os.environ.get("MUNINN_DATA_DIR", "/var/lib/muninn"))
-    private = data / "browser"
-    env = {**os.environ, "MUNINN_WEB_BIND": "127.0.0.1:47872"}
-    if app["client_proxy"]:
+def child_environment(client_proxy: bool, inherited: dict[str, str], private: Path):
+    env = {**inherited, "MUNINN_WEB_BIND": "127.0.0.1:47872"}
+    if client_proxy:
         env["MUNINN_CLIENT_CAPTURE_PROXY"] = "1"
         for key in ("MUNINN_BROWSER_CAPTURE", "MUNINN_BROWSER_COOKIE_FILE", "MUNINN_BROWSER_TIKTOK_COOKIE_FILE"):
             env.pop(key, None)
     else:
-        private.mkdir(parents=True, exist_ok=True, mode=0o700)
         env.update({"MUNINN_BROWSER_CAPTURE": "1",
                     "MUNINN_BROWSER_COOKIE_FILE": str(private / "youtube-cookies.json"),
                     "MUNINN_BROWSER_TIKTOK_COOKIE_FILE": str(private / "tiktok-cookies.json")})
         env.pop("MUNINN_CLIENT_CAPTURE_PROXY", None)
+    return env
+
+
+async def lifecycle(app):
+    data = Path(os.environ.get("MUNINN_DATA_DIR", "/var/lib/muninn"))
+    private = data / "browser"
+    if app["client_proxy"]:
+        env = child_environment(True, os.environ, private)
+    else:
+        private.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env = child_environment(False, os.environ, private)
     if app["auth_mode"] == "authelia":
         # Do not mint or mount another user-facing access token. The gateway
         # pins the Traefik socket peer; a fresh secret binds it to loopback Rust.
