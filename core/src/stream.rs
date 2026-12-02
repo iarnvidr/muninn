@@ -1428,6 +1428,49 @@ mod tests {
     }
 
     #[test]
+    fn youtube_cookie_reader_exports_only_live_cookies_and_passes_one_jar_pair() {
+        let source = crate::util::source_video_url(ID).unwrap();
+        let now = 1_800_000_000i64;
+        let future = now + 200_000;
+        let body = format!(r#"
+args="$@"
+set -- $args
+cookies=0
+before=1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -- ]; then before=0; shift; break; fi
+  if [ "$1" = --cookies ]; then cookies=$((cookies + 1)); shift; jar="$1"; fi
+  shift
+done
+[ "$cookies" -eq 1 ] && [ "$1" = '{source}' ] || exit 9
+[ "$(grep -c '^' "$jar")" -eq 5 ] || exit 8
+printf '%s\\n' '# Netscape HTTP Cookie File' '.youtube.com\tTRUE\t/\tTRUE\t1800100000\tsecure\tvalue-secure' '#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\thttp\tvalue-http' 'youtube.com\tFALSE\t/\tTRUE\t0\thost\tvalue-host' '.youtube.com\tTRUE\t/\tTRUE\t0\tsession\tvalue-session' '.youtube.com\tTRUE\t/\tTRUE\t1800200000\tfuture\tvalue-future' | cmp - "$jar" || exit 7
+cat "$jar"
+{json}
+"#, json = ytdlp_json("http://127.0.0.1:9/v", true));
+        let r = rig(&body, FFMPEG_OK, None);
+        let key = "b".repeat(64);
+        r.core.observe_youtube_account(true, Some(&key), now).unwrap();
+        let cookie = |domain: &str, name: &str, expires| crate::youtube_session::YoutubeCookie {
+            domain: domain.into(), path: "/".into(), name: name.into(), value: format!("value-{name}"),
+            secure: true, http_only: false, expires,
+        };
+        r.core.observe_youtube_cookies(&key, now, vec![
+            cookie(".youtube.com", "secure", Some(1_800_100_000)),
+            crate::youtube_session::YoutubeCookie { http_only: true, ..cookie(".youtube.com", "http", None) },
+            crate::youtube_session::YoutubeCookie { domain: "www.youtube.com".into(), ..cookie("www.youtube.com", "host", Some(0)) },
+            cookie(".youtube.com", "session", None),
+            cookie(".youtube.com", "future", Some(future)),
+            cookie(".youtube.com", "expired", Some(1)),
+            cookie(".example.com", "offdomain", None),
+        ]);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert!(!r.log_text().contains("value-"));
+    }
+
+    #[test]
     fn failed_resolution_is_categorised_not_retried_and_redacted() {
         let r = rig(&format!("echo 'ERROR: [youtube] {ID}: Video unavailable. This video has been removed' >&2\nexit 1"), FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
