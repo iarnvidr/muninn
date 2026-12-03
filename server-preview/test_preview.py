@@ -184,12 +184,15 @@ class GatewayAutheliaTests(unittest.TestCase):
         self.assertEqual(desktop_path('/desktop/media/tt_7668090902816017671'),
                          '/media/tt_7668090902816017671')
         self.assertEqual(desktop_path('/desktop/api/entries'), '/api/entries')
+        self.assertEqual(desktop_path('/desktop/thumb/tt_7668090902816017671'),
+                         '/thumb/tt_7668090902816017671')
         for path in ('/desktop/api/../session', '/desktop/api/%2e%2e/session',
                      '/desktop/api/%2E%2E/session', '/desktop/api/%252e%252e/session',
                      '/desktop/api/%252E%252E/session', '/desktop/api/..%2fsecret',
                      '/desktop/api/%2e%2e%2fsecret', '/desktop/api/..%5csecret',
                      '/desktop/api//session', '/desktop/api/%00',
-                     '/desktop/api/a%25b', '/desktop/admin', '/desktop/api'):
+                     '/desktop/api/a%25b', '/desktop/admin', '/desktop/api',
+                     '/desktop/media', '/desktop/thumb', '/desktop/api/'):
             with self.subTest(path=path):
                 self.assertIsNone(desktop_path(path))
 

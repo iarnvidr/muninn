@@ -216,7 +216,7 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
 def desktop_path(path):
     # Restrict the bridge to explicit operation namespaces; never treat an
     # arbitrary /api path as a request for the owner's desktop session.
-    match = re.fullmatch(r"/desktop/(api|media|thumb)(/.*)?", path)
+    match = re.fullmatch(r"/desktop/(api|media|thumb)(/.+)", path)
     if not match:
         return None
     suffix = match.group(2) or ""
