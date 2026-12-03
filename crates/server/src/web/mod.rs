@@ -107,6 +107,7 @@ struct WebState {
     config: Config,
     inner: Router,
     sessions: Mutex<Sessions>,
+    cached_durations: playback::CachedDurations,
 }
 type App = Arc<WebState>;
 fn error(status: StatusCode, text: &str) -> Response {
@@ -184,7 +185,8 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
     let state = Arc::new(WebState { inner: muninn_server::router(core.clone()), core, config,
-        sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }) });
+        sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }),
+        cached_durations: Default::default() });
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/app/") }))
         .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
@@ -334,7 +336,8 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
             Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
         };
         if parts.uri.path() == "/api/ingest/playback" {
-            return playback::ingest(&state.core, &bytes);
+            return tokio::task::spawn_blocking(move || playback::ingest(&state.core, &state.cached_durations, &bytes))
+                .await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not record playback"));
         }
         req = Request::from_parts(parts, Body::from(bytes));
     }

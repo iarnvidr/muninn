@@ -6,9 +6,11 @@ const ORIGIN: &str = "https://muninn.test";
 const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 struct Harness { _dir: tempfile::TempDir, core: Arc<Core>, app: Router }
 fn harness() -> Harness {
-    let dir = tempfile::tempdir().unwrap();
+    harness_with_tools(tempfile::tempdir().unwrap(), vec![])
+}
+fn harness_with_tools(dir: tempfile::TempDir, tools: Vec<std::path::PathBuf>) -> Harness {
     let core = Core::open(CoreConfig { data_dir:dir.path().into(), spawn_workers:false,
-        tool_dirs:Some(vec![]), ..CoreConfig::default() }).unwrap();
+        tool_dirs:Some(tools), ..CoreConfig::default() }).unwrap();
     let app = router(core.clone(),Config::new(ORIGIN,SECRET).unwrap());
     Harness { _dir:dir, core, app }
 }
@@ -557,9 +559,31 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     assert!(native["entries"][0]["error"].as_str().is_some_and(|text| text.contains(PRIVATE_DIAGNOSTIC)));
 }
 
+#[cfg(unix)]
+fn playback_probe_harness() -> Harness {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("tools");
+    std::fs::create_dir(&bin).unwrap();
+    let ffmpeg = bin.join("ffmpeg");
+    std::fs::write(&ffmpeg, r#"#!/bin/sh
+if [ "$1" = -version ]; then echo 'ffmpeg fixture'; exit 0; fi
+for input do :; done
+if [ "$(cat "$input")" = 'fixture media' ]; then
+    echo '  Duration: 00:02:00.00, start: 0.000000' >&2
+fi
+exit 1
+"#).unwrap();
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    harness_with_tools(dir, vec![bin])
+}
+
 #[tokio::test]
 async fn playback_ingest_rejects_bad_reports_before_mutating_state() {
     use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
+    #[cfg(unix)]
+    let h = playback_probe_harness();
+    #[cfg(not(unix))]
     let h = harness();
     let cookie = h.login().await;
     let mut settings = h.core.video.settings();
@@ -573,6 +597,12 @@ async fn playback_ingest_rejects_bad_reports_before_mutating_state() {
     entry.duration_seconds = Some(120);
     h.core.video.insert_entry(&entry).unwrap();
     h.core.video.insert_entry(&EntryRow::new("bbbbbbbbbbb", "360", "360", "manual", 1)).unwrap();
+
+    #[cfg(not(unix))]
+    {
+        std::fs::remove_file(path).unwrap();
+        playback_stream_fixture(&h, &entry.id, Some(120.0), 120.0);
+    }
 
     let post = |body: &str| request("POST", "/api/ingest/playback", Some(&cookie), body);
     for body in [
@@ -609,4 +639,94 @@ async fn playback_ingest_rejects_bad_reports_before_mutating_state() {
     assert_eq!(progress.watch_height, Some(720));
     assert!(!h.core.playback_active("aaaaaaaaaaa"));
     assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], entry.id.as_str());
+}
+
+fn playback_stream_fixture(h: &Harness, entry_id: &str, duration: Option<f64>, first_segment: f64) -> Arc<muninn_core::stream::StreamJob> {
+    use muninn_core::stream::{StreamJob, StreamState};
+    let (id, _) = entry_id.split_once('.').unwrap();
+    let dir = h.core.paths.cache_dir.join(entry_id);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("init.mp4"), b"init").unwrap();
+    std::fs::write(dir.join("seg_00000.m4s"), b"published").unwrap();
+    std::fs::write(dir.join("index.m3u8"), format!(r#"#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:20
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXTINF:{first_segment},
+seg_00000.m4s
+#EXTINF:17.5,
+seg_00001.m4s
+"#)).unwrap();
+    let job = Arc::new(StreamJob { video_id: id.into(), hls_dir: dir, state: Mutex::new(StreamState {
+        phase: "caching".into(), entry_id: entry_id.into(), duration_seconds: duration, ..Default::default()
+    }) });
+    h.core.streams.jobs.lock().unwrap().insert(id.into(), job.clone());
+    job
+}
+
+#[tokio::test]
+async fn playback_ingest_limits_stream_progress_to_published_segments() {
+    use muninn_core::videodb::{EntryRow, STATUS_DOWNLOADING};
+    let h = harness();
+    let cookie = h.login().await;
+    let id = "aaaaaaaaaaa";
+    let post = |position, duration, ended| request("POST", "/api/ingest/playback", Some(&cookie),
+        &json!({"video_id":id,"position_seconds":position,"duration_seconds":duration,"ended":ended,"paused":true}).to_string());
+    let mut entry = EntryRow::new(id, "360", "360", "play", 1);
+    entry.status = STATUS_DOWNLOADING.into();
+    h.core.video.insert_entry(&entry).unwrap();
+    let job = playback_stream_fixture(&h, &entry.id, Some(20.0), 2.5);
+    let init = job.hls_dir.join("init.mp4");
+    std::fs::write(&init, b"").unwrap();
+    private_body(&h, post(1.0, 20.0, false), StatusCode::CONFLICT).await;
+    std::fs::write(&init, b"init").unwrap();
+    std::fs::write(job.hls_dir.join("seg_00002.m4s"), b"not advertised").unwrap();
+    private_body(&h, post(20.0, 20.0, false), StatusCode::BAD_REQUEST).await;
+    std::fs::write(job.hls_dir.join("seg_00001.m4s"), b"").unwrap();
+    private_body(&h, post(20.0, 20.0, true), StatusCode::BAD_REQUEST).await;
+    assert!(h.core.content.get_progress(id).unwrap().is_none());
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
+    assert!(!h.core.playback_active(id));
+    private_body(&h, post(4.0, 4.0, false), StatusCode::OK).await;
+    let progress = h.core.content.get_progress(id).unwrap().unwrap();
+    assert_eq!(progress.position_seconds, 2.5, "tolerance must not extend persisted progress");
+    assert_eq!(progress.duration_seconds, Some(20.0));
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
+
+    std::fs::write(job.hls_dir.join("seg_00001.m4s"), b"now published").unwrap();
+    private_body(&h, post(19.5, 20.0, true), StatusCode::OK).await;
+    assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], entry.id.as_str());
+}
+
+#[tokio::test]
+async fn playback_ingest_never_completes_from_unverified_duration() {
+    use muninn_core::videodb::STATUS_COMPLETE;
+    let h = harness();
+    let cookie = h.login().await;
+    let id = "aaaaaaaaaaa";
+    private_body(&h, request("POST", "/api/cache", Some(&cookie),
+        r#"{"video_id":"aaaaaaaaaaa","quality":"360","title":"Seeded facts","duration_seconds":2}"#), StatusCode::OK).await;
+    assert_eq!(h.core.facts_for(id).duration_seconds, Some(2));
+    let entry = h.core.video.entries_for_video(id).unwrap().remove(0);
+    assert_eq!(entry.duration_seconds, Some(2));
+    let entry_id = entry.id;
+    playback_stream_fixture(&h, &entry_id, None, 2.5);
+    let post = || request("POST", "/api/ingest/playback", Some(&cookie),
+        r#"{"video_id":"aaaaaaaaaaa","position_seconds":2,"duration_seconds":2,"ended":true}"#);
+    private_body(&h, post(), StatusCode::OK).await;
+    let progress = h.core.content.get_progress(id).unwrap().unwrap();
+    assert_eq!(progress.position_seconds, 2.0);
+    assert_eq!(progress.duration_seconds, None);
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
+
+    let path = h.core.paths.video_dir.join("unverified.mp4");
+    std::fs::write(&path, b"unprobeable fixture").unwrap();
+    h.core.video.set_file(&entry_id, path.to_str().unwrap(), "mp4", None, None, false).unwrap();
+    h.core.video.set_status(&entry_id, STATUS_COMPLETE, None, h.core.now()).unwrap();
+    private_body(&h, post(), StatusCode::OK).await;
+    assert_eq!(h.core.content.get_progress(id).unwrap().unwrap().duration_seconds, None);
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
 }

@@ -520,8 +520,21 @@ fn dir_size(dir: &std::path::Path) -> u64 {
 /// parses the result. Failure or timeout yields an empty probe, which means
 /// "encode, duration unknown".
 fn probe_media(ffmpeg: &str, source: &str) -> MediaProbe {
+    probe_input(ffmpeg, source, &[])
+}
+
+/// Probe a completed local file without permitting network or playlist inputs.
+pub fn probe_cached_duration(ffmpeg: &str, source: &str) -> Option<f64> {
+    probe_input(ffmpeg, source, &[
+        "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mp3,ogg,wav,aac,flac",
+    ]).duration
+}
+
+fn probe_input(ffmpeg: &str, source: &str, input_options: &[&str]) -> MediaProbe {
     let Ok(mut child) = Command::new(ffmpeg)
-        .args(["-nostdin", "-hide_banner", "-i", source])
+        .args(["-nostdin", "-hide_banner"])
+        .args(input_options)
+        .args(["-i", source])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

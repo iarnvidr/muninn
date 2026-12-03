@@ -17,10 +17,13 @@ use std::time::{Duration, Instant};
 const MAX_META_WORKERS: usize = 4;
 const MAX_META_RECORDS: usize = 128;
 const META_RETRY_DELAY: Duration = Duration::from_secs(10);
+const META_BUSY: &str = "Watch metadata is busy; try again shortly";
+const META_WORKER_FAILED: &str = "Watch metadata worker failed; try again shortly";
 
 #[derive(Clone)]
 pub(crate) enum MetaFetch {
     Running,
+    Busy { at: Instant },
     Finished { error: Option<String>, at: Instant },
 }
 
@@ -32,18 +35,35 @@ fn reserve_meta(fetches: &mut HashMap<String, MetaFetch>, id: &str, have_meta: b
             if (error.is_none() && have_meta) || at.elapsed() < META_RETRY_DELAY => return Some(false),
         _ => (),
     }
-    if fetches.values().filter(|state| matches!(state, MetaFetch::Running)).count() >= MAX_META_WORKERS {
-        return None;
-    }
     if fetches.len() >= MAX_META_RECORDS && !fetches.contains_key(id) {
         let oldest = fetches.iter().filter_map(|(id, state)| match state {
-            MetaFetch::Finished { at, .. } => Some((id, *at)),
+            MetaFetch::Finished { at, .. } | MetaFetch::Busy { at } => Some((id, *at)),
             MetaFetch::Running => None,
         }).min_by_key(|(_, at)| *at).map(|(id, _)| id.clone());
         fetches.remove(&oldest?);
     }
+    if fetches.values().filter(|state| matches!(state, MetaFetch::Running)).count() >= MAX_META_WORKERS {
+        fetches.insert(id.into(), MetaFetch::Busy { at: Instant::now() });
+        return None;
+    }
     fetches.insert(id.into(), MetaFetch::Running);
     Some(true)
+}
+
+/// Frees a reserved worker slot on both normal exit and unwind.
+struct MetaReservation<'a> {
+    core: &'a Core,
+    id: String,
+    error: Option<String>,
+}
+
+impl Drop for MetaReservation<'_> {
+    fn drop(&mut self) {
+        let mut fetches = self.core.meta_fetches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = fetches.get_mut(&self.id) {
+            *state = MetaFetch::Finished { error: self.error.take(), at: Instant::now() };
+        }
+    }
 }
 
 /// Independently reports on-disk MEDIA availability for a video tab. This is
@@ -207,15 +227,10 @@ impl Core {
                 }
             }
         }
-        let meta_busy = fetch_meta && !self.try_ensure_meta(video_id);
-        let mut status = self.watch_status(video_id);
-        // Metadata is optional: keep the existing status envelope and let a
-        // healthy playback start proceed even when details are delayed.
-        if meta_busy && status["meta_state"] != "ready" {
-            status["meta_state"] = json!("error");
-            status["meta_error"] = json!("Watch metadata is busy; try again shortly");
+        if fetch_meta {
+            self.ensure_meta(video_id);
         }
-        Ok(status)
+        Ok(self.watch_status(video_id))
     }
 
     pub fn best_complete_entry(&self, video_id: &str) -> Option<EntryRow> {
@@ -228,12 +243,8 @@ impl Core {
     }
 
     /// Fetches the watch page in the background when metadata (or comments) are not cached.
-    pub fn ensure_meta(self: &Arc<Self>, video_id: &str) {
-        let _ = self.try_ensure_meta(video_id);
-    }
-
     /// False means no metadata worker is available; the caller can retry.
-    fn try_ensure_meta(self: &Arc<Self>, video_id: &str) -> bool {
+    pub fn ensure_meta(self: &Arc<Self>, video_id: &str) -> bool {
         // TikTok metadata arrives through the source capture adapter.
         if self.is_offline() || video_id.starts_with("tt_") { return true; }
         let now = self.now();
@@ -251,12 +262,11 @@ impl Core {
         let core = self.clone();
         let id = video_id.to_string();
         let spawned = std::thread::Builder::new().name(format!("muninn-meta-{id}")).spawn(move || {
-            let result = core.fetch_watch(&id);
-            let error = result.err().map(|e| e.to_string());
-            core.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).insert(id, MetaFetch::Finished { error, at: Instant::now() });
+            let mut slot = MetaReservation { core: &core, id, error: Some(META_WORKER_FAILED.into()) };
+            slot.error = core.fetch_watch(&slot.id).err().map(|e| e.to_string());
         });
         if spawned.is_err() {
-            self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+            self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.into(), MetaFetch::Busy { at: Instant::now() });
             return false;
         }
         true
@@ -267,10 +277,13 @@ impl Core {
         let have_meta = self.content.has(KIND_META, video_id, now);
         let fetch = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned();
         let comments_loading = matches!(fetch, Some(MetaFetch::Running));
+        let meta_retryable = matches!(fetch, Some(MetaFetch::Busy { .. } | MetaFetch::Finished { error: Some(_), .. }));
         let (meta_state, meta_error) = match (have_meta, fetch) {
             (true, _) => ("ready", None),
-            (false, Some(MetaFetch::Finished { error: Some(err), .. })) => ("error", Some(err)),
-            (false, _) => ("loading", None),
+            (false, Some(MetaFetch::Running)) => ("loading", None),
+            (false, Some(MetaFetch::Busy { .. })) => ("error", Some(META_BUSY.into())),
+            (false, Some(MetaFetch::Finished { error, .. })) if error.is_some() => ("error", error),
+            (false, _) => ("idle", None),
         };
         let playback = if let Some(e) = self.best_complete_entry(video_id) {
             if let Some(local)=self.local_playback_status(&e.id) {local} else {
@@ -298,7 +311,7 @@ impl Core {
             json!({"state": "none", "ready": false})
         };
         let comments_count=self.content.get_json(crate::content::KIND_COMMENTS,video_id,now).ok().flatten().and_then(|v|v["comments"].as_array().map(|a|a.len())).unwrap_or(0);
-        json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)})
+        json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "meta_retryable": meta_retryable, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)})
     }
 }
 
@@ -307,6 +320,85 @@ mod tests {
     use super::*;
     use crate::engine::testutil::test_core;
     use crate::videodb::STATUS_COMPLETE;
+    use crate::ytdlp::{Fetcher, HttpResponse};
+
+    struct PanickingFetch;
+    impl Fetcher for PanickingFetch {
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> { panic!("fixture metadata panic") }
+        fn request(&self, _: &str, _: &str, _: &[(&str, String)], _: Option<&[u8]>, _: u64) -> Result<HttpResponse> {
+            panic!("fixture metadata panic")
+        }
+    }
+
+    fn wait_for_meta_error(core: &Core, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = core.watch_status(id);
+            if status["meta_state"] == "error" && status["meta_error"] != META_BUSY {
+                assert_eq!(status["meta_error"], META_WORKER_FAILED);
+                assert_eq!(status["comments_loading"], false);
+                assert_eq!(status["meta_retryable"], true);
+                break;
+            }
+            assert!(Instant::now() < deadline, "metadata worker did not release its slot");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn metadata_worker_panics_release_slots() {
+        let (_dir, core) = test_core(None, Some(Arc::new(PanickingFetch)));
+        for n in 0..MAX_META_WORKERS + 1 {
+            let id = format!("worker{n:05}");
+            assert!(core.ensure_meta(&id));
+            wait_for_meta_error(&core, &id);
+        }
+    }
+
+    #[test]
+    fn saturated_metadata_status_is_retryable_on_open_and_poll() {
+        let (_dir, core) = test_core(None, Some(Arc::new(PanickingFetch)));
+        for n in 0..MAX_META_WORKERS {
+            core.meta_fetches.lock().unwrap().insert(format!("worker{n:05}"), MetaFetch::Running);
+        }
+        let id = "aaaaaaaaaaa";
+        let opened = core.watch_open(id, false).unwrap();
+        let polled = core.watch_status(id);
+        for status in [opened, polled] {
+            assert_eq!(status["meta_state"], "error");
+            assert_eq!(status["meta_error"], META_BUSY);
+            assert_eq!(status["meta_retryable"], true);
+            assert_eq!(status["comments_loading"], false);
+        }
+        core.meta_fetches.lock().unwrap().remove("worker00000");
+        assert!(core.ensure_meta(id), "an explicit retry can use the next available slot");
+        wait_for_meta_error(&core, id);
+    }
+
+    #[test]
+    fn media_import_surfaces_rejected_enrichment_without_undoing_import() {
+        let (dir, core) = test_core(None, Some(Arc::new(PanickingFetch)));
+        for n in 0..MAX_META_WORKERS {
+            core.meta_fetches.lock().unwrap().insert(format!("worker{n:05}"), MetaFetch::Running);
+        }
+        let source = dir.path().join("fixture.mp4");
+        std::fs::write(&source, b"import fixture").unwrap();
+        let id = "aaaaaaaaaaa";
+        let result = core.import_media(crate::imports::MediaImport {
+            path: source, video_id: Some(id.into()), metadata: None,
+            move_file: false, enrich: true, dry_run: false,
+        }).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["enrichment"]["state"], "busy");
+        assert_eq!(result["enrichment"]["retryable"], true);
+        let entry = core.best_complete_entry(id).unwrap();
+        assert!(entry.protected);
+        assert_eq!(std::fs::read(entry.file_path.unwrap()).unwrap().as_slice(), b"import fixture");
+        let status = core.watch_status(id);
+        assert_eq!(status["meta_state"], "ready", "imported metadata is still available");
+        assert_eq!(status["meta_retryable"], true);
+        assert_eq!(status["comments_loading"], false);
+    }
 
     #[test]
     fn saturated_stream_admission_does_not_reserve_metadata() {
@@ -490,7 +582,7 @@ mod tests {
         let s = core.watch_status("aaaaaaaaaaa");
         assert_eq!(s["playback"]["state"], "cached");
         assert_eq!(s["playback"]["url_path"], "/media/aaaaaaaaaaa.480");
-        assert_eq!(s["meta_state"], "loading");
+        assert_eq!(s["meta_state"], "idle");
         // Opening it never starts a stream.
         let (_d2, core2) = test_core(None, None);
         assert!(core2.stream_job("aaaaaaaaaaa").is_none());

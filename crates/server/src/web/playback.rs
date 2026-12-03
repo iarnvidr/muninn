@@ -8,9 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use muninn_core::{model::PlaybackIngest, range, stream::MAX_HLS_MANIFEST, util::valid_video_id, videodb::split_entry_id, Core};
+use muninn_core::{local_playback::probe_cached_duration, model::PlaybackIngest, range, stream::{read_hls_manifest, MAX_HLS_MANIFEST}, util::valid_video_id, videodb::split_entry_id, Core};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
+use std::{collections::VecDeque, path::{Path, PathBuf}, sync::Mutex, time::SystemTime};
 use tokio::io::AsyncReadExt;
 
 const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
@@ -125,7 +125,7 @@ fn copy_fields(from: &Value, to: &mut Map<String, Value>, scalars: &[&str], labe
 
 fn project_status(core: &Core, id: &str, status: &Value) -> Value {
     let mut out = Map::new();
-    copy_fields(status, &mut out, &["comments_loading", "comments_count", "has_more_comments"], &["meta_state"]);
+    copy_fields(status, &mut out, &["comments_loading", "comments_count", "has_more_comments", "meta_retryable"], &["meta_state"]);
     out.insert("video_id".into(), json!(id));
     out.insert("meta_error".into(), if status["meta_state"] == "error" { json!("Could not load video details") } else { Value::Null });
     let mut policy = Map::new();
@@ -289,7 +289,64 @@ const MAX_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 const TIME_TOLERANCE: f64 = 2.0;
 const MAX_HEIGHT: u32 = 4320;
 
-pub(super) fn ingest(core: &Core, bytes: &[u8]) -> Response {
+// Entry durations can be seeded by /api/cache, even for files that later
+// finish downloading. Cache probe results by file identity, not video facts.
+#[derive(Default)]
+pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, SystemTime, u64, Option<f64>)>>);
+
+impl CachedDurations {
+    fn duration(&self, core: &Core, path: &str, file: &std::fs::Metadata) -> Option<f64> {
+        let modified = file.modified().ok()?;
+        let len = file.len();
+        // At most one probe at a time. Other reports can still record progress.
+        let mut cache = self.0.try_lock().ok()?;
+        if let Some((_, _, _, duration)) = cache.iter().find(|(p, m, l, _)| p.as_path() == Path::new(path) && *m == modified && *l == len) {
+            return *duration;
+        }
+        let ffmpeg = core.tools().ffmpeg.path?;
+        let duration = probe_cached_duration(&ffmpeg, path);
+        let current = std::fs::metadata(path).ok()?;
+        if !current.is_file() || current.len() != len || current.modified().ok()? != modified {
+            return None;
+        }
+        if cache.len() >= 128 { cache.pop_front(); }
+        cache.push_back((path.into(), modified, len, duration));
+        duration
+    }
+}
+
+fn nonempty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// The recorded EVENT timeline starts at zero. Count only the contiguous
+/// prefix of advertised, nonempty segments (never the target segment length).
+fn playable_prefix(dir: &Path) -> Option<f64> {
+    let manifest = read_hls_manifest(dir).ok()?;
+    let mut lines = manifest.lines();
+    if lines.next()? != "#EXTM3U" || !nonempty_file(&dir.join("init.mp4")) { return None; }
+    let (mut initialized, mut next, mut elapsed) = (false, 0u64, 0.0);
+    while let Some(line) = lines.next() {
+        match line {
+            "#EXT-X-MAP:URI=\"init.mp4\"" => initialized = true,
+            "#EXT-X-ENDLIST" => break,
+            "" | "#EXT-X-PLAYLIST-TYPE:EVENT" | "#EXT-X-INDEPENDENT-SEGMENTS" |
+            "#EXT-X-DISCONTINUITY" | "#EXT-X-MEDIA-SEQUENCE:0" => (),
+            _ if line.starts_with("#EXT-X-VERSION:") || line.starts_with("#EXT-X-TARGETDURATION:") => (),
+            _ => {
+                let duration = line.strip_prefix("#EXTINF:")?.strip_suffix(',')?.parse::<f64>().ok()?;
+                if !initialized || !duration.is_finite() || duration <= 0.0 { return None; }
+                let segment = lines.next()?;
+                if segment != format!("seg_{next:05}.m4s") || !nonempty_file(&dir.join(segment)) { break; }
+                next += 1;
+                elapsed += duration;
+            }
+        }
+    }
+    (elapsed.is_finite() && elapsed > 0.0).then_some(elapsed)
+}
+
+pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> Response {
     let bad_time = || error(StatusCode::BAD_REQUEST, "Invalid playback position or duration");
     let Ok(mut report) = serde_json::from_slice::<PlaybackIngest>(bytes) else {
         return error(StatusCode::BAD_REQUEST, "Invalid playback report");
@@ -308,33 +365,34 @@ pub(super) fn ingest(core: &Core, bytes: &[u8]) -> Response {
         return error(StatusCode::BAD_REQUEST, "Invalid playback height");
     }
 
-    // A syntactically valid ID, metadata hit, or queued download is not
-    // playback. Require a completed file or a stream that has produced media.
-    let playable = |path: &std::path::Path| {
-        path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-    };
-    let cached = core.best_complete_entry(&report.video_id).filter(|entry| {
-        entry.file_path.as_deref().is_some_and(|p| playable(std::path::Path::new(p)))
+    let unavailable = || error(StatusCode::CONFLICT, "No playable media is available for this video");
+    let cached = core.best_complete_entry(&report.video_id).and_then(|entry| {
+        let path = entry.file_path?;
+        let file = std::fs::metadata(&path).ok()?;
+        (file.is_file() && file.len() > 0).then_some((path, file))
     });
-    let duration = if let Some(entry) = cached {
-        entry.duration_seconds.map(f64::from)
-    } else if let Some(job) = core.stream_job(&report.video_id).filter(|job| {
-        let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(state.phase.as_str(), "caching" | "done") && playable(&job.hls_dir.join("seg_00000.m4s"))
-    }) {
-        let duration = job.state.lock().unwrap_or_else(|e| e.into_inner()).duration_seconds;
+    let duration = if let Some((path, file)) = cached {
+        durations.duration(core, &path, &file)
+    } else if let Some(job) = core.stream_job(&report.video_id) {
+        let (attempt, duration) = {
+            let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            if job.video_id != report.video_id || entry_for(&report.video_id, &state.entry_id).is_none()
+                || !matches!(state.phase.as_str(), "caching" | "done") { return unavailable(); }
+            (MediaJob::Stream(state.job_id, state.attempt), state.duration_seconds)
+        };
+        let Some(extent) = playable_prefix(&job.hls_dir) else { return unavailable(); };
+        if attempt.directory(core, &report.video_id).as_ref() != Some(&job.hls_dir) { return unavailable(); }
+        if position > extent + TIME_TOLERANCE { return bad_time(); }
+        report.position_seconds = position.min(extent);
         duration
     } else {
-        return error(StatusCode::CONFLICT, "No playable media is available for this video");
+        return unavailable();
     };
-    // Prefer the server's duration when known, so a client cannot report a
-    // tiny duration and trigger completion while only a prefix is playable.
-    report.duration_seconds = duration.filter(|&d| d.is_finite() && d > 0.0)
-        .or_else(|| core.facts_for(&report.video_id).duration_seconds.filter(|&d| d > 0).map(f64::from))
-        .or(report.duration_seconds);
+    // Unknown full duration is fine for resume points and leases, not for cleanup.
+    report.duration_seconds = duration.filter(|&d| d.is_finite() && d > 0.0);
     if let Some(d) = report.duration_seconds {
         if position > d + TIME_TOLERANCE { return bad_time(); }
-        report.position_seconds = position.min(d);
+        report.position_seconds = report.position_seconds.min(d);
     }
     match core.ingest_playback(report) {
         Ok(result) => Json(result).into_response(),

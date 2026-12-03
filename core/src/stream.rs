@@ -193,7 +193,7 @@ pub fn recorded_playlist_start(playlist: &str) -> String {
     out
 }
 
-pub(crate) fn read_hls_manifest(dir: &Path) -> std::io::Result<String> {
+pub fn read_hls_manifest(dir: &Path) -> std::io::Result<String> {
     let mut text = String::new();
     std::fs::File::open(dir.join("index.m3u8"))?.take(MAX_HLS_MANIFEST as u64 + 1).read_to_string(&mut text)?;
     if text.len() > MAX_HLS_MANIFEST {
@@ -601,6 +601,16 @@ impl Core {
             return Err(Error::Conflict("this video is already cached".into()));
         }
         let facts = self.facts_for(video_id);
+        // Reject before registering a job, touching the previous entry or preempting downloads.
+        let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
+        if let Ok(short) = self.enforce_caps(estimate) {
+            if short > 0 {
+                // Fresh admission can only have a terminal predecessor. Do not let
+                // it mask the new admission error in watch_status.
+                self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+                return Err(Error::other(format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1)));
+            }
+        }
         let hls_dir = hls_dir_for(&self.paths.cache_dir, video_id, &variant);
         let job = Arc::new(StreamJob {
             video_id: video_id.to_string(),
@@ -616,17 +626,6 @@ impl Core {
                 ..StreamState::default()
             }),
         });
-        // Admission first: a start that cannot get disk space must not preempt background downloads
-        // or touch the previous entry (its row, its protected flag, its partial files).
-        let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
-        if let Ok(short) = self.enforce_caps(estimate) {
-            if short > 0 {
-                self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
-                self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":self.running_count(),"concurrency":settings.download_concurrency,"preempted_background":0}));
-                self.fail_stream(&job, &Failure::new(FailureReason::DiskSpace, format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1)));
-                return Ok(job);
-            }
-        }
         let preempted = if allow_preemption { self.preempt_speculative() } else { 0 };
         let _ = std::fs::remove_dir_all(&hls_dir);
         std::fs::create_dir_all(&hls_dir)?;
@@ -1853,14 +1852,39 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         r.core.video.insert_entry(&failed).unwrap();
         s.min_free_bytes = 1 << 60;
         r.core.video.put_settings(&s).unwrap();
-        let job = r.core.start_stream(ID, false).unwrap();
-        wait_terminal(&job);
-        assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("disk_space"));
+        let now = r.core.now();
+        for kind in [crate::content::KIND_META, crate::content::KIND_COMMENTS] {
+            r.core.content.put_json(kind, ID, &json!({}), Some(60_000), now).unwrap();
+        }
+        let status = r.core.watch_open(ID, false).unwrap();
+        assert_eq!(status["playback"]["reason"], "disk_space");
+        assert_eq!(status["playback"]["retryable"], true);
+        assert!(r.core.stream_job(ID).is_none());
         assert!(r.events("download.preempted").is_empty(), "a refused start must not stop other downloads");
         assert_eq!(r.core.video.get_entry("bbbbbbbbbbb.360").unwrap().unwrap().status, STATUS_DOWNLOADING);
         let row = r.core.video.get_entry(&format!("{ID}.{variant}")).unwrap().expect("the previous entry survives a refused start");
         assert!(row.protected, "and keeps the library flag");
         r.core.shutdown();
+    }
+
+    #[test]
+    fn disk_admission_rejections_only_retain_bounded_start_errors() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        let mut settings = r.core.video.settings();
+        settings.min_free_bytes = 1 << 60;
+        settings.max_disk_bytes = 250_000_000;
+        r.core.video.put_settings(&settings).unwrap();
+        // TikTok watch metadata is supplied by capture; these opens use no network.
+        for n in 0..MAX_START_ERRORS + 22 {
+            let id = format!("tt_{n:015}");
+            let status = r.core.watch_open(&id, false).unwrap();
+            assert_eq!(status["playback"]["reason"], "disk_space");
+            assert_eq!(r.core.watch_status(&id)["playback"]["reason"], "disk_space");
+        }
+        assert_eq!(r.core.streams.errors.lock().unwrap().len(), MAX_START_ERRORS);
+        assert!(r.core.streams.jobs.lock().unwrap().is_empty());
+        assert!(r.core.video.list_entries().unwrap().is_empty());
+        assert_eq!(r.ytdlp_calls(), 0);
     }
 
     #[test]
