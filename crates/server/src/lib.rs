@@ -679,6 +679,21 @@ async fn thumb(State(core): S, Path(id): Path<String>) -> Response {
 
 // --- running it ----------------------------------------------------------------------------------------
 
+/// Starts only the private media feeder used by FFmpeg. The returned future must be spawned by the caller.
+pub fn start_web_feeder(core: Arc<Core>) -> std::io::Result<(SocketAddr, impl std::future::Future<Output = ()> + Send + 'static, tokio::sync::oneshot::Sender<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    core.set_port(addr.port());
+    let app = Router::new().route("/s/{token}/{video}/{index}", get(feeder)).with_state(core);
+    let (shutdown, rx) = tokio::sync::oneshot::channel();
+    let future = async move {
+        let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+        let _ = axum::serve(listener, app).with_graceful_shutdown(async { let _ = rx.await; }).await;
+    };
+    Ok((addr, future, shutdown))
+}
+
 /// The service: core state plus the HTTP server on its own runtime.
 pub struct Service {
     pub core: Arc<Core>,
@@ -780,6 +795,43 @@ mod tests {
             let (s, _, b) = self.send(self.req(method, uri, Some(&token), body)).await;
             (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
         }
+    }
+
+    #[tokio::test]
+    async fn web_feeder_is_loopback_only_and_serves_registered_ranges() {
+        let h = harness();
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = upstream.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request);
+            let _ = socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nxy");
+        });
+        let source = muninn_core::stream::Source { url: format!("http://{upstream_addr}/"), headers: vec![], len: 6, first_byte: None };
+        h.core.streams.sources.lock().unwrap().insert("video1234567/0".into(), source);
+        let feeder_core = h.core.clone();
+        let (addr, future, shutdown) = start_web_feeder(feeder_core).unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(h.core.port(), 0);
+        tokio::spawn(future);
+        use std::io::{Read, Write};
+        let token = h.core.token();
+        let mut socket = std::net::TcpStream::connect(addr).unwrap();
+        write!(socket, "GET /s/{token}/video1234567/0 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+        assert!(response.ends_with(b"xy"));
+        for (path, status) in [("/s/wrong/video1234567/0", b"401".as_slice()), ("/api/status", b"404".as_slice())] {
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            write!(socket, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).unwrap();
+            assert!(response.windows(3).any(|window| window == status));
+        }
+        let _ = shutdown.send(());
     }
 
     #[tokio::test]
