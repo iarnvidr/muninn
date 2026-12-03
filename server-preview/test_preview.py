@@ -182,6 +182,7 @@ class GatewayAutheliaTests(unittest.TestCase):
     def test_desktop_gateway_routes_only_owner_requests_to_fixed_upstream(self):
         self.assertEqual(desktop_path('/desktop/api/session'), '/api/session')
         for path in ('/desktop/api/../session', '/desktop/api/%2e%2e/session',
+                     '/desktop/api/%2E%2E/session', '/desktop/api/%252e%252e/session',
                      '/desktop/api//session', '/desktop/admin', '/desktop/api'):
             self.assertIsNone(desktop_path(path))
 

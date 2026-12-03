@@ -12,7 +12,7 @@ import secrets
 import shutil
 import socket
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError
 from yarl import URL
 from browser import Browser
@@ -220,7 +220,8 @@ def desktop_path(path):
     if not match:
         return None
     suffix = match.group(2) or ""
-    if "\\" in suffix or any(part in {".", ".."} for part in suffix.split("/")):
+    decoded_suffix = unquote(suffix)
+    if "\\" in decoded_suffix or any(part in {".", ".."} for part in decoded_suffix.split("/")):
         return None
     return "/" + match.group(1) + suffix
 
@@ -274,7 +275,7 @@ async def proxy(request):
             if desktop is not None and upstream.status >= 500:
                 raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
             return await proxy_response(request, upstream)
-    except (ClientError, TimeoutError):
+    except (OSError, ClientError, asyncio.TimeoutError):
         if desktop is not None:
             raise web.HTTPServiceUnavailable(text="Desktop source unavailable") from None
         raise
