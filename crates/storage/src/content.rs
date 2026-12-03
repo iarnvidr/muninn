@@ -16,7 +16,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor}, Deserializer, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -194,12 +194,16 @@ impl ContentCache {
     }
 
     pub fn list_snapshots(&self, kind: Option<&str>, limit: i64) -> Result<Vec<SnapshotMeta>> {
+        self.list_snapshots_page(kind, limit, 0)
+    }
+
+    pub fn list_snapshots_page(&self, kind: Option<&str>, limit: i64, offset: i64) -> Result<Vec<SnapshotMeta>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, kind, captured_at, count, source_url, query FROM feed_snapshots
-             WHERE (?1 IS NULL OR kind = ?1) ORDER BY captured_at DESC, id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR kind = ?1) ORDER BY captured_at DESC, id DESC LIMIT ?2 OFFSET ?3",
         )?;
-        let rows = stmt.query_map(params![kind, limit], snapshot_meta)?;
+        let rows = stmt.query_map(params![kind, limit, offset], snapshot_meta)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
@@ -224,6 +228,34 @@ impl ContentCache {
                 Ok(Some(Snapshot { meta, items }))
             }
         }
+    }
+
+    pub fn snapshot_page(&self, id: i64, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
+        self.read_snapshot_page("WHERE id = ?1", [id], limit, offset)
+    }
+
+    pub fn latest_snapshot_page(&self, kind: &str, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
+        self.read_snapshot_page("WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1", [kind], limit, offset)
+    }
+
+    fn read_snapshot_page(&self, clause: &str, args: impl rusqlite::Params, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
+        // Existing snapshots are compressed JSON arrays. Deserialize only the
+        // requested items and skip the rest, with a ceiling on decompression.
+        const MAX_DECOMPRESSED: u64 = 80 * 1024 * 1024;
+        let sql = format!("SELECT id, kind, captured_at, count, source_url, query, data FROM feed_snapshots {clause}");
+        let row = self.lock().query_row(&sql, args, |r| Ok((snapshot_meta(r)?, r.get::<_, Vec<u8>>(6)?))).optional()?;
+        let Some((meta, data)) = row else { return Ok(None); };
+        let mut reader = ZlibDecoder::new(&data[..]).take(MAX_DECOMPRESSED + 1);
+        let items = {
+            let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(&mut reader));
+            let items = SnapshotWindow { offset, limit }.deserialize(&mut de)?;
+            de.end()?;
+            items
+        };
+        if reader.limit() == 0 {
+            return Err(muninn_domain::error::Error::other("feed snapshot too large"));
+        }
+        Ok(Some(Snapshot { meta, items }))
     }
 
     /// The feed wants a refresh when its newest snapshot is older than the interval.
@@ -291,6 +323,42 @@ impl ContentCache {
         }
         tx.commit()?;
         Ok(fresh)
+    }
+}
+
+struct SnapshotWindow {
+    offset: usize,
+    limit: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for SnapshotWindow {
+    type Value = Vec<Item>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SnapshotWindow {
+    type Value = Vec<Item>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a feed item array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+        let mut page = Vec::new();
+        for _ in 0..self.offset {
+            if seq.next_element::<IgnoredAny>()?.is_none() {
+                return Ok(page);
+            }
+        }
+        while page.len() < self.limit {
+            let Some(item) = seq.next_element()? else { return Ok(page); };
+            page.push(item);
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(page)
     }
 }
 

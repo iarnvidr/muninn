@@ -118,6 +118,40 @@ impl Core {
         Ok(json!({"ok":true,"video_id":id}))
     }
 
+    pub fn library_page_view(&self, limit: usize, offset: usize) -> Result<Vec<Value>> {
+        let links = self.library_links()?;
+        let rows = self.video.entries_page(limit as i64, offset as i64)?;
+        let completions = self.completions();
+        let mut page: Vec<_> = rows.iter().map(|row| {
+            let mut view = self.entry_view_with_completions(row, &completions);
+            view["saved_link"] = json!(links.contains_key(&row.video_id));
+            view
+        }).collect();
+        if page.len() == limit { return Ok(page); }
+        let mut skip = if rows.is_empty() && offset > 0 {
+            offset.saturating_sub(self.video.entry_count()? as usize)
+        } else { 0 };
+        // Saved links are capped at import. Check membership without loading
+        // all cached entries, and render only the links on this page.
+        for (id, link) in links {
+            if self.video.has_video_entry(&id)? { continue; }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            page.push(self.library_link_view(&id, link));
+            if page.len() == limit { break; }
+        }
+        Ok(page)
+    }
+
+    fn library_link_view(&self, id: &str, link: LibraryLink) -> Value {
+        let facts = self.facts_for(id);
+        json!({"id":format!("link:{id}"),"video_id":id,"title":facts.title.or(link.title),"channel":facts.channel,"duration_seconds":facts.duration_seconds,
+            "state":"link","status":"link","origin":"link","protected":false,"saved_link":true,"size_bytes":0,"progress":0,"variant":null,
+            "created_at":link.added_at,"last_access_at":link.added_at,"thumb_url":format!("/thumb/{id}")})
+    }
+
     pub fn library_view(&self) -> Result<Vec<Value>> {
         let mut entries = self.entries_view(None)?;
         let links = self.library_links()?;
@@ -134,10 +168,7 @@ impl Core {
             if cached.contains(&id) {
                 continue;
             }
-            let facts = self.facts_for(&id);
-            entries.push(json!({"id":format!("link:{id}"),"video_id":id,"title":facts.title.or(link.title),"channel":facts.channel,"duration_seconds":facts.duration_seconds,
-                "state":"link","status":"link","origin":"link","protected":false,"saved_link":true,"size_bytes":0,"progress":0,"variant":null,
-                "created_at":link.added_at,"last_access_at":link.added_at,"thumb_url":format!("/thumb/{id}")}));
+            entries.push(self.library_link_view(&id, link));
         }
         Ok(entries)
     }

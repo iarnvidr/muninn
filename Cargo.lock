@@ -2406,12 +2406,12 @@ dependencies = [
  "muninn-core",
  "muninn-protocol",
  "muninn-ui-assets",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tower",
- "url",
 ]
 
 [[package]]

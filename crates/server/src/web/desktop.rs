@@ -1,6 +1,7 @@
 //! Mac opt-in: the trusted gateway supplies a bearer over the tailnet. This
 //! listener has no browser shell, login, cookies, or forwarded identity trust.
 use super::{allowed, error, harden, incomplete_media, Core, Response};
+use crate::{BridgePage, BridgeView};
 use axum::{
     body::{self, Body},
     extract::{Request, State},
@@ -11,6 +12,7 @@ use axum::{
 use hyper::{body::Body as _, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use muninn_core::{quality::Quality, range::{self, ByteRange}, util::{ct_eq, valid_video_id}};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -42,6 +44,11 @@ const BIND_FAILED: &str = "could not open configured socket";
 pub(super) const CREDENTIAL_TTL: Duration = Duration::from_secs(2);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 64;
+const MAX_API_REQUESTS: usize = 4;
+const API_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PAGE_LIMIT: usize = 200;
+const MAX_PAGE_LIMIT: usize = 500;
+const MAX_PAGE_OFFSET: usize = 1_000_000;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -358,6 +365,7 @@ impl DesktopRemote {
     fn router(authority: String, core: Arc<Core>, credential: Arc<Credential>, deadlines: Deadlines) -> Router {
         let state = Arc::new(DesktopState {
             inner: crate::router(core.clone()), core, authority, credential, deadlines,
+            api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
         });
         Router::new().fallback(dispatch).with_state(state)
     }
@@ -458,6 +466,7 @@ struct DesktopState {
     authority: String,
     credential: Arc<Credential>,
     deadlines: Deadlines,
+    api_slots: Arc<Semaphore>,
 }
 
 async fn dispatch(State(state): State<Arc<DesktopState>>, req: Request) -> Response {
@@ -496,7 +505,7 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     {
         return error(StatusCode::FORBIDDEN, "unexpected Host or Origin");
     }
-    let Ok(uri) = clean_uri(req.uri()) else {
+    let Ok((uri, page)) = clean_uri(req.uri()) else {
         return error(StatusCode::BAD_REQUEST, "unsupported query parameter");
     };
     let Some(provided) = bearer(headers).filter(|v| !state.core.check_token(v)) else {
@@ -509,13 +518,11 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     if probe && !matches!(*req.method(), Method::GET | Method::HEAD) {
         return error(StatusCode::METHOD_NOT_ALLOWED, "operation not exposed by this server");
     }
-    if !probe && !allowed(req.method(), uri.path()) {
+    if !probe && !desktop_allowed(req.method(), uri.path()) {
         return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
     }
-    let core_token = state.core.token();
-    let provided = provided.to_owned();
-    let contains_credential = |text: &str| text.contains(provided.as_str()) || text.contains(core_token.as_str());
-    if contains_credential(uri.path()) || !valid_route_ids(uri.path()) {
+    let secrets = ResponseSecrets { core: state.core.token(), bearer: provided.to_owned() };
+    if secrets.contains(uri.path()) || !valid_route_ids(uri.path()) {
         return error(StatusCode::BAD_REQUEST, "invalid operation path");
     }
     let range = match clean_range(headers, uri.path()) {
@@ -530,45 +537,39 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body deadline exceeded"),
     };
     let body = if uri.path() == "/api/cache" {
-        match clean_cache_request(&bytes, contains_credential) {
+        match clean_cache_request(&bytes, |text| secrets.contains(text)) {
             Some(body) => body,
             None => return error(StatusCode::BAD_REQUEST, "invalid cache request"),
+        }
+    } else if uri.path() == "/api/search" {
+        match clean_search_request(&bytes, &secrets) {
+            Some(body) => body,
+            None => return error(StatusCode::BAD_REQUEST, "invalid search request"),
         }
     } else if bytes.is_empty() {
         Body::empty()
     } else {
         return error(StatusCode::BAD_REQUEST, "request body not allowed");
     };
-    // A slow but otherwise valid upload must not dispatch with a credential
-    // whose cache window has elapsed while reading the body.
-    if let Err(rejection) = authenticate(state, &provided).await {
+    let projection = JsonProjection::for_path(uri.path());
+    if !probe && projection.is_none() && uri.path().starts_with("/api/") {
+        return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
+    }
+    let permit = if projection.is_some() {
+        match time::timeout(API_QUEUE_TIMEOUT, state.api_slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => return busy(),
+        }
+    } else { None };
+    // Do not dispatch with a credential whose cache window has elapsed while
+    // reading the body or waiting for the execution budget.
+    if let Err(rejection) = authenticate(state, &secrets.bearer).await {
         return rejection;
     }
     if probe {
-        return Json(json!({"ok":true,"mode":"server-pwa","auth_mode":"machine",
-            "login_required":false,"version":muninn_core::VERSION})).into_response();
+        return projected_response(StatusCode::OK, json!({"ok":true,"mode":"server-pwa","auth_mode":"machine",
+            "login_required":false,"version":muninn_core::VERSION}), &secrets);
     }
-    if uri.path() == "/api/tools" {
-        // Refresh can invoke tools without a subprocess deadline. The desktop
-        // bridge reports the existing Core snapshot, never probes on demand.
-        let tools = state.core.tools();
-        return Json(json!({
-            "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
-                "version": tools.ytdlp.version},
-            "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
-                "version": tools.ffmpeg.version},
-            "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
-                "path": tools.js_runtime.path},
-            "can_merge": tools.can_merge, "notes": tools.notes,
-        })).into_response();
-    }
-    let projection = match JsonProjection::for_path(uri.path()) {
-        Some(projection) => Some(projection),
-        None if uri.path().starts_with("/api/") => {
-            return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
-        }
-        None => None,
-    };
     if projection.is_some() && method == Method::HEAD {
         // Compute headers from the projected representation, not the inner
         // response whose HEAD length could reveal the size of redacted data.
@@ -579,22 +580,65 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     }
     // Forward only constructed headers and validated fields. Never reuse the
     // original request (including its cookie, URI authority, or extensions).
-    let mut authorization: HeaderValue = format!("Bearer {core_token}").parse().expect("ASCII Core token");
+    let mut authorization: HeaderValue = format!("Bearer {}", secrets.core).parse().expect("ASCII Core token");
     authorization.set_sensitive(true);
     let mut inner = axum::http::Request::builder().method(method).uri(uri.clone())
         .header(header::HOST, "127.0.0.1").header(header::AUTHORIZATION, authorization);
-    if uri.path() == "/api/cache" {
+    if matches!(uri.path(), "/api/cache" | "/api/search") {
         inner = inner.header(header::CONTENT_TYPE, "application/json");
     }
     if let Some(range) = range {
         inner = inner.header(header::RANGE, range);
     }
-    let inner = inner.body(body).expect("validated request");
-    let response = state.inner.clone().oneshot(inner).await.unwrap_or_else(|never| match never {});
-    let response = remote_response(response);
-    match projection {
-        Some(projection) if response.status().is_success() => projection.response(response).await,
-        _ => response,
+    let mut inner = inner.body(body).expect("validated request");
+    if let Some(page) = page {
+        inner.extensions_mut().insert(page);
+    }
+    let router = state.inner.clone();
+    if let (Some(projection), Some(permit)) = (projection, permit) {
+        let runtime = tokio::runtime::Handle::current();
+        let core = state.core.clone();
+        // Synchronous Core reads/rendering and JSON work must not run on the
+        // loopback/capture workers. A disconnected peer cannot release a slot
+        // while its blocking work is still running.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if matches!(projection, JsonProjection::Tools) {
+                // Never invoke subprocess probes from the bridge.
+                let tools = core.tools();
+                return projected_response(StatusCode::OK, json!({
+                    "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
+                        "version": tools.ytdlp.version},
+                    "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
+                        "version": tools.ffmpeg.version},
+                    "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
+                        "path": tools.js_runtime.path},
+                    "can_merge": tools.can_merge, "notes": tools.notes,
+                }), &secrets);
+            }
+            runtime.block_on(async move {
+                let response = remote_response(router.oneshot(inner).await.unwrap_or_else(|never| match never {}));
+                if response.status().is_success() {
+                    projection.response(response, page, &secrets).await
+                } else { response }
+            })
+        }).await.unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "unexpected response"))
+    } else {
+        remote_response(router.oneshot(inner).await.unwrap_or_else(|never| match never {}))
+    }
+}
+
+fn busy() -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "bridge execution temporarily busy");
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    response
+}
+
+fn desktop_allowed(method: &Method, path: &str) -> bool {
+    match path {
+        "/api/library" => matches!(*method, Method::GET | Method::HEAD),
+        "/api/search" => *method == Method::POST,
+        _ => allowed(method, path),
     }
 }
 
@@ -618,33 +662,45 @@ fn valid_route_ids(path: &str) -> bool {
 
 // Only these public enum/number filters are passed through, never a free-form
 // value or duplicate/encoded key. Rebuild an origin-form URI for the inner API.
-fn clean_uri(uri: &Uri) -> Result<Uri, ()> {
+fn clean_uri(uri: &Uri) -> Result<(Uri, Option<BridgePage>), ()> {
     let path = uri.path();
-    let mut query: Vec<(&str, String)> = Vec::new();
+    let mut query: Vec<(&str, &str)> = Vec::new();
+    let mut page = (matches!(path, "/api/entries" | "/api/library" | "/api/feeds" | "/api/jobs")
+        || path.starts_with("/api/feeds/")).then_some(BridgePage { limit: DEFAULT_PAGE_LIMIT, offset: 0 });
     if let Some(raw) = uri.query().filter(|q| !q.is_empty()) {
         for pair in raw.split('&') {
             let (key, value) = pair.split_once('=').ok_or(())?;
             if query.iter().any(|(previous, _)| *previous == key) { return Err(()); }
-            let value = match (path, key) {
-                ("/api/entries", "state") if matches!(value, "" | "complete" | "partial" | "protected" | "speculative") => value.to_owned(),
-                ("/api/feeds", "limit") if !value.is_empty() && value.len() <= 3
-                    && value.bytes().all(|b| b.is_ascii_digit()) => value.parse::<u16>().map_err(|_| ())?.clamp(1, 500).to_string(),
+            match (path, key) {
+                ("/api/entries", "state") if matches!(value, "" | "complete" | "partial" | "protected" | "speculative") => (),
+                (_, "limit" | "offset") if page.is_some() => {
+                    if value.is_empty() || value.len() > 7 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(());
+                    }
+                    let page = page.as_mut().ok_or(())?;
+                    let number = value.parse::<usize>().map_err(|_| ())?;
+                    match key {
+                        "limit" if number > 0 => page.limit = number.min(MAX_PAGE_LIMIT),
+                        "offset" if number <= MAX_PAGE_OFFSET => page.offset = number,
+                        _ => return Err(()),
+                    }
+                }
                 ("/api/feeds" | "/api/feeds/latest", "kind") if matches!(value,
                     "home" | "subscriptions" | "search" | "related" | "channel" | "other" |
-                    "tiktok-for-you" | "tiktok-following" | "tiktok-profile" | "tiktok-search" | "tiktok-related") => value.to_owned(),
+                    "tiktok-for-you" | "tiktok-following" | "tiktok-profile" | "tiktok-search" | "tiktok-related") => (),
                 _ => return Err(()),
             };
             query.push((key, value));
         }
     }
     let mut clean = path.to_owned();
-    for (index, (key, value)) in query.into_iter().enumerate() {
+    for (index, (key, value)) in query.into_iter().filter(|(key, _)| !matches!(*key, "limit" | "offset")).enumerate() {
         clean.push(if index == 0 { '?' } else { '&' });
         clean.push_str(key);
         clean.push('=');
-        clean.push_str(&value);
+        clean.push_str(value);
     }
-    clean.parse().map_err(|_| ())
+    Ok((clean.parse().map_err(|_| ())?, page))
 }
 
 fn clean_range(headers: &HeaderMap, path: &str) -> Result<Option<String>, ()> {
@@ -688,15 +744,69 @@ fn clean_cache_request(bytes: &[u8], contains_credential: impl Fn(&str) -> bool)
     Some(Body::from(serde_json::to_vec(&cache).ok()?))
 }
 
+fn clean_search_request(bytes: &[u8], secrets: &ResponseSecrets) -> Option<Body> {
+    let search: muninn_core::search::SearchRequest = serde_json::from_slice(bytes).ok()?;
+    if secrets.contains(&search.query) { return None; }
+    Some(Body::from(bytes.to_vec()))
+}
+
+struct ResponseSecrets {
+    core: String,
+    bearer: String,
+}
+
+impl ResponseSecrets {
+    fn contains(&self, text: &str) -> bool {
+        let matches = |s: &str| [&self.core, &self.bearer].into_iter()
+            .any(|token| !token.is_empty() && s.contains(token.as_str()));
+        matches(text) || (text.contains('%') && matches(&percent_decode_str(text).decode_utf8_lossy()))
+    }
+
+    fn redact(&self, view: &mut Value) {
+        match view {
+            Value::String(text) if self.contains(text) => *text = "[redacted]".into(),
+            Value::Array(values) => values.iter_mut().for_each(|v| self.redact(v)),
+            Value::Object(object) => object.values_mut().for_each(|v| self.redact(v)),
+            _ => (),
+        }
+    }
+}
+
+struct BoundedJson(Vec<u8>);
+
+impl io::Write for BoundedJson {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_JSON_RESPONSE_BYTES - self.0.len() {
+            return Err(io::Error::other("projected response too large"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn projected_response(status: StatusCode, mut view: Value, secrets: &ResponseSecrets) -> Response {
+    secrets.redact(&mut view);
+    let mut out = BoundedJson(Vec::new());
+    if serde_json::to_writer(&mut out, &view).is_err() {
+        return error(StatusCode::BAD_GATEWAY, "projected response too large");
+    }
+    (status, [(header::CONTENT_TYPE, "application/json")], Body::from(out.0)).into_response()
+}
+
 // Project only at the desktop bridge. The local API still owns operations and
 // its full-fidelity views; API routes here never forward a raw success body.
 #[derive(Clone, Copy)]
 enum JsonProjection {
     Entries,
+    Library,
     Entry,
     Jobs,
     Feeds,
     Feed,
+    Search,
+    Tools,
     EntryEnvelope,
     Ack,
 }
@@ -706,8 +816,11 @@ impl JsonProjection {
         let path = path.strip_prefix("/api/")?;
         match path {
             "entries" => Some(Self::Entries),
+            "library" => Some(Self::Library),
             "jobs" => Some(Self::Jobs),
             "feeds" => Some(Self::Feeds),
+            "search" => Some(Self::Search),
+            "tools" => Some(Self::Tools),
             "cache" => Some(Self::EntryEnvelope),
             _ if path.starts_with("feeds/") => Some(Self::Feed),
             _ => match path.strip_prefix("entries/")?.split_once('/') {
@@ -719,49 +832,84 @@ impl JsonProjection {
         }
     }
 
-    async fn response(self, response: Response) -> Response {
+    async fn response(self, mut response: Response, page: Option<BridgePage>, secrets: &ResponseSecrets) -> Response {
         let status = response.status();
+        let mut pagination = None;
         let projected = async {
-            let bytes = body::to_bytes(response.into_body(), MAX_JSON_RESPONSE_BYTES).await.ok()?;
-            let mut view = serde_json::from_slice(&bytes).ok()?;
+            let mut view = if let Some(page) = page {
+                let BridgeView { value, has_more } = response.extensions_mut().remove::<BridgeView>()?;
+                pagination = Some((page, has_more));
+                value
+            } else {
+                let bytes = body::to_bytes(response.into_body(), MAX_JSON_RESPONSE_BYTES).await.ok()?;
+                serde_json::from_slice(&bytes).ok()?
+            };
             self.project(&mut view)?;
             Some(view)
         }.await;
-        match projected {
-            Some(view) => (status, Json(view)).into_response(),
-            None => error(StatusCode::BAD_GATEWAY, "unexpected response"),
+        let Some(view) = projected else { return error(StatusCode::BAD_GATEWAY, "unexpected response"); };
+        // Keep list bodies compatible with existing clients.
+        let mut response = projected_response(status, view, secrets);
+        if let Some((page, has_more)) = pagination.filter(|_| response.status().is_success()) {
+            let headers = response.headers_mut();
+            headers.insert("x-page-limit", HeaderValue::from(page.limit as u64));
+            headers.insert("x-page-offset", HeaderValue::from(page.offset as u64));
+            let next = page.offset + page.limit;
+            if has_more && next <= MAX_PAGE_OFFSET {
+                headers.insert("x-next-offset", HeaderValue::from(next as u64));
+            }
         }
+        response
     }
 
     fn project(self, view: &mut Value) -> Option<()> {
         match self {
-            Self::Entries => view.as_array_mut()?.iter_mut().try_for_each(project_entry),
-            Self::Entry => project_entry(view),
+            Self::Entries | Self::Library => view.as_array_mut()?.iter_mut().try_for_each(|entry| {
+                project_entry(entry, matches!(self, Self::Library))
+            }),
+            Self::Entry => project_entry(view, false),
             Self::Jobs => view.as_array_mut()?.iter_mut().try_for_each(|job| {
                 retain_fields(job, &["entry_id", "status", "progress", "speed_bps", "started_at", "source_url"])?;
-                project_url(job, "source_url");
+                let source = entry_video_id(job, "entry_id").and_then(source_video_url);
+                job["source_url"] = json!(source);
                 Some(())
             }),
             Self::Feeds => view.as_array_mut()?.iter_mut().try_for_each(|feed| {
                 retain_fields(feed, &["id", "kind", "captured_at", "count", "source_url", "query"])?;
-                project_url(feed, "source_url");
+                project_feed_source(feed);
                 Some(())
             }),
             Self::Feed => {
                 retain_fields(view, &["id", "kind", "captured_at", "source_url", "query", "stale", "items"])?;
-                project_url(view, "source_url");
+                project_feed_source(view);
                 view.get_mut("items")?.as_array_mut()?.iter_mut().try_for_each(project_feed_item)
+            }
+            Self::Search => {
+                retain_fields(view, &["items"])?;
+                view.get_mut("items")?.as_array_mut()?.iter_mut().try_for_each(|item| {
+                    retain_fields(item, &["id", "title", "channel", "duration_seconds", "live", "kind"])?;
+                    let source = item["id"].as_str().and_then(|id| {
+                        if item["kind"] == "channel" {
+                            (id.len() == 24 && id.starts_with("UC") && id.bytes().all(|b|
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+                                .then(|| format!("https://www.youtube.com/channel/{id}"))
+                        } else { source_video_url(id) }
+                    });
+                    item["source_url"] = json!(source);
+                    Some(())
+                })
             }
             Self::EntryEnvelope => {
                 retain_fields(view, &["ok", "entry", "decision"])?;
                 let entry = view.get_mut("entry")?;
-                if !entry.is_null() { project_entry(entry)?; }
+                if !entry.is_null() { project_entry(entry, false)?; }
                 if let Some(decision) = view.get_mut("decision") {
                     retain_fields(decision, &["rule_id", "rule", "quality", "retention_days"])?;
                 }
                 Some(())
             }
             Self::Ack => retain_fields(view, &["ok"]),
+            Self::Tools => None, // Produced from the cached Core snapshot above.
         }
     }
 }
@@ -771,15 +919,39 @@ fn retain_fields(view: &mut Value, fields: &[&str]) -> Option<()> {
     Some(())
 }
 
-fn project_entry(view: &mut Value) -> Option<()> {
+fn source_video_url(id: &str) -> Option<String> {
+    // Eleven-character YouTube IDs can also start with "tt_". Only the
+    // longer, numeric namespaced IDs are TikTok IDs.
+    if id.len() == 11 && valid_video_id(id) {
+        return Some(format!("https://www.youtube.com/watch?v={id}"));
+    }
+    muninn_core::util::source_video_url(id)
+}
+
+fn entry_video_id<'a>(view: &'a Value, field: &str) -> Option<&'a str> {
+    muninn_core::videodb::split_entry_id(view[field].as_str()?).map(|(id, _)| id)
+}
+
+fn project_entry(view: &mut Value, library: bool) -> Option<()> {
     retain_fields(view, &[
         "id", "video_id", "variant", "requested_quality", "actual_height", "state", "status",
         "protected", "origin", "size_bytes", "expected_bytes", "progress", "speed_bps",
         "created_at", "last_access_at", "expires_at", "completed_at", "cleanup_due_at",
         "retention_days", "streamable", "media_url", "title", "channel", "duration_seconds",
-        "thumb_url", "position_seconds", "watch_height", "serves", "rule", "ext", "source_url",
+        "thumb_url", "position_seconds", "watch_height", "serves", "rule", "ext", "source_url", "saved_link",
     ])?;
-    project_url(view, "source_url");
+    if !library { view.as_object_mut()?.remove("saved_link"); }
+    let id = view["video_id"].as_str().filter(|id| valid_video_id(id));
+    let source = id.and_then(source_video_url);
+    let thumb = id.map(|id| format!("/thumb/{id}"));
+    if view.get("media_url").is_some() {
+        let media = view["id"].as_str()
+            .filter(|_| entry_video_id(view, "id").is_some_and(|video| Some(video) == id))
+            .map(|entry| format!("/media/{entry}"));
+        view["media_url"] = json!(media);
+    }
+    if view.get("thumb_url").is_some() { view["thumb_url"] = json!(thumb); }
+    view["source_url"] = json!(source);
     Some(())
 }
 
@@ -789,28 +961,30 @@ fn project_feed_item(view: &mut Value) -> Option<()> {
         "thumbnail", "published_text", "view_text", "badge", "thumb_url", "cached",
         "position_seconds", "source_url",
     ])?;
-    project_url(view, "thumbnail");
-    project_url(view, "source_url");
+    let id = view["video_id"].as_str().filter(|id| valid_video_id(id));
+    let source = id.and_then(source_video_url);
+    let thumb = id.map(|id| format!("/thumb/{id}"));
+    view["source_url"] = json!(source);
+    view["thumbnail"] = json!(thumb);
+    view["thumb_url"] = json!(thumb);
     if let Some(cached) = view.get_mut("cached").filter(|cached| !cached.is_null()) {
         retain_fields(cached, &["id", "variant", "state", "progress"])?;
     }
     Some(())
 }
 
-fn project_url(view: &mut Value, field: &str) {
-    if let Some(value) = view.get_mut(field) {
-        *value = value.as_str().and_then(public_url).map_or(Value::Null, Value::String);
-    }
-}
-
-fn public_url(raw: &str) -> Option<String> {
-    let mut url = url::Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "http" | "https") || !url.has_host() { return None; }
-    url.set_password(None).ok()?;
-    url.set_username("").ok()?;
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(url.to_string())
+fn project_feed_source(view: &mut Value) {
+    // Feed snapshots don't carry a trusted video/channel ID in their header.
+    // Only use fixed landing pages for known feed types; never use stored URLs.
+    view["source_url"] = json!(match view["kind"].as_str() {
+        Some("home") => Some("https://www.youtube.com/"),
+        Some("subscriptions") => Some("https://www.youtube.com/feed/subscriptions"),
+        Some("search") => Some("https://www.youtube.com/results"),
+        Some("tiktok-for-you") => Some("https://www.tiktok.com/foryou"),
+        Some("tiktok-following") => Some("https://www.tiktok.com/following"),
+        Some("tiktok-search") => Some("https://www.tiktok.com/search"),
+        _ => None,
+    });
 }
 
 fn remote_response(mut response: Response) -> Response {
@@ -906,6 +1080,7 @@ mod tests {
         let state = DesktopState {
             inner: crate::router(core.clone()), core, authority: "bridge.test".into(),
             credential: credential.clone(), deadlines: DEADLINES,
+            api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
         };
         let request = |auth: &str| axum::http::Request::builder().uri("/api/session")
             .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, auth)
@@ -948,10 +1123,84 @@ mod tests {
             "stderr": "diagnostic", "source_url": "file:///not-public", "new_field": "not approved"}, "ok": true});
         JsonProjection::EntryEnvelope.project(&mut view).unwrap();
         assert_eq!(view, json!({"entry": {"id": "aaaaaaaaaaa.360", "source_url": null}, "ok": true}));
-        for raw in ["invalid", "//example.test/path", "file:///secret", "data:text/plain,not-public"] {
-            assert_eq!(public_url(raw), None);
+        for raw in ["invalid", "//example.test/path", "file:///secret", "data:text/plain,not-public",
+            "https://[::1]:47879/path"] {
+            let mut view = json!({"video_id": "invalid", "source_url": raw, "thumb_url": raw, "media_url": raw});
+            JsonProjection::Entry.project(&mut view).unwrap();
+            for field in ["source_url", "thumb_url", "media_url"] { assert!(view[field].is_null()); }
         }
-        assert_eq!(public_url("https://[::1]:47879/path"), Some("https://[::1]:47879/path".into()));
+        let mut item = json!({"video_id":"tt_7668090902816017671", "source_url":"https://example.test/opaque"});
+        project_feed_item(&mut item).unwrap();
+        assert_eq!(item["source_url"], "https://www.tiktok.com/@_/video/7668090902816017671");
+        assert_eq!(item["thumb_url"], "/thumb/tt_7668090902816017671");
+        assert_eq!(source_video_url("tt_abcdefgh").as_deref(), Some("https://www.youtube.com/watch?v=tt_abcdefgh"));
+    }
+
+    #[test]
+    fn bridge_bounds_serialized_json_including_escape_expansion() {
+        let secrets = ResponseSecrets { core: String::new(), bearer: String::new() };
+        let text = char::from(34).to_string();
+        let exact = projected_response(StatusCode::OK, json!(text.repeat(MAX_JSON_RESPONSE_BYTES / 2 - 1)), &secrets);
+        assert_eq!(exact.status(), StatusCode::OK);
+        assert_eq!(exact.body().size_hint().exact(), Some(MAX_JSON_RESPONSE_BYTES as u64));
+        let oversized = projected_response(StatusCode::OK, json!(text.repeat(MAX_JSON_RESPONSE_BYTES / 2)), &secrets);
+        assert_eq!(oversized.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn bridge_expensive_requests_are_off_thread_and_queue_returns_retryable_503() {
+        use std::{io::Write, sync::Condvar};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let token = muninn_core::util::random_token();
+        let path = dir.path().join("private");
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        writeln!(file, "{token}").unwrap();
+        drop(file);
+        let credential = Arc::new(Credential::new(path));
+        assert!(credential.accepts(&token).await.unwrap());
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let handler_gate = gate.clone();
+        let inner = Router::new().fallback(move |req: Request| {
+            let entered = entered_tx.clone();
+            let gate = handler_gate.clone();
+            async move {
+                entered.send(std::thread::current().id()).unwrap();
+                let (release, cv) = &*gate;
+                let _guard = cv.wait_timeout_while(release.lock().unwrap(), Duration::from_secs(8), |ready| !*ready).unwrap();
+                req.extensions().get::<BridgePage>().unwrap().collection(Vec::new())
+            }
+        });
+        let state = Arc::new(DesktopState { inner, core, authority: "bridge.test".into(), credential,
+            deadlines: DEADLINES, api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)) });
+        let app = Router::new().fallback(dispatch).with_state(state);
+        let request = || axum::http::Request::builder().uri("/api/entries")
+            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty()).unwrap();
+        let mut workers = Vec::new();
+        let caller = std::thread::current().id();
+        for _ in 0..MAX_API_REQUESTS {
+            workers.push(tokio::spawn(app.clone().oneshot(request())));
+            let thread = time::timeout(Duration::from_secs(3), entered_rx.recv()).await.unwrap().unwrap();
+            assert_ne!(thread, caller);
+        }
+        // Cancel one caller: its blocking handler still owns the slot.
+        workers.pop().unwrap().abort();
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        assert!(entered_rx.try_recv().is_err());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        for worker in workers {
+            assert_eq!(worker.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
     }
 
     #[cfg(target_os = "macos")]

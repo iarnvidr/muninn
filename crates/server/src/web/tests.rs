@@ -475,6 +475,115 @@ mod desktop_remote {
     }
 
     #[tokio::test]
+    async fn bridge_never_exports_a_stored_url_path() {
+        let h = harness();
+        let token_file = h._dir.path().join("bridge");
+        let bridge = write_private(&token_file);
+        let opaque = random_token(); // Simulates a third-party credential, unknown to the redactor.
+        let raw_source = format!("https://www.youtube.com/results/{opaque}");
+        let raw_thumb = format!("https://i.ytimg.com/{opaque}/thumbnail.jpg");
+        let id = h.core.content.add_snapshot("search", Some(&raw_source), None, h.core.now(), &[
+            Item { video_id: "aaaaaaaaaaa".into(), thumbnail: Some(raw_thumb), ..Item::default() },
+        ]).unwrap();
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        let response = app.oneshot(req("GET", &format!("/api/feeds/{id}"), BIND, Some(&bridge))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_not_exposed(&bytes, &[&opaque]);
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["source_url"], "https://www.youtube.com/results");
+        assert_eq!(view["items"][0]["source_url"], "https://www.youtube.com/watch?v=aaaaaaaaaaa");
+        assert_eq!(view["items"][0]["thumbnail"], "/thumb/aaaaaaaaaaa");
+    }
+
+    #[tokio::test]
+    async fn bridge_redacts_both_credentials_and_url_encoded_forms_from_stored_metadata() {
+        let h = harness();
+        let local = h.core.token();
+        let token_file = h._dir.path().join("bridge");
+        let bridge = format!("{}+/=", random_token());
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&token_file).unwrap();
+        writeln!(file, "{bridge}").unwrap();
+        drop(file);
+        let encoded_local: String = local.bytes().map(|b| format!("%{b:02x}")).collect();
+        let encoded_bridge = bridge.replace('+', "%2B").replace('/', "%2f").replace('=', "%3D");
+        let query = format!("display {local} term");
+        h.core.content.add_snapshot("search", None, Some(&query), h.core.now(), &[
+            Item { video_id: "aaaaaaaaaaa".into(), title: format!("Before {bridge} after"),
+                channel: Some(format!("Before {encoded_local} after")), badge: Some(format!("Before {encoded_bridge} after")),
+                published_text: Some("Safe text".into()), ..Item::default() },
+        ]).unwrap();
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        for path in ["/api/feeds", "/api/feeds/latest?kind=search"] {
+            let response = app.clone().oneshot(req("GET", path, BIND, Some(&bridge))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_not_exposed(&bytes, &[&local, &bridge, &encoded_local, &encoded_bridge]);
+            let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if view.is_array() {
+                assert_eq!(view[0]["query"], "[redacted]");
+            } else {
+                assert_eq!(view["query"], "[redacted]");
+                for field in ["title", "channel", "badge"] { assert_eq!(view["items"][0][field], "[redacted]"); }
+                assert_eq!(view["items"][0]["published_text"], "Safe text");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_collection_limits_and_offsets_are_honored() {
+        let h = harness();
+        let token_file = h._dir.path().join("bridge");
+        let bridge = write_private(&token_file);
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        let now = h.core.now();
+        let items = ["aaaaaaaaaaa", "bbbbbbbbbbb"].map(|id| {
+            h.core.video.insert_entry(&EntryRow::new(id, "360", "360", "manual", now)).unwrap();
+            Item { video_id: id.into(), ..Item::default() }
+        });
+        let older = h.core.content.add_snapshot("home", None, None, 1, &items).unwrap();
+        let newer = h.core.content.add_snapshot("home", None, None, 2, &items).unwrap();
+        let details = format!("/api/feeds/{newer}");
+        for (path, field, first, second) in [
+            ("/api/entries?state=partial", "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
+            ("/api/library", "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
+            ("/api/feeds?kind=home", "id", json!(newer), json!(older)),
+            ("/api/feeds/latest?kind=home", "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
+            (details.as_str(), "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
+        ] {
+            let separator = if path.contains('?') { '&' } else { '?' };
+            for (offset, expected) in [(0, first), (1, second)] {
+                let uri = format!("{path}{separator}limit=1&offset={offset}");
+                let response = app.clone().oneshot(req("GET", &uri, BIND, Some(&bridge))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                assert_eq!(response.headers()["x-page-limit"], "1");
+                assert_eq!(response.headers()["x-page-offset"], offset.to_string().as_str());
+                assert_eq!(response.headers().get("x-next-offset").map(|v| v.to_str().unwrap()), (offset == 0).then_some("1"));
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let rows = view.as_array().or_else(|| view["items"].as_array()).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][field], expected);
+            }
+        }
+        for (query, limit) in [("", "200"), ("?limit=501", "500")] {
+            let response = app.clone().oneshot(req("GET", &format!("/api/entries{query}"), BIND, Some(&bridge))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-page-limit"], limit);
+        }
+        for query in ["limit=0", "limit=-1", "limit=1&limit=2", "offset=-1", "offset=1000001", "%6cimit=1"] {
+            let response = app.clone().oneshot(req("GET", &format!("/api/entries?{query}"), BIND, Some(&bridge))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let local = h.core.token();
+        let response = crate::router(h.core.clone()).oneshot(req("GET", "/api/entries?limit=1&offset=1", "127.0.0.1", Some(&local))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get("x-page-limit").is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn bridge_projects_success_bodies_without_changing_local_views() {
         let h = harness();
         let token_file = h._dir.path().join("bridge");
@@ -534,7 +643,8 @@ mod desktop_remote {
             assert_eq!(row["source_url"], "https://www.youtube.com/results");
             assert_eq!(row["query"], "display term");
             if !view.is_array() {
-                assert_eq!(row["items"][0]["thumbnail"], "https://i.ytimg.com/example.jpg");
+                assert_eq!(row["items"][0]["thumbnail"], "/thumb/aaaaaaaaaaa");
+                assert_eq!(row["items"][0]["source_url"], "https://www.youtube.com/watch?v=aaaaaaaaaaa");
             }
 
             let response = local_app.clone().oneshot(req("GET", path, "127.0.0.1", Some(&local))).await.unwrap();
@@ -672,8 +782,9 @@ mod desktop_remote {
         let local_response = exchange(service.addr, &local_request);
         let mut local_entries: serde_json::Value = serde_json::from_slice(split_wire(&local_response).1).unwrap();
         assert!(local_entries[0].as_object_mut().unwrap().remove("error").is_some());
+        local_entries[0]["source_url"] = json!("https://www.youtube.com/watch?v=aaaaaaaaaaa");
         let entries: serde_json::Value = serde_json::from_slice(body).unwrap();
-        assert!(entries == local_entries, "local and remote must see the same seeded data apart from diagnostics");
+        assert!(entries == local_entries, "local and remote must see the same seeded data apart from diagnostics and canonical source URL");
         assert_eq!(entries[0]["id"].as_str(), Some(entry.id.as_str()));
         let head = wire_request("HEAD", "/api/entries", BIND, Some(&bridge_token), "");
         let head = exchange(remote_addr, &head);

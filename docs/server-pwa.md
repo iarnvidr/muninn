@@ -191,9 +191,18 @@ shell or login, and does not accept cookies, URL credentials, or identity header
 Initial credential validation runs off the desktop setup thread. If validation
 fails or times out, or the interface/socket cannot be bound, the bridge stays
 inactive; the loopback API, `service.json`, Core token and capture proxy are
-unchanged. The bridge reports cached tool status and omits raw downloader
-diagnostics and URL userinfo, query strings and fragments from exported views.
-Local API response bodies are unchanged.
+unchanged. The bridge reports cached tool status, omits raw downloader
+diagnostics, builds links only from public IDs or fixed provider pages, and
+redacts either credential if it appears in exported text.
+
+Bridge reads of `/api/entries`, `/api/library`, `/api/jobs`, `/api/feeds` and
+individual feed snapshots accept `limit` (default 200, maximum 500) and `offset`
+(default 0, maximum 1,000,000). Snapshot pagination applies to `items`.
+Responses keep their list shape and include `X-Page-Limit`, `X-Page-Offset`, and
+`X-Next-Offset` when another page is available. The bridge runs JSON API work
+outside the shared HTTP workers, with four in flight; a two-second queue wait
+returns `503` with `Retry-After`. JSON responses are limited to 16 MiB. Local
+API response bodies and query handling are unchanged.
 
 An intentional exception to unchanged behavior with the bridge disabled is
 local media/HLS diagnostics: the `range` log field records parsed byte-range

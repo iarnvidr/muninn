@@ -74,6 +74,7 @@ pub const VIDEO_MIGRATIONS: &[&str] = &[
     "#,
     // The passive-capture experiment is gone: YouTube's player never runs in Muninn.
     "DROP TABLE IF EXISTS observations; DROP TABLE IF EXISTS chunks;",
+    "CREATE INDEX entries_access_order ON entries(last_access_at DESC, id);",
 ];
 
 /// Content cache: metadata, comments, feed snapshots, thumbnails, transcripts,

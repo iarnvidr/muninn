@@ -8,7 +8,7 @@ use crate::quality::{serves, Quality};
 use crate::util::valid_video_id;
 use crate::videodb::EntryRow;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The state shown in the UI: protected, partial (incomplete), speculative
 /// (prefetched, never played) or complete.
@@ -26,9 +26,13 @@ pub fn display_state(e: &EntryRow, played: bool) -> &'static str {
 
 impl Core {
     pub fn entry_view(&self, e: &EntryRow) -> Value {
+        self.entry_view_with_completions(e, &self.completions())
+    }
+
+    pub(crate) fn entry_view_with_completions(&self, e: &EntryRow, completions: &BTreeMap<String, i64>) -> Value {
         let facts = self.facts_for(&e.video_id);
         let progress = self.content.get_progress(&e.video_id).ok().flatten();
-        let completed_at = self.completions().get(&e.video_id).copied();
+        let completed_at = completions.get(&e.video_id).copied();
         let cleanup_due = if e.protected || self.automation().action(&facts) != Some(crate::automation::CompletionAction::Delete) { None }
             else { completed_at.map(|at| at + self.automation().cleanup_delay_seconds as i64*1000) };
         let watch_height = progress.as_ref().and_then(|p| p.watch_height);
@@ -64,6 +68,39 @@ impl Core {
             .collect())
     }
 
+    pub fn entries_page_view(&self, state: Option<&str>, limit: usize, offset: usize) -> Result<Vec<Value>> {
+        let selected = match state.filter(|s| !s.is_empty()) {
+            None => self.video.entries_page(limit as i64, offset as i64)?,
+            Some(state) => {
+                // "Played" lives in the content DB. Filter without rendering,
+                // keeping only one batch and the rows we will actually return.
+                let mut selected = Vec::new();
+                let mut skip = offset;
+                let mut cursor: Option<(i64, String)> = None;
+                while selected.len() < limit {
+                    let batch = self.video.entries_after(cursor.as_ref().map(|(time, id)| (*time, id.as_str())), 200)?;
+                    if batch.is_empty() { break; }
+                    cursor = batch.last().map(|e| (e.last_access_at, e.id.clone()));
+                    for entry in batch {
+                        let played = entry.is_complete() && !entry.protected
+                            && matches!(entry.origin.as_str(), "rule" | "prefetch" | "capture")
+                            && self.content.get_progress(&entry.video_id).ok().flatten().is_some();
+                        if display_state(&entry, played) != state { continue; }
+                        if skip > 0 {
+                            skip -= 1;
+                        } else {
+                            selected.push(entry);
+                            if selected.len() == limit { break; }
+                        }
+                    }
+                }
+                selected
+            }
+        };
+        let completions = self.completions();
+        Ok(selected.iter().map(|e| self.entry_view_with_completions(e, &completions)).collect())
+    }
+
     fn item_view(&self, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
         let best = by_video.get(&item.video_id).and_then(|entries| {
             entries
@@ -83,22 +120,27 @@ impl Core {
     }
 
     fn entries_by_video(&self) -> HashMap<String, Vec<EntryRow>> {
-        let mut map: HashMap<String, Vec<EntryRow>> = HashMap::new();
-        for e in self.video.list_entries().unwrap_or_default() {
-            map.entry(e.video_id.clone()).or_default().push(e);
-        }
-        map
+        group_entries(self.video.list_entries().unwrap_or_default())
     }
 
     pub fn feed_view(&self, snapshot: Snapshot) -> Value {
-        let by_video = self.entries_by_video();
+        self.feed_view_with_entries(snapshot, &self.entries_by_video())
+    }
+
+    pub fn feed_page_view(&self, snapshot: Snapshot) -> Result<Value> {
+        let ids = snapshot.items.iter().map(|item| item.video_id.clone()).collect::<Vec<_>>();
+        let by_video = group_entries(self.video.entries_for_videos(&ids)?);
+        Ok(self.feed_view_with_entries(snapshot, &by_video))
+    }
+
+    fn feed_view_with_entries(&self, snapshot: Snapshot, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
         let settings = self.video.settings();
         let stale = self.content.feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes);
         // "stale" describes the feed, not this particular (possibly old) snapshot.
         json!({
             "id": snapshot.meta.id, "kind": snapshot.meta.kind, "captured_at": snapshot.meta.captured_at,
             "source_url": snapshot.meta.source_url, "query": snapshot.meta.query, "stale": stale,
-            "items": snapshot.items.iter().map(|i| self.item_view(i, &by_video)).collect::<Vec<_>>(),
+            "items": snapshot.items.iter().map(|i| self.item_view(i, by_video)).collect::<Vec<_>>(),
         })
     }
 
@@ -141,15 +183,31 @@ impl Core {
         })
     }
 
+    pub fn jobs_page_view(&self, limit: usize, offset: usize) -> Result<Vec<Value>> {
+        Ok(self.video.jobs_page(limit as i64, offset as i64)?.iter().map(job_view).collect())
+    }
+
     pub fn jobs_view(&self) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for status in ["downloading", "queued", "failed"] {
             for e in self.video.entries_with_status(status)? {
-                out.push(json!({"entry_id": e.id, "status": e.status, "progress": e.progress, "speed_bps": e.speed_bps, "error": e.error, "started_at": e.started_at}));
+                out.push(job_view(&e));
             }
         }
         Ok(out)
     }
+}
+
+fn group_entries(entries: Vec<EntryRow>) -> HashMap<String, Vec<EntryRow>> {
+    let mut map: HashMap<String, Vec<EntryRow>> = HashMap::new();
+    for entry in entries {
+        map.entry(entry.video_id.clone()).or_default().push(entry);
+    }
+    map
+}
+
+fn job_view(e: &EntryRow) -> Value {
+    json!({"entry_id": e.id, "status": e.status, "progress": e.progress, "speed_bps": e.speed_bps, "error": e.error, "started_at": e.started_at})
 }
 
 #[cfg(test)]

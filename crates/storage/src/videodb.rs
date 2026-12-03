@@ -237,6 +237,44 @@ impl VideoDb {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Scan the entry order in bounded batches. The cursor is exclusive.
+    pub fn entries_after(&self, after: Option<(i64, &str)>, limit: i64) -> Result<Vec<EntryRow>> {
+        let conn = self.lock();
+        let order = "ORDER BY last_access_at DESC, id LIMIT ?1";
+        let collect = |filter: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Vec<EntryRow>> {
+            let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries {filter} {order}"))?;
+            let rows = stmt.query_map(args, entry_from)?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        match after {
+            Some((time, id)) => collect("WHERE last_access_at <= ?2 AND (last_access_at < ?2 OR id > ?3)", &[&limit, &time, &id]),
+            None => collect("", &[&limit]),
+        }
+    }
+
+    pub fn entries_page(&self, limit: i64, offset: i64) -> Result<Vec<EntryRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries ORDER BY last_access_at DESC, id LIMIT ?1 OFFSET ?2"))?;
+        let rows = stmt.query_map(params![limit, offset], entry_from)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn entry_count(&self) -> Result<i64> {
+        Ok(self.lock().query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?)
+    }
+
+    pub fn has_video_entry(&self, video_id: &str) -> Result<bool> {
+        Ok(self.lock().query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE video_id = ?1)", [video_id], |r| r.get(0))?)
+    }
+
+    pub fn jobs_page(&self, limit: i64, offset: i64) -> Result<Vec<EntryRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE status IN ('downloading', 'queued', 'failed')
+            ORDER BY CASE status WHEN 'downloading' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, created_at, id LIMIT ?1 OFFSET ?2"))?;
+        let rows = stmt.query_map(params![limit, offset], entry_from)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn entries_for_video(&self, video_id: &str) -> Result<Vec<EntryRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE video_id = ?1 ORDER BY id"))?;
