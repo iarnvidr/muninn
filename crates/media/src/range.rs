@@ -299,6 +299,34 @@ mod tests {
         resp.headers().get(name).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default()
     }
 
+    fn mp4_file(moov_first: bool) -> (tempfile::TempDir, MediaFile) {
+        fn atom(kind: &[u8; 4], payload_len: usize) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(payload_len + 8);
+            bytes.extend_from_slice(&((payload_len + 8) as u32).to_be_bytes());
+            bytes.extend_from_slice(kind);
+            bytes.resize(payload_len + 8, 0);
+            bytes
+        }
+        let ftyp = atom(b"ftyp", 8);
+        let mdat = atom(b"mdat", 968);
+        let moov = atom(b"moov", 0);
+        let mut bytes = Vec::with_capacity(1000);
+        if moov_first {
+            bytes.extend(moov);
+            bytes.extend(ftyp);
+            bytes.extend(mdat);
+        } else {
+            bytes.extend(ftyp);
+            bytes.extend(mdat);
+            bytes.extend(moov);
+        }
+        assert_eq!(bytes.len(), 1000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.mp4");
+        std::fs::write(&path, bytes).unwrap();
+        (dir, MediaFile::complete(path, "video/mp4"))
+    }
+
     fn complete_file(len: usize) -> (tempfile::TempDir, MediaFile) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.mp4");
@@ -378,6 +406,40 @@ mod tests {
         let r = serve(&Method::GET, &headers(Some("bytes=1000-")), media).await;
         assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes */1000");
+    }
+
+    #[tokio::test]
+    async fn cached_mp4_tail_ranges_and_partially_grown_file_headers() {
+        // Exercise real atom layouts with moov at the tail and at the front.
+        for moov_first in [false, true] {
+            let (_dir, media) = mp4_file(moov_first);
+            for range in ["bytes=990-", "bytes=-10"] {
+                let response = serve(&Method::GET, &headers(Some(range)), media.clone()).await;
+                assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes 990-999/1000");
+                assert_eq!(header_str(&response, header::CONTENT_LENGTH), "10");
+                assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+            }
+            let response = serve(&Method::GET, &headers(Some("bytes=0-31")), media).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes 0-31/1000");
+            assert_eq!(header_str(&response, header::CONTENT_LENGTH), "32");
+            assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        }
+
+        let (_dir, path_media) = complete_file(1000);
+        let mut growing = path_media;
+        growing.final_size = Some(1200);
+        growing.growing = Arc::new(|| true);
+        let response = serve(&Method::GET, &headers(Some("bytes=1100-")), growing).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes 1100-1199/1200");
+        assert_eq!(header_str(&response, header::CONTENT_LENGTH), "100");
+        assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        // The advertised range is beyond current disk length. Verify its body
+        // remains pending while the requested bytes are absent.
+        let mut body = response.into_body();
+        assert!(tokio::time::timeout(Duration::from_millis(500), body.frame()).await.is_err());
     }
 
     #[tokio::test]
