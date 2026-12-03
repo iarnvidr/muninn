@@ -40,9 +40,6 @@ pub struct Config {
     secure: bool,
     secret: Option<String>,
     authelia: Option<Authelia>,
-    direct: bool,
-    #[cfg(any(target_os = "macos", all(test, unix)))]
-    machine: Option<desktop::Machine>,
 }
 impl Config {
     /// An exact public origin, never inferred from untrusted forwarded headers.
@@ -68,9 +65,7 @@ impl Config {
         if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("token file must contain a random 32–256 character ASCII secret".into());
         }
-        Ok(Self { origin, authority, secure, secret: Some(secret.to_owned()), authelia: None, direct: false,
-            #[cfg(any(target_os = "macos", all(test, unix)))]
-            machine: None,
+        Ok(Self { origin, authority, secure, secret: Some(secret.to_owned()), authelia: None,
         })
     }
     pub fn authelia(origin: &str, proxy_ips: Vec<IpAddr>) -> Result<Self, String> {
@@ -79,9 +74,7 @@ impl Config {
         if proxy_ips.is_empty() || proxy_ips.iter().any(IpAddr::is_loopback) {
             return Err("Authelia requires non-loopback resolved Traefik peer addresses".into());
         }
-        Ok(Self { origin, authority, secure, secret: None, direct: false,
-            #[cfg(any(target_os = "macos", all(test, unix)))]
-            machine: None,
+        Ok(Self { origin, authority, secure, secret: None,
             authelia: Some(Authelia { proxy_ips, expected_user: "esben", gateway_secret: None }) })
     }
     pub fn authelia_gateway(origin: &str, secret: &str) -> Result<Self, String> {
@@ -90,22 +83,13 @@ impl Config {
         if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Gateway requires an unpredictable 32–256 character secret".into());
         }
-        Ok(Self { origin, authority, secure, secret: None, direct: false,
-            #[cfg(any(target_os = "macos", all(test, unix)))]
-            machine: None,
+        Ok(Self { origin, authority, secure, secret: None,
             authelia: Some(Authelia {
                 proxy_ips: vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
                 expected_user: "esben", gateway_secret: Some(secret.to_owned()),
             }) })
     }
-    fn is_machine(&self) -> bool {
-        #[cfg(any(target_os = "macos", all(test, unix)))]
-        { self.machine.is_some() }
-        #[cfg(not(any(target_os = "macos", all(test, unix))))]
-        { false }
-    }
     fn auth_mode(&self) -> &'static str {
-        if self.is_machine() { return "machine"; }
         if self.authelia.is_some() { "authelia" } else { "token" }
     }
     fn cookie_name(&self) -> &'static str {
@@ -178,22 +162,10 @@ fn authelia_authorized(req: &Request, config: &Config) -> bool {
 /// No CORS. Exact Host + Origin and a custom header protect cookie-authenticated
 /// writes, including login/logout. A proxy must preserve the configured Host.
 async fn boundary(State(state): State<App>, req: Request, next: Next) -> Response {
-    #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(machine) = &state.config.machine {
-        let rejection = machine.check(req.headers(), req.uri(), &state.core, &state.config.authority).await;
-        return harden(match rejection {
-            Some(response) => response,
-            None => next.run(req).await,
-        });
-    }
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
     let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let read = matches!(*req.method(), Method::GET | Method::HEAD);
-    let exact_direct_authority = !state.config.direct
-        || (req.headers().get_all(header::HOST).iter().count() == 1
-            && req.uri().authority().is_none_or(|a| a.as_str().eq_ignore_ascii_case(&state.config.authority)));
-    let valid = exact_direct_authority
-        && host.is_some_and(|h| h.eq_ignore_ascii_case(&state.config.authority))
+    let valid = host.is_some_and(|h| h.eq_ignore_ascii_case(&state.config.authority))
         && origin.is_none_or(|o| o == state.config.origin)
         && (read || (origin == Some(state.config.origin.as_str())
             && req.headers().get("x-muninn-client").is_some_and(|v| v == "pwa")));
@@ -218,26 +190,20 @@ fn harden(mut response: Response) -> Response {
 }
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
-    let machine = config.is_machine();
     let state = Arc::new(WebState { inner: crate::router(core.clone()), core, config,
         sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }) });
-    let routes = if machine {
-        // The gateway probes this authenticated endpoint; no browser shell or login.
-        Router::new().route("/api/session", get(session_view))
-    } else {
-        Router::new()
-            .route("/", get(|| async { Redirect::temporary("/app/") }))
-            .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
-            .route("/app", get(|| async { Redirect::permanent("/app/") }))
-            .route("/app/", get(|State(state): State<App>| async move { index(&state.config) }))
-            .route("/app/{file}", get(|State(state): State<App>, axum::extract::Path(file): axum::extract::Path<String>| async move {
-                if file == "index.html" { index(&state.config) } else { asset(&file) }
-            }))
-            // Fonts referenced by the real desktop CSS; all other native /ui routes stay blocked.
-            .route("/ui/{file}", get(|axum::extract::Path(file): axum::extract::Path<String>| async move { desktop_font(&file) }))
-            .route("/api/session", get(session).post(login).delete(logout))
-    };
-    routes.fallback(bridge)
+    Router::new()
+        .route("/", get(|| async { Redirect::temporary("/app/") }))
+        .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
+        .route("/app", get(|| async { Redirect::permanent("/app/") }))
+        .route("/app/", get(|State(state): State<App>| async move { index(&state.config) }))
+        .route("/app/{file}", get(|State(state): State<App>, axum::extract::Path(file): axum::extract::Path<String>| async move {
+            if file == "index.html" { index(&state.config) } else { asset(&file) }
+        }))
+        // Fonts referenced by the real desktop CSS; all other native /ui routes stay blocked.
+        .route("/ui/{file}", get(|axum::extract::Path(file): axum::extract::Path<String>| async move { desktop_font(&file) }))
+        .route("/api/session", get(session).post(login).delete(logout))
+        .fallback(bridge)
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state)
@@ -314,9 +280,6 @@ async fn login(State(state): State<App>, Json(login): Json<Login>) -> Response {
 }
 async fn session(State(state): State<App>, req: Request) -> Response {
     if !authenticated(&req, &state) { return error(StatusCode::UNAUTHORIZED, "sign in to the server"); }
-    session_view(State(state)).await
-}
-async fn session_view(State(state): State<App>) -> Response {
     Json(json!({"ok":true,"mode":"server-pwa","auth_mode":state.config.auth_mode(),
         "login_required":false,"version":muninn_core::VERSION})).into_response()
 }
@@ -350,9 +313,7 @@ fn allowed(method: &Method, path: &str) -> bool {
     }
 }
 async fn bridge(State(state): State<App>, mut req: Request) -> Response {
-    // Machine requests have already been authenticated by boundary, including
-    // before Axum dispatches the session probe or this shared fallback.
-    if !state.config.is_machine() && !authenticated(&req, &state) {
+    if !authenticated(&req, &state) {
         return error(StatusCode::UNAUTHORIZED, "sign in to the server");
     }
     if !allowed(req.method(), req.uri().path()) {
@@ -363,13 +324,8 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
     if req.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("token="))) {
         return error(StatusCode::BAD_REQUEST, "URL credentials are not accepted");
     }
-    if let Some(id) = req.uri().path().strip_prefix("/media/") {
-        match state.core.video.get_entry(id) {
-            Ok(Some(entry)) if entry.is_complete() => (),
-            Ok(Some(_)) => return error(StatusCode::CONFLICT, "wait for the server download to complete"),
-            Ok(None) => return error(StatusCode::NOT_FOUND, "entry not found"),
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not read entry"),
-        }
+    if let Some(rejection) = incomplete_media(&state.core, req.uri().path()) {
+        return rejection;
     }
     if req.method() == Method::POST {
         let (parts, body) = req.into_parts();
@@ -385,6 +341,17 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
     req.headers_mut().remove(header::COOKIE);
     req.headers_mut().remove("x-muninn-token");
     state.inner.clone().oneshot(req).await.unwrap_or_else(|never| match never {})
+}
+
+// Both remote adapters serve only complete downloads, not local HLS or feeder URLs.
+fn incomplete_media(core: &Core, path: &str) -> Option<Response> {
+    let id = path.strip_prefix("/media/")?;
+    match core.video.get_entry(id) {
+        Ok(Some(entry)) if entry.is_complete() => None,
+        Ok(Some(_)) => Some(error(StatusCode::CONFLICT, "wait for the server download to complete")),
+        Ok(None) => Some(error(StatusCode::NOT_FOUND, "entry not found")),
+        Err(_) => Some(error(StatusCode::INTERNAL_SERVER_ERROR, "could not read entry")),
+    }
 }
 
 #[cfg(test)]

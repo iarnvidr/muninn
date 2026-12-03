@@ -258,15 +258,15 @@ async fn authelia_gateway_needs_both_loopback_socket_and_random_internal_secret(
 mod desktop_remote {
     use super::*;
     use crate::web::desktop::DesktopRemote;
-    use muninn_core::videodb::EntryRow;
-    use std::{ffi::OsString, fs, net::TcpListener, os::unix::fs::PermissionsExt, path::Path};
+    use crate::web::desktop::CREDENTIAL_TTL;
+    use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
+    use std::{ffi::OsString, fs, io::{Read, Write}, net::{SocketAddr, TcpStream},
+        os::unix::fs::{symlink, PermissionsExt}, path::Path};
 
     const BIND: &str = "100.100.50.20:47879";
-    const DIRECT_ORIGIN: &str = "https://mac.owner.ts.net";
-    const DIRECT_HOST: &str = "mac.owner.ts.net";
 
     fn write_private(path: &Path) -> String {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let secret = random_token();
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(path).unwrap();
@@ -274,15 +274,13 @@ mod desktop_remote {
         secret
     }
 
-    fn configured(mode: Option<&str>, bind: &str, host: &str, origin: &str, owner_only: &str, path: &Path)
+    fn configured(mode: Option<&str>, bind: &str, host: &str, path: &Path)
         -> Result<Option<DesktopRemote>, &'static str>
     {
         DesktopRemote::configured(|key| match key {
             "MUNINN_DESKTOP_REMOTE" => mode.map(OsString::from),
             "MUNINN_DESKTOP_REMOTE_BIND" => Some(bind.into()),
             "MUNINN_DESKTOP_REMOTE_HOST" => Some(host.into()),
-            "MUNINN_DESKTOP_REMOTE_ORIGIN" => Some(origin.into()),
-            "MUNINN_DESKTOP_REMOTE_OWNER_ONLY" => Some(owner_only.into()),
             "MUNINN_DESKTOP_REMOTE_TOKEN_FILE" => Some(path.as_os_str().to_owned()),
             _ => None,
         })
@@ -302,7 +300,7 @@ mod desktop_remote {
         let local = h.core.token();
         assert!(!ct_eq(&bridge, &local) && !ct_eq(&bridge, SECRET));
         let config = |mode: Option<&str>, bind: &str, host: &str| {
-            configured(mode, bind, host, DIRECT_ORIGIN, "1", &path)
+            configured(mode, bind, host, &path)
         };
         assert!(DesktopRemote::configured(|key| {
             assert_eq!(key, "MUNINN_DESKTOP_REMOTE", "disabled must not read other settings");
@@ -310,7 +308,9 @@ mod desktop_remote {
         }).unwrap().is_none());
         assert!(config(None, BIND, BIND).unwrap().is_none());
         assert!(config(Some("0"), BIND, BIND).unwrap().is_none());
-        assert!(config(Some("typo"), BIND, BIND).is_err());
+        for mode in ["typo", "direct"] {
+            assert!(config(Some(mode), BIND, BIND).is_err());
+        }
         for bind in ["0.0.0.0:47879", "[::]:47879", "127.0.0.1:47879", "192.168.1.1:47879",
             "100.63.255.255:47879", "100.128.0.1:47879", "100.100.50.20:0", "[fd7a:115c:a1e1::1]:47879"] {
             assert!(config(Some("bridge"), bind, BIND).is_err(), "{bind}");
@@ -328,6 +328,7 @@ mod desktop_remote {
         assert!(start().is_err());
         assert_eq!(send(query(Some(&bridge))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::time::sleep(CREDENTIAL_TTL).await; // allow the cached permission failure to expire
 
         for token in [None, Some("wrong"), Some(&local), Some(SECRET)] {
             assert_eq!(send(query(token)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
@@ -346,7 +347,7 @@ mod desktop_remote {
         let mut duplicate_auth = query(Some(&bridge));
         duplicate_auth.headers_mut().append(header::AUTHORIZATION, "Bearer duplicate".parse().unwrap());
         assert_eq!(send(duplicate_auth).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        for origin in ["https://evil.test", DIRECT_ORIGIN, "null"] {
+        for origin in ["https://evil.test", ORIGIN, "null"] {
             let mut r = query(Some(&bridge));
             r.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
             assert_eq!(send(r).await.unwrap().status(), StatusCode::FORBIDDEN);
@@ -369,104 +370,202 @@ mod desktop_remote {
             assert!(!response.headers().contains_key(header::SET_COOKIE));
         }
         assert_eq!(send(req("POST", "/api/session", BIND, Some(&bridge))).await.unwrap().status(), StatusCode::METHOD_NOT_ALLOWED);
+        let mut login = req("POST", "/api/session", BIND, None);
+        *login.body_mut() = Body::from(json!({"token": bridge}).to_string());
+        let response = send(login).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
         let mut cache = req("POST", "/api/cache", BIND, Some(&bridge));
         cache.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         *cache.body_mut() = Body::from(r#"{"video_id":"aaaaaaaaaaa","quality":"720","protect":true}"#);
         assert_eq!(send(cache).await.unwrap().status(), StatusCode::OK);
-        fs::remove_file(&path).unwrap();
-        assert_eq!(send(query(Some(&bridge))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        let rotated = write_private(&path);
+        let replacement = h._dir.path().join("replacement");
+        let rotated = write_private(&replacement);
+        fs::rename(replacement, &path).unwrap();
+        tokio::time::sleep(CREDENTIAL_TTL).await;
         assert_eq!(send(query(Some(&bridge))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(send(query(Some(&rotated))).await.unwrap().status(), StatusCode::OK);
+        fs::remove_file(&path).unwrap();
+        tokio::time::sleep(CREDENTIAL_TTL).await;
+        assert_eq!(send(query(Some(&rotated))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(send(query(Some(&local))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn bridge_reuses_desktop_core_without_changing_local_service() {
+    async fn bridge_does_not_forward_or_echo_credential_bearing_inputs() {
         let h = harness();
-        let local_socket = TcpListener::bind("127.0.0.1:0").unwrap();
-        let local_addr = local_socket.local_addr().unwrap();
-        h.core.set_port(local_addr.port());
-        let local_token = h.core.token();
-        let discovery = h._dir.path().join("service.json");
-        let before = fs::read(&discovery).unwrap();
         let token_file = h._dir.path().join("bridge");
-        let bridge_token = write_private(&token_file);
-        let bridge = || configured(Some("bridge"), BIND, BIND, DIRECT_ORIGIN, "1", &token_file)
-            .unwrap().unwrap();
-        let app = bridge().into_router(h.core.clone());
-        let local = crate::router(h.core.clone());
-        let cli = |token: &str| req("GET", "/api/entries", &local_addr.to_string(), Some(token));
-        let remote = || req("GET", "/api/entries", BIND, Some(&bridge_token));
-        let reader: muninn_core::youtube_session::CookieReader = Arc::new(|| Ok(Vec::new()));
-        *h.core.youtube_cookie_reader.write().unwrap() = Some(reader.clone());
-
-        // The optional direct listener uses the same adapter, but cannot take
-        // the local port or fall back if its own configured port is occupied.
-        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-        let already_bound = occupied.local_addr().unwrap();
-        let direct_addr = already_bound.to_string();
-        let runtime = tokio::runtime::Handle::current();
-        assert_eq!(bridge().with_test_addr(already_bound).start(h.core.clone(), &runtime),
-            Err("could not open configured socket"));
-        let pairing_file = h._dir.path().join("pairing");
-        let pairing_secret = write_private(&pairing_file);
-        let direct = |addr: &str, origin: &str, acl: &str| {
-            configured(Some("direct"), addr, "", origin, acl, &pairing_file)
+        let token = write_private(&token_file);
+        let local = h.core.token();
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        let send = |req| app.clone().oneshot(req);
+        let post = |value: serde_json::Value| {
+            let mut r = req("POST", "/api/cache", BIND, Some(&token));
+            *r.body_mut() = Body::from(value.to_string());
+            r
         };
-        assert!(direct(&direct_addr, DIRECT_ORIGIN, "0").is_err());
-        assert!(direct(&direct_addr, "http://mac.owner.ts.net", "1").is_err());
-        assert!(direct(&direct_addr, "https://mac.owner.ts.net.evil.test", "1").is_err());
-        assert!(direct(BIND, DIRECT_ORIGIN, "1").is_err());
-        assert!(direct(&local_addr.to_string(), DIRECT_ORIGIN, "1").unwrap().unwrap()
-            .start(h.core.clone(), &runtime).is_err());
-        assert!(direct(&direct_addr, DIRECT_ORIGIN, "1").unwrap().unwrap()
-            .start(h.core.clone(), &runtime).is_err());
-
-        assert_eq!(app.clone().oneshot(remote()).await.unwrap().status(), StatusCode::OK);
-        let entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", 1);
-        h.core.video.insert_entry(&entry).unwrap();
-        let remote_response = app.oneshot(remote()).await.unwrap();
-        let local_response = local.clone().oneshot(cli(&local_token)).await.unwrap();
-        assert_eq!(remote_response.status(), StatusCode::OK);
-        assert_eq!(local_response.status(), StatusCode::OK);
-        for value in remote_response.headers().values() {
-            assert!(!value.to_str().is_ok_and(|value| value.contains(&local_token) || value.contains(&bridge_token)));
+        let mut bad_range = req("GET", "/media/aaaaaaaaaaa.360", BIND, Some(&token));
+        bad_range.headers_mut().insert(header::RANGE, format!("bytes={token}").parse().unwrap());
+        for r in [
+            bad_range,
+            post(json!({"video_id":"aaaaaaaaaaa","quality":token})),
+            post(json!({"video_id":"aaaaaaaaaaa","title":local})),
+            post(json!({"video_id":"aaaaaaaaaaa","token":token})),
+            req("GET", &format!("/api/feeds/latest?kind={token}"), BIND, Some(&token)),
+            req("GET", &format!("/media/{token}"), BIND, Some(&token)),
+        ] {
+            let response = send(r).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_not_exposed(&bytes, &[&token, &local]);
         }
-        let remote_body = remote_response.into_body().collect().await.unwrap().to_bytes();
-        let local_body = local_response.into_body().collect().await.unwrap().to_bytes();
-        assert!(remote_body == local_body, "local and remote must see the same seeded data");
-        let body = std::str::from_utf8(&remote_body).unwrap();
-        assert!(!body.contains(&local_token) && !body.contains(&bridge_token));
-        let entries: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(entries[0]["id"].as_str(), Some(entry.id.as_str()));
-        assert_eq!(local.oneshot(cli(&bridge_token)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(h.core.port(), local_addr.port());
-        assert_eq!(fs::read(discovery).unwrap(), before);
-        assert!(h.core.check_token(&local_token));
-        assert!(Arc::ptr_eq(h.core.youtube_cookie_reader.read().unwrap().as_ref().unwrap(), &reader));
+        let response = send(req("GET", "/api/feeds/latest?kind=home", BIND, Some(&token))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"], "resource not found");
 
-        let direct_app = direct(&direct_addr, DIRECT_ORIGIN, "1").unwrap().unwrap().into_router(h.core);
-        let shell = direct_app.clone().oneshot(req("GET", "/app/", DIRECT_HOST, None)).await.unwrap();
-        assert_eq!(shell.status(), StatusCode::OK);
-        let mut login = req("POST", "/api/session", DIRECT_HOST, None);
-        login.headers_mut().insert(header::ORIGIN, HeaderValue::from_static(DIRECT_ORIGIN));
-        login.headers_mut().insert("x-muninn-client", HeaderValue::from_static("pwa"));
-        login.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        *login.body_mut() = Body::from(json!({"token": pairing_secret}).to_string());
-        let response = direct_app.clone().oneshot(login).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
-        assert!(cookie.starts_with("__Host-muninn_session=") && cookie.contains("; Secure"));
-        let mut paired = req("GET", "/api/entries", DIRECT_HOST, None);
-        paired.headers_mut().insert(header::COOKIE, cookie.split(';').next().unwrap().parse().unwrap());
-        assert_eq!(direct_app.clone().oneshot(paired).await.unwrap().status(), StatusCode::OK);
-        assert_eq!(direct_app.clone().oneshot(req("GET", "/app/", "localhost", None)).await.unwrap().status(), StatusCode::FORBIDDEN);
-        let mut duplicate = req("GET", "/app/", DIRECT_HOST, None);
-        duplicate.headers_mut().append(header::HOST, HeaderValue::from_static("localhost"));
-        assert_eq!(direct_app.clone().oneshot(duplicate).await.unwrap().status(), StatusCode::FORBIDDEN);
-        let mut identity = req("GET", "/api/entries", DIRECT_HOST, None);
-        identity.headers_mut().insert("tailscale-user-login", HeaderValue::from_static("owner@example.test"));
-        assert_eq!(direct_app.oneshot(identity).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // Also verify the shared media handler can't log a raw Range on its
+        // unchanged localhost path. The bridge never lets this value reach it.
+        let mut r = req("GET", "/media/aaaaaaaaaaa.360", "127.0.0.1", Some(&local));
+        r.headers_mut().insert(header::RANGE, format!("bytes={token}").parse().unwrap());
+        let response = crate::router(h.core.clone()).oneshot(r).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let logs = h.core.logs(50);
+        let logged = logs["events"].as_array().unwrap().iter()
+            .find(|event| event["event"] == "media.served").unwrap();
+        assert!(logged["data"]["range"].is_null());
+        assert_not_exposed(logs.to_string().as_bytes(), &[&token, &local]);
+    }
+
+    fn exchange(addr: SocketAddr, request: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        response
+    }
+
+    fn wire_request(method: &str, uri: &str, host: &str, token: Option<&str>, fields: &str) -> String {
+        let auth = token.map_or(String::new(), |token| format!("Authorization: Bearer {token}\r\n"));
+        format!("{method} {uri} HTTP/1.1\r\nHost: {host}\r\n{auth}{fields}Connection: close\r\n\r\n")
+    }
+
+    fn split_wire(response: &[u8]) -> (&str, &[u8]) {
+        let boundary = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (std::str::from_utf8(&response[..boundary]).unwrap(), &response[boundary + 4..])
+    }
+
+    fn assert_not_exposed(response: &[u8], secrets: &[&str]) {
+        let text = String::from_utf8_lossy(response);
+        assert!(secrets.iter().all(|secret| !text.contains(*secret)), "credential escaped bridge");
+    }
+
+    #[test]
+    fn bridge_reuses_desktop_core_without_changing_local_service() {
+        let dir = tempfile::tempdir().unwrap();
+        struct NoNetwork;
+        impl muninn_core::ytdlp::Fetcher for NoNetwork {
+            fn get(&self, _: &str, _: u64) -> muninn_core::Result<Vec<u8>> {
+                Err(muninn_core::Error::other("network disabled in socket test"))
+            }
+        }
+        let reader: muninn_core::youtube_session::CookieReader = Arc::new(|| Ok(Vec::new()));
+        let service = crate::Service::start(CoreConfig {
+            data_dir: dir.path().into(), tool_dirs: Some(vec![]), fetcher: Some(Arc::new(NoNetwork)),
+            youtube_cookie_reader: Some(reader.clone()), ..CoreConfig::default()
+        }, 0).unwrap();
+        let token_file = dir.path().join("bridge");
+        let bridge_token = write_private(&token_file);
+        let local_token = service.core.token();
+        let bridge = || configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap();
+        let discovery = dir.path().join("service.json");
+        let before = fs::read(&discovery).unwrap();
+        let proxy = service.proxy.as_ref().expect("capture proxy must start").addr;
+        let deadlines = (Duration::from_secs(1), Duration::from_secs(1), Duration::from_secs(10));
+        let test_addr = "127.0.0.1:0".parse().unwrap();
+        let symlink_path = dir.path().join("bridge-link");
+        symlink(&token_file, &symlink_path).unwrap();
+        let linked_bridge = || configured(Some("bridge"), BIND, BIND, &symlink_path).unwrap().unwrap();
+        assert_eq!(linked_bridge().start_on_test_socket(test_addr, &service, deadlines),
+            Err("missing or invalid private credential"));
+        let linked_app = linked_bridge().into_router(service.core.clone());
+        let response = service._runtime.block_on(linked_app.oneshot(
+            req("GET", "/api/session", BIND, Some(&bridge_token)),
+        )).unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(bridge().start_on_test_socket(test_addr, &service, deadlines),
+            Err("missing or invalid private credential"));
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(bridge().start_on_test_socket(service.addr, &service, deadlines),
+            Err("could not open configured socket"));
+        let local_host = service.addr.to_string();
+        let local_request = wire_request("GET", "/api/entries", &local_host, Some(&local_token), "");
+        assert!(split_wire(&exchange(service.addr, &local_request)).0.starts_with("HTTP/1.1 200 "));
+        let proxy_request = wire_request("GET", &format!("http://{local_host}/api/entries"),
+            &local_host, Some(&local_token), "");
+        assert!(split_wire(&exchange(proxy, &proxy_request)).0.starts_with("HTTP/1.1 200 "));
+        let wrong_local = wire_request("GET", "/api/entries", &local_host, Some(&bridge_token), "");
+        assert!(split_wire(&exchange(service.addr, &wrong_local)).0.starts_with("HTTP/1.1 401 "));
+
+        let remote_addr = bridge().start_on_test_socket(test_addr, &service, deadlines).unwrap();
+        assert_ne!(remote_addr, service.addr);
+        assert_ne!(remote_addr, proxy);
+        let unauthenticated = wire_request("GET", "/api/entries", BIND, None, "");
+        assert!(split_wire(&exchange(remote_addr, &unauthenticated)).0.starts_with("HTTP/1.1 401 "));
+
+        let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", service.core.now());
+        let data = b"completed video fixture";
+        let path = service.core.paths.video_dir.join("aaaaaaaaaaa.360.mp4");
+        fs::write(&path, data).unwrap();
+        entry.file_path = Some(path.display().to_string());
+        entry.status = STATUS_COMPLETE.into();
+        entry.size_bytes = data.len() as u64;
+        entry.ext = Some("mp4".into());
+        service.core.video.insert_entry(&entry).unwrap();
+        let list = wire_request("GET", "/api/entries", BIND, Some(&bridge_token), "");
+        let response = exchange(remote_addr, &list);
+        assert_not_exposed(&response, &[&local_token, &bridge_token]);
+        let (headers, body) = split_wire(&response);
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        let local_response = exchange(service.addr, &local_request);
+        assert!(body == split_wire(&local_response).1, "local and remote must see the same seeded data");
+        let entries: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(entries[0]["id"].as_str(), Some(entry.id.as_str()));
+        let media = format!("/media/{}", entry.id);
+        assert!(entries[0]["media_url"].as_str() == Some(media.as_str()), "media URL must be a bare path");
+        let get_media = wire_request("GET", &media, BIND, Some(&bridge_token), "Range: bytes=0-8\r\n");
+        let response = exchange(remote_addr, &get_media);
+        assert_not_exposed(&response, &[&local_token, &bridge_token]);
+        let (headers, body) = split_wire(&response);
+        assert!(headers.starts_with("HTTP/1.1 206 "));
+        assert!(headers.to_ascii_lowercase().contains("content-range: bytes 0-8/"));
+        assert!(!headers.to_ascii_lowercase().contains("location:"));
+        assert_eq!(body, &data[..9]);
+        assert!(split_wire(&exchange(proxy, &proxy_request)).0.starts_with("HTTP/1.1 200 "));
+        assert_eq!(service.core.port(), service.addr.port());
+        assert!(fs::read(discovery).unwrap() == before, "discovery must be unchanged");
+        assert!(service.core.check_token(&local_token));
+        assert!(Arc::ptr_eq(service.core.youtube_cookie_reader.read().unwrap().as_ref().unwrap(), &reader));
+
+        // The socket layer rejects incomplete headers without reaching the router.
+        let mut slow = TcpStream::connect(remote_addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        slow.write_all(b"GET /api/entries HTTP/1.1\r\nHost: ").unwrap();
+        let mut response = Vec::new();
+        match slow.read_to_end(&mut response) {
+            Ok(_) => assert!(response.is_empty() || response.starts_with(b"HTTP/1.1 408 ")),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        let fields = "Content-Type: application/json\r\nContent-Length: 100\r\n";
+        let unauthenticated = wire_request("POST", "/api/cache", BIND, None, fields);
+        let response = exchange(remote_addr, &unauthenticated);
+        assert!(split_wire(&response).0.starts_with("HTTP/1.1 401 "));
+        let partial = wire_request("POST", "/api/cache", BIND, Some(&bridge_token), fields);
+        let response = exchange(remote_addr, &(partial + "{"));
+        assert!(split_wire(&response).0.starts_with("HTTP/1.1 408 "));
     }
 }

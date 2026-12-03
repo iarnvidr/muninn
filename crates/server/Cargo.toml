@@ -26,6 +26,12 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "time", "macros", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 
+[target.'cfg(unix)'.dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+tokio = { version = "1", features = ["io-util"] }
+
 [dev-dependencies]
 http-body-util = "0.1"
 tempfile = "3"

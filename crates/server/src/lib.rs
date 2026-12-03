@@ -649,18 +649,27 @@ async fn hls_file(State(core): S, Path((token, dir, file)): Path<(String, String
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     core.log_event("info","hls.served",json!({"directory":dir,"file":file,"status":resp.status().as_u16(),"method":method.as_str(),"content_type":content_type,
-        "range":headers.get(header::RANGE).and_then(|h|h.to_str().ok()),"length":resp.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
+        "range":range_metadata(&headers),"length":resp.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
     resp
 }
 
 // --- handlers: media and thumbnails --------------------------------------------------------------
+
+// Do not log request header text, even when malformed. Only record typed range metadata.
+fn range_metadata(headers: &HeaderMap) -> Value {
+    match headers.get(header::RANGE).and_then(|h| h.to_str().ok()).and_then(range::parse_range) {
+        Some(range::ByteRange::From { start, end }) => json!({"start": start, "end": end}),
+        Some(range::ByteRange::Suffix(n)) => json!({"suffix": n}),
+        None => Value::Null,
+    }
+}
 
 async fn media(State(core): S, Path(id): Path<String>, method: Method, headers: HeaderMap) -> Response {
     let response=match core.media_file(&id) {
         Ok(file) => range::serve(&method, &headers, file).await,
         Err(e) => ApiError(e).into_response(),
     };
-    core.log_event("info","media.served",json!({"entry_id":id,"method":method.as_str(),"status":response.status().as_u16(),"range":headers.get(header::RANGE).and_then(|h|h.to_str().ok()),"content_type":response.headers().get(header::CONTENT_TYPE).and_then(|h|h.to_str().ok()),"content_length":response.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
+    core.log_event("info","media.served",json!({"entry_id":id,"method":method.as_str(),"status":response.status().as_u16(),"range":range_metadata(&headers),"content_type":response.headers().get(header::CONTENT_TYPE).and_then(|h|h.to_str().ok()),"content_length":response.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
     response
 }
 

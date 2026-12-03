@@ -164,3 +164,27 @@ synchronization, resumable transfers, device-independent playback history and
 background notifications. The native macOS app continues to work independently;
 its TikTok interception uses a **separate name-constrained CA** so existing
 YouTube trust does not need to be replaced.
+
+## Optional macOS desktop bridge
+
+The standalone server's browser login is not used for desktop access. Set
+`MUNINN_DESKTOP_REMOTE=bridge` in the Mac app's environment to allow the trusted
+OptiPlex gateway to reach the running desktop Core. The bridge has no browser
+shell or login, and does not accept cookies, URL credentials, or identity headers.
+
+- Set `MUNINN_DESKTOP_REMOTE_BIND` to the Mac's Tailscale IP (from `tailscale ip`)
+  and a fixed port. The address must be assigned to an active macOS tunnel
+  interface. macOS interface enumeration does not identify which VPN owns a
+  tunnel; do not use an address from another VPN. Restrict the port to the
+  gateway in tailnet policy; do not expose it through Tailscale Serve or Funnel.
+- Set `MUNINN_DESKTOP_REMOTE_HOST` to the exact Host the gateway sends (including
+  a port when present). Set `MUNINN_DESKTOP_REMOTE_TOKEN_FILE` to a regular,
+  owner-only `0600` file without an extended ACL, in a directory controlled by
+  the desktop user. The random bearer must be distinct from the Core token.
+- Keep browser authentication and CSRF checks at the gateway. Send the desktop
+  credential only as `Authorization: Bearer …`; do not forward browser cookies,
+  credentials, or Origin. Replace or delete the file to revoke authorization
+  for new requests within two seconds; already authorized streams may finish.
+
+A bridge configuration or bind failure leaves the loopback API, discovery file,
+Core token and capture proxy in place.
