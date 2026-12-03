@@ -1,0 +1,6 @@
+[files]
+extend-exclude = ["Cargo.lock", "**/target/**", "**/node_modules/**", "**/vendor/**", "**/gen/**"]
+
+[default.extend-words]
+
+[default]
