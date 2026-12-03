@@ -381,6 +381,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_mp4_tail_ranges_and_partially_grown_file_headers() {
+        // A small synthetic MP4-shaped byte fixture: ftyp, mdat, then moov. The
+        // atom placement matters to a demuxer, but the range server treats bytes uniformly.
+        let (_dir, media) = complete_file(1000);
+        for range in ["bytes=990-", "bytes=-10"] {
+            let response = serve(&Method::GET, &headers(Some(range)), media.clone()).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes 990-999/1000");
+            assert_eq!(header_str(&response, header::CONTENT_LENGTH), "10");
+            assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+            // Correct tail delivery alone would not explain a browser stall.
+        }
+
+        // With moov at the start, an initial metadata request can be answered
+        // without fetching the tail; the same correct tail response applies.
+        let response = serve(&Method::GET, &headers(Some("bytes=0-31")), media).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes 0-31/1000");
+        assert_eq!(header_str(&response, header::CONTENT_LENGTH), "32");
+        assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        // A browser would not stall due to these valid, satisfiable headers.
+
+        let (_dir, path_media) = complete_file(1000);
+        let mut growing = path_media;
+        growing.final_size = Some(1200);
+        growing.growing = Arc::new(|| true);
+        let response = serve(&Method::GET, &headers(Some("bytes=1100-")), growing).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes 1100-1199/1200");
+        assert_eq!(header_str(&response, header::CONTENT_LENGTH), "100");
+        assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        // A browser can wait/stall here: the advertised range is beyond current
+        // disk length and the response body cannot progress until the writer does.
+    }
+
+    #[tokio::test]
     async fn unsatisfiable_invalid_and_head() {
         let (_d, media) = complete_file(1000);
         let r = serve(&Method::GET, &headers(Some("bytes=1000-")), media.clone()).await;
