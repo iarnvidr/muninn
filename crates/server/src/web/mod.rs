@@ -16,6 +16,8 @@ use serde_json::json;
 use std::{collections::HashMap, net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tower::ServiceExt;
 
+mod playback;
+
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_SESSIONS: usize = 32;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
@@ -296,7 +298,7 @@ fn allowed(method: &Method, path: &str) -> bool {
         ["api", "entries" | "feeds" | "jobs" | "tools" | "library"] => read,
         ["api", "search"] => *method == Method::POST,
         ["api", "video", video] => read && muninn_core::util::valid_video_id(video),
-        ["api", "watch", video] => (read || *method == Method::POST) && muninn_core::util::valid_video_id(video),
+        ["api", "watch", ..] => playback::route(method, path).is_some(),
         ["api", "ingest", "playback"] => *method == Method::POST,
         ["api", "entries" | "feeds", entry] => read && id(entry),
         ["api", "cache"] => *method == Method::POST,
@@ -332,6 +334,13 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
         };
         req = Request::from_parts(parts, Body::from(bytes));
     }
+    if playback::route(req.method(), req.uri().path()).is_some() {
+        return playback::serve(&state, req).await;
+    }
+    forward(&state, req).await
+}
+
+async fn forward(state: &WebState, mut req: Request) -> Response {
     req.headers_mut().insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
     req.headers_mut().insert(header::AUTHORIZATION,
         format!("Bearer {}", state.core.token()).parse().expect("core token is ASCII"));

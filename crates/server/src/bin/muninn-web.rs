@@ -106,8 +106,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let youtube_cookie_reader = if capture_socket.is_some() {
         std::env::var_os("MUNINN_BROWSER_COOKIE_FILE").map(|p| browser_capture::cookie_reader(PathBuf::from(p)))
     } else { None };
-    let core = Core::open(CoreConfig { data_dir, spawn_workers: true, youtube_cookie_reader, ..CoreConfig::default() })?;
+    // ffmpeg reads registered source bytes through the existing feeder. Do
+    // not put that token-in-path route on the owner-facing PWA listener.
+    let feeder_socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    feeder_socket.set_nonblocking(true)?;
+    let core = Core::open_with_feeder_port(
+        CoreConfig { data_dir, spawn_workers: true, youtube_cookie_reader, ..CoreConfig::default() },
+        feeder_socket.local_addr()?.port(),
+    )?;
     let app = web::router(core.clone(), config);
+    let feeder_app = muninn_server::feeder_router(core.clone());
     let capture_app = browser_capture::router(core.clone());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // The local client (not a server browser) uses this existing Rust proxy
@@ -122,13 +130,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("Muninn server PWA: {}/app/ (listener {addr})", origin.trim_end_matches('/'));
     let result = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::from_std(socket)?;
-        if let Some(socket) = capture_socket {
-            let private = tokio::net::TcpListener::from_std(socket)?;
-            tokio::select! {
-                result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future() => result,
-                result = axum::serve(private, capture_app).into_future() => result,
+        let feeder = tokio::net::TcpListener::from_std(feeder_socket)?;
+        let capture = async {
+            if let Some(socket) = capture_socket {
+                let private = tokio::net::TcpListener::from_std(socket)?;
+                axum::serve(private, capture_app).await
+            } else {
+                std::future::pending::<std::io::Result<()>>().await
             }
-        } else { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await }
+        };
+        tokio::select! {
+            result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future() => result,
+            result = axum::serve(feeder, feeder_app).into_future() => result,
+            result = capture => result,
+        }
     });
     core.shutdown();
     result?;

@@ -94,7 +94,8 @@ async fn native_admin_and_incomplete_playback_are_not_exposed() {
     let h=harness();let cookie=h.login().await;
     for (method,path) in [("GET","/ui/app.js"),("GET","/ui/index.html"),
         ("POST","/api/import/media"),("POST","/api/tools/ytdlp/install"),
-        ("GET","/api/proxy"),("POST","/api/open"),("POST","/api/watch/aaaaaaaaaaa"),("GET","/ui/"),
+        ("GET","/api/proxy"),("POST","/api/open"),("POST","/api/watch/aaaaaaaaaaa/extra"),("GET","/ui/"),
+        ("POST","/api/entries/aaaaaaaaaaa.360/playback"),
         ("GET","/s/secret/video/0"),("GET","/api/settings")] {
         assert_eq!(h.send(request(method,path,Some(&cookie),"{}")).await.status(),StatusCode::NOT_FOUND,"{path}");
     }
@@ -108,25 +109,190 @@ async fn native_admin_and_incomplete_playback_are_not_exposed() {
     assert_eq!(h.send(request("GET","/api/entries?token=not-supported",Some(&cookie),"")).await.status(),StatusCode::BAD_REQUEST);
     assert_eq!(h.send(request("POST","/api/cache",Some(&cookie),&"x".repeat(17*1024))).await.status(),StatusCode::PAYLOAD_TOO_LARGE);
 }
-#[test]
-fn authelia_watch_surfaces_are_tokenless_and_media_stays_private() {
+async fn private_body(h: &Harness, req: Request, expected: StatusCode) -> (axum::http::HeaderMap, Vec<u8>) {
+    let (parts, body) = h.send(req).await.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    // Never use an assertion that prints the response body or the actual token.
+    let text = String::from_utf8_lossy(&bytes);
+    for private in [h.core.token(), h.core.paths.data_dir.display().to_string(),
+        "https://upstream.invalid/private".into(), "/h/".into(), "/s/".into()] {
+        assert!(!text.contains(&private), "playback exposed an internal value");
+    }
+    assert_eq!(parts.status, expected);
+    assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+    (parts.headers, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn authelia_watch_surfaces_are_tokenless_and_media_stays_private() {
+    use muninn_core::stream::{hls_dir_for, StreamJob, StreamState};
+
+    const VIDEO: &str = "abcdefghijk";
+    const WATCH: &str = "/api/watch/abcdefghijk";
+    const PLAYLIST: &str = "/api/watch/abcdefghijk/playlist.m3u8";
+    const INIT: &str = "/api/watch/abcdefghijk/seg/init.mp4";
+    const SEGMENT: &str = "/api/watch/abcdefghijk/seg/seg_00000.m4s";
+    const MANIFEST: &str = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:3.0,
+seg_00000.m4s
+#EXT-X-ENDLIST
+"#;
     let h = authelia_harness();
     let owner = |method, path| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
-    for (method, path) in [("GET", "/api/library"), ("GET", "/api/watch/abcdefghijk"),
-        ("GET", "/api/video/abcdefghijk")] {
-        assert_ne!(h.send(owner(method, path)).await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(h.send(request(method, path, None, "")).await.status(), StatusCode::FORBIDDEN);
+    for path in ["/api/library", WATCH, "/api/video/abcdefghijk"] {
+        private_body(&h, owner("GET", path), StatusCode::OK).await;
+        private_body(&h, request("GET", path, None, ""), StatusCode::FORBIDDEN).await;
     }
-    assert_eq!(h.send(owner("GET", "/api/watch/invalid/id")).await.status(), StatusCode::NOT_FOUND);
+    private_body(&h, owner("GET", "/api/watch/invalid/id"), StatusCode::NOT_FOUND).await;
     let mut bad_origin = owner("POST", "/api/ingest/playback");
     bad_origin.headers_mut().insert(header::ORIGIN, HeaderValue::from_static("https://evil.test"));
-    assert_eq!(h.send(bad_origin).await.status(), StatusCode::FORBIDDEN);
-    assert_eq!(h.send(owner("GET", "/api/library?token=secret")).await.status(), StatusCode::BAD_REQUEST);
-    for path in ["/h/secret/index/index.m3u8", "/s/secret/abcdefghijk/0"] {
-        assert_eq!(h.send(owner("GET", path)).await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(h.send(request("GET", path, None, "")).await.status(), StatusCode::FORBIDDEN);
+    private_body(&h, bad_origin, StatusCode::FORBIDDEN).await;
+    private_body(&h, owner("GET", "/api/library?token=secret"), StatusCode::BAD_REQUEST).await;
+    private_body(&h, owner("GET", "/media/abcdefghijk.360"), StatusCode::NOT_FOUND).await;
+
+    let dir = hls_dir_for(&h.core.paths.cache_dir, VIDEO, "360");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.m3u8"), MANIFEST).unwrap();
+    std::fs::write(dir.join("init.mp4"), b"initialization").unwrap();
+    std::fs::write(dir.join("seg_00000.m4s"), b"0123456789").unwrap();
+    // Files alone must not grant access: the video must have a known job.
+    private_body(&h, owner("GET", PLAYLIST), StatusCode::NOT_FOUND).await;
+    private_body(&h, owner("GET", SEGMENT), StatusCode::NOT_FOUND).await;
+    let job = Arc::new(StreamJob { video_id: VIDEO.into(), hls_dir: dir.clone(), state: Mutex::new(StreamState {
+        phase: "caching".into(), variant: "360".into(), entry_id: "abcdefghijk.360".into(), ..Default::default()
+    }) });
+    h.core.streams.jobs.lock().unwrap().insert(VIDEO.into(), job.clone());
+    // Avoid spawning a network lookup on POST; it joins the existing job.
+    let now = h.core.now();
+    h.core.content.put_json(muninn_core::content::KIND_META, VIDEO, &json!({}), Some(60_000), now).unwrap();
+    h.core.content.put_json(muninn_core::content::KIND_COMMENTS, VIDEO, &json!({"comments": []}), Some(60_000), now).unwrap();
+    for method in ["GET", "POST"] {
+        let (_, body) = private_body(&h, owner(method, WATCH), StatusCode::OK).await;
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["playback"]["url_path"], PLAYLIST);
+        assert_eq!(value["playback"]["ready"], true);
+        private_body(&h, request(method, WATCH, None, ""), StatusCode::FORBIDDEN).await;
     }
-    assert_eq!(h.send(owner("GET", "/media/abcdefghijk.360")).await.status(), StatusCode::NOT_FOUND);
+
+    for path in [PLAYLIST, INIT, SEGMENT] {
+        for method in ["GET", "HEAD"] {
+            private_body(&h, request(method, path, None, ""), StatusCode::FORBIDDEN).await;
+            private_body(&h, authelia_request(method, path, Some("172.29.0.2:45454"), Some("alice")), StatusCode::FORBIDDEN).await;
+        }
+        let (headers, body) = private_body(&h, owner("GET", path), StatusCode::OK).await;
+        match path {
+            PLAYLIST => {
+                let manifest = std::str::from_utf8(&body).unwrap();
+                assert!(manifest.lines().any(|line| line == SEGMENT));
+                assert!(manifest.lines().any(|line| line == format!(r#"#EXT-X-MAP:URI="{INIT}""#)));
+                assert!(manifest.lines().any(|line| line == "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES"));
+                assert_eq!(headers[header::CONTENT_TYPE], "application/vnd.apple.mpegurl");
+            }
+            INIT => assert_eq!(body, b"initialization"),
+            _ => assert_eq!(body, b"0123456789"),
+        }
+        let (head, empty) = private_body(&h, owner("HEAD", path), StatusCode::OK).await;
+        assert!(empty.is_empty());
+        assert_eq!(head[header::CONTENT_LENGTH], headers[header::CONTENT_LENGTH]);
+        assert_eq!(head[header::ACCEPT_RANGES], "bytes");
+        let mut partial = owner("GET", path);
+        partial.headers_mut().insert(header::RANGE, HeaderValue::from_static("bytes=1-3"));
+        let (partial, bytes) = private_body(&h, partial, StatusCode::PARTIAL_CONTENT).await;
+        let content_range = format!("bytes 1-3/{}", body.len());
+        assert_eq!(partial[header::CONTENT_RANGE].to_str().unwrap(), content_range);
+        assert_eq!(bytes, &body[1..4]);
+    }
+
+    let token = h.core.token();
+    for path in [format!("/h/{token}/abcdefghijk.360/index.m3u8"), format!("/s/{token}/abcdefghijk-360/0"),
+        "/h/secret/index/index.m3u8".into(), "/s/secret/abcdefghijk/0".into()] {
+        private_body(&h, owner("GET", &path), StatusCode::NOT_FOUND).await;
+        private_body(&h, request("GET", &path, None, ""), StatusCode::FORBIDDEN).await;
+    }
+    for path in ["/api/watch/bbbbbbbbbbb/seg/seg_00000.m4s", "/api/watch/abcdefghijk/seg/%2e%2e",
+        "/api/watch/abcdefghijk/seg/index.m3u8", "/api/watch/abcdefghijk/seg/seg_.m4s"] {
+        private_body(&h, owner("GET", path), StatusCode::NOT_FOUND).await;
+    }
+    let mut failed = job.state.lock().unwrap().clone();
+    failed.phase = "failed".into();
+    failed.error = Some(format!("{token} https://upstream.invalid/private {}", dir.display()));
+    *job.state.lock().unwrap() = failed;
+    private_body(&h, owner("GET", WATCH), StatusCode::OK).await;
+    private_body(&h, owner("GET", PLAYLIST), StatusCode::NOT_FOUND).await;
+    job.state.lock().unwrap().phase = "caching".into();
+    std::fs::write(dir.join("index.m3u8"), format!(r#"{MANIFEST}#EXT-X-KEY:URI="https://upstream.invalid/private"
+"#)).unwrap();
+    private_body(&h, owner("GET", PLAYLIST), StatusCode::BAD_GATEWAY).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn authelia_compatibility_watch_uses_the_prepared_window() {
+    use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let ffmpeg = bin.join("ffmpeg");
+    std::fs::write(&ffmpeg, r#"#!/bin/sh
+case "$1" in -version) echo 'ffmpeg fixture'; exit 0;; esac
+for last do :; done
+case "$last" in
+    */index.m3u8)
+        printf '%s' 'window media' > "${last%/*}/seg_00000.m4s"
+        cat > "$last" <<'EOF'
+#EXTM3U
+#EXT-X-VERSION:7
+#EXTINF:3.0,
+seg_00000.m4s
+#EXT-X-ENDLIST
+EOF
+        ;;
+    *) echo 'Stream #0:0: Video: h264 (High), yuv420p(progressive), 160x90' >&2;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let core = Core::open(CoreConfig { data_dir: dir.path().join("data"), tool_dirs: Some(vec![bin]),
+        ..CoreConfig::default() }).unwrap();
+    let mut settings = core.video.settings();
+    settings.offline_mode = true;
+    settings.min_free_bytes = 0;
+    core.apply_settings(&settings).unwrap();
+    let mut entry = EntryRow::new("abcdefghijk", "360", "360", "manual", 1);
+    let path = core.paths.video_dir.join("copy.mkv");
+    std::fs::write(&path, b"compatible copy").unwrap();
+    entry.file_path = Some(path.display().to_string());
+    entry.status = STATUS_COMPLETE.into();
+    entry.ext = Some("mkv".into());
+    entry.size_bytes = 15;
+    core.video.insert_entry(&entry).unwrap();
+    let app = router(core.clone(), Config::authelia(ORIGIN, vec!["172.29.0.2".parse().unwrap()]).unwrap());
+    let h = Harness { _dir: dir, core, app };
+    let owner = |method, path| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
+    let watch = "/api/watch/abcdefghijk";
+    let playlist = "/api/watch/abcdefghijk/playlist.m3u8";
+    let (_, body) = private_body(&h, owner("POST", watch), StatusCode::OK).await;
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["playback"]["local"], true);
+    assert_eq!(status["playback"]["url_path"], playlist);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, body) = private_body(&h, owner("GET", watch), StatusCode::OK).await;
+            let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_ne!(status["playback"]["state"], "error");
+            if status["playback"]["ready"] == true { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("compatibility playlist did not become ready");
+    let segment = "/api/watch/abcdefghijk/seg/seg_00000.m4s";
+    let (_, body) = private_body(&h, owner("GET", playlist), StatusCode::OK).await;
+    assert!(std::str::from_utf8(&body).unwrap().lines().any(|line| line == segment));
+    let (_, body) = private_body(&h, owner("GET", segment), StatusCode::OK).await;
+    assert_eq!(body, b"window media");
+    h.core.shutdown();
 }
 
 #[test]

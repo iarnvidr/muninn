@@ -127,6 +127,11 @@ pub struct Core {
 
 impl Core {
     pub fn open(config: CoreConfig) -> Result<Arc<Core>> {
+        Self::open_with_feeder_port(config, 0)
+    }
+
+    /// Set the private loopback feeder port before the scheduler can start jobs.
+    pub fn open_with_feeder_port(config: CoreConfig, feeder_port: u16) -> Result<Arc<Core>> {
         let paths = Paths::new(&config.data_dir);
         paths.create_all()?;
         let token = load_or_create_token(&paths.data_dir.join("token"))?;
@@ -172,7 +177,7 @@ impl Core {
             wake: (Mutex::new(false), Condvar::new()),
             thumbs: (Mutex::new((VecDeque::new(), HashSet::new())), Condvar::new()),
             shutdown: AtomicBool::new(false),
-            port: AtomicU16::new(0),
+            port: AtomicU16::new(feeder_port),
             now_override: Mutex::new(None),
             capture_log: Mutex::new(VecDeque::new()),
             proxy_info: RwLock::new(None),
