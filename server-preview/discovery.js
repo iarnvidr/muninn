@@ -328,7 +328,7 @@
     const items=(state.snapshot?.items||[]).filter(isValidItem).slice(0,100);
     const emptyText=state.loading ? 'Reading captured videos from your server…'
       : state.pending ? 'Opening '+sourceLabel()+' in the private browser and collecting videos…'
-        : state.lastError || (clientProxy?'No captured videos yet. Configure your private capture proxy, open the provider in your device browser, then return to refresh.':'No captured videos yet. Refresh to load this provider; private account sign-in is under Site controls.');
+        : state.lastError || ('No captured feed yet: search works now; Home and Subscriptions appear when a Muninn desktop session is connected');
     // Unchanged poll results must not replace focused/touched card controls,
     // restart thumbnail loading or disrupt a Safari scroll gesture.
     const gridKey=JSON.stringify([state.source,state.query,items.length

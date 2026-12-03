@@ -70,7 +70,10 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         if(options.method==='POST')authed=true;
         return new Response(JSON.stringify(authed||options.method==='DELETE'?{ok:true}:{error:'unauthorized'}),{status:authed||options.method==='DELETE'?200:401});
       }
-      if(url==='/api/entries')return Response.json([entry]);
+      if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
+      if(url==='/api/search')return Response.json({items:[{video_id:'aBcD_efg-12',title:'Search result'}]});
+      if(url==='/api/watch/aBcD_efg-12')return Response.json({playback:{ready:true,kind:'hls',url:'/api/watch/aBcD_efg-12/playlist.m3u8'}});
+      if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
       if(url.startsWith('/api/feeds'))return Response.json([]);
       if(url==='/api/cache')return Response.json({entry:{...entry,status:'queued'}});
       if(url==='/media/test-entry')return new Response(truncate?bytes.subarray(0,20):bytes,{headers:{'content-length':'64','content-type':'video/mp4'}});
@@ -85,6 +88,23 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
   return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head};
 }
+test('PWA search opens shared watch and refreshes authoritative Library without a device copy',async()=>{
+  const h=await app();
+  h.get('#search-query').value='Search result';
+  await h.get('#search-form').emit('submit');await h.flush();
+  const resultButton=[...h.get('#search-results').children][0];
+  assert.ok(resultButton);
+  await resultButton.emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/search'&&r.options.credentials==='same-origin'));
+  assert.ok(h.requests.some(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='POST'));
+  assert.equal(h.get('#player').src,'/api/watch/aBcD_efg-12/playlist.m3u8');
+  h.get('#player').currentTime=4;await h.get('#player').emit('timeupdate');
+  assert.ok(h.requests.some(r=>r.url==='/api/ingest/playback'&&r.options.method==='POST'));
+  assert.ok(!h.requests.some(r=>r.url.startsWith('/browser/')));
+  assert.equal(h.get('#server-count').textContent,1);
+  assert.equal(h.saved.length,0);
+  assert.ok(!h.requests.some(r=>r.url==='/media/aBcD_efg-12'&&r.options.method==='GET'));
+});
 test('PWA saves a complete server file, then plays only its persisted device blob offline',async()=>{
   const h=await app();
   assert.ok(h.find('Save to device'));
