@@ -17,9 +17,9 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false}={}){
   const nodes=new Map();
-  const get=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
+  const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const siteButton=get('#pwa-toolbar-websites');
   siteButton.setAttribute('aria-pressed','false');
   siteButton.click=()=>{siteButton.clickCount=(siteButton.clickCount||0)+1;siteButton.setAttribute('aria-pressed','true');};
@@ -57,7 +57,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       querySelectorAll:()=>tabs,createElement:tag=>new Element(tag),dispatchEvent:()=>{},
       addEventListener:(name,fn)=>{events[name]=fn;}},
     navigator,location:{search},URLSearchParams,MuninnWebModel:M,MuninnWebStore:DB,Blob,AbortController,DOMException,
-    Hls:class{static isSupported(){return true;}constructor(){hlsInstances.push(this);}loadSource(url){this.url=url;}attachMedia(player){this.player=player;}},
+    Hls:class{static isSupported(){return true;}constructor(){hlsInstances.push(this);}loadSource(url){this.url=url;}attachMedia(player){this.player=player;}destroy(){this.destroyed=true;}},
     CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},
     URL:class extends URL{static createObjectURL(blob){assert.ok(blob instanceof Blob);return 'blob:device-copy';}static revokeObjectURL(){}},
     isSecureContext:true,confirm:()=>true,setInterval:()=>0,
@@ -73,8 +73,8 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         return new Response(JSON.stringify(authed||options.method==='DELETE'?{ok:true}:{error:'unauthorized'}),{status:authed||options.method==='DELETE'?200:401});
       }
       if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
-      if(url==='/api/search')return Response.json({items:[{video_id:'aBcD_efg-12',title:'Search result'}]});
-      if(url==='/api/watch/aBcD_efg-12')return Response.json({playback:{ready:true,kind:'hls',url:'/api/watch/aBcD_efg-12/playlist.m3u8'}});
+      if(url==='/api/search')return Response.json({items:[{video_id:'aBcD_efg-12',title:'Search result'},{video_id:'B_video-1234',title:'Second result'}]});
+      if(url.startsWith('/api/watch/')){const videoId=url.split('/').pop();return Response.json({playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
       if(url.startsWith('/api/feeds'))return Response.json([]);
       if(url==='/api/cache')return Response.json({entry:{...entry,status:'queued'}});
@@ -101,13 +101,37 @@ test('PWA search opens shared watch and refreshes authoritative Library without 
   assert.ok(h.requests.some(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='POST'));
   assert.equal(h.hlsInstances.length,1);
   assert.equal(h.hlsInstances[0].url,'/api/watch/aBcD_efg-12/playlist.m3u8');
-  assert.equal(h.get('#player').src,'/api/watch/aBcD_efg-12/playlist.m3u8');
+  assert.equal(h.get('#player').src,undefined);
   h.get('#player').currentTime=4;await h.get('#player').emit('timeupdate');
   assert.ok(h.requests.some(r=>r.url==='/api/ingest/playback'&&r.options.method==='POST'));
   assert.ok(!h.requests.some(r=>r.url.startsWith('/browser/')));
   assert.equal(h.get('#server-count').textContent,1);
   assert.equal(h.saved.length,0);
   assert.ok(!h.requests.some(r=>r.url==='/media/aBcD_efg-12'&&r.options.method==='GET'));
+});
+test('HLS fallback leaves src unset; native HLS uses src without Hls',async()=>{
+  const fallback=await app();
+  await fallback.find('Watch').emit('click');await fallback.flush();
+  assert.equal(fallback.get('#player').src,undefined);
+  assert.equal(fallback.hlsInstances[0].url,'/api/watch/aBcD_efg-12/playlist.m3u8');
+  const native=await app({nativeHls:true});
+  await native.find('Watch').emit('click');await native.flush();
+  assert.equal(native.get('#player').src,'/api/watch/aBcD_efg-12/playlist.m3u8');
+  assert.equal(native.hlsInstances.length,0);
+});
+test('switching watched videos reports progress only for the current video',async()=>{
+  const h=await app();
+  await h.find('Watch').emit('click');await h.flush();
+  h.get('#player').currentTime=4;
+  h.get('#player').currentTime=7;
+  // Start another watch directly through the search result.
+  h.get('#search-query').value='x';await h.get('#search-form').emit('submit');await h.flush();
+  const result=[...h.get('#search-results').children][1];
+  await result.emit('click');await h.flush();
+  h.requests.length=0;h.get('#player').currentTime=8;await h.get('#player').emit('timeupdate');await h.flush();
+  const reports=h.requests.filter(r=>r.url==='/api/ingest/playback');
+  assert.equal(reports.length,1);
+  assert.equal(JSON.parse(reports[0].options.body).video_id,'B_video-1234');
 });
 test('Library Watch uses shared watch playback, HLS fallback, and reports progress',async()=>{
   const h=await app();

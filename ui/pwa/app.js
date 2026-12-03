@@ -15,7 +15,7 @@
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',
     transfer:null,playerURL:null,playing:null,epoch:0,refreshing:false};
-  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false;
+  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
     browserEnabled=true;
@@ -82,8 +82,9 @@
   }
   function stopPlayer() {
     const player=$('#player');player.pause();player.removeAttribute('src');player.load();
+    if(state.hls){state.hls.destroy();state.hls=null;}
     if(state.playerURL)URL.revokeObjectURL(state.playerURL);
-    state.playerURL=null;state.playing=null;$('#player-panel').hidden=true;
+    state.playerURL=null;state.playing=null;watchVideoId=null;$('#player-panel').hidden=true;
   }
   async function play(record) {
     const epoch=state.epoch,blob=await DB.get(record.id);
@@ -168,14 +169,19 @@
     const url=status.playback?.url || status.playback?.url_path || status.playback_url;
     if(!url)throw new Error('Playback is not ready yet.');
     $('#playing-title').textContent=title||videoId;
-    $('#player-panel').hidden=false;state.playing=videoId;
-    player.src=url;
-    if(!player.canPlayType?.('application/vnd.apple.mpegurl') && window.Hls?.isSupported?.()) {
+    $('#player-panel').hidden=false;state.playing=videoId;watchVideoId=videoId;
+    if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
+    else if(window.Hls?.isSupported?.()) {
       const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;
     }
     try{await player.play();}catch{notice('Video ready. Press Play to start playback.');}
-    const report=()=>api('/api/ingest/playback',{method:'POST',body:{video_id:videoId,position_seconds:Math.floor(player.currentTime||0),duration_seconds:Number.isFinite(player.duration)?Math.round(player.duration):null,paused:player.paused}}).catch(()=>{});
-    player.addEventListener('timeupdate',report);
+    if(!state.watchProgressListener){
+      state.watchProgressListener=()=>{
+        if(!watchVideoId)return;
+        api('/api/ingest/playback',{method:'POST',body:{video_id:watchVideoId,position_seconds:Math.floor(player.currentTime||0),duration_seconds:Number.isFinite(player.duration)?Math.round(player.duration):null,paused:player.paused}}).catch(()=>{});
+      };
+      player.addEventListener('timeupdate',state.watchProgressListener);
+    }
     await refresh();
   }
   async function search(query) {
