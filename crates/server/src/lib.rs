@@ -814,7 +814,7 @@ mod tests {
         let feeder_core = h.core.clone();
         let (addr, future, shutdown) = start_web_feeder(feeder_core).unwrap();
         assert!(addr.ip().is_loopback());
-        assert_ne!(h.core.port(), 0);
+        assert_eq!(h.core.port(), addr.port());
         tokio::spawn(future);
         use std::io::{Read, Write};
         let token = h.core.token();
