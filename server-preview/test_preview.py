@@ -270,7 +270,7 @@ class TrackedPwaNavigationTests(unittest.IsolatedAsyncioTestCase):
         paths = []
         class Upstream:
             status = 200
-            headers = {'Content-Type':'text/html'}
+            headers = CIMultiDict({'Content-Type':'text/html'})
             async def __aenter__(self):return self
             async def __aexit__(self,*args):return False
             async def text(self):return '<html><head><title>Muninn</title></head><body>Library</body></html>'
