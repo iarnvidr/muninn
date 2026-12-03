@@ -221,7 +221,9 @@ def desktop_path(path):
         return None
     suffix = match.group(2) or ""
     decoded_suffix = unquote(suffix)
-    if "\\" in decoded_suffix or any(part in {".", ".."} for part in decoded_suffix.split("/")):
+    parts = decoded_suffix.split("/")[1:]
+    if ("%" in decoded_suffix or "\\" in decoded_suffix or "\x00" in decoded_suffix
+            or any(part in {"", ".", ".."} for part in parts)):
         return None
     return "/" + match.group(1) + suffix
 
