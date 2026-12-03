@@ -140,7 +140,7 @@ seg_00000.m4s
 #EXT-X-ENDLIST
 "#;
     let h = authelia_harness();
-    let owner = |method, path| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
+    let owner = |method: &str, path: &str| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
     for path in ["/api/library", WATCH, "/api/video/abcdefghijk"] {
         private_body(&h, owner("GET", path), StatusCode::OK).await;
         private_body(&h, request("GET", path, None, ""), StatusCode::FORBIDDEN).await;
@@ -271,7 +271,7 @@ esac
     core.video.insert_entry(&entry).unwrap();
     let app = router(core.clone(), Config::authelia(ORIGIN, vec!["172.29.0.2".parse().unwrap()]).unwrap());
     let h = Harness { _dir: dir, core, app };
-    let owner = |method, path| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
+    let owner = |method: &str, path: &str| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
     let watch = "/api/watch/abcdefghijk";
     let playlist = "/api/watch/abcdefghijk/playlist.m3u8";
     let (_, body) = private_body(&h, owner("POST", watch), StatusCode::OK).await;
