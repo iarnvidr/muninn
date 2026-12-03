@@ -8,16 +8,17 @@ use axum::{
     response::IntoResponse,
     Json, Router,
 };
-use hyper::{server::conn::http1, service::service_fn};
+use hyper::{body::Body as _, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use muninn_core::{quality::Quality, range::{self, ByteRange}, util::{ct_eq, valid_video_id}};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     ffi::CStr,
     fs::OpenOptions,
     io::{self, Read},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
@@ -27,7 +28,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    runtime::Handle,
+    net::{TcpListener, TcpSocket},
     sync::Semaphore,
     time::{self, Instant},
 };
@@ -36,11 +37,13 @@ use tower::ServiceExt;
 const BAD_CONFIG: &str = "invalid configuration";
 const BAD_SECRET: &str = "missing or invalid private credential";
 const BAD_INTERFACE: &str = "configured address is not assigned to an active tailnet interface";
+const AUTH_UNAVAILABLE: &str = "credential validation did not complete";
 const BIND_FAILED: &str = "could not open configured socket";
 pub(super) const CREDENTIAL_TTL: Duration = Duration::from_secs(2);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 64;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct Deadlines {
@@ -67,41 +70,59 @@ struct Credential {
 }
 
 impl Credential {
-    fn new(path: PathBuf, cached: Option<CachedCredential>) -> Self {
-        Self { path, cached: Mutex::new(cached), refresh: Arc::new(Semaphore::new(1)) }
+    fn new(path: PathBuf) -> Self {
+        Self { path, cached: Mutex::new(None), refresh: Arc::new(Semaphore::new(1)) }
     }
 
-    fn matches_if_fresh(&self, provided: &str) -> Option<bool> {
+    fn fresh<T>(&self, project: impl FnOnce(Option<&str>) -> T) -> Option<T> {
         let cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = cached.as_ref().filter(|v| v.checked_at.elapsed() < CREDENTIAL_TTL)?;
-        Some(fresh.secret.as_deref().is_some_and(|secret| ct_eq(provided, secret)))
+        Some(project(fresh.secret.as_deref()))
     }
 
     async fn accepts(self: &Arc<Self>, provided: &str) -> Result<bool, StatusCode> {
-        if let Some(valid) = self.matches_if_fresh(provided) {
-            return Ok(valid);
+        self.ensure_fresh(AUTH_TIMEOUT, read_private_secret).await?;
+        Ok(self.fresh(|secret| secret.is_some_and(|s| ct_eq(provided, s))).unwrap_or(false))
+    }
+
+    async fn validate_start(self: &Arc<Self>, core: &Core) -> Result<(), &'static str> {
+        self.ensure_fresh(AUTH_TIMEOUT, read_private_secret).await.map_err(|_| AUTH_UNAVAILABLE)?;
+        match self.fresh(|secret| secret.is_some_and(|s| !core.check_token(s))) {
+            Some(true) => Ok(()),
+            Some(false) => Err(BAD_SECRET),
+            None => Err(AUTH_UNAVAILABLE),
         }
-        // Never queue a second refresh. In particular a client cancelling its
-        // request doesn't drop the permit while its blocking work is pending.
+    }
+
+    // Both startup and request authentication use this deadline and the same
+    // single-flight permit. A timeout cannot stop a stalled filesystem call,
+    // but no listener starts on a timeout and no second read can queue behind it.
+    async fn ensure_fresh(
+        self: &Arc<Self>, timeout: Duration,
+        read: impl FnOnce(&Path) -> Result<String, &'static str> + Send + 'static,
+    ) -> Result<(), StatusCode> {
+        if self.fresh(|_| ()).is_some() {
+            return Ok(());
+        }
         let permit = self.refresh.clone().try_acquire_owned()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        if let Some(valid) = self.matches_if_fresh(provided) {
-            return Ok(valid);
+        if self.fresh(|_| ()).is_some() {
+            return Ok(());
         }
         let this = self.clone();
+        // Measure freshness from before dispatch, so a delayed read cannot
+        // extend the validity of a credential from an old inode.
+        let checked_at = Instant::now();
         let refresh = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            // Measure freshness from before the open: a delayed read cannot
-            // extend the validity of a credential from an old inode.
-            let checked_at = Instant::now();
-            let secret = read_private_secret(&this.path).ok();
+            let secret = read(&this.path).ok();
             *this.cached.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(CachedCredential { checked_at, secret });
         });
-        if !time::timeout(AUTH_TIMEOUT, refresh).await.is_ok_and(|result| result.is_ok()) {
+        if !time::timeout(timeout, refresh).await.is_ok_and(|result| result.is_ok()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        Ok(self.matches_if_fresh(provided).unwrap_or(false))
+        Ok(())
     }
 }
 
@@ -170,7 +191,7 @@ fn is_tailnet(ip: IpAddr) -> bool {
     }
 }
 
-fn has_interface(ip: IpAddr, check_interface: impl Fn(&CStr, libc::c_uint) -> bool) -> bool {
+fn interface_index(ip: IpAddr, check_interface: impl Fn(&CStr, libc::c_uint) -> bool) -> Option<NonZeroU32> {
     struct Interfaces(*mut libc::ifaddrs);
     impl Drop for Interfaces {
         fn drop(&mut self) {
@@ -182,10 +203,11 @@ fn has_interface(ip: IpAddr, check_interface: impl Fn(&CStr, libc::c_uint) -> bo
     }
     let mut list = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return false;
+        return None;
     }
     let list = Interfaces(list);
     let mut next = list.0;
+    let mut index = None;
     // SAFETY: all non-null pointers are in the live getifaddrs list; the
     // sockaddr family (and length on macOS) determine which struct to read.
     unsafe {
@@ -211,11 +233,15 @@ fn has_interface(ip: IpAddr, check_interface: impl Fn(&CStr, libc::c_uint) -> bo
                 _ => continue,
             };
             if found == ip {
-                return true;
+                let found_index = NonZeroU32::new(libc::if_nametoindex(ifa.ifa_name))?;
+                if index.is_some_and(|previous| previous != found_index) {
+                    return None; // ambiguous address; do not arbitrarily pick a tunnel
+                }
+                index = Some(found_index);
             }
         }
     }
-    false
+    index
 }
 
 fn tailnet_interface(name: &CStr, flags: libc::c_uint) -> bool {
@@ -225,6 +251,52 @@ fn tailnet_interface(name: &CStr, flags: libc::c_uint) -> bool {
     // use their Tailscale IP and restrict access to the gateway in tailnet policy.
     flags & required == required && name.to_bytes().strip_prefix(b"utun")
         .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+}
+
+enum BindInterface {
+    Tailnet,
+    #[cfg(test)]
+    Loopback,
+}
+
+fn bind_listener(addr: SocketAddr, interface: BindInterface) -> Result<TcpListener, &'static str> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
+    let socket = socket.map_err(|_| BIND_FAILED)?;
+    match interface {
+        BindInterface::Tailnet => {
+            let index = interface_index(addr.ip(), tailnet_interface).ok_or(BAD_INTERFACE)?;
+            bind_to_interface(&socket, addr.ip(), index).map_err(|_| BIND_FAILED)?;
+        }
+        #[cfg(test)]
+        BindInterface::Loopback => assert!(addr.ip().is_loopback()),
+    }
+    socket.bind(addr).map_err(|_| BIND_FAILED)?;
+    socket.listen(MAX_CONNECTIONS as u32).map_err(|_| BIND_FAILED)
+}
+
+#[cfg(target_os = "macos")]
+fn bind_to_interface(socket: &TcpSocket, ip: IpAddr, index: NonZeroU32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (level, option) = match ip {
+        IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_BOUND_IF),
+        IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
+    };
+    let index: libc::c_uint = index.get();
+    // SAFETY: the live socket is of the selected family; index points to an
+    // initialized interface index with the size Darwin expects. The option
+    // pins traffic to the verified interface before bind or listen.
+    let result = unsafe {
+        libc::setsockopt(socket.as_raw_fd(), level, option, std::ptr::from_ref(&index).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t)
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bind_to_interface(_: &TcpSocket, _: IpAddr, _: NonZeroU32) -> io::Result<()> {
+    // The test build still exercises address checks on Unix, but never opens
+    // a production listener on a platform without Darwin's interface option.
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub(crate) struct DesktopRemote {
@@ -238,7 +310,8 @@ impl DesktopRemote {
     /// Set MUNINN_DESKTOP_REMOTE_BIND to the Mac's Tailscale IP and a fixed port,
     /// MUNINN_DESKTOP_REMOTE_HOST to the exact Host the gateway will send,
     /// and MUNINN_DESKTOP_REMOTE_TOKEN_FILE to a mode-0600 file under a private
-    /// directory. The tailnet policy must restrict that socket to the gateway.
+    /// directory. The operator must identify Tailscale's tunnel, and tailnet
+    /// policy must restrict that socket to the gateway.
     /// Keep browser/CSRF checks at the gateway; don't forward Origin or browser
     /// credentials. Replace or delete the file to revoke access within the TTL.
     #[cfg(target_os = "macos")]
@@ -266,33 +339,25 @@ impl DesktopRemote {
         Ok(Some(Self { addr, authority: host, token_file }))
     }
 
-    pub(crate) fn start(self, core: Arc<Core>, runtime: &Handle) -> Result<(), &'static str> {
-        if !has_interface(self.addr.ip(), tailnet_interface) {
-            return Err(BAD_INTERFACE);
-        }
-        self.listen(core, runtime, DEADLINES).map(|_| ())
+    pub(crate) async fn start(self, core: Arc<Core>) -> Result<(), &'static str> {
+        self.listen(core, DEADLINES, BindInterface::Tailnet).await.map(|_| ())
     }
 
-    fn listen(self, core: Arc<Core>, runtime: &Handle, deadlines: Deadlines) -> Result<SocketAddr, &'static str> {
-        let checked_at = Instant::now();
-        let secret = read_private_secret(&self.token_file)?;
-        if core.check_token(&secret) { return Err(BAD_SECRET); }
-        let socket = TcpListener::bind(self.addr).map_err(|_| BIND_FAILED)?;
-        let addr = socket.local_addr().map_err(|_| BIND_FAILED)?;
-        socket.set_nonblocking(true).map_err(|_| BIND_FAILED)?;
-        let listener = {
-            let _guard = runtime.enter();
-            tokio::net::TcpListener::from_std(socket).map_err(|_| BIND_FAILED)?
-        };
-        let app = self.router(core, Some(CachedCredential { checked_at, secret: Some(secret) }), deadlines);
-        runtime.spawn(serve(listener, app, deadlines));
+    async fn listen(
+        self, core: Arc<Core>, deadlines: Deadlines, interface: BindInterface,
+    ) -> Result<SocketAddr, &'static str> {
+        let credential = Arc::new(Credential::new(self.token_file));
+        credential.validate_start(&core).await?;
+        let listener = bind_listener(self.addr, interface)?;
+        let addr = listener.local_addr().map_err(|_| BIND_FAILED)?;
+        let app = Self::router(self.authority, core, credential, deadlines);
+        tokio::spawn(serve(listener, app, deadlines));
         Ok(addr)
     }
 
-    fn router(self, core: Arc<Core>, cached: Option<CachedCredential>, deadlines: Deadlines) -> Router {
+    fn router(authority: String, core: Arc<Core>, credential: Arc<Credential>, deadlines: Deadlines) -> Router {
         let state = Arc::new(DesktopState {
-            inner: crate::router(core.clone()), core, authority: self.authority,
-            credential: Arc::new(Credential::new(self.token_file, cached)), deadlines,
+            inner: crate::router(core.clone()), core, authority, credential, deadlines,
         });
         Router::new().fallback(dispatch).with_state(state)
     }
@@ -306,12 +371,15 @@ impl DesktopRemote {
         assert!(addr.ip().is_loopback());
         self.addr = addr;
         let (headers, body, idle) = deadlines;
-        self.listen(service.core.clone(), service._runtime.handle(), Deadlines { headers, body, idle })
+        service._runtime.block_on(self.listen(
+            service.core.clone(), Deadlines { headers, body, idle }, BindInterface::Loopback,
+        ))
     }
 
     #[cfg(test)]
     pub(super) fn into_router(self, core: Arc<Core>) -> Router {
-        self.router(core, None, DEADLINES)
+        let credential = Arc::new(Credential::new(self.token_file));
+        Self::router(self.authority, core, credential, DEADLINES)
     }
 }
 
@@ -395,7 +463,14 @@ struct DesktopState {
 async fn dispatch(State(state): State<Arc<DesktopState>>, req: Request) -> Response {
     let head = req.method() == Method::HEAD;
     let mut response = authorize_and_forward(&state, req).await;
-    if head { *response.body_mut() = Body::empty(); }
+    if head {
+        if !response.headers().contains_key(header::CONTENT_LENGTH) {
+            if let Some(size) = response.body().size_hint().exact() {
+                response.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+            }
+        }
+        *response.body_mut() = Body::empty();
+    }
     harden(response)
 }
 
@@ -447,7 +522,7 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         Ok(range) => range,
         Err(()) => return error(StatusCode::BAD_REQUEST, "invalid byte range"),
     };
-    let method = req.method().clone();
+    let mut method = req.method().clone();
     let body = req.into_body();
     let bytes = match time::timeout(state.deadlines.body, body::to_bytes(body, MAX_BODY_BYTES)).await {
         Ok(Ok(bytes)) => bytes,
@@ -473,6 +548,32 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         return Json(json!({"ok":true,"mode":"server-pwa","auth_mode":"machine",
             "login_required":false,"version":muninn_core::VERSION})).into_response();
     }
+    if uri.path() == "/api/tools" {
+        // Refresh can invoke tools without a subprocess deadline. The desktop
+        // bridge reports the existing Core snapshot, never probes on demand.
+        let tools = state.core.tools();
+        return Json(json!({
+            "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
+                "version": tools.ytdlp.version},
+            "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
+                "version": tools.ffmpeg.version},
+            "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
+                "path": tools.js_runtime.path},
+            "can_merge": tools.can_merge, "notes": tools.notes,
+        })).into_response();
+    }
+    let projection = match JsonProjection::for_path(uri.path()) {
+        Some(projection) => Some(projection),
+        None if uri.path().starts_with("/api/") => {
+            return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
+        }
+        None => None,
+    };
+    if projection.is_some() && method == Method::HEAD {
+        // Compute headers from the projected representation, not the inner
+        // response whose HEAD length could reveal the size of redacted data.
+        method = Method::GET;
+    }
     if let Some(rejection) = incomplete_media(&state.core, uri.path()) {
         return rejection;
     }
@@ -490,7 +591,11 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     }
     let inner = inner.body(body).expect("validated request");
     let response = state.inner.clone().oneshot(inner).await.unwrap_or_else(|never| match never {});
-    remote_response(response)
+    let response = remote_response(response);
+    match projection {
+        Some(projection) if response.status().is_success() => projection.response(response).await,
+        _ => response,
+    }
 }
 
 // The broad shared allowlist describes the route shape. The desktop bridge
@@ -583,6 +688,131 @@ fn clean_cache_request(bytes: &[u8], contains_credential: impl Fn(&str) -> bool)
     Some(Body::from(serde_json::to_vec(&cache).ok()?))
 }
 
+// Project only at the desktop bridge. The local API still owns operations and
+// its full-fidelity views; API routes here never forward a raw success body.
+#[derive(Clone, Copy)]
+enum JsonProjection {
+    Entries,
+    Entry,
+    Jobs,
+    Feeds,
+    Feed,
+    EntryEnvelope,
+    Ack,
+}
+
+impl JsonProjection {
+    fn for_path(path: &str) -> Option<Self> {
+        let path = path.strip_prefix("/api/")?;
+        match path {
+            "entries" => Some(Self::Entries),
+            "jobs" => Some(Self::Jobs),
+            "feeds" => Some(Self::Feeds),
+            "cache" => Some(Self::EntryEnvelope),
+            _ if path.starts_with("feeds/") => Some(Self::Feed),
+            _ => match path.strip_prefix("entries/")?.split_once('/') {
+                None => Some(Self::Entry),
+                Some((_, "promote")) => Some(Self::EntryEnvelope),
+                Some((_, "cancel" | "retry")) => Some(Self::Ack),
+                _ => None,
+            },
+        }
+    }
+
+    async fn response(self, response: Response) -> Response {
+        let status = response.status();
+        let projected = async {
+            let bytes = body::to_bytes(response.into_body(), MAX_JSON_RESPONSE_BYTES).await.ok()?;
+            let mut view = serde_json::from_slice(&bytes).ok()?;
+            self.project(&mut view)?;
+            Some(view)
+        }.await;
+        match projected {
+            Some(view) => (status, Json(view)).into_response(),
+            None => error(StatusCode::BAD_GATEWAY, "unexpected response"),
+        }
+    }
+
+    fn project(self, view: &mut Value) -> Option<()> {
+        match self {
+            Self::Entries => view.as_array_mut()?.iter_mut().try_for_each(project_entry),
+            Self::Entry => project_entry(view),
+            Self::Jobs => view.as_array_mut()?.iter_mut().try_for_each(|job| {
+                retain_fields(job, &["entry_id", "status", "progress", "speed_bps", "started_at", "source_url"])?;
+                project_url(job, "source_url");
+                Some(())
+            }),
+            Self::Feeds => view.as_array_mut()?.iter_mut().try_for_each(|feed| {
+                retain_fields(feed, &["id", "kind", "captured_at", "count", "source_url", "query"])?;
+                project_url(feed, "source_url");
+                Some(())
+            }),
+            Self::Feed => {
+                retain_fields(view, &["id", "kind", "captured_at", "source_url", "query", "stale", "items"])?;
+                project_url(view, "source_url");
+                view.get_mut("items")?.as_array_mut()?.iter_mut().try_for_each(project_feed_item)
+            }
+            Self::EntryEnvelope => {
+                retain_fields(view, &["ok", "entry", "decision"])?;
+                let entry = view.get_mut("entry")?;
+                if !entry.is_null() { project_entry(entry)?; }
+                if let Some(decision) = view.get_mut("decision") {
+                    retain_fields(decision, &["rule_id", "rule", "quality", "retention_days"])?;
+                }
+                Some(())
+            }
+            Self::Ack => retain_fields(view, &["ok"]),
+        }
+    }
+}
+
+fn retain_fields(view: &mut Value, fields: &[&str]) -> Option<()> {
+    view.as_object_mut()?.retain(|key, _| fields.contains(&key.as_str()));
+    Some(())
+}
+
+fn project_entry(view: &mut Value) -> Option<()> {
+    retain_fields(view, &[
+        "id", "video_id", "variant", "requested_quality", "actual_height", "state", "status",
+        "protected", "origin", "size_bytes", "expected_bytes", "progress", "speed_bps",
+        "created_at", "last_access_at", "expires_at", "completed_at", "cleanup_due_at",
+        "retention_days", "streamable", "media_url", "title", "channel", "duration_seconds",
+        "thumb_url", "position_seconds", "watch_height", "serves", "rule", "ext", "source_url",
+    ])?;
+    project_url(view, "source_url");
+    Some(())
+}
+
+fn project_feed_item(view: &mut Value) -> Option<()> {
+    retain_fields(view, &[
+        "video_id", "title", "channel", "channel_id", "creator_handle", "duration_seconds",
+        "thumbnail", "published_text", "view_text", "badge", "thumb_url", "cached",
+        "position_seconds", "source_url",
+    ])?;
+    project_url(view, "thumbnail");
+    project_url(view, "source_url");
+    if let Some(cached) = view.get_mut("cached").filter(|cached| !cached.is_null()) {
+        retain_fields(cached, &["id", "variant", "state", "progress"])?;
+    }
+    Some(())
+}
+
+fn project_url(view: &mut Value, field: &str) {
+    if let Some(value) = view.get_mut(field) {
+        *value = value.as_str().and_then(public_url).map_or(Value::Null, Value::String);
+    }
+}
+
+fn public_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() { return None; }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
 fn remote_response(mut response: Response) -> Response {
     let status = response.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -671,7 +901,7 @@ mod tests {
             data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
             ..Default::default()
         }).unwrap();
-        let credential = Arc::new(Credential::new(dir.path().join("not-read"), None));
+        let credential = Arc::new(Credential::new(dir.path().join("not-read")));
         let _held = credential.refresh.try_acquire().unwrap();
         let state = DesktopState {
             inner: crate::router(core.clone()), core, authority: "bridge.test".into(),
@@ -688,12 +918,80 @@ mod tests {
         assert!(credential.cached.lock().unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn initial_credential_io_times_out_off_thread_and_keeps_its_permit() {
+        let credential = Arc::new(Credential::new(PathBuf::from("unused")));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        let attempt = credential.ensure_fresh(Duration::from_millis(100), move |_| {
+            entered_tx.send(std::thread::current().id()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(BAD_SECRET)
+        });
+        let observe = async {
+            let worker = time::timeout(Duration::from_secs(3), entered_rx).await.unwrap().unwrap();
+            assert_ne!(worker, caller);
+        };
+        let (result, ()) = tokio::join!(attempt, observe);
+        assert_eq!(result, Err(StatusCode::TOO_MANY_REQUESTS));
+        assert!(credential.fresh(|_| ()).is_none());
+        assert_eq!(credential.ensure_fresh(AUTH_TIMEOUT, |_| Err(BAD_SECRET)).await,
+            Err(StatusCode::TOO_MANY_REQUESTS));
+        release_tx.send(()).unwrap();
+        let _released = time::timeout(AUTH_TIMEOUT, credential.refresh.acquire()).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn bridge_projection_drops_unknown_fields_and_invalid_urls() {
+        let mut view = json!({"entry": {"id": "aaaaaaaaaaa.360", "error": "diagnostic",
+            "stderr": "diagnostic", "source_url": "file:///not-public", "new_field": "not approved"}, "ok": true});
+        JsonProjection::EntryEnvelope.project(&mut view).unwrap();
+        assert_eq!(view, json!({"entry": {"id": "aaaaaaaaaaa.360", "source_url": null}, "ok": true}));
+        for raw in ["invalid", "//example.test/path", "file:///secret", "data:text/plain,not-public"] {
+            assert_eq!(public_url(raw), None);
+        }
+        assert_eq!(public_url("https://[::1]:47879/path"), Some("https://[::1]:47879/path".into()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_pins_both_socket_families_to_the_selected_index() {
+        use std::os::fd::AsRawFd;
+
+        let index = interface_index(Ipv4Addr::LOCALHOST.into(), |name, _| name == c"lo0").unwrap();
+        for (ip, socket, level, option) in [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), TcpSocket::new_v4().unwrap(), libc::IPPROTO_IP, libc::IP_BOUND_IF),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), TcpSocket::new_v6().unwrap(), libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
+        ] {
+            bind_to_interface(&socket, ip, index).unwrap();
+            let mut observed: libc::c_uint = 0;
+            let mut len = std::mem::size_of_val(&observed) as libc::socklen_t;
+            // SAFETY: the live fd and both initialized output buffers are valid.
+            let result = unsafe {
+                libc::getsockopt(socket.as_raw_fd(), level, option,
+                    std::ptr::from_mut(&mut observed).cast(), &mut len)
+            };
+            assert_eq!(result, 0, "getsockopt: {}", io::Error::last_os_error());
+            assert_eq!(observed, index.get());
+            socket.bind(SocketAddr::new(ip, 0)).unwrap();
+            assert_eq!(socket.listen(1).unwrap().local_addr().unwrap().ip(), ip);
+        }
+    }
+
     #[test]
     fn bind_check_uses_assigned_addresses_and_rejects_physical_interfaces() {
         let up = libc::IFF_UP as libc::c_uint;
         let flags = up | libc::IFF_POINTOPOINT as libc::c_uint;
-        assert!(has_interface(Ipv4Addr::LOCALHOST.into(), |_, f| f & up != 0));
-        assert!(!has_interface(Ipv4Addr::LOCALHOST.into(), tailnet_interface));
+        let loopback = Ipv4Addr::LOCALHOST.into();
+        let index = interface_index(loopback, |_, f| f & up != 0).unwrap();
+        let mut name = [0; libc::IF_NAMESIZE as usize];
+        // SAFETY: name is a writable buffer of at least IF_NAMESIZE bytes.
+        assert!(!unsafe { libc::if_indextoname(index.get(), name.as_mut_ptr()) }.is_null());
+        // SAFETY: the successful call just wrote a NUL-terminated name.
+        let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+        assert_eq!(interface_index(loopback, |candidate, _| candidate == name), Some(index));
+        assert!(interface_index(loopback, tailnet_interface).is_none());
         assert!(tailnet_interface(c"utun12", flags));
         for name in [c"en0", c"lo0", c"utun", c"utunfoo"] {
             assert!(!tailnet_interface(name, flags));

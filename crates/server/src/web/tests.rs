@@ -259,14 +259,13 @@ mod desktop_remote {
     use super::*;
     use crate::web::desktop::DesktopRemote;
     use crate::web::desktop::CREDENTIAL_TTL;
-    use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
+    use muninn_core::{model::Item, videodb::{EntryRow, STATUS_COMPLETE, STATUS_FAILED}};
     use std::{ffi::OsString, fs, io::{Read, Write}, net::{SocketAddr, TcpStream},
-        os::unix::fs::{symlink, PermissionsExt}, path::Path};
+        os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt}, path::Path};
 
     const BIND: &str = "100.100.50.20:47879";
 
     fn write_private(path: &Path) -> String {
-        use std::os::unix::fs::OpenOptionsExt;
         let secret = random_token();
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(path).unwrap();
@@ -322,10 +321,9 @@ mod desktop_remote {
         let app = config(Some("bridge"), BIND, BIND).unwrap().unwrap().into_router(h.core.clone());
         let send = |r| app.clone().oneshot(r);
         let query = |token: Option<&str>| req("GET", "/api/entries", BIND, token);
-        let runtime = tokio::runtime::Handle::current();
-        let start = || config(Some("bridge"), BIND, BIND).unwrap().unwrap().start(h.core.clone(), &runtime);
+        let start = || config(Some("bridge"), BIND, BIND).unwrap().unwrap().start(h.core.clone());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(start().is_err());
+        assert!(start().await.is_err());
         assert_eq!(send(query(Some(&bridge))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         tokio::time::sleep(CREDENTIAL_TTL).await; // allow the cached permission failure to expire
@@ -436,6 +434,138 @@ mod desktop_remote {
             .find(|event| event["event"] == "media.served").unwrap();
         assert!(logged["data"]["range"].is_null());
         assert_not_exposed(logs.to_string().as_bytes(), &[&token, &local]);
+
+        let mut r = req("GET", "/media/aaaaaaaaaaa.360", "127.0.0.1", Some(&local));
+        r.headers_mut().insert(header::RANGE, HeaderValue::from_static("bytes=12-34"));
+        let response = crate::router(h.core.clone()).oneshot(r).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let logs = h.core.logs(50);
+        assert!(logs["events"].as_array().unwrap().iter().any(|event|
+            event["event"] == "media.served" && event["data"]["range"] == json!({"start": 12, "end": 34})
+        ));
+    }
+
+    #[tokio::test]
+    async fn bridge_tools_use_the_core_snapshot_without_probing() {
+        let h = harness();
+        let token_file = h._dir.path().join("bridge");
+        let bridge = write_private(&token_file);
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+
+        // The helper appears after Core computed its tool snapshot. If the
+        // bridge probes it, the returned version changes and the marker exists.
+        let cached = h.core.tools();
+        assert!(!cached.ytdlp.installed);
+        let tool = h.core.paths.bin_dir.join("yt-dlp");
+        fs::write(&tool, "#!/bin/sh\ntouch \"$0.probed\"\necho 2026.01.01\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = h.core.paths.bin_dir.join("yt-dlp.probed");
+        let response = app.clone().oneshot(req("GET", "/api/tools", BIND, Some(&bridge))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let mut expected = serde_json::to_value(cached).unwrap();
+        expected["ytdlp"].as_object_mut().unwrap().remove("error");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), expected);
+        let head = app.oneshot(req("HEAD", "/api/tools", BIND, Some(&bridge))).await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], bytes.len().to_string().as_str());
+        assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn bridge_projects_success_bodies_without_changing_local_views() {
+        let h = harness();
+        let token_file = h._dir.path().join("bridge");
+        let bridge = write_private(&token_file);
+        let local = h.core.token();
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        let local_app = crate::router(h.core.clone());
+
+        let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", h.core.now());
+        entry.status = STATUS_FAILED.into();
+        let diagnostic = format!("fixture stderr containing {local}");
+        entry.error = Some(diagnostic.clone());
+        h.core.video.insert_entry(&entry).unwrap();
+        let raw_source = format!("https://{local}:{bridge}@www.youtube.com/results?auth={local}#{bridge}");
+        let raw_thumbnail = format!("https://i.ytimg.com/example.jpg?signature={bridge}");
+        let id = h.core.content.add_snapshot("search", Some(&raw_source), Some("display term"), h.core.now(), &[
+            Item { video_id: entry.video_id.clone(), title: "A video".into(), thumbnail: Some(raw_thumbnail.clone()), ..Item::default() },
+        ]).unwrap();
+        let entry_path = format!("/api/entries/{}", entry.id);
+        let feed_path = format!("/api/feeds/{id}");
+        for (path, key, expected_id) in [
+            ("/api/entries", "id", entry.id.as_str()),
+            (entry_path.as_str(), "id", entry.id.as_str()),
+            ("/api/jobs", "entry_id", entry.id.as_str()),
+        ] {
+            let response = app.clone().oneshot(req("GET", path, BIND, Some(&bridge))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_not_exposed(&bytes, &[&local, &bridge]);
+            let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let row = if view.is_array() { &view[0] } else { &view };
+            assert_eq!(row[key].as_str(), Some(expected_id));
+            assert_eq!(row["status"], STATUS_FAILED);
+            assert!(row.get("error").is_none());
+            assert!(row.get("stderr").is_none());
+
+            let response = local_app.clone().oneshot(req("GET", path, "127.0.0.1", Some(&local))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let local_bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let local_view: serde_json::Value = serde_json::from_slice(&local_bytes).unwrap();
+            let local_row = if local_view.is_array() { &local_view[0] } else { &local_view };
+            assert!(local_row["error"].as_str() == Some(diagnostic.as_str()), "local diagnostics changed");
+
+            let head = app.clone().oneshot(req("HEAD", path, BIND, Some(&bridge))).await.unwrap();
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers()[header::CONTENT_LENGTH], bytes.len().to_string().as_str());
+            assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
+        }
+        for path in ["/api/feeds", "/api/feeds/latest?kind=search", feed_path.as_str()] {
+            let response = app.clone().oneshot(req("GET", path, BIND, Some(&bridge))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_not_exposed(&bytes, &[&local, &bridge]);
+            let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let row = if view.is_array() { &view[0] } else { &view };
+            assert_eq!(row["id"], id);
+            assert_eq!(row["source_url"], "https://www.youtube.com/results");
+            assert_eq!(row["query"], "display term");
+            if !view.is_array() {
+                assert_eq!(row["items"][0]["thumbnail"], "https://i.ytimg.com/example.jpg");
+            }
+
+            let response = local_app.clone().oneshot(req("GET", path, "127.0.0.1", Some(&local))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let local_bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let local_view: serde_json::Value = serde_json::from_slice(&local_bytes).unwrap();
+            let local_row = if local_view.is_array() { &local_view[0] } else { &local_view };
+            assert!(local_row["source_url"].as_str() == Some(raw_source.as_str()), "local source URL changed");
+            if !local_view.is_array() {
+                assert!(local_row["items"][0]["thumbnail"].as_str() == Some(raw_thumbnail.as_str()), "local thumbnail URL changed");
+            }
+        }
+
+        let promote_path = format!("{entry_path}/promote");
+        let promoted = app.clone().oneshot(req("POST", &promote_path, BIND, Some(&bridge))).await.unwrap();
+        assert_eq!(promoted.status(), StatusCode::OK);
+        let bytes = promoted.into_body().collect().await.unwrap().to_bytes();
+        assert_not_exposed(&bytes, &[&local, &bridge]);
+        let promoted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(promoted["entry"]["protected"], true);
+        assert!(promoted["entry"].get("error").is_none());
+
+        let mut cache = req("POST", "/api/cache", BIND, Some(&bridge));
+        *cache.body_mut() = Body::from(r#"{"video_id":"bbbbbbbbbbb","quality":"360","protect":true}"#);
+        let cached = app.oneshot(cache).await.unwrap();
+        assert_eq!(cached.status(), StatusCode::OK);
+        let bytes = cached.into_body().collect().await.unwrap().to_bytes();
+        assert_not_exposed(&bytes, &[&local, &bridge]);
+        let cached: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cached["entry"]["video_id"], "bbbbbbbbbbb");
+        assert!(cached["entry"].get("error").is_none());
     }
 
     fn exchange(addr: SocketAddr, request: &str) -> Vec<u8> {
@@ -502,6 +632,14 @@ mod desktop_remote {
         fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(bridge().start_on_test_socket(service.addr, &service, deadlines),
             Err("could not open configured socket"));
+        let core_token_file = dir.path().join("core-token-copy");
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(&core_token_file).unwrap();
+        writeln!(file, "{local_token}").unwrap();
+        drop(file);
+        let core_token_bridge = configured(Some("bridge"), BIND, BIND, &core_token_file).unwrap().unwrap();
+        assert_eq!(core_token_bridge.start_on_test_socket(test_addr, &service, deadlines),
+            Err("missing or invalid private credential"));
         let local_host = service.addr.to_string();
         let local_request = wire_request("GET", "/api/entries", &local_host, Some(&local_token), "");
         assert!(split_wire(&exchange(service.addr, &local_request)).0.starts_with("HTTP/1.1 200 "));
@@ -532,9 +670,19 @@ mod desktop_remote {
         let (headers, body) = split_wire(&response);
         assert!(headers.starts_with("HTTP/1.1 200 "));
         let local_response = exchange(service.addr, &local_request);
-        assert!(body == split_wire(&local_response).1, "local and remote must see the same seeded data");
+        let mut local_entries: serde_json::Value = serde_json::from_slice(split_wire(&local_response).1).unwrap();
+        assert!(local_entries[0].as_object_mut().unwrap().remove("error").is_some());
         let entries: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert!(entries == local_entries, "local and remote must see the same seeded data apart from diagnostics");
         assert_eq!(entries[0]["id"].as_str(), Some(entry.id.as_str()));
+        let head = wire_request("HEAD", "/api/entries", BIND, Some(&bridge_token), "");
+        let head = exchange(remote_addr, &head);
+        let (head_headers, head_body) = split_wire(&head);
+        assert!(head_headers.starts_with("HTTP/1.1 200 "));
+        let head_headers = head_headers.to_ascii_lowercase();
+        let expected_length = format!("content-length: {}", body.len());
+        assert!(head_headers.lines().any(|line| line == expected_length.as_str()));
+        assert!(head_body.is_empty());
         let media = format!("/media/{}", entry.id);
         assert!(entries[0]["media_url"].as_str() == Some(media.as_str()), "media URL must be a bare path");
         let get_media = wire_request("GET", &media, BIND, Some(&bridge_token), "Range: bytes=0-8\r\n");

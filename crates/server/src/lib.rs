@@ -726,19 +726,24 @@ impl Service {
         Ok(Service { core, addr, proxy, _runtime: runtime })
     }
 
-    /// Starts an explicitly configured second listener on the existing runtime
-    /// and Core. Never changes the local API address or capture proxy.
+    /// Schedules an explicitly configured second listener on the existing
+    /// runtime and Core. Credential I/O never runs on the desktop setup thread.
     #[cfg(target_os = "macos")]
     pub fn start_desktop_remote_from_env(&self) {
-        let result = web::DesktopRemote::from_env().and_then(|remote| {
-            if let Some(remote) = remote {
-                remote.start(self.core.clone(), self._runtime.handle())?;
+        let remote = match web::DesktopRemote::from_env() {
+            Ok(Some(remote)) => remote,
+            Ok(None) => return,
+            Err(status) => {
+                eprintln!("muninn: optional desktop remote listener inactive: {status}");
+                return;
             }
-            Ok(())
+        };
+        let core = self.core.clone();
+        self._runtime.spawn(async move {
+            if let Err(status) = remote.start(core).await {
+                eprintln!("muninn: optional desktop remote listener inactive: {status}");
+            }
         });
-        if let Err(status) = result {
-            eprintln!("muninn: optional desktop remote listener inactive: {status}");
-        }
     }
 
     /// `http://127.0.0.1:<port>` of the capture proxy the YouTube web views use.

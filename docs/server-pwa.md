@@ -173,10 +173,12 @@ OptiPlex gateway to reach the running desktop Core. The bridge has no browser
 shell or login, and does not accept cookies, URL credentials, or identity headers.
 
 - Set `MUNINN_DESKTOP_REMOTE_BIND` to the Mac's Tailscale IP (from `tailscale ip`)
-  and a fixed port. The address must be assigned to an active macOS tunnel
-  interface. macOS interface enumeration does not identify which VPN owns a
-  tunnel; do not use an address from another VPN. Restrict the port to the
-  gateway in tailnet policy; do not expose it through Tailscale Serve or Funnel.
+  and a fixed port. The address must be assigned to an active `utun` interface.
+  The bridge pins the socket to that interface index before binding, using
+  Darwin's `IP_BOUND_IF` (IPv4) or `IPV6_BOUND_IF` (IPv6). macOS does not tell
+  Muninn which VPN owns the tunnel: the operator must verify it is Tailscale,
+  not another VPN. Restrict the port to the gateway in tailnet policy; do not
+  expose it through Tailscale Serve or Funnel.
 - Set `MUNINN_DESKTOP_REMOTE_HOST` to the exact Host the gateway sends (including
   a port when present). Set `MUNINN_DESKTOP_REMOTE_TOKEN_FILE` to a regular,
   owner-only `0600` file without an extended ACL, in a directory controlled by
@@ -186,5 +188,13 @@ shell or login, and does not accept cookies, URL credentials, or identity header
   credentials, or Origin. Replace or delete the file to revoke authorization
   for new requests within two seconds; already authorized streams may finish.
 
-A bridge configuration or bind failure leaves the loopback API, discovery file,
-Core token and capture proxy in place.
+Initial credential validation runs off the desktop setup thread. If validation
+fails or times out, or the interface/socket cannot be bound, the bridge stays
+inactive; the loopback API, `service.json`, Core token and capture proxy are
+unchanged. The bridge reports cached tool status and omits raw downloader
+diagnostics and URL userinfo, query strings and fragments from exported views.
+Local API response bodies are unchanged.
+
+An intentional exception to unchanged behavior with the bridge disabled is
+local media/HLS diagnostics: the `range` log field records parsed byte-range
+values (or `null`), never the raw `Range` header.
