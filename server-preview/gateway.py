@@ -12,24 +12,31 @@ import secrets
 import shutil
 import socket
 from pathlib import Path
-from urllib.parse import urlsplit
-from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError
+from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError, DummyCookieJar
 from yarl import URL
 from browser import Browser
 from thumbnails import PublicResolver, TIKTOK_ID, MAX_COVER_BYTES, image_type, remember_covers
 
-HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
 ROOT = Path(__file__).resolve().parent
 
 
 def config():
     origin = os.environ["MUNINN_WEB_ORIGIN"]
-    p = urlsplit(origin)
-    if p.scheme not in {"https", "http"} or not p.netloc or p.path or p.query or p.fragment or p.username or p.password:
+    p = URL(origin.rstrip("/"))
+    try:
+        host, port = p.host, p.port
+        ip = ipaddress.ip_address(host) if host else None
+    except (ValueError, TypeError):
+        raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin") from None
+    if (p.scheme not in {"https", "http"} or not host or p.user is not None or p.password is not None
+            or p.path or p.query or p.fragment or p.raw_query_string or p.raw_fragment):
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin")
-    if p.scheme != "https" and p.hostname not in {"localhost", "127.0.0.1", "::1"}:
+    # Plain HTTP is permitted only on WireGuard-protected tailnet or loopback IP transport.
+    if p.scheme != "https" and not (ip and (ip in ipaddress.ip_network("100.64.0.0/10") or ip in ipaddress.ip_network("127.0.0.0/8"))):
         raise RuntimeError("Remote access requires HTTPS")
-    return origin, p.netloc.lower()
+    authority = p.host.lower() + ((":" + str(port)) if port else "")
+    return str(p), authority
 
 
 def validate_request(request, origin: str, authority: str):
@@ -84,7 +91,9 @@ async def boundary(request, handler):
         raise web.HTTPForbidden(text="Untrusted proxy or owner identity")
     try:
         response = await handler(request)
-    except web.HTTPException:
+    except web.HTTPException as error:
+        if request.path.startswith("/desktop/"):
+            error.headers["Cache-Control"] = "no-store"
         raise
     except ValueError as error:
         response = web.json_response({"error": str(error)}, status=400)
@@ -185,8 +194,10 @@ def upstream_headers(request):
     # Rust exposes only /health anonymously; the container's Docker HEALTHCHECK
     # arrives from loopback with no Authelia forwarded identity. Keep every other
     # upstream route authenticated using the verified Traefik socket peer.
+    connection_fields = {token.strip().lower() for value in request.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
     headers = {key: value for key, value in request.headers.items()
                if key.lower() in {"host", "origin", "cookie", "content-type", "range", "if-range", "x-muninn-client", "accept"}
+               and key.lower() not in HOP and key.lower() not in connection_fields
                and (request.app["auth_mode"] != "authelia" or key.lower() != "cookie")}
     if request.app["auth_mode"] == "authelia" and request.path != "/health":
         # Never forward arbitrary identity headers; issue internal authentication
@@ -216,6 +227,8 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
 def desktop_path(path):
     # The route namespace is deliberately narrow; path segments are validated
     # before constructing a URL for the remote web adapter.
+    if re.search(r"%(?:2f|5c)", path, re.IGNORECASE):
+        return None
     if not path.startswith("/desktop/"):
         return None
     parts = path[len("/desktop/"):].split("/")
@@ -262,11 +275,12 @@ async def desktop_status(request):
     try:
         timeout = ClientTimeout(total=2, connect=1, sock_read=1)
         async with request.app["desktop_http"].get(
-            desktop_url(request.app["desktop_url"], "/api/library", "limit=1"),
+            desktop_url(request.app["desktop_url"], "/api/library", ""),
             headers={"Authorization": "Bearer " + request.app["desktop_token"]},
             allow_redirects=False, timeout=timeout,
         ) as response:
             if response.status == 200:
+                await response.content.read(4096)
                 state = "available"
             elif response.status in {401, 403}:
                 state = "auth-failure"
@@ -278,13 +292,14 @@ async def desktop_status(request):
 
 
 async def proxy(request):
-    desktop = desktop_path(request.path) if request.app.get("desktop_enabled") else None
+    desktop = desktop_path(request.raw_path.split("?", 1)[0]) if request.app.get("desktop_enabled") else None
     if request.path.startswith("/desktop/") and request.app.get("desktop_enabled") and desktop is None:
         raise web.HTTPNotFound()
     # The Rust adapter remains the operation authority on both cores.
+    connection_fields = {token.strip().lower() for value in request.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
     headers = upstream_headers(request) if desktop is None else {
         key: value for key, value in request.headers.items()
-        if key.lower() in {"content-type", "range", "if-range", "accept", "x-muninn-client"} and key.lower() not in HOP and key.lower() not in {x.strip().lower() for x in request.headers.get("Connection", "").split(",")}
+        if key.lower() in {"content-type", "range", "if-range", "accept", "x-muninn-client"} and key.lower() not in HOP and key.lower() not in connection_fields
     }
     body = await request.read()
     if desktop is None:
@@ -304,16 +319,15 @@ async def proxy(request):
                 raise web.HTTPBadGateway(text="Desktop source unavailable")
             if desktop is not None and upstream.status >= 500:
                 raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
-            return await proxy_response(request, upstream)
+            return await proxy_response(request, upstream, desktop is not None)
     except (OSError, ClientError, asyncio.TimeoutError):
         if desktop is not None:
             raise web.HTTPServiceUnavailable(text="Desktop source unavailable") from None
         raise
 
 
-async def proxy_response(request, upstream):
-    connection_fields = {x.strip().lower() for x in upstream.headers.get("Connection", "").split(",")}
-    desktop = request.path.startswith("/desktop/")
+async def proxy_response(request, upstream, desktop=False):
+    connection_fields = {token.strip().lower() for value in upstream.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
     copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP and key.lower() not in connection_fields and (not desktop or key.lower() not in {"set-cookie", "www-authenticate", "location"})]
     if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
         text = await upstream.text()
@@ -342,17 +356,23 @@ async def proxy_response(request, upstream):
     if desktop:
         copied = [(k, v) for k, v in copied if k.lower() != "cache-control"] + [("Cache-Control", "no-store")]
     response = web.StreamResponse(status=upstream.status, headers=copied)
-    if "Content-Length" in upstream.headers:
-        response.headers["Content-Length"] = upstream.headers["Content-Length"]
     await response.prepare(request)
     if request.method != "HEAD":
         try:
             async for chunk in upstream.content.iter_chunked(256 * 1024):
                 await response.write(chunk)
-        except (ClientError, OSError, asyncio.TimeoutError):
-            request.transport.abort()
+            await response.write_eof()
+        except (ClientError, OSError, asyncio.TimeoutError, ConnectionError):
+            if request.transport is not None:
+                request.transport.abort()
             return response
-    await response.write_eof()
+    else:
+        try:
+            await response.write_eof()
+        except (ClientError, OSError, asyncio.TimeoutError, ConnectionError):
+            if request.transport is not None:
+                request.transport.abort()
+            return response
     return response
 
 def child_environment(client_proxy: bool, inherited: dict[str, str], private: Path):
@@ -460,9 +480,14 @@ def create_app():
     app["auth_mode"] = mode
     app["desktop_url"] = os.environ.get("MUNINN_DESKTOP_URL", "")
     app["desktop_token"] = os.environ.get("MUNINN_DESKTOP_TOKEN", "")
-    if app["desktop_url"]:
-        parsed = urlsplit(app["desktop_url"])
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+    if app["desktop_url"] and mode == "authelia":
+        try:
+            parsed = URL(app["desktop_url"])
+            _ = parsed.port
+            if (parsed.scheme not in {"https", "http"} or not parsed.host or parsed.user is not None
+                    or parsed.password is not None or parsed.path or parsed.query or parsed.fragment):
+                app["desktop_url"] = ""
+        except (ValueError, TypeError):
             app["desktop_url"] = ""
     app["desktop_http"] = None
     app["desktop_enabled"] = desktop_enabled(mode, app["desktop_url"], app["desktop_token"])
@@ -473,7 +498,7 @@ def create_app():
     app.router.add_get("/capture/status", client_capture_status)
     if app["desktop_enabled"]:
         async def desktop_context(app):
-            app["desktop_http"] = ClientSession(timeout=ClientTimeout(total=30, connect=3, sock_read=60), trust_env=False, auto_decompress=False)
+            app["desktop_http"] = ClientSession(cookie_jar=DummyCookieJar(), timeout=ClientTimeout(total=30, connect=3, sock_read=60), trust_env=False, auto_decompress=False)
             try:
                 yield
             finally:

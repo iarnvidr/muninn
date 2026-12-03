@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from aiohttp import web
+from aiohttp import web, make_mocked_request
+from yarl import URL
 from multidict import CIMultiDict
 from browser import Browser
 from thumbnails import safe_cover_url, remember_covers, image_type, PublicResolver
@@ -198,6 +199,11 @@ class GatewayAutheliaTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNone(desktop_path(path))
 
+    def test_encoded_slashes_are_rejected_from_actual_aiohttp_raw_path(self):
+        request = make_mocked_request('GET', '/desktop/api%2Flibrary')
+        self.assertIsNone(desktop_path(request.raw_path.split('?', 1)[0]))
+        self.assertEqual(desktop_path('/desktop/api/library'), '/api/library')
+
     def test_desktop_outage_never_replays_locally(self):
         async def check():
             calls = []
@@ -213,7 +219,7 @@ class GatewayAutheliaTests(unittest.TestCase):
                 read=AsyncMock(return_value=b''))
             with self.assertRaises(web.HTTPServiceUnavailable):
                 await proxy(request)
-            self.assertEqual([str(url) for url in calls], ['http://fixed.invalid/api/library'])
+            self.assertEqual(calls, [URL('http://fixed.invalid/api/library')])
         asyncio.run(check())
 
     def test_gateway_auth_is_not_a_spoofable_forwarded_header(self):
