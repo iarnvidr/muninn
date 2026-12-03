@@ -516,31 +516,38 @@ fn dir_size(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs `ffmpeg -i source` (no output, so it only prints stream information) and
-/// parses the result. Failure or timeout yields an empty probe, which means
-/// "encode, duration unknown".
+/// Runs `ffmpeg -i source` (no output, so it only prints stream information).
 fn probe_media(ffmpeg: &str, source: &str) -> MediaProbe {
-    probe_input(ffmpeg, source, &[])
+    probe_input(ffmpeg, source, &[], &[]).0
 }
 
-/// Probe a completed local file without permitting network or playlist inputs.
+/// Verify a completed local file without permitting network or playlist inputs.
+/// A container header alone is not evidence that any media can be played.
 pub fn probe_cached_duration(ffmpeg: &str, source: &str) -> Option<f64> {
-    probe_input(ffmpeg, source, &[
-        "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mp3,ogg,wav,aac,flac",
-    ]).duration
+    let (probe, success) = probe_input(ffmpeg, source, &[
+        "-xerror", "-abort_on", "empty_output", "-protocol_whitelist", "file",
+        "-format_whitelist", "mov,matroska,webm,mp3,ogg,wav,aac,flac",
+    ], &[
+        "-map", "0:V:0?", "-map", "0:a:0?", "-t", "1", "-f", "null", "-",
+    ]);
+    if !success || (probe.video.is_none() && probe.audio.is_none()) {
+        return None;
+    }
+    probe.duration
 }
 
-fn probe_input(ffmpeg: &str, source: &str, input_options: &[&str]) -> MediaProbe {
+fn probe_input(ffmpeg: &str, source: &str, input_options: &[&str], output_options: &[&str]) -> (MediaProbe, bool) {
     let Ok(mut child) = Command::new(ffmpeg)
         .args(["-nostdin", "-hide_banner"])
         .args(input_options)
         .args(["-i", source])
+        .args(output_options)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
     else {
-        return MediaProbe::default();
+        return (MediaProbe::default(), false);
     };
     let mut stderr = child.stderr.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -550,18 +557,19 @@ fn probe_input(ffmpeg: &str, source: &str, input_options: &[&str]) -> MediaProbe
         String::from_utf8_lossy(&bytes).into_owned()
     });
     let started = Instant::now();
-    loop {
+    let success = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) if started.elapsed() < PROBE_TIMEOUT => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                break false;
             }
         }
-    }
-    parse_probe(&reader.join().unwrap_or_default())
+    };
+    // The desktop header-only probe normally exits nonzero (no output file).
+    (parse_probe(&reader.join().unwrap_or_default()), success)
 }
 
 /// Parses the stderr of `ffmpeg -i`: container duration and the first video and

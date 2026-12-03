@@ -515,7 +515,10 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     let card = Item { video_id: "bbbbbbbbbbb".into(), title: "Related".into(),
         thumbnail: Some(format!("{PRIVATE_URL}/related")), ..Default::default() };
     h.core.ingest_video(VideoIngest { video_id: "aaaaaaaaaaa".into(), title: "Video".into(),
-        thumbnail: Some(format!("{PRIVATE_URL}/metadata")), related: vec![card.clone()], ..Default::default() }).unwrap();
+        thumbnail: Some(format!("{PRIVATE_URL}/metadata")), related: vec![card.clone()],
+        description: Some(format!("See {PRIVATE_URL}/description")), ..Default::default() }).unwrap();
+    h.core.content.put_json(muninn_core::content::KIND_COMMENTS, "aaaaaaaaaaa",
+        &json!({"comments":[{"text":format!("See {PRIVATE_URL}/comment")}]}), None, h.core.now()).unwrap();
     h.core.ingest_feed(FeedIngest { kind: "home".into(), source_url: Some(format!("{PRIVATE_URL}/feed")),
         items: vec![card], ..Default::default() }).unwrap();
     let diagnostic = format!("{PRIVATE_DIAGNOSTIC} at {}", h.core.paths.data_dir.display());
@@ -526,6 +529,8 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
 
     let (_, bytes) = private_body(&h, request("GET", "/api/video/aaaaaaaaaaa", Some(&cookie), ""), StatusCode::OK).await;
     let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(detail["meta"].get("description").is_none());
+    assert!(detail.get("comments").is_none());
     for (item, expected) in [(&detail["meta"], "/thumb/aaaaaaaaaaa"),
         (&detail["related"][0], "/thumb/bbbbbbbbbbb"), (&detail["meta"]["related"][0], "/thumb/bbbbbbbbbbb")] {
         assert!(item.get("thumbnail").is_none());
@@ -556,22 +561,31 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     // Projection does not mutate the underlying desktop representation.
     let native = h.core.video_detail("aaaaaaaaaaa").unwrap();
     assert!(native["meta"]["thumbnail"].as_str().is_some_and(|url| url.starts_with(PRIVATE_URL)));
+    assert!(native["meta"]["description"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
+    assert!(native["comments"]["comments"][0]["text"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
     assert!(native["entries"][0]["error"].as_str().is_some_and(|text| text.contains(PRIVATE_DIAGNOSTIC)));
 }
 
 #[cfg(unix)]
 fn playback_probe_harness() -> Harness {
     use std::os::unix::fs::PermissionsExt;
+    static SCRIPTS: Mutex<()> = Mutex::new(());
+    let _serial = SCRIPTS.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("tools");
     std::fs::create_dir(&bin).unwrap();
     let ffmpeg = bin.join("ffmpeg");
     std::fs::write(&ffmpeg, r#"#!/bin/sh
 if [ "$1" = -version ]; then echo 'ffmpeg fixture'; exit 0; fi
-for input do :; done
-if [ "$(cat "$input")" = 'fixture media' ]; then
-    echo '  Duration: 00:02:00.00, start: 0.000000' >&2
-fi
+while [ "$#" -gt 1 ] && [ "$1" != -i ]; do shift; done
+case "$(cat "$2")" in
+    'fixture media'|'broken media')
+        echo '  Duration: 00:02:00.00, start: 0.000000' >&2
+        echo '  Stream #0:0: Video: h264, yuv420p, 640x360' >&2
+        [ "$(cat "$2")" = 'fixture media' ] && exit 0
+        ;;
+    'duration only') echo '  Duration: 00:02:00.00, start: 0.000000' >&2; exit 0 ;;
+esac
 exit 1
 "#).unwrap();
     std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -704,6 +718,9 @@ async fn playback_ingest_limits_stream_progress_to_published_segments() {
 #[tokio::test]
 async fn playback_ingest_never_completes_from_unverified_duration() {
     use muninn_core::videodb::STATUS_COMPLETE;
+    #[cfg(unix)]
+    let h = playback_probe_harness();
+    #[cfg(not(unix))]
     let h = harness();
     let cookie = h.login().await;
     let id = "aaaaaaaaaaa";
@@ -726,7 +743,19 @@ async fn playback_ingest_never_completes_from_unverified_duration() {
     std::fs::write(&path, b"unprobeable fixture").unwrap();
     h.core.video.set_file(&entry_id, path.to_str().unwrap(), "mp4", None, None, false).unwrap();
     h.core.video.set_status(&entry_id, STATUS_COMPLETE, None, h.core.now()).unwrap();
-    private_body(&h, post(), StatusCode::OK).await;
-    assert_eq!(h.core.content.get_progress(id).unwrap().unwrap().duration_seconds, None);
-    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
+    h.core.set_now_for_tests(Some(progress.updated_at + 1000));
+    let cached_post = || request("POST", "/api/ingest/playback", Some(&cookie),
+        r#"{"video_id":"aaaaaaaaaaa","position_seconds":500,"duration_seconds":600,"started":true,"paused":true}"#);
+    for invalid in [b"".as_slice(), b"unprobeable fixture".as_slice(), b"duration only".as_slice(), b"broken media".as_slice()] {
+        std::fs::write(&path, invalid).unwrap();
+        let (headers, _) = private_body(&h, cached_post(), StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(headers[header::RETRY_AFTER], "2");
+        let unchanged = h.core.content.get_progress(id).unwrap().unwrap();
+        assert_eq!(unchanged.position_seconds, 2.0);
+        assert_eq!(unchanged.duration_seconds, None);
+        assert_eq!(unchanged.updated_at, progress.updated_at);
+        assert!(h.core.video.kv_get(&format!("started:{id}")).unwrap().is_none());
+        assert!(!h.core.playback_active(id));
+        assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
+    }
 }

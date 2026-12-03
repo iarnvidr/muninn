@@ -36,10 +36,30 @@ fn scrub(value: &mut Value) {
     }
 }
 
+/// Descriptions and comment documents are upstream free text and may embed
+/// URLs. Do not copy them into the PWA detail response.
+fn project_detail(detail: &Value) -> Value {
+    let meta = detail["meta"].as_object().map(|meta| {
+        ["video_id", "title", "channel", "channel_id", "duration_seconds", "view_count",
+            "published_text", "is_live", "related", "captured_at"]
+            .into_iter().filter_map(|key| meta.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect::<serde_json::Map<String, Value>>()
+    });
+    let mut projected = json!({
+        "video_id": detail["video_id"], "meta": meta,
+        "has_more_comments": detail["has_more_comments"], "related": detail["related"],
+        "entries": detail["entries"], "position_seconds": detail["position_seconds"],
+        "watch_height": detail["watch_height"], "serves": detail["serves"],
+    });
+    scrub(&mut projected);
+    projected
+}
+
 pub(super) async fn serve(state: &WebState, mut req: Request) -> Response {
     let path = req.uri().path();
     let api = path.starts_with("/api/");
     let tools = path == "/api/tools";
+    let detail = path.starts_with("/api/video/");
     let head = req.method() == Method::HEAD;
     if api && head { *req.method_mut() = Method::GET; }
     let native = forward(state, req).await;
@@ -76,6 +96,8 @@ pub(super) async fn serve(state: &WebState, mut req: Request) -> Response {
                         "js_runtime": {"found":value["js_runtime"]["found"]},
                         "can_merge":value["can_merge"],
                     });
+                } else if detail {
+                    value = project_detail(&value);
                 } else {
                     scrub(&mut value);
                 }

@@ -1,19 +1,18 @@
 //! Owner-only projection of Core's device-local playback contract. Never
 //! forward a browser-supplied HLS path, directory, source index or token.
-use super::{error, forward, WebState};
+use super::{error, WebState};
 use axum::{
-    body::{to_bytes, Body},
-    extract::Request,
+    body::Body,
+    extract::{Query, Request},
     http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use muninn_core::{local_playback::probe_cached_duration, model::PlaybackIngest, range, stream::{read_hls_manifest, MAX_HLS_MANIFEST}, util::valid_video_id, videodb::split_entry_id, Core};
 use serde_json::{json, Map, Value};
-use std::{collections::VecDeque, path::{Path, PathBuf}, sync::Mutex, time::SystemTime};
+use std::{collections::{HashMap, VecDeque}, path::{Path, PathBuf}, sync::Mutex, time::SystemTime};
 use tokio::io::AsyncReadExt;
 
-const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 const PLAYLIST: &str = "index.m3u8";
 const RECORDED_START: &str = "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES";
 const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
@@ -238,40 +237,37 @@ fn playlist_response(text: String, headers: &HeaderMap) -> Response {
     response.header(header::CONTENT_LENGTH, bytes.len()).body(Body::from(bytes)).unwrap()
 }
 
-pub(super) async fn serve(state: &WebState, mut req: Request) -> Response {
+fn retry_after(mut response: Response) -> Response {
+    response.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
+    response
+}
+
+pub(super) async fn serve(state: &WebState, req: Request) -> Response {
     let Some(route) = route(req.method(), req.uri().path()) else {
         return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
     };
     let head = req.method() == Method::HEAD;
     let mut response = match route {
         Route::Status(id) => {
-            let id = id.to_owned();
-            // HEAD must use the same validated representation as GET, even
-            // though the inner router would strip its HEAD response body.
-            if head { *req.method_mut() = Method::GET; }
-            let response = forward(state, req).await;
-            if !response.status().is_success() {
-                if response.status() == StatusCode::CONFLICT {
-                    let mut busy = error(StatusCode::CONFLICT, "Playback preparation is busy; try again shortly");
-                    busy.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
-                    busy
-                } else {
-                    error(response.status(), "Could not read playback status")
+            let status = if req.method() == Method::POST {
+                let Ok(Query(query)) = Query::<HashMap<String, String>>::try_from_uri(req.uri()) else {
+                    return error(StatusCode::BAD_REQUEST, "Invalid watch query");
+                };
+                let audio = query.get("audio").is_some_and(|v| v == "1");
+                let core = state.core.clone();
+                let video_id = id.to_owned();
+                match tokio::task::spawn_blocking(move || core.watch_open_for_web(&video_id, audio)).await {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(muninn_core::Error::Conflict(_))) => return retry_after(error(StatusCode::CONFLICT, "Playback preparation is busy; try again shortly")),
+                    Ok(Err(muninn_core::Error::BadRequest(_))) => return error(StatusCode::BAD_REQUEST, "Could not read playback status"),
+                    Ok(Err(muninn_core::Error::NotFound(_))) => return error(StatusCode::NOT_FOUND, "Could not read playback status"),
+                    _ => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read playback status"),
                 }
             } else {
-                match to_bytes(response.into_body(), MAX_DOCUMENT).await.ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
-                    Some(status) => {
-                        let retry = status["playback"]["reason"] == "busy";
-                        let mut projected = Json(project_status(&state.core, &id, &status)).into_response();
-                        if retry {
-                            projected.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
-                        }
-                        projected
-                    }
-                    None => error(StatusCode::BAD_GATEWAY, "Could not read playback status"),
-                }
-            }
+                state.core.watch_status_for_web(id)
+            };
+            let projected = Json(project_status(&state.core, id, &status)).into_response();
+            if status["playback"]["reason"] == "busy" { retry_after(projected) } else { projected }
         }
         Route::Media(id, name) => {
             let job = MediaJob::parse(req.uri().query());
@@ -292,26 +288,26 @@ const MAX_HEIGHT: u32 = 4320;
 // Entry durations can be seeded by /api/cache, even for files that later
 // finish downloading. Cache probe results by file identity, not video facts.
 #[derive(Default)]
-pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, SystemTime, u64, Option<f64>)>>);
+pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, SystemTime, u64, f64)>>);
 
 impl CachedDurations {
     fn duration(&self, core: &Core, path: &str, file: &std::fs::Metadata) -> Option<f64> {
         let modified = file.modified().ok()?;
         let len = file.len();
-        // At most one probe at a time. Other reports can still record progress.
+        // At most one probe at a time. Contending reports must retry.
         let mut cache = self.0.try_lock().ok()?;
         if let Some((_, _, _, duration)) = cache.iter().find(|(p, m, l, _)| p.as_path() == Path::new(path) && *m == modified && *l == len) {
-            return *duration;
+            return Some(*duration);
         }
         let ffmpeg = core.tools().ffmpeg.path?;
-        let duration = probe_cached_duration(&ffmpeg, path);
+        let duration = probe_cached_duration(&ffmpeg, path)?;
         let current = std::fs::metadata(path).ok()?;
         if !current.is_file() || current.len() != len || current.modified().ok()? != modified {
             return None;
         }
         if cache.len() >= 128 { cache.pop_front(); }
         cache.push_back((path.into(), modified, len, duration));
-        duration
+        Some(duration)
     }
 }
 
@@ -366,13 +362,13 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
     }
 
     let unavailable = || error(StatusCode::CONFLICT, "No playable media is available for this video");
-    let cached = core.best_complete_entry(&report.video_id).and_then(|entry| {
-        let path = entry.file_path?;
-        let file = std::fs::metadata(&path).ok()?;
-        (file.is_file() && file.len() > 0).then_some((path, file))
-    });
-    let duration = if let Some((path, file)) = cached {
-        durations.duration(core, &path, &file)
+    let unverified = || retry_after(error(StatusCode::SERVICE_UNAVAILABLE, "Could not verify cached playback; try again shortly"));
+    let cached = core.best_complete_entry(&report.video_id).and_then(|entry| entry.file_path);
+    let duration = if let Some(path) = cached {
+        let Ok(file) = std::fs::metadata(&path) else { return unverified(); };
+        if !file.is_file() || file.len() == 0 { return unverified(); }
+        let Some(duration) = durations.duration(core, &path, &file) else { return unverified(); };
+        Some(duration)
     } else if let Some(job) = core.stream_job(&report.video_id) {
         let (attempt, duration) = {
             let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,7 +384,8 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
     } else {
         return unavailable();
     };
-    // Unknown full duration is fine for resume points and leases, not for cleanup.
+    // Only a growing stream may have unknown full duration: the published
+    // prefix still bounds resume points, and unknown duration prevents cleanup.
     report.duration_seconds = duration.filter(|&d| d.is_finite() && d > 0.0);
     if let Some(d) = report.duration_seconds {
         if position > d + TIME_TOLERANCE { return bad_time(); }
@@ -435,4 +432,39 @@ async fn serve_media(core: &Core, id: &str, job: Option<MediaJob>, name: &str, m
     // file (Range serving holds the opened handle for the rest of the response).
     if job.directory(core, id).as_ref() != Some(&dir) { return missing(); }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use muninn_core::{videodb::{EntryRow, STATUS_COMPLETE}, CoreConfig};
+
+    #[test]
+    fn contended_cached_probe_does_not_record_progress_or_first_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(CoreConfig { data_dir: dir.path().into(), spawn_workers: false,
+            tool_dirs: Some(vec![]), ..Default::default() }).unwrap();
+        let id = "aaaaaaaaaaa";
+        let path = core.paths.video_dir.join("cached.mp4");
+        std::fs::write(&path, b"probe fixture").unwrap();
+        let mut entry = EntryRow::new(id, "360", "360", "manual", 1);
+        entry.status = STATUS_COMPLETE.into();
+        entry.file_path = Some(path.display().to_string());
+        core.video.insert_entry(&entry).unwrap();
+        let file = std::fs::metadata(&path).unwrap();
+        let durations = CachedDurations::default();
+        let mut cache = durations.0.lock().unwrap();
+        cache.push_back((path, file.modified().unwrap(), file.len(), 120.0));
+        let report = br#"{"video_id":"aaaaaaaaaaa","position_seconds":5,"started":true,"paused":true}"#;
+        let denied = ingest(&core, &durations, report);
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(denied.headers()[header::RETRY_AFTER], "2");
+        assert!(core.content.get_progress(id).unwrap().is_none());
+        assert!(core.video.kv_get(&format!("started:{id}")).unwrap().is_none());
+        assert!(!core.playback_active(id));
+        assert_eq!(core.cleanup_preview().unwrap(), json!([]));
+        drop(cache);
+        assert_eq!(ingest(&core, &durations, report).status(), StatusCode::OK);
+        assert_eq!(core.content.get_progress(id).unwrap().unwrap().duration_seconds, Some(120.0));
+    }
 }

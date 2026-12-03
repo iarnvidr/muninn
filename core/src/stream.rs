@@ -78,6 +78,7 @@ pub struct StreamState {
     pub audio_only: bool,
 }
 
+#[derive(Debug)]
 pub struct StreamJob {
     pub video_id: String,
     pub state: Mutex<StreamState>,
@@ -89,6 +90,7 @@ pub struct StreamJob {
 pub struct StartError {
     pub reason: FailureReason,
     pub message: String,
+    pub(crate) disk_job: Option<Arc<StreamJob>>,
 }
 
 #[derive(Default)]
@@ -485,6 +487,7 @@ impl Core {
             let guard = self.streams.start_lock.lock().unwrap_or_else(|e| e.into_inner());
             match self.admit_existing(video_id, audio_only) {
                 Admit::Join(job) => {
+                    self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
                     self.stream_event("info", "stream.joined", &job, json!({"explicit":true}));
                     return Ok(job);
                 }
@@ -601,16 +604,6 @@ impl Core {
             return Err(Error::Conflict("this video is already cached".into()));
         }
         let facts = self.facts_for(video_id);
-        // Reject before registering a job, touching the previous entry or preempting downloads.
-        let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
-        if let Ok(short) = self.enforce_caps(estimate) {
-            if short > 0 {
-                // Fresh admission can only have a terminal predecessor. Do not let
-                // it mask the new admission error in watch_status.
-                self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
-                return Err(Error::other(format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1)));
-            }
-        }
         let hls_dir = hls_dir_for(&self.paths.cache_dir, video_id, &variant);
         let job = Arc::new(StreamJob {
             video_id: video_id.to_string(),
@@ -626,11 +619,27 @@ impl Core {
                 ..StreamState::default()
             }),
         });
+        // A refusal must not touch the previous entry or preempt downloads.
+        let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
+        if let Ok(short) = self.enforce_caps(estimate) {
+            if short > 0 {
+                let message = format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1);
+                if !allow_preemption { return Err(Error::other(message)); }
+                // Preserve the native failed-job response without registering a
+                // pipeline or retaining rejected jobs outside the bounded map.
+                self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+                self.fail_stream(&job, &Failure::new(FailureReason::DiskSpace, &message));
+                let message = job.state.lock().unwrap_or_else(|e| e.into_inner()).error.clone().unwrap_or(message);
+                self.remember_start_error(video_id, StartError { reason: FailureReason::DiskSpace, message, disk_job: Some(job.clone()) });
+                return Ok(job);
+            }
+        }
         let preempted = if allow_preemption { self.preempt_speculative() } else { 0 };
         let _ = std::fs::remove_dir_all(&hls_dir);
         std::fs::create_dir_all(&hls_dir)?;
         let running_jobs = self.running_count();
         self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
+        self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
         self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
         // Make the entry visible right away (status downloading) so the UI, the disk caps and the rules see it.
         let decision = retention_for_request(&self.video.rules(), &facts);
@@ -1115,13 +1124,17 @@ impl Core {
             "stream.failed",
             json!({"video_id":video_id,"origin":"explicit","phase":"admission","reason":reason.as_str(),"retryable":reason.retryable(),"attempt":0,"elapsed_ms":0,"error":message}),
         );
+        self.remember_start_error(video_id, StartError { reason, message, disk_job: None });
+        reason
+    }
+
+    fn remember_start_error(&self, video_id: &str, error: StartError) {
         // Rejected opens can use distinct IDs too. Do not retain them indefinitely.
         let mut errors = self.streams.errors.lock().unwrap_or_else(|e| e.into_inner());
         if errors.len() >= MAX_START_ERRORS && !errors.contains_key(video_id) {
             if let Some(evict) = errors.keys().next().cloned() { errors.remove(&evict); }
         }
-        errors.insert(video_id.to_string(), StartError { reason, message });
-        reason
+        errors.insert(video_id.to_string(), error);
     }
 }
 
@@ -1856,7 +1869,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         for kind in [crate::content::KIND_META, crate::content::KIND_COMMENTS] {
             r.core.content.put_json(kind, ID, &json!({}), Some(60_000), now).unwrap();
         }
-        let status = r.core.watch_open(ID, false).unwrap();
+        let status = r.core.watch_open_for_web(ID, false).unwrap();
         assert_eq!(status["playback"]["reason"], "disk_space");
         assert_eq!(status["playback"]["retryable"], true);
         assert!(r.core.stream_job(ID).is_none());
@@ -1877,14 +1890,55 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         // TikTok watch metadata is supplied by capture; these opens use no network.
         for n in 0..MAX_START_ERRORS + 22 {
             let id = format!("tt_{n:015}");
-            let status = r.core.watch_open(&id, false).unwrap();
+            let status = r.core.watch_open_for_web(&id, false).unwrap();
             assert_eq!(status["playback"]["reason"], "disk_space");
-            assert_eq!(r.core.watch_status(&id)["playback"]["reason"], "disk_space");
+            assert_eq!(r.core.watch_status_for_web(&id)["playback"]["reason"], "disk_space");
         }
         assert_eq!(r.core.streams.errors.lock().unwrap().len(), MAX_START_ERRORS);
         assert!(r.core.streams.jobs.lock().unwrap().is_empty());
         assert!(r.core.video.list_entries().unwrap().is_empty());
         assert_eq!(r.ytdlp_calls(), 0);
+    }
+
+    #[test]
+    fn native_watch_keeps_loading_and_failed_hls_shapes_on_disk_rejection() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        let core = &r.core;
+        let mut settings = core.video.settings();
+        settings.min_free_bytes = 1 << 60;
+        core.video.put_settings(&settings).unwrap();
+        // Metadata for TikTok comes only from capture, not a worker.
+        let id = "tt_123456789012345";
+        let idle = json!({
+            "video_id": id, "meta_state": "loading", "meta_error": null,
+            "comments_loading": false, "comments_count": 0, "has_more_comments": false,
+            "playback": {"state": "none", "ready": false},
+            "completion_policy": core.completion_policy(id),
+        });
+        assert!(core.watch_status(id) == idle, "native Watch idle shape changed");
+        let opened = core.watch_open(id, true).unwrap();
+        let playback = &opened["playback"];
+        let expected_url = format!("/h/{}/{id}.audio/index.m3u8", core.token());
+        // Do not include the native URL in assertion output.
+        assert!(playback["url_path"].as_str() == Some(expected_url.as_str()), "wrong native HLS path");
+        assert!(playback["error"].as_str().is_some_and(|s| s.starts_with("not enough disk:")));
+        assert!(playback["started_ms"].as_i64().is_some());
+        let mut expected = idle;
+        expected["playback"] = json!({
+            "state": "error", "phase": "failed", "kind": "hls", "entry_id": format!("{id}.audio"),
+            "variant": "audio", "height": null, "ready": false, "progress": 0.0,
+            "error": playback["error"], "reason": "disk_space", "retryable": true, "attempt": 1,
+            "segments": 0, "duration_seconds": null, "audio_only": true, "url_path": expected_url,
+            "started_ms": playback["started_ms"], "start_budget_ms": core.tuning().worst_case_start().as_millis() as u64,
+            "first_segment_ms": null, "time_to_first_segment_ms": null,
+        });
+        assert!(opened == expected, "native watch open shape changed");
+        assert!(core.watch_status(id) == expected, "native watch poll shape changed");
+        assert!(core.stream_job(id).is_none(), "rejection did not register a pipeline");
+        let web_error = json!({
+            "state": "error", "ready": false, "error": playback["error"], "reason": "disk_space", "retryable": true,
+        });
+        assert!(core.watch_status_for_web(id)["playback"] == web_error, "web disk error shape changed");
     }
 
     #[test]

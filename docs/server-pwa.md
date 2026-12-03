@@ -112,12 +112,21 @@ verified immutable digest for rollout.
 ## Access boundary
 
 The browser-facing adapter exposes only library/feed reads, cache requests,
-retry/cancel/keep, authenticated range reads of completed files, and thumbnails. It dispatches these into
-the existing localhost router **in-process after authentication**, without opening
-an internal TCP server or capture proxy. The core's original Host/token checks
-are left intact. The gateway deliberately does not expose local-path imports,
-settings mutation, tool installation, native open hooks, captured browser cookies,
-proxy/CA state, or stream/HLS endpoints.
+retry/cancel/keep, authenticated video detail and Watch, playback reports, range
+reads of completed files, and thumbnails. Requests use the shared Core
+**in-process after authentication**, without opening an internal TCP server or
+capture proxy. The core's original Host/token checks are left intact. The gateway
+exposes same-origin Watch playlists and segments, not the native stream/HLS
+routes, local-path imports, settings mutation, tool installation, native open
+hooks, captured browser cookies, or proxy/CA state.
+
+The PWA video detail projection omits metadata descriptions and comment documents
+entirely, so URLs embedded in them are not returned. Structured upstream source
+and thumbnail URLs are not forwarded; media and thumbnail links point to this
+server. Other display strings such as titles are not a general-purpose URL filter.
+Cached playback reports require a local probe that can decode a media sample and
+verify a positive duration before progress is saved. Unverified reports can be retried
+(`503` with `Retry-After`); browser-supplied duration never sets the saved bound.
 
 Login attempts and session counts are bounded. Exact Host and Origin checks plus
 `X-Muninn-Client: pwa` protect mutations, including login/logout. No wildcard CORS.

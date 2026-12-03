@@ -204,6 +204,15 @@ impl Core {
 
     /// Starts whatever is missing and returns the current status.
     pub fn watch_open(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Result<Value> {
+        self.watch_open_inner(video_id, audio_only, false)
+    }
+
+    /// Watch inputs for the server/PWA adapter, not a native wire response.
+    pub fn watch_open_for_web(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Result<Value> {
+        self.watch_open_inner(video_id, audio_only, true)
+    }
+
+    fn watch_open_inner(self: &Arc<Self>, video_id: &str, audio_only: bool, web: bool) -> Result<Value> {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -218,19 +227,14 @@ impl Core {
             let _ = self.video.touch(&entry.id, self.now());
         } else {
             // Failures are reported through the status, not raised here.
-            match self.start_stream(video_id, audio_only) {
-                Ok(_) => {
-                    self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
-                }
-                Err(e) => {
-                    fetch_meta = self.record_start_error(video_id, &e) != crate::stream_diag::FailureReason::Busy;
-                }
+            if let Err(e) = self.start_stream(video_id, audio_only) {
+                fetch_meta = self.record_start_error(video_id, &e) != crate::stream_diag::FailureReason::Busy;
             }
         }
         if fetch_meta {
             self.ensure_meta(video_id);
         }
-        Ok(self.watch_status(video_id))
+        Ok(self.watch_status_inner(video_id, web))
     }
 
     pub fn best_complete_entry(&self, video_id: &str) -> Option<EntryRow> {
@@ -273,6 +277,15 @@ impl Core {
     }
 
     pub fn watch_status(&self, video_id: &str) -> Value {
+        self.watch_status_inner(video_id, false)
+    }
+
+    /// Includes web-only idle/retry hints for projection by the server adapter.
+    pub fn watch_status_for_web(&self, video_id: &str) -> Value {
+        self.watch_status_inner(video_id, true)
+    }
+
+    fn watch_status_inner(&self, video_id: &str, web: bool) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
         let fetch = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned();
@@ -283,8 +296,9 @@ impl Core {
             (false, Some(MetaFetch::Running)) => ("loading", None),
             (false, Some(MetaFetch::Busy { .. })) => ("error", Some(META_BUSY.into())),
             (false, Some(MetaFetch::Finished { error, .. })) if error.is_some() => ("error", error),
-            (false, _) => ("idle", None),
+            (false, _) => (if web { "idle" } else { "loading" }, None),
         };
+        let admission_error = self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned();
         let playback = if let Some(e) = self.best_complete_entry(video_id) {
             if let Some(local)=self.local_playback_status(&e.id) {local} else {
             json!({
@@ -292,7 +306,10 @@ impl Core {
                 "url_path": format!("/media/{}", e.id), "progress": 1.0,
             })
             }
-        } else if let Some(job) = self.stream_job(video_id) {
+        } else if let Some(job) = self.stream_job(video_id).or_else(|| {
+            // Only native consumers see the legacy terminal HLS job shape.
+            if web { None } else { admission_error.as_ref()?.disk_job.clone() }
+        }) {
             let s = job.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let (segments, finished) = playlist_progress(&job.hls_dir);
             let ready = (segments >= 2 || finished) && matches!(s.phase.as_str(), "caching" | "done");
@@ -305,13 +322,15 @@ impl Core {
                 "started_ms": s.started_ms, "start_budget_ms": self.streams.tuning.lock().unwrap_or_else(|e| e.into_inner()).worst_case_start().as_millis() as u64, "first_segment_ms": s.first_segment_ms,
                 "time_to_first_segment_ms": s.first_segment_ms.map(|f| f - s.started_ms),
             })
-        } else if let Some(err) = self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned() {
+        } else if let Some(err) = admission_error {
             json!({"state": "error", "ready": false, "error": err.message, "reason": err.reason.as_str(), "retryable": err.reason.retryable()})
         } else {
             json!({"state": "none", "ready": false})
         };
         let comments_count=self.content.get_json(crate::content::KIND_COMMENTS,video_id,now).ok().flatten().and_then(|v|v["comments"].as_array().map(|a|a.len())).unwrap_or(0);
-        json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "meta_retryable": meta_retryable, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)})
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+        if web { status["meta_retryable"] = json!(meta_retryable); }
+        status
     }
 }
 
@@ -333,7 +352,7 @@ mod tests {
     fn wait_for_meta_error(core: &Core, id: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let status = core.watch_status(id);
+            let status = core.watch_status_for_web(id);
             if status["meta_state"] == "error" && status["meta_error"] != META_BUSY {
                 assert_eq!(status["meta_error"], META_WORKER_FAILED);
                 assert_eq!(status["comments_loading"], false);
@@ -362,8 +381,8 @@ mod tests {
             core.meta_fetches.lock().unwrap().insert(format!("worker{n:05}"), MetaFetch::Running);
         }
         let id = "aaaaaaaaaaa";
-        let opened = core.watch_open(id, false).unwrap();
-        let polled = core.watch_status(id);
+        let opened = core.watch_open_for_web(id, false).unwrap();
+        let polled = core.watch_status_for_web(id);
         for status in [opened, polled] {
             assert_eq!(status["meta_state"], "error");
             assert_eq!(status["meta_error"], META_BUSY);
@@ -394,7 +413,7 @@ mod tests {
         let entry = core.best_complete_entry(id).unwrap();
         assert!(entry.protected);
         assert_eq!(std::fs::read(entry.file_path.unwrap()).unwrap().as_slice(), b"import fixture");
-        let status = core.watch_status(id);
+        let status = core.watch_status_for_web(id);
         assert_eq!(status["meta_state"], "ready", "imported metadata is still available");
         assert_eq!(status["meta_retryable"], true);
         assert_eq!(status["comments_loading"], false);
@@ -582,7 +601,8 @@ mod tests {
         let s = core.watch_status("aaaaaaaaaaa");
         assert_eq!(s["playback"]["state"], "cached");
         assert_eq!(s["playback"]["url_path"], "/media/aaaaaaaaaaa.480");
-        assert_eq!(s["meta_state"], "idle");
+        assert_eq!(s["meta_state"], "loading");
+        assert_eq!(core.watch_status_for_web("aaaaaaaaaaa")["meta_state"], "idle");
         // Opening it never starts a stream.
         let (_d2, core2) = test_core(None, None);
         assert!(core2.stream_job("aaaaaaaaaaa").is_none());
