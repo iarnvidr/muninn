@@ -7,6 +7,7 @@
 //! service; this extraction does not enable remote access or change defaults.
 
 pub mod backend;
+pub mod web;
 pub use backend::EmbeddedBackend;
 use muninn_protocol::{WatchBackend, WatchRequest};
 
@@ -714,6 +715,21 @@ impl Service {
             }
         };
         Ok(Service { core, addr, proxy, _runtime: runtime })
+    }
+
+    /// Starts an explicitly configured second listener on the existing runtime
+    /// and Core. Never changes the local API address or capture proxy.
+    #[cfg(target_os = "macos")]
+    pub fn start_desktop_remote_from_env(&self) {
+        let result = web::DesktopRemote::from_env().and_then(|remote| {
+            if let Some(remote) = remote {
+                remote.start(self.core.clone(), self._runtime.handle())?;
+            }
+            Ok(())
+        });
+        if let Err(status) = result {
+            eprintln!("muninn: optional desktop remote listener inactive: {status}");
+        }
     }
 
     /// `http://127.0.0.1:<port>` of the capture proxy the YouTube web views use.

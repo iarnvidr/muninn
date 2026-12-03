@@ -264,7 +264,10 @@ fn main() {
             trust::start_monitor(&shell);
             e2e::start(&shell);
             #[cfg(target_os = "macos")]
-            install_menu(app.handle())?;
+            {
+                install_menu(app.handle())?;
+                shell.service.start_desktop_remote_from_env();
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

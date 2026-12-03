@@ -16,6 +16,11 @@ use serde_json::json;
 use std::{collections::HashMap, net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tower::ServiceExt;
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod desktop;
+#[cfg(target_os = "macos")]
+pub(crate) use desktop::DesktopRemote;
+
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_SESSIONS: usize = 32;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
@@ -35,6 +40,9 @@ pub struct Config {
     secure: bool,
     secret: Option<String>,
     authelia: Option<Authelia>,
+    direct: bool,
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    machine: Option<desktop::Machine>,
 }
 impl Config {
     /// An exact public origin, never inferred from untrusted forwarded headers.
@@ -60,7 +68,10 @@ impl Config {
         if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("token file must contain a random 32–256 character ASCII secret".into());
         }
-        Ok(Self { origin, authority, secure, secret: Some(secret.to_owned()), authelia: None })
+        Ok(Self { origin, authority, secure, secret: Some(secret.to_owned()), authelia: None, direct: false,
+            #[cfg(any(target_os = "macos", all(test, unix)))]
+            machine: None,
+        })
     }
     pub fn authelia(origin: &str, proxy_ips: Vec<IpAddr>) -> Result<Self, String> {
         let (origin, authority, secure) = Self::parse_origin(origin)?;
@@ -68,7 +79,9 @@ impl Config {
         if proxy_ips.is_empty() || proxy_ips.iter().any(IpAddr::is_loopback) {
             return Err("Authelia requires non-loopback resolved Traefik peer addresses".into());
         }
-        Ok(Self { origin, authority, secure, secret: None,
+        Ok(Self { origin, authority, secure, secret: None, direct: false,
+            #[cfg(any(target_os = "macos", all(test, unix)))]
+            machine: None,
             authelia: Some(Authelia { proxy_ips, expected_user: "esben", gateway_secret: None }) })
     }
     pub fn authelia_gateway(origin: &str, secret: &str) -> Result<Self, String> {
@@ -77,13 +90,22 @@ impl Config {
         if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Gateway requires an unpredictable 32–256 character secret".into());
         }
-        Ok(Self { origin, authority, secure, secret: None,
+        Ok(Self { origin, authority, secure, secret: None, direct: false,
+            #[cfg(any(target_os = "macos", all(test, unix)))]
+            machine: None,
             authelia: Some(Authelia {
                 proxy_ips: vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
                 expected_user: "esben", gateway_secret: Some(secret.to_owned()),
             }) })
     }
+    fn is_machine(&self) -> bool {
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        { self.machine.is_some() }
+        #[cfg(not(any(target_os = "macos", all(test, unix))))]
+        { false }
+    }
     fn auth_mode(&self) -> &'static str {
+        if self.is_machine() { return "machine"; }
         if self.authelia.is_some() { "authelia" } else { "token" }
     }
     fn cookie_name(&self) -> &'static str {
@@ -156,18 +178,34 @@ fn authelia_authorized(req: &Request, config: &Config) -> bool {
 /// No CORS. Exact Host + Origin and a custom header protect cookie-authenticated
 /// writes, including login/logout. A proxy must preserve the configured Host.
 async fn boundary(State(state): State<App>, req: Request, next: Next) -> Response {
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    if let Some(machine) = &state.config.machine {
+        let rejection = machine.check(req.headers(), req.uri(), &state.core, &state.config.authority).await;
+        return harden(match rejection {
+            Some(response) => response,
+            None => next.run(req).await,
+        });
+    }
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
     let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let read = matches!(*req.method(), Method::GET | Method::HEAD);
-    let valid = host.is_some_and(|h| h.eq_ignore_ascii_case(&state.config.authority))
+    let exact_direct_authority = !state.config.direct
+        || (req.headers().get_all(header::HOST).iter().count() == 1
+            && req.uri().authority().is_none_or(|a| a.as_str().eq_ignore_ascii_case(&state.config.authority)));
+    let valid = exact_direct_authority
+        && host.is_some_and(|h| h.eq_ignore_ascii_case(&state.config.authority))
         && origin.is_none_or(|o| o == state.config.origin)
         && (read || (origin == Some(state.config.origin.as_str())
             && req.headers().get("x-muninn-client").is_some_and(|v| v == "pwa")));
     let authelia_ok = req.uri().path() == "/health" || state.config.authelia.is_none()
         || authelia_authorized(&req, &state.config);
-    let mut response = if !valid || !authelia_ok {
+    let response = if !valid || !authelia_ok {
         error(StatusCode::FORBIDDEN, "request origin or trusted identity not allowed")
     } else { next.run(req).await };
+    harden(response)
+}
+
+fn harden(mut response: Response) -> Response {
     let headers = response.headers_mut();
     for name in [header::ACCESS_CONTROL_ALLOW_ORIGIN, header::ACCESS_CONTROL_ALLOW_HEADERS,
         header::ACCESS_CONTROL_ALLOW_METHODS, header::ACCESS_CONTROL_MAX_AGE] { headers.remove(name); }
@@ -180,20 +218,26 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
 }
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
-    let state = Arc::new(WebState { inner: muninn_server::router(core.clone()), core, config,
+    let machine = config.is_machine();
+    let state = Arc::new(WebState { inner: crate::router(core.clone()), core, config,
         sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }) });
-    Router::new()
-        .route("/", get(|| async { Redirect::temporary("/app/") }))
-        .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
-        .route("/app", get(|| async { Redirect::permanent("/app/") }))
-        .route("/app/", get(|State(state): State<App>| async move { index(&state.config) }))
-        .route("/app/{file}", get(|State(state): State<App>, axum::extract::Path(file): axum::extract::Path<String>| async move {
-            if file == "index.html" { index(&state.config) } else { asset(&file) }
-        }))
-        // Fonts referenced by the real desktop CSS; all other native /ui routes stay blocked.
-        .route("/ui/{file}", get(|axum::extract::Path(file): axum::extract::Path<String>| async move { desktop_font(&file) }))
-        .route("/api/session", get(session).post(login).delete(logout))
-        .fallback(bridge)
+    let routes = if machine {
+        // The gateway probes this authenticated endpoint; no browser shell or login.
+        Router::new().route("/api/session", get(session_view))
+    } else {
+        Router::new()
+            .route("/", get(|| async { Redirect::temporary("/app/") }))
+            .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
+            .route("/app", get(|| async { Redirect::permanent("/app/") }))
+            .route("/app/", get(|State(state): State<App>| async move { index(&state.config) }))
+            .route("/app/{file}", get(|State(state): State<App>, axum::extract::Path(file): axum::extract::Path<String>| async move {
+                if file == "index.html" { index(&state.config) } else { asset(&file) }
+            }))
+            // Fonts referenced by the real desktop CSS; all other native /ui routes stay blocked.
+            .route("/ui/{file}", get(|axum::extract::Path(file): axum::extract::Path<String>| async move { desktop_font(&file) }))
+            .route("/api/session", get(session).post(login).delete(logout))
+    };
+    routes.fallback(bridge)
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state)
@@ -270,6 +314,9 @@ async fn login(State(state): State<App>, Json(login): Json<Login>) -> Response {
 }
 async fn session(State(state): State<App>, req: Request) -> Response {
     if !authenticated(&req, &state) { return error(StatusCode::UNAUTHORIZED, "sign in to the server"); }
+    session_view(State(state)).await
+}
+async fn session_view(State(state): State<App>) -> Response {
     Json(json!({"ok":true,"mode":"server-pwa","auth_mode":state.config.auth_mode(),
         "login_required":false,"version":muninn_core::VERSION})).into_response()
 }
@@ -303,7 +350,11 @@ fn allowed(method: &Method, path: &str) -> bool {
     }
 }
 async fn bridge(State(state): State<App>, mut req: Request) -> Response {
-    if !authenticated(&req, &state) { return error(StatusCode::UNAUTHORIZED, "sign in to the server"); }
+    // Machine requests have already been authenticated by boundary, including
+    // before Axum dispatches the session probe or this shared fallback.
+    if !state.config.is_machine() && !authenticated(&req, &state) {
+        return error(StatusCode::UNAUTHORIZED, "sign in to the server");
+    }
     if !allowed(req.method(), req.uri().path()) {
         return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
     }
