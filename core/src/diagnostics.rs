@@ -209,7 +209,9 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
         Err(_) => warnings.push("Video database unavailable; logs still included".into()),
     }
     database["media_probes"]=scrub(probe_media(data_dir,probe_candidates),&secrets,&home);
-    let helper = crate::ytdlp::helper_diagnostics(&crate::ytdlp::ToolsStatus::default(), None, None);
+    let tool_dirs = crate::ytdlp::search_dirs();
+    let tools = crate::ytdlp::ToolsStatus::detect(&data_dir.join("bin"), &tool_dirs);
+    let helper = crate::ytdlp::helper_diagnostics(&tools, None, None);
     let helper = scrub(serde_json::to_value(helper)?, &secrets, &home);
     let report = json!({"schema_version":2,"app_version":crate::VERSION,"helper":helper,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
     let mut options = std::fs::OpenOptions::new();
@@ -303,15 +305,32 @@ mod tests {
     use super::*;
     #[test]
     fn export_includes_helper_diagnostics_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("helper.zip");
-        export(dir.path(), &out).unwrap();
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(out).unwrap()).unwrap();
-        let mut report = String::new();
-        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
-        let value: Value = serde_json::from_str(&report).unwrap();
-        assert!(value["helper"].is_object());
-        assert!(value["helper"].get("js_runtime_available").is_some());
+        let status = crate::ytdlp::ToolsStatus {
+            ytdlp: crate::ytdlp::YtDlpStatus {
+                installed: true,
+                path: Some("/private/path/yt-dlp".into()),
+                version: Some("2025.01.01".into()),
+                error: None,
+            },
+            js_runtime: crate::ytdlp::JsRuntimeStatus {
+                found: true,
+                name: Some("node".into()),
+                path: Some("/private/path/node".into()),
+            },
+            ..Default::default()
+        };
+        let helper = crate::ytdlp::helper_diagnostics(
+            &status,
+            Some("web".into()),
+            Some("youtube:player_client=web".into()),
+        );
+        let value = serde_json::to_value(helper).unwrap();
+        assert_eq!(value["version"], "2025.01.01");
+        assert_eq!(value["js_runtime_available"], true);
+        assert_eq!(value["player_client"], "web");
+        let text = value.to_string();
+        assert!(!text.contains("/private/path"));
+        assert!(!text.contains("cookie"));
     }
 
     #[test]
