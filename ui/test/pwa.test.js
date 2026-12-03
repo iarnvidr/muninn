@@ -132,6 +132,8 @@ test('PWA honors server-selected authentication without token fallback',()=>{
   assert.match(js,/Reconnect through Authelia/);
   assert.match(js,/if\(tokenLogin\) \$\('#login-form'\)\.addEventListener/);
   assert.match(js,/!signedIn\|\|!tokenLogin/);
+  assert.match(js,/await api\('\/api\/session'\);\s*setConnection\(true\);\s*const \[entries,feeds\]/);
+  assert.match(js,/response\.status===401&&path==='\/api\/session'/);
   assert.doesNotMatch(js,/localStorage|sessionStorage|document\.cookie/);
 });
 
@@ -155,6 +157,7 @@ test('the guarded source browser has a first-class default Browse view instead o
   assert.match(html,/data-view="browse"/);
   assert.match(app,/muninn-source-browser/);
   assert.match(app,/view:browserEnabled && navigator\.onLine \? 'browse'/);
+  assert.match(app,/login-panel.*hidden=signedIn\|\|!navigator\.onLine\|\|!tokenLogin/);
   assert.match(app,/muninn:view-change/);
   assert.match(browser,/querySelector\('#browser-host'\)/);
   assert.doesNotMatch(browser,/querySelector\('nav\.tabs'\)/);
@@ -164,18 +167,12 @@ test('the guarded source browser has a first-class default Browse view instead o
   assert.match(gateway,/muninn-source-browser/);
   assert.match(gateway,/muninn-pwa-shell-browser-v5/);
   assert.match(gateway,/app\/discovery.js/);
-  // The Safari recovery path is always same-origin, auth-scoped and never
-  // makes the standalone PWA show a nonfunctional browser.
-  assert.match(app,/fetch\('\/browser\/state'/);
-  assert.match(app,/if\(response\.status!==200/);
-  assert.match(app,/revealBrowse\(\)/);
-  assert.match(app,/await loadRecoveryAsset\('\/app\/browser\.js'\)/);
-  assert.match(app,/await loadRecoveryAsset\('\/app\/browser\.css',true\)/);
-  assert.match(app,/await loadRecoveryAsset\('\/app\/discovery\.js'\)/);
-  assert.match(app,/asset\.src=url/);
-  assert.match(app,/await loadRecoveryAsset\('\/app\/browser\.js'\);[\s\S]*?if\(!revealBrowse\(\)\)return;/);
-  assert.match(app,/redirect:'error'/);
-  assert.match(app,/recoverBrowse\(\)/);
+  // Standalone PWA uses the client proxy/native capture design and never
+  // recovers or probes a remote-browser endpoint.
+  assert.match(app,/const clientProxy = .*muninn-client-proxy/);
+  assert.match(app,/if\(clientProxy\)return saveAndPlay\(record\)/);
+  assert.match(app,/function recoverBrowse\(\) \{\s*\/\/ Standalone PWA cannot provide remote-browser capabilities\./);
+  assert.doesNotMatch(app,/fetch\('\/browser\/state'/);
   assert.doesNotMatch(browser,/youtube\.com\/embed|tiktok\.com\/embed|innerHTML|localStorage/);
 });
 

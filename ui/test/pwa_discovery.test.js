@@ -245,6 +245,14 @@ test('real provider captures are rendered as native Muninn cards, while site con
   assert.ok(requests.every(x=>!x.url.startsWith('/browser/frame')));
 });
 
+
+test('standalone PWA does not probe remote browser and keeps honest empty state',()=>{
+  const app=fs.readFileSync(path.join(__dirname,'../pwa/app.js'),'utf8');
+  const html=fs.readFileSync(path.join(__dirname,'../pwa/index.html'),'utf8');
+  assert.doesNotMatch(app,/fetch\(['"]\/browser\//);
+  assert.match(html,/Search/);
+});
+
 test('PWA mobile keeps provider navigation in a drawer, not a remote screenshot toolbar',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../pwa/index.html'),'utf8');
   const css=fs.readFileSync(path.join(__dirname,'../pwa/style.css'),'utf8');
