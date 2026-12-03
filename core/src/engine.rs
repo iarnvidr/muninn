@@ -122,7 +122,7 @@ pub struct Core {
     pub(crate) tiktok_ca: RwLock<Option<Arc<crate::ca::Ca>>>,
     pub(crate) setup: Mutex<crate::tools_setup::ToolsSetup>,
     pub streams: crate::stream::Streams,
-    pub(crate) meta_fetches: Mutex<HashMap<String, String>>,
+    pub(crate) meta_fetches: Mutex<HashMap<String, crate::watch::MetaFetch>>,
 }
 
 impl Core {

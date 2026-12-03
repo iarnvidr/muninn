@@ -8,11 +8,14 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use muninn_core::{range, util::valid_video_id, videodb::split_entry_id};
+use muninn_core::{model::PlaybackIngest, range, stream::MAX_HLS_MANIFEST, util::valid_video_id, videodb::split_entry_id, Core};
 use serde_json::{json, Map, Value};
+use std::path::PathBuf;
+use tokio::io::AsyncReadExt;
 
 const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 const PLAYLIST: &str = "index.m3u8";
+const RECORDED_START: &str = "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES";
 const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
 
 pub(super) enum Route<'a> {
@@ -48,24 +51,61 @@ fn entry_for<'a>(id: &str, entry: &'a str) -> Option<&'a str> {
     (video == id).then_some(entry)
 }
 
-// The path is from Core, not the request. Match its exact device-local shape
-// and bind both the ordinary directory and the compatibility window to this ID.
-fn hls_directory<'a>(id: &str, playback: &'a Value, token: &str) -> Option<&'a str> {
-    if playback["kind"] != "hls" || playback["state"] == "error" {
-        return None;
+/// Nonsecret identity. Include the attempt because an automatic retry also
+/// rebuilds the stream's directory. Local windows already have unique paths.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaJob {
+    Stream(u64, u32),
+    Local(u64),
+}
+
+impl MediaJob {
+    fn parse(query: Option<&str>) -> Option<Self> {
+        let job = query?.strip_prefix("job=")?;
+        let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        if let Some(job) = job.strip_prefix('l') {
+            return if number(job) { job.parse().ok().map(Self::Local) } else { None };
+        }
+        let (job, attempt) = job.strip_prefix('s')?.split_once('.')?;
+        if !number(job) || !number(attempt) { return None; }
+        Some(Self::Stream(job.parse().ok()?, attempt.parse().ok()?))
     }
-    let entry = entry_for(id, playback["entry_id"].as_str()?)?;
-    let (path_token, rest) = playback["url_path"].as_str()?.strip_prefix("/h/")?.split_once('/')?;
-    if path_token != token {
-        return None;
+
+    fn query(self) -> String {
+        match self {
+            Self::Stream(job, attempt) => format!("job=s{job}.{attempt}"),
+            Self::Local(job) => format!("job=l{job}"),
+        }
     }
-    let dir = rest.strip_suffix("/index.m3u8")?;
+
+    fn directory(self, core: &Core, id: &str) -> Option<PathBuf> {
+        match self {
+            Self::Local(job) => {
+                let dir = core.local_playback_directory(id, job)?;
+                Some(core.paths.cache_dir.join("hls").join(dir))
+            }
+            Self::Stream(job_id, attempt) => {
+                let job = core.stream_job(id)?;
+                let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                entry_for(id, &state.entry_id)?;
+                (job.video_id == id && state.job_id == job_id && state.attempt == attempt
+                    && matches!(state.phase.as_str(), "caching" | "done")).then(|| job.hls_dir.clone())
+            }
+        }
+    }
+}
+
+fn status_job(core: &Core, id: &str, playback: &Value, entry: &str) -> Option<MediaJob> {
+    if playback["kind"] != "hls" || playback["state"] == "error" { return None; }
     if playback["local"] == true {
-        let job = playback["job_id"].as_u64()?;
-        (dir == format!("{entry}.local.{job}")).then_some(dir)
-    } else {
-        (dir == entry).then_some(dir)
+        let job = MediaJob::Local(playback["job_id"].as_u64()?);
+        return job.directory(core, id).map(|_| job);
     }
+    let job = core.stream_job(id)?;
+    let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    (job.video_id == id && state.entry_id == entry && playback["attempt"].as_u64() == Some(u64::from(state.attempt))
+        && playback["started_ms"].as_i64() == Some(state.started_ms))
+        .then_some(MediaJob::Stream(state.job_id, state.attempt))
 }
 
 fn copy_fields(from: &Value, to: &mut Map<String, Value>, scalars: &[&str], labels: &[&str]) {
@@ -83,7 +123,7 @@ fn copy_fields(from: &Value, to: &mut Map<String, Value>, scalars: &[&str], labe
     }
 }
 
-fn project_status(id: &str, status: &Value, token: &str) -> Value {
+fn project_status(core: &Core, id: &str, status: &Value) -> Value {
     let mut out = Map::new();
     copy_fields(status, &mut out, &["comments_loading", "comments_count", "has_more_comments"], &["meta_state"]);
     out.insert("video_id".into(), json!(id));
@@ -103,13 +143,12 @@ fn project_status(id: &str, status: &Value, token: &str) -> Value {
     if let Some(entry) = entry {
         public.insert("entry_id".into(), json!(entry));
     }
-    let url = if hls_directory(id, playback, token).is_some() {
-        Some(format!("/api/watch/{id}/playlist.m3u8"))
-    } else if playback["kind"] == "file" {
-        entry.map(|entry| format!("/media/{entry}"))
+    let url = entry.and_then(|entry| if playback["kind"] == "file" {
+        Some(format!("/media/{entry}"))
     } else {
-        None
-    };
+        let job = status_job(core, id, playback, entry)?;
+        Some(format!("/api/watch/{id}/playlist.m3u8?{}", job.query()))
+    });
     let failed = playback["state"] == "error" || (playback["ready"] == true && url.is_none());
     if failed {
         public.insert("state".into(), json!("error"));
@@ -126,28 +165,33 @@ fn project_status(id: &str, status: &Value, token: &str) -> Value {
 // Only accept single-variant fMP4 media playlists produced by our ffmpeg
 // commands. Rebuild URI fields; unfamiliar directives (including alternate
 // renditions/keys) or absolute/traversing names fail closed, not pass-through.
-fn project_playlist(id: &str, input: &str) -> Option<String> {
+fn project_playlist(id: &str, job: MediaJob, input: &str) -> Option<String> {
     let mut lines = input.lines();
     if lines.next()? != "#EXTM3U" {
         return None;
     }
     let base = format!("/api/watch/{id}/seg/");
-    let mut out = String::from("#EXTM3U\n");
+    let query = job.query();
+    let mut out = format!("#EXTM3U\n{RECORDED_START}\n");
     for line in lines {
         match line {
-            "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES" | "#EXT-X-PLAYLIST-TYPE:EVENT" |
+            "#EXT-X-PLAYLIST-TYPE:EVENT" |
             "#EXT-X-INDEPENDENT-SEGMENTS" | "#EXT-X-DISCONTINUITY" | "#EXT-X-ENDLIST" => {
                 out.push_str(line);
             }
             "#EXT-X-MAP:URI=\"init.mp4\"" => {
                 out.push_str("#EXT-X-MAP:URI=\"");
                 out.push_str(&base);
-                out.push_str("init.mp4\"");
+                out.push_str("init.mp4?");
+                out.push_str(&query);
+                out.push('"');
             }
-            "" => continue,
+            _ if line.is_empty() || line.starts_with("#EXT-X-START:") => continue,
             _ if media_name(line) && line != "init.mp4" => {
                 out.push_str(&base);
                 out.push_str(line);
+                out.push('?');
+                out.push_str(&query);
             }
             _ => {
                 let (tag, value) = line.split_once(':')?;
@@ -207,16 +251,32 @@ pub(super) async fn serve(state: &WebState, mut req: Request) -> Response {
             if head { *req.method_mut() = Method::GET; }
             let response = forward(state, req).await;
             if !response.status().is_success() {
-                error(response.status(), "Could not read playback status")
+                if response.status() == StatusCode::CONFLICT {
+                    let mut busy = error(StatusCode::CONFLICT, "Playback preparation is busy; try again shortly");
+                    busy.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
+                    busy
+                } else {
+                    error(response.status(), "Could not read playback status")
+                }
             } else {
                 match to_bytes(response.into_body(), MAX_DOCUMENT).await.ok()
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
-                    Some(status) => Json(project_status(&id, &status, &state.core.token())).into_response(),
+                    Some(status) => {
+                        let retry = status["playback"]["reason"] == "busy";
+                        let mut projected = Json(project_status(&state.core, &id, &status)).into_response();
+                        if retry {
+                            projected.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("2"));
+                        }
+                        projected
+                    }
                     None => error(StatusCode::BAD_GATEWAY, "Could not read playback status"),
                 }
             }
         }
-        Route::Media(id, name) => serve_media(state, id, name, req.method(), req.headers()).await,
+        Route::Media(id, name) => {
+            let job = MediaJob::parse(req.uri().query());
+            serve_media(&state.core, id, job, name, req.method(), req.headers()).await
+        }
     };
     if head {
         *response.body_mut() = Body::empty();
@@ -224,54 +284,97 @@ pub(super) async fn serve(state: &WebState, mut req: Request) -> Response {
     response
 }
 
-async fn serve_media(state: &WebState, id: &str, name: &str, method: &Method, headers: &HeaderMap) -> Response {
-    let token = state.core.token();
-    // Match watch_status's preference for a compatible window of the best
-    // completed copy. Otherwise look up the stream job directly: segments
-    // do not need to reread the growing playlist or fetch watch metadata.
-    let local = state.core.best_complete_entry(id)
-        .and_then(|entry| state.core.local_playback_status(&entry.id));
-    let dir = if let Some(local) = local {
-        hls_directory(id, &local, &token).map(str::to_owned)
-    } else {
-        // Keep serving HLS to existing players when the job finishes and
-        // watch_status switches to the completed MP4 for new players.
-        state.core.stream_job(id).and_then(|job| {
-            let job = job.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(job.phase.as_str(), "caching" | "done") { return None; }
-            entry_for(id, &job.entry_id).map(str::to_owned)
-        })
-    };
-    let Some(dir) = dir else { return error(StatusCode::NOT_FOUND, "No playback playlist"); };
+// Reports are in source time (not relative to a compatibility window).
+const MAX_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+const TIME_TOLERANCE: f64 = 2.0;
+const MAX_HEIGHT: u32 = 4320;
 
-    let playlist = name == PLAYLIST;
-    let mut req = axum::http::Request::builder()
-        .method(if playlist { Method::GET } else { method.clone() })
-        .uri(format!("/h/{token}/{dir}/{name}"))
-        .body(Body::empty()).expect("validated internal HLS path");
-    if !playlist {
-        // The native handler logs its Range header; send only normalized
-        // numeric ranges, never arbitrary browser-supplied header text.
-        if let Some(spec) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(range::parse_range) {
-            let value = match spec {
-                range::ByteRange::From { start, end: Some(end) } => format!("bytes={start}-{end}"),
-                range::ByteRange::From { start, end: None } => format!("bytes={start}-"),
-                range::ByteRange::Suffix(n) => format!("bytes=-{n}"),
-            };
-            req.headers_mut().insert(header::RANGE, value.parse().expect("ASCII byte range"));
+pub(super) fn ingest(core: &Core, bytes: &[u8]) -> Response {
+    let bad_time = || error(StatusCode::BAD_REQUEST, "Invalid playback position or duration");
+    let Ok(mut report) = serde_json::from_slice::<PlaybackIngest>(bytes) else {
+        return error(StatusCode::BAD_REQUEST, "Invalid playback report");
+    };
+    if !valid_video_id(&report.video_id) {
+        return error(StatusCode::BAD_REQUEST, "Invalid video ID");
+    }
+    let position = report.position_seconds;
+    if !(0.0..=MAX_SECONDS).contains(&position) || report.duration_seconds.is_some_and(|d| {
+        !(d > 0.0 && d <= MAX_SECONDS) || position > d + TIME_TOLERANCE
+    }) {
+        return bad_time();
+    }
+    // Zero is the browser's videoHeight for audio-only playback.
+    if report.watch_height.is_some_and(|h| h > MAX_HEIGHT) {
+        return error(StatusCode::BAD_REQUEST, "Invalid playback height");
+    }
+
+    // A syntactically valid ID, metadata hit, or queued download is not
+    // playback. Require a completed file or a stream that has produced media.
+    let playable = |path: &std::path::Path| {
+        path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    };
+    let cached = core.best_complete_entry(&report.video_id).filter(|entry| {
+        entry.file_path.as_deref().is_some_and(|p| playable(std::path::Path::new(p)))
+    });
+    let duration = if let Some(entry) = cached {
+        entry.duration_seconds.map(f64::from)
+    } else if let Some(job) = core.stream_job(&report.video_id).filter(|job| {
+        let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(state.phase.as_str(), "caching" | "done") && playable(&job.hls_dir.join("seg_00000.m4s"))
+    }) {
+        let duration = job.state.lock().unwrap_or_else(|e| e.into_inner()).duration_seconds;
+        duration
+    } else {
+        return error(StatusCode::CONFLICT, "No playable media is available for this video");
+    };
+    // Prefer the server's duration when known, so a client cannot report a
+    // tiny duration and trigger completion while only a prefix is playable.
+    report.duration_seconds = duration.filter(|&d| d.is_finite() && d > 0.0)
+        .or_else(|| core.facts_for(&report.video_id).duration_seconds.filter(|&d| d > 0).map(f64::from))
+        .or(report.duration_seconds);
+    if let Some(d) = report.duration_seconds {
+        if position > d + TIME_TOLERANCE { return bad_time(); }
+        report.position_seconds = position.min(d);
+    }
+    match core.ingest_playback(report) {
+        Ok(result) => Json(result).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not record playback"),
+    }
+}
+
+async fn serve_media(core: &Core, id: &str, job: Option<MediaJob>, name: &str, method: &Method, headers: &HeaderMap) -> Response {
+    let missing = || error(StatusCode::NOT_FOUND, "No matching playback job");
+    let Some(job) = job else { return missing(); };
+    let Some(dir) = job.directory(core, id) else { return missing(); };
+    let path = dir.join(name);
+
+    let response = if name == PLAYLIST {
+        let file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return error(StatusCode::NOT_FOUND, "No playback playlist");
+            }
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read playback playlist"),
+        };
+        // Bound the read itself (including a growing file), before UTF-8
+        // validation or making any rewritten copy. Never enter the native route.
+        let mut bytes = Vec::new();
+        if file.take(MAX_HLS_MANIFEST as u64 + 1).read_to_end(&mut bytes).await.is_err() {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read playback playlist");
         }
-    }
-    let response = forward(state, req).await;
-    if !playlist {
-        return response;
-    }
-    if !response.status().is_success() {
-        return error(response.status(), "Could not read playback playlist");
-    }
-    let projected = to_bytes(response.into_body(), MAX_DOCUMENT).await.ok()
-        .and_then(|bytes| project_playlist(id, std::str::from_utf8(&bytes).ok()?));
-    match projected {
-        Some(text) => playlist_response(text, headers),
-        None => error(StatusCode::BAD_GATEWAY, "Invalid playback playlist"),
-    }
+        if bytes.len() > MAX_HLS_MANIFEST {
+            return error(StatusCode::BAD_GATEWAY, "Playback playlist is too large");
+        }
+        match std::str::from_utf8(&bytes).ok().and_then(|text| project_playlist(id, job, text)) {
+            Some(text) => playlist_response(text, headers),
+            None => error(StatusCode::BAD_GATEWAY, "Invalid playback playlist"),
+        }
+    } else {
+        let content_type = if name == "init.mp4" { "video/mp4" } else { "video/iso.segment" };
+        range::serve(method, headers, range::MediaFile::complete(path, content_type)).await
+    };
+    // Stream attempts reuse paths. Recheck registration after opening the
+    // file (Range serving holds the opened handle for the rest of the response).
+    if job.directory(core, id).as_ref() != Some(&dir) { return missing(); }
+    response
 }

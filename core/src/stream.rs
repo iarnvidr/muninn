@@ -31,13 +31,17 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CHUNK: u64 = 8 * 1024 * 1024;
 /// Play-while-caching pipelines that may run at once (each is a yt-dlp + an ffmpeg process).
 const MAX_STREAMS: usize = 4;
+const MAX_START_ERRORS: usize = 128;
+static NEXT_STREAM_JOB: AtomicU64 = AtomicU64::new(1);
+/// Bound growing HLS documents before any parsing, including status polling.
+pub const MAX_HLS_MANIFEST: usize = 2 * 1024 * 1024;
 /// Longest error text kept in logs, entries and the watch status.
 const ERROR_TEXT_MAX: usize = 200;
 
@@ -53,6 +57,9 @@ pub struct Source {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct StreamState {
+    /// Process-local identity; the desktop status document does not expose it.
+    #[serde(skip)]
+    pub job_id: u64,
     /// "resolving", "starting", "caching", "done", "failed" or "canceled".
     pub phase: String,
     /// Redacted, bounded text; safe to show and to log.
@@ -186,9 +193,18 @@ pub fn recorded_playlist_start(playlist: &str) -> String {
     out
 }
 
+pub(crate) fn read_hls_manifest(dir: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    std::fs::File::open(dir.join("index.m3u8"))?.take(MAX_HLS_MANIFEST as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_HLS_MANIFEST {
+        return Err(std::io::Error::other("HLS manifest exceeds the size limit"));
+    }
+    Ok(text)
+}
+
 /// How many media segments of the playlist exist, and whether it is finished.
 pub fn playlist_progress(dir: &Path) -> (usize, bool) {
-    let text = std::fs::read_to_string(dir.join("index.m3u8")).unwrap_or_default();
+    let text = read_hls_manifest(dir).unwrap_or_default();
     (text.lines().filter(|l| l.ends_with(".m4s")).count(), text.contains("#EXT-X-ENDLIST"))
 }
 
@@ -590,6 +606,7 @@ impl Core {
             video_id: video_id.to_string(),
             hls_dir: hls_dir.clone(),
             state: Mutex::new(StreamState {
+                job_id: NEXT_STREAM_JOB.fetch_add(1, Ordering::Relaxed),
                 phase: "resolving".into(),
                 started_ms: self.now(),
                 variant: variant.clone(),
@@ -1091,7 +1108,7 @@ impl Core {
     }
 
     /// Why a start failed before any job existed, as the watch status reports it.
-    pub(crate) fn record_start_error(&self, video_id: &str, error: &Error) {
+    pub(crate) fn record_start_error(&self, video_id: &str, error: &Error) -> FailureReason {
         let message = self.redact_stream_text(&error.to_string(), video_id);
         let reason = reason_for_start_error(&error.to_string());
         self.log_event(
@@ -1099,7 +1116,13 @@ impl Core {
             "stream.failed",
             json!({"video_id":video_id,"origin":"explicit","phase":"admission","reason":reason.as_str(),"retryable":reason.retryable(),"attempt":0,"elapsed_ms":0,"error":message}),
         );
-        self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), StartError { reason, message });
+        // Rejected opens can use distinct IDs too. Do not retain them indefinitely.
+        let mut errors = self.streams.errors.lock().unwrap_or_else(|e| e.into_inner());
+        if errors.len() >= MAX_START_ERRORS && !errors.contains_key(video_id) {
+            if let Some(evict) = errors.keys().next().cloned() { errors.remove(&evict); }
+        }
+        errors.insert(video_id.to_string(), StartError { reason, message });
+        reason
     }
 }
 

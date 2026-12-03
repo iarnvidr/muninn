@@ -17,6 +17,7 @@ use std::{collections::HashMap, net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, t
 use tower::ServiceExt;
 
 mod playback;
+mod projection;
 
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_SESSIONS: usize = 32;
@@ -332,12 +333,15 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
             Ok(bytes) => bytes,
             Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
         };
+        if parts.uri.path() == "/api/ingest/playback" {
+            return playback::ingest(&state.core, &bytes);
+        }
         req = Request::from_parts(parts, Body::from(bytes));
     }
     if playback::route(req.method(), req.uri().path()).is_some() {
         return playback::serve(&state, req).await;
     }
-    forward(&state, req).await
+    projection::serve(&state, req).await
 }
 
 async fn forward(state: &WebState, mut req: Request) -> Response {

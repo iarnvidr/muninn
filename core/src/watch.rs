@@ -12,6 +12,39 @@ use serde_json::{json, Value};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_META_WORKERS: usize = 4;
+const MAX_META_RECORDS: usize = 128;
+const META_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub(crate) enum MetaFetch {
+    Running,
+    Finished { error: Option<String>, at: Instant },
+}
+
+/// Must be called under the metadata map lock, so the slot is reserved before spawning.
+fn reserve_meta(fetches: &mut HashMap<String, MetaFetch>, id: &str, have_meta: bool) -> Option<bool> {
+    match fetches.get(id) {
+        Some(MetaFetch::Running) => return Some(false),
+        Some(MetaFetch::Finished { error, at })
+            if (error.is_none() && have_meta) || at.elapsed() < META_RETRY_DELAY => return Some(false),
+        _ => (),
+    }
+    if fetches.values().filter(|state| matches!(state, MetaFetch::Running)).count() >= MAX_META_WORKERS {
+        return None;
+    }
+    if fetches.len() >= MAX_META_RECORDS && !fetches.contains_key(id) {
+        let oldest = fetches.iter().filter_map(|(id, state)| match state {
+            MetaFetch::Finished { at, .. } => Some((id, *at)),
+            MetaFetch::Running => None,
+        }).min_by_key(|(_, at)| *at).map(|(id, _)| id.clone());
+        fetches.remove(&oldest?);
+    }
+    fetches.insert(id.into(), MetaFetch::Running);
+    Some(true)
+}
 
 /// Independently reports on-disk MEDIA availability for a video tab. This is
 /// not the cached YouTube page, tab hibernation, or a playable streaming URL.
@@ -157,22 +190,32 @@ impl Core {
         self.resume_cleanup(video_id)?;
         let cached=self.best_complete_entry(video_id);
         self.log_event("info", "watch.open", json!({"video_id":video_id,"cached":cached.is_some(),"entry_id":cached.as_ref().map(|e|&e.id),"container":cached.as_ref().and_then(|e|e.ext.as_ref()),"bytes":cached.as_ref().map(|e|e.size_bytes)}));
-        self.ensure_meta(video_id);
-        if let Some(entry)=self.best_complete_entry(video_id) {
-            if matches!(entry.ext.as_deref(),Some("mkv"|"webm")) {self.prepare_local_playback_at(&entry.id,None)?;}
-        }
-        if self.best_complete_entry(video_id).is_none() {
+        let mut fetch_meta = true;
+        if let Some(entry) = cached {
+            if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
+                self.prepare_local_playback_at(&entry.id, None)?;
+            }
+            let _ = self.video.touch(&entry.id, self.now());
+        } else {
             // Failures are reported through the status, not raised here.
             match self.start_stream(video_id, audio_only) {
                 Ok(_) => {
                     self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
                 }
-                Err(e) => self.record_start_error(video_id, &e),
+                Err(e) => {
+                    fetch_meta = self.record_start_error(video_id, &e) != crate::stream_diag::FailureReason::Busy;
+                }
             }
-        } else if let Some(e) = self.best_complete_entry(video_id) {
-            let _ = self.video.touch(&e.id, self.now());
         }
-        Ok(self.watch_status(video_id))
+        let meta_busy = fetch_meta && !self.try_ensure_meta(video_id);
+        let mut status = self.watch_status(video_id);
+        // Metadata is optional: keep the existing status envelope and let a
+        // healthy playback start proceed even when details are delayed.
+        if meta_busy && status["meta_state"] != "ready" {
+            status["meta_state"] = json!("error");
+            status["meta_error"] = json!("Watch metadata is busy; try again shortly");
+        }
+        Ok(status)
     }
 
     pub fn best_complete_entry(&self, video_id: &str) -> Option<EntryRow> {
@@ -186,49 +229,48 @@ impl Core {
 
     /// Fetches the watch page in the background when metadata (or comments) are not cached.
     pub fn ensure_meta(self: &Arc<Self>, video_id: &str) {
-        if self.is_offline() { return; }
-        // TikTok metadata arrives through the source capture adapter; the
-        // YouTube Innertube metadata service cannot resolve TikTok IDs.
-        if video_id.starts_with("tt_") { return; }
+        let _ = self.try_ensure_meta(video_id);
+    }
+
+    /// False means no metadata worker is available; the caller can retry.
+    fn try_ensure_meta(self: &Arc<Self>, video_id: &str) -> bool {
+        // TikTok metadata arrives through the source capture adapter.
+        if self.is_offline() || video_id.starts_with("tt_") { return true; }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
         let have_comments = self.content.has(crate::content::KIND_COMMENTS, video_id, now) || self.has_more_comments(video_id);
-        if have_meta && have_comments {
-            return;
-        }
+        if have_meta && have_comments { return true; }
         {
-            let mut f = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner());
-            match f.get(video_id) {
-                Some(state) if state.is_empty() => return,                  // running
-                Some(state) if state == "ok" && have_meta => return,       // already tried for comments
-                _ => {}
+            let mut fetches = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner());
+            match reserve_meta(&mut fetches, video_id, have_meta) {
+                Some(true) => (),
+                Some(false) => return true,
+                None => return false,
             }
-            f.insert(video_id.to_string(), String::new());
         }
         let core = self.clone();
         let id = video_id.to_string();
         let spawned = std::thread::Builder::new().name(format!("muninn-meta-{id}")).spawn(move || {
             let result = core.fetch_watch(&id);
-            let state = match result {
-                Ok(_) => "ok".to_string(),
-                Err(e) => e.to_string(),
-            };
-            core.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).insert(id, state);
+            let error = result.err().map(|e| e.to_string());
+            core.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).insert(id, MetaFetch::Finished { error, at: Instant::now() });
         });
         if spawned.is_err() {
-            self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), "could not start the fetch thread".into());
+            self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+            return false;
         }
+        true
     }
 
     pub fn watch_status(&self, video_id: &str) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
         let fetch = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned();
-        let (meta_state, meta_error) = match (have_meta, fetch.as_deref()) {
+        let comments_loading = matches!(fetch, Some(MetaFetch::Running));
+        let (meta_state, meta_error) = match (have_meta, fetch) {
             (true, _) => ("ready", None),
-            (false, Some("")) | (false, None) => ("loading", None),
-            (false, Some("ok")) => ("loading", None),
-            (false, Some(err)) => ("error", Some(err.to_string())),
+            (false, Some(MetaFetch::Finished { error: Some(err), .. })) => ("error", Some(err)),
+            (false, _) => ("loading", None),
         };
         let playback = if let Some(e) = self.best_complete_entry(video_id) {
             if let Some(local)=self.local_playback_status(&e.id) {local} else {
@@ -256,7 +298,7 @@ impl Core {
             json!({"state": "none", "ready": false})
         };
         let comments_count=self.content.get_json(crate::content::KIND_COMMENTS,video_id,now).ok().flatten().and_then(|v|v["comments"].as_array().map(|a|a.len())).unwrap_or(0);
-        json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":fetch.as_deref()==Some(""),"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)})
+        json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)})
     }
 }
 
@@ -265,6 +307,52 @@ mod tests {
     use super::*;
     use crate::engine::testutil::test_core;
     use crate::videodb::STATUS_COMPLETE;
+
+    #[test]
+    fn saturated_stream_admission_does_not_reserve_metadata() {
+        use crate::stream::{StreamJob, StreamState};
+        use std::sync::Mutex;
+
+        let (_dir, core) = test_core(None, None);
+        assert!(!core.is_offline());
+        for n in 0..4 {
+            let id = format!("active{n:05}");
+            core.streams.jobs.lock().unwrap().insert(id.clone(), Arc::new(StreamJob {
+                video_id: id,
+                hls_dir: core.paths.cache_dir.join("fixture"),
+                state: Mutex::new(StreamState { phase: "caching".into(), ..Default::default() }),
+            }));
+        }
+        for n in 0..150 {
+            let id = format!("denied{n:05}");
+            let status = core.watch_open(&id, false).unwrap();
+            assert_eq!(status["playback"]["reason"], "busy");
+            assert_eq!(status["playback"]["retryable"], true);
+        }
+        assert!(core.meta_fetches.lock().unwrap().is_empty());
+        assert_eq!(core.streams.errors.lock().unwrap().len(), 128);
+    }
+
+    #[test]
+    fn metadata_reservations_bound_workers_and_retained_results() {
+        let mut fetches = HashMap::new();
+        for n in 0..MAX_META_WORKERS {
+            assert_eq!(reserve_meta(&mut fetches, &n.to_string(), false), Some(true));
+        }
+        assert_eq!(reserve_meta(&mut fetches, "0", false), Some(false));
+        assert_eq!(reserve_meta(&mut fetches, "overflow", false), None);
+        fetches.insert("0".into(), MetaFetch::Finished { error: None, at: Instant::now() });
+        for n in MAX_META_WORKERS..MAX_META_RECORDS * 2 {
+            let id = n.to_string();
+            assert_eq!(reserve_meta(&mut fetches, &id, false), Some(true));
+            let result = MetaFetch::Finished { error: Some("fixture".into()), at: Instant::now() };
+            fetches.insert(id, result);
+        }
+        assert_eq!(fetches.len(), MAX_META_RECORDS);
+        for id in ["1", "2", "3"] {
+            assert!(matches!(fetches.get(id), Some(MetaFetch::Running)));
+        }
+    }
 
     #[test]
     fn tab_media_status_checks_the_disk_and_tracks_partial_work() {

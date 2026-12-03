@@ -1,0 +1,91 @@
+//! The native router is not a public representation. Keep user-facing data
+//! and same-origin links, not recorded upstream URLs or helper diagnostics.
+use super::{error, forward, WebState};
+use axum::{
+    body::{to_bytes, Body},
+    extract::Request,
+    http::{header, Method, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use muninn_core::util::valid_video_id;
+use serde_json::{json, Value};
+
+// Native lists (including the library) may be larger than a watch document.
+const MAX_JSON: usize = 32 * 1024 * 1024;
+
+fn scrub(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(scrub),
+        Value::Object(object) => {
+            for key in ["thumbnail", "source_url"] { object.remove(key); }
+            // Top-level related & feed cards already have thumb_url. Supply the
+            // equivalent same-origin link for stored metadata and nested cards.
+            if !object.contains_key("thumb_url") {
+                if let Some(id) = object.get("video_id").and_then(Value::as_str).filter(|id| valid_video_id(id)) {
+                    let thumb = json!(format!("/thumb/{id}"));
+                    if object.contains_key("title") { object.insert("thumb_url".into(), thumb); }
+                }
+            }
+            if let Some(diagnostic) = object.get_mut("error").filter(|v| !v.is_null()) {
+                *diagnostic = json!("Download details unavailable");
+            }
+            object.values_mut().for_each(scrub);
+        }
+        _ => (),
+    }
+}
+
+pub(super) async fn serve(state: &WebState, mut req: Request) -> Response {
+    let path = req.uri().path();
+    let api = path.starts_with("/api/");
+    let tools = path == "/api/tools";
+    let head = req.method() == Method::HEAD;
+    if api && head { *req.method_mut() = Method::GET; }
+    let native = forward(state, req).await;
+    let status = native.status();
+    let mut response = if status.is_client_error() || status.is_server_error() {
+        if !api && status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // Preserve the protocol headers of a media range error, not its body.
+            let mut range = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            for name in [header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_TYPE, header::CONTENT_LENGTH] {
+                if let Some(value) = native.headers().get(&name) {
+                    range.headers_mut().insert(name, value.clone());
+                }
+            }
+            range
+        } else {
+            let text = match status {
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "Invalid request",
+                StatusCode::NOT_FOUND => "Not found",
+                StatusCode::CONFLICT => "Operation currently unavailable",
+                _ => "Request failed",
+            };
+            error(status, text)
+        }
+    } else if api {
+        // Rebuild JSON responses from scratch; no native headers accompany a
+        // projected body (including HEAD's GET-derived representation).
+        match to_bytes(native.into_body(), MAX_JSON).await.ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) {
+            Some(mut value) => {
+                if tools {
+                    value = json!({
+                        "ytdlp": {"installed":value["ytdlp"]["installed"]},
+                        "ffmpeg": {"found":value["ffmpeg"]["found"]},
+                        "js_runtime": {"found":value["js_runtime"]["found"]},
+                        "can_merge":value["can_merge"],
+                    });
+                } else {
+                    scrub(&mut value);
+                }
+                (status, Json(value)).into_response()
+            }
+            None => error(StatusCode::BAD_GATEWAY, "Could not read server response"),
+        }
+    } else {
+        native
+    };
+    if head { *response.body_mut() = Body::empty(); }
+    response
+}

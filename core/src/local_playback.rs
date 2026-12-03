@@ -164,7 +164,7 @@ impl LocalPlayback {
         if !self.alive() || target + 0.001 < self.offset {
             return false;
         }
-        let Ok(playlist) = std::fs::read_to_string(self.dir.join("index.m3u8")) else {
+        let Ok(playlist) = crate::stream::read_hls_manifest(&self.dir) else {
             // Nothing written yet: a running job is reusable if the target is near its start.
             return !self.done.load(Ordering::SeqCst)
                 && (self.mode == Mode::Remux || target <= self.offset + REUSE_AHEAD_SECONDS);
@@ -396,10 +396,19 @@ impl Core {
         Some(self.job_status(&job))
     }
 
+    /// Resolve a registered window by video and job without opening its manifest.
+    pub fn local_playback_directory(&self, video_id: &str, job_id: u64) -> Option<String> {
+        let set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
+        set.jobs.iter().find(|job| {
+            job.id == job_id && job.alive() && crate::videodb::split_entry_id(&job.entry_id)
+                .is_some_and(|(video, variant)| video == video_id && variant.is_some())
+        }).map(|job| job.dir_name.clone())
+    }
+
     fn job_status(&self, job: &LocalPlayback) -> Value {
         let error = job.error.lock().unwrap().clone();
         let target = *job.target.lock().unwrap();
-        let playlist = std::fs::read_to_string(job.dir.join("index.m3u8")).unwrap_or_default();
+        let playlist = crate::stream::read_hls_manifest(&job.dir).unwrap_or_default();
         let state = window_state(&playlist, job.offset, target);
         let prepared_until = job.offset + state.prepared_seconds;
         json!({"state":if error.is_some(){"error"}else if state.finished{"cached"}else if state.segments>0{"streaming"}else{"resolving"},

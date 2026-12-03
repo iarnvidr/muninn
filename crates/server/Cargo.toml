@@ -23,7 +23,7 @@ axum = "0.8"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "time", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "time", "macros", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
