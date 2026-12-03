@@ -213,48 +213,108 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
     return text.replace("muninn-pwa-shell-v2", cache).replace("const SHELL = [", shell)
 
 
-async def proxy(request):
-    # The Rust remote adapter still owns its operation allowlist, session
-    # lifecycle, CSRF checks and media transfer semantics.
-    headers = upstream_headers(request)
-    body = await request.read()
-    url = "http://127.0.0.1:47872" + request.raw_path
-    async with request.app["http"].request(request.method, url, headers=headers, data=body or None, allow_redirects=False) as upstream:
-        copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP]
-        if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
-            text = await upstream.text()
-            if request.app.get("client_proxy"):
-                bootstrap = '<meta name="muninn-source-browser" content="enabled"><meta name="muninn-client-proxy" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script>'
-            else:
-                bootstrap = '<meta name="muninn-source-browser" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script><script src="/app/browser.js" defer></script>'
-            text = text.replace("</head>", bootstrap + "</head>")
-            return web.Response(body=text.encode(), status=upstream.status, headers=copied)
-        if (request.method == "GET" and upstream.status == 200
-                and re.fullmatch(r"/api/feeds/[1-9][0-9]*", request.path)):
-            # Reuse only images that Core already parsed as feed items.
-            # Never accept a caller-supplied URL or pass cover origins to Safari.
-            body = await upstream.read()
-            if len(body) <= 8 * 1024 * 1024:
-                try:
-                    remember_covers(request.app["covers"], json.loads(body))
-                except (TypeError, ValueError):
-                    pass
-            return web.Response(body=body, status=upstream.status, headers=copied)
-        if request.path == "/app/sw.js" and upstream.status == 200:
-            text = await upstream.text()
-            # The browser edition must have a distinct cache identity, and
-            # only its static JS/CSS join the shell; screenshots stay private.
-            return web.Response(body=browser_worker(text, request.app["core_revision"], request.app.get("client_proxy", False)).encode(), headers=copied)
-        response = web.StreamResponse(status=upstream.status, headers=copied)
-        if "Content-Length" in upstream.headers:
-            response.headers["Content-Length"] = upstream.headers["Content-Length"]
-        await response.prepare(request)
-        if request.method != "HEAD":
-            async for chunk in upstream.content.iter_chunked(256 * 1024):
-                await response.write(chunk)
-        await response.write_eof()
-        return response
+def desktop_path(path):
+    # Restrict the bridge to explicit operation namespaces; never treat an
+    # arbitrary /api path as a request for the owner's desktop session.
+    match = re.fullmatch(r"/desktop/(api|media|thumb)(/.*)?", path)
+    if not match:
+        return None
+    suffix = match.group(2) or ""
+    if "\\" in suffix or any(part in {".", ".."} for part in suffix.split("/")):
+        return None
+    return "/" + match.group(1) + suffix
 
+
+async def desktop_status(request):
+    if not request.app.get("desktop_url"):
+        return web.json_response({"source": "desktop", "status": "not-configured"})
+    try:
+        timeout = ClientTimeout(total=2, connect=1, sock_read=1)
+        async with request.app["desktop_http"].get(
+            request.app["desktop_url"] + "/api/session",
+            headers={"Authorization": "Bearer " + request.app["desktop_token"]},
+            allow_redirects=False, timeout=timeout,
+        ) as response:
+            if response.status == 200:
+                state = "available"
+            elif response.status in {401, 403}:
+                state = "auth-failure"
+            else:
+                state = "unreachable"
+    except (ClientError, TimeoutError):
+        state = "unreachable"
+    return web.json_response({"source": "desktop", "status": state})
+
+
+async def proxy(request):
+    desktop = desktop_path(request.path) if request.app["auth_mode"] == "authelia" else None
+    if request.path.startswith("/desktop/") and desktop is None:
+        raise web.HTTPNotFound()
+    # The Rust adapter remains the operation authority on both cores.
+    headers = upstream_headers(request) if desktop is None else {
+        key: value for key, value in request.headers.items()
+        if key.lower() in {"content-type", "range", "if-range", "accept", "x-muninn-client"}
+    }
+    body = await request.read()
+    if desktop is None:
+        url = "http://127.0.0.1:47872" + request.raw_path
+        client = request.app["http"]
+    else:
+        if not request.app.get("desktop_url"):
+            raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
+        url = request.app["desktop_url"] + desktop
+        if request.query_string:
+            url += "?" + request.query_string
+        headers["Authorization"] = "Bearer " + request.app["desktop_token"]
+        client = request.app["desktop_http"]
+    try:
+        async with client.request(request.method, url, headers=headers, data=body or None, allow_redirects=False) as upstream:
+            if desktop is not None and upstream.status in {301, 302, 303, 307, 308}:
+                raise web.HTTPBadGateway(text="Desktop source unavailable")
+            if desktop is not None and upstream.status >= 500:
+                raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
+            return await proxy_response(request, upstream)
+    except (ClientError, TimeoutError):
+        if desktop is not None:
+            raise web.HTTPServiceUnavailable(text="Desktop source unavailable") from None
+        raise
+
+
+async def proxy_response(request, upstream):
+    copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP and (request.app.get("desktop_http") is None or key.lower() not in {"set-cookie", "www-authenticate", "location"})]
+    if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
+        text = await upstream.text()
+        if request.app.get("client_proxy"):
+            bootstrap = '<meta name="muninn-source-browser" content="enabled"><meta name="muninn-client-proxy" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script>'
+        else:
+            bootstrap = '<meta name="muninn-source-browser" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script><script src="/app/browser.js" defer></script>'
+        text = text.replace("</head>", bootstrap + "</head>")
+        return web.Response(body=text.encode(), status=upstream.status, headers=copied)
+    if (request.method == "GET" and upstream.status == 200
+            and re.fullmatch(r"/api/feeds/[1-9][0-9]*", request.path)):
+        # Reuse only images that Core already parsed as feed items.
+        # Never accept a caller-supplied URL or pass cover origins to Safari.
+        body = await upstream.read()
+        if len(body) <= 8 * 1024 * 1024:
+            try:
+                remember_covers(request.app["covers"], json.loads(body))
+            except (TypeError, ValueError):
+                pass
+        return web.Response(body=body, status=upstream.status, headers=copied)
+    if request.path == "/app/sw.js" and upstream.status == 200:
+        text = await upstream.text()
+        # The browser edition must have a distinct cache identity, and
+        # only its static JS/CSS join the shell; screenshots stay private.
+        return web.Response(body=browser_worker(text, request.app["core_revision"], request.app.get("client_proxy", False)).encode(), headers=copied)
+    response = web.StreamResponse(status=upstream.status, headers=copied)
+    if "Content-Length" in upstream.headers:
+        response.headers["Content-Length"] = upstream.headers["Content-Length"]
+    await response.prepare(request)
+    if request.method != "HEAD":
+        async for chunk in upstream.content.iter_chunked(256 * 1024):
+            await response.write(chunk)
+    await response.write_eof()
+    return response
 
 def child_environment(client_proxy: bool, inherited: dict[str, str], private: Path):
     env = {**inherited, "MUNINN_WEB_BIND": "127.0.0.1:47872"}
@@ -359,11 +419,22 @@ def create_app():
     if mode not in {"token", "authelia"}:
         raise RuntimeError("MUNINN_WEB_AUTH must be token or authelia")
     app["auth_mode"] = mode
+    app["desktop_url"] = os.environ.get("MUNINN_DESKTOP_URL", "").rstrip("/")
+    app["desktop_token"] = os.environ.get("MUNINN_DESKTOP_TOKEN", "")
+    app["desktop_http"] = None
     # The rejected remote browser is retained only for migration regression tests.
     app["client_proxy"] = os.environ.get("MUNINN_PREVIEW_LEGACY_BROWSER") != "1"
     app["covers"] = OrderedDict()
     app.cleanup_ctx.append(lifecycle)
+    if mode == "authelia" and app["desktop_url"]:
+        app["desktop_http"] = ClientSession(
+            timeout=ClientTimeout(total=None, connect=3, sock_read=60),
+            trust_env=False, auto_decompress=False)
+        async def close_desktop(app):
+            await app["desktop_http"].close()
+        app.on_cleanup.append(close_desktop)
     app.router.add_get("/capture/status", client_capture_status)
+    app.router.add_get("/api/sources", desktop_status)
     app.router.add_get("/browser/state", browser_state)
     app.router.add_post("/browser/action", browser_action)
     app.router.add_get("/browser/frame", browser_frame)

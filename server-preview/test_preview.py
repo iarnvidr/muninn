@@ -15,7 +15,7 @@ from thumbnails import safe_cover_url, remember_covers, image_type, PublicResolv
 from collections import OrderedDict
 import socket
 from unittest.mock import patch
-from gateway import validate_request, authenticated, trusted_owner, internal_identity_headers, upstream_headers, proxy, browser_worker
+from gateway import validate_request, authenticated, trusted_owner, internal_identity_headers, upstream_headers, proxy, browser_worker, desktop_path
 from policy import *
 
 
@@ -178,6 +178,30 @@ class GatewayAutheliaTests(unittest.TestCase):
                  "proxy_ips": {ipaddress.ip_address("172.29.0.2")},
                  "gateway_secret": "a" * 64},
         )
+
+    def test_desktop_gateway_routes_only_owner_requests_to_fixed_upstream(self):
+        self.assertEqual(desktop_path('/desktop/api/session'), '/api/session')
+        for path in ('/desktop/api/../session', '/desktop/api/%2e%2e/session',
+                     '/desktop/api//session', '/desktop/admin', '/desktop/api'):
+            self.assertIsNone(desktop_path(path))
+
+    def test_desktop_outage_never_replays_locally(self):
+        async def check():
+            calls = []
+            class Http:
+                def request(self, method, url, **kwargs):
+                    calls.append(url)
+                    raise OSError('unreachable')
+            request = SimpleNamespace(
+                path='/desktop/api/session', method='GET', raw_path='/desktop/api/session',
+                query_string='', headers=CIMultiDict({'Authorization':'evil', 'Cookie':'local'}),
+                app={'auth_mode':'authelia', 'desktop_url':'http://fixed.invalid',
+                     'desktop_token':'secret', 'desktop_http':Http(), 'http':Http()},
+                read=AsyncMock(return_value=b''))
+            with self.assertRaises(web.HTTPServiceUnavailable):
+                await proxy(request)
+            self.assertEqual(calls, ['http://fixed.invalid/api/session'])
+        asyncio.run(check())
 
     def test_gateway_auth_is_not_a_spoofable_forwarded_header(self):
         valid = self.request()
