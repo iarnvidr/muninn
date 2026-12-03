@@ -816,7 +816,7 @@ impl Core {
     }
 
     /// Learns a stream's length, retrying only errors that can pass (network trouble, 5xx, 429).
-    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, cancel: &AtomicBool, tuning: &StreamTuning) -> std::result::Result<u64, Failure> {
+    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, selector: &str, cancel: &AtomicBool, tuning: &StreamTuning) -> std::result::Result<u64, Failure> {
         let mut current = st.clone();
         let mut refreshed = false;
         let mut last = None;
@@ -825,8 +825,7 @@ impl Core {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) && !refreshed => {
                     refreshed = true;
-                    let selector = if job.video_id.starts_with("tt_") { "b[ext=mp4][protocol=https]/b[ext=mp4][protocol=http]/b".into() } else { selector_for(job.state.lock().unwrap_or_else(|e| e.into_inner()).height.unwrap_or(360), false) };
-                    let fresh = self.resolve_streams(job, &selector, cancel, tuning).map_err(|_| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh failed after length probe returned HTTP 403"))?;
+                    let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|_| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh failed after length probe returned HTTP 403"))?;
                     current = fresh.streams.into_iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id).ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
                     match probe_len_detail(&current.url, &current.headers) {
                         Ok(len) => return Ok(len),
@@ -930,7 +929,7 @@ impl Core {
         for (i, st) in resolved.streams.iter().enumerate() {
             let len = match st.len {
                 Some(l) => l,
-                None => match self.probe_with_retry(job, st, &running.cancel, tuning) {
+                None => match self.probe_with_retry(job, st, &selector, &running.cancel, tuning) {
                     Ok(l) => l,
                     Err(f) => {
                         self.drop_sources(&keys);
@@ -1605,8 +1604,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn a_403_length_probe_refreshes_once_and_probes_the_new_url() {
         let (url, hits) = probe_server(1, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
-        let body = format!("echo first >> \"$0.resolve\"
-if [ -f \"$0.resolve\" ]; then {json2}; else {json1}; fi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
+        let body = format!("if [ -f \"$0.resolve\" ]; then {json2}; else : > \"$0.resolve\"; {json1}; fi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
@@ -1620,7 +1618,7 @@ if [ -f \"$0.resolve\" ]; then {json2}; else {json1}; fi", json1=ytdlp_json(&url
     fn a_403_refresh_rejects_a_different_quality_stream() {
         let (url, _) = probe_server(1, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
-        let body = format!("echo first >> \"$0.resolve\"\nif [ -f \"$0.resolve\" ]; then {json2}; else {json1}; fi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
+        let body = format!("if [ -f \"$0.resolve\" ]; then {json2}; else : > \"$0.resolve\"; {json1}; fi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
