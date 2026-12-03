@@ -797,14 +797,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn web_feeder_is_loopback_only_and_serves_registered_ranges() {
         let h = harness();
         let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         std::thread::spawn(move || {
             use std::io::{Read, Write};
-            let (mut socket, _) = upstream.accept().unwrap();
+            upstream.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let (mut socket, _) = loop {
+                match upstream.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "upstream accept timed out");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("upstream accept failed: {error}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let mut request = [0; 1024];
             let _ = socket.read(&mut request);
             let _ = socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nxy");
@@ -816,21 +828,23 @@ mod tests {
         assert!(addr.ip().is_loopback());
         assert_eq!(h.core.port(), addr.port());
         tokio::spawn(future);
-        use std::io::{Read, Write};
-        let token = h.core.token();
-        let mut socket = std::net::TcpStream::connect(addr).unwrap();
-        write!(socket, "GET /s/{token}/video1234567/0 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n").unwrap();
-        let mut response = Vec::new();
-        socket.read_to_end(&mut response).unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 206"));
-        assert!(response.ends_with(b"xy"));
-        for (path, status) in [("/s/wrong/video1234567/0", b"401".as_slice()), ("/api/status", b"404".as_slice())] {
-            let mut socket = std::net::TcpStream::connect(addr).unwrap();
-            write!(socket, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let token = h.core.token();
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket.write_all(format!("GET /s/{token}/video1234567/0 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             let mut response = Vec::new();
-            socket.read_to_end(&mut response).unwrap();
-            assert!(response.windows(3).any(|window| window == status));
-        }
+            socket.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 206"));
+            assert!(response.ends_with(b"xy"));
+            for (path, status) in [("/s/wrong/video1234567/0", b"401".as_slice()), ("/api/status", b"404".as_slice())] {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+                socket.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).await.unwrap();
+                assert!(response.windows(3).any(|window| window == status));
+            }
+        }).await.expect("web feeder client exchange timed out");
         let _ = shutdown.send(());
     }
 
