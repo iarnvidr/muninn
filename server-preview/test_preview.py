@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from aiohttp import web, make_mocked_request
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 from yarl import URL
 from multidict import CIMultiDict
 from browser import Browser
@@ -201,6 +202,7 @@ class GatewayAutheliaTests(unittest.TestCase):
 
     def test_encoded_slashes_are_rejected_from_actual_aiohttp_raw_path(self):
         request = make_mocked_request('GET', '/desktop/api%2Flibrary')
+        self.assertEqual(request.raw_path, '/desktop/api%2Flibrary')
         self.assertIsNone(desktop_path(request.raw_path.split('?', 1)[0]))
         self.assertEqual(desktop_path('/desktop/api/library'), '/api/library')
 
