@@ -70,7 +70,7 @@
       headers:{'X-Muninn-Client':'pwa',...(body?{'Content-Type':'application/json'}:{})},
       body:body?JSON.stringify(body):undefined});
     const value=await response.json();
-    if(!response.ok){if(response.status===401)setConnection(false);throw new Error(value.error||'Server request failed.');}
+    if(!response.ok){if(response.status===401&&path==='/api/session')setConnection(false);throw new Error(value.error||'Server request failed.');}
     return value;
   }
   function setConnection(signedIn) {
@@ -253,11 +253,12 @@
       await loadDevice();
       if(navigator.onLine){
         await api('/api/session');
+        setConnection(true);
         const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
         if(epoch!==state.epoch)return;
         state.entries=entries;state.feeds=feeds;setConnection(true);
       }else setConnection(false);
-    }catch(error){if(epoch===state.epoch){setConnection(false);notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);}}
+    }catch(error){if(epoch===state.epoch){notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);}}
     finally{state.refreshing=false;if(epoch===state.epoch)render();}
   }
   async function saveDevice(entry) {

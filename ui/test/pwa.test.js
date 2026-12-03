@@ -132,6 +132,8 @@ test('PWA honors server-selected authentication without token fallback',()=>{
   assert.match(js,/Reconnect through Authelia/);
   assert.match(js,/if\(tokenLogin\) \$\('#login-form'\)\.addEventListener/);
   assert.match(js,/!signedIn\|\|!tokenLogin/);
+  assert.match(js,/await api\('\/api\/session'\);\s*setConnection\(true\);\s*const \[entries,feeds\]/);
+  assert.match(js,/response\.status===401&&path==='\/api\/session'/);
   assert.doesNotMatch(js,/localStorage|sessionStorage|document\.cookie/);
 });
 
