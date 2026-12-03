@@ -120,8 +120,12 @@ impl Core {
             let text = if account.signed_in == Some(true) { account.cookies.iter().filter(|c| current(c)).filter_map(cookie_line).collect::<String>() } else { String::new() };
             (text, false, "observation")
         };
-        // Presence only, never names/values/identifiers or the cookie file path.
-        self.log_event("info", "youtube.session", serde_json::json!({"source":source,"jar_supplied":!text.is_empty(),"login_present":login_cookies,"helper_version":self.tools().ytdlp.version}));
+        // Names and expiry are useful for diagnosis; values and cookie paths are credentials.
+        let diagnostics: Vec<_> = if let Some(reader) = self.youtube_cookie_reader.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            reader().unwrap_or_default().into_iter().filter(|c| current(c) && cookie_line(c).is_some())
+                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires})).collect()
+        } else { Vec::new() };
+        self.log_event("info", "youtube.session", serde_json::json!({"source":source,"jar_supplied":!text.is_empty(),"login_present":login_cookies,"helper_version":self.tools().ytdlp.version,"cookies":diagnostics}));
         write_cookie_file(&text)
     }
 }
@@ -189,11 +193,13 @@ mod tests {
         generation.store(2, Ordering::SeqCst);
         assert!(core.youtube_cookie_file().unwrap().is_none());
         assert!(!core.logs(100).to_string().contains("fixture-generation"));
+        assert!(!core.logs(100).to_string().contains("synthetic-secret"));
         let events = core.logs(100);
         let session = events["events"].as_array().unwrap().iter().find(|e| e["event"] == "youtube.session").unwrap();
         assert_eq!(session["data"]["source"], "native_browser");
         assert_eq!(session["data"]["jar_supplied"], true);
         assert_eq!(session["data"]["login_present"], true);
+        assert!(!events.to_string().contains("fixture-generation-0"));
         *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(|| Err(crate::Error::other("fixture-private-error"))));
         assert!(core.youtube_cookie_file().is_err(), "a failed native read must not silently start anonymously");
         assert!(!core.logs(100).to_string().contains("fixture-private-error"));

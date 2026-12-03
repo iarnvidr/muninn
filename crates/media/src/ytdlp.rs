@@ -107,6 +107,26 @@ pub fn ytdlp_path(bin_dir: &Path) -> PathBuf {
     bin_dir.join("yt-dlp")
 }
 
+/// Redacted helper details suitable for diagnostics: no args or cookie values.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct HelperDiagnostics {
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    pub js_runtime_available: bool,
+    pub player_client: Option<String>,
+    pub extractor_args: Option<String>,
+}
+
+pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, extractor_args: Option<String>) -> HelperDiagnostics {
+    HelperDiagnostics {
+        binary: status.ytdlp.path.clone(),
+        version: status.ytdlp.version.clone(),
+        js_runtime_available: status.js_runtime.found,
+        player_client,
+        extractor_args,
+    }
+}
+
 /// Directory with the tools shipped inside the app (`Contents/Resources/bin`).
 /// Set once at startup; searched before everything else.
 static BUNDLED_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
