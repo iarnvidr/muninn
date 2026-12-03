@@ -207,7 +207,7 @@ seg_00000.m4s
 
     let token = h.core.token();
     for path in [format!("/h/{token}/abcdefghijk.360/index.m3u8"), format!("/s/{token}/abcdefghijk-360/0"),
-        "/h/secret/index/index.m3u8".into(), "/s/secret/abcdefghijk/0".into()] {
+        "/h/secret/index/index.m3u8".to_string(), "/s/secret/abcdefghijk/0".to_string()] {
         private_body(&h, owner("GET", &path), StatusCode::NOT_FOUND).await;
         private_body(&h, request("GET", &path, None, ""), StatusCode::FORBIDDEN).await;
     }
@@ -421,7 +421,7 @@ async fn authelia_gateway_needs_both_loopback_socket_and_random_internal_secret(
         tool_dirs:Some(vec![]), ..CoreConfig::default() }).unwrap();
     let app = router(core, Config::authelia_gateway(ORIGIN, SECRET).unwrap());
     let send = |req| app.clone().oneshot(req);
-    let mut req = authelia_request("GET", "/api/session", Some("127.0.0.1:54321"), Some("esben"));
+    let req = authelia_request("GET", "/api/session", Some("127.0.0.1:54321"), Some("esben"));
     assert_eq!(send(req).await.unwrap().status(), StatusCode::FORBIDDEN);
     let mut req = authelia_request("GET", "/api/entries", Some("172.29.0.2:54321"), Some("esben"));
     req.headers_mut().insert("x-muninn-gateway-auth", HeaderValue::from_static(SECRET));
