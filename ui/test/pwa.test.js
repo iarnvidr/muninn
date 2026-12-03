@@ -97,6 +97,11 @@ test('device storage commits metadata and media together without secrets',()=>{
   const source=file('store.js');assert.match(source,/transaction\(\['metadata','media'\]/);assert.match(source,/tx.oncomplete/);
   assert.doesNotMatch(source,/localStorage|sessionStorage|authorization|document.cookie/i);
 });
+test('PWA loads same-origin hls.js before the app',()=>{
+  const html=file('index.html');
+  assert.ok(html.indexOf('src="./hls.min.js"')<html.indexOf('src="./app.js"'));
+});
+
 test('PWA is a separate client with a blob-only player and visible feed filters',()=>{
   const source=file('app.js'),html=file('index.html');
   assert.match(source,/player.src=state.playerURL/);assert.match(source,/URL.createObjectURL\(blob\)/);

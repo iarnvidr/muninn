@@ -57,6 +57,17 @@ async fn shell_is_public_and_api_and_media_are_not() {
     assert_eq!(h.send(legacy).await.status(),StatusCode::UNAUTHORIZED);
 }
 #[tokio::test]
+async fn hls_asset_is_owner_authenticated_javascript() {
+    let h=harness();
+    assert_eq!(h.send(request("GET","/app/hls.min.js",None,"")).await.status(),StatusCode::UNAUTHORIZED);
+    let cookie=h.login().await;
+    let response=h.send(request("GET","/app/hls.min.js",Some(&cookie),"")).await;
+    assert_eq!(response.status(),StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"));
+    assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+    assert!(!response.into_body().collect().await.unwrap().to_bytes().is_empty());
+}
+#[tokio::test]
 async fn login_is_revocable_and_tokens_never_appear_in_responses() {
     let h=harness();let cookie=h.login().await;
     let response=h.send(request("GET","/api/entries",Some(&cookie),"")).await;
