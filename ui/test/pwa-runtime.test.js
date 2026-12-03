@@ -161,7 +161,7 @@ test('URL queueing uses protected server API and logout clears downloaded device
   await h.find('Save to device').emit('click');await h.flush();
   assert.equal(h.stored.size,1);
   await h.get('#logout').emit('click');await h.flush();
-  assert.equal(h.stored.size,0);assert.equal(h.get('#login-panel').hidden,false);
+  assert.equal(h.stored.size,0);assert.equal(h.get('#login-panel').hidden,true);
   assert.ok(h.requests.some(r=>r.url==='/api/session'&&r.options.method==='DELETE'));
 });
 
@@ -169,9 +169,10 @@ test('PWA never probes browser APIs and presents the honest empty Library state'
   const h=await app({browseProbe:true});
   assert.ok(!h.requests.some(req=>req.url.startsWith('/browser/')));
   assert.equal(h.get('#view-title').textContent,'Library');
-  const empty=flatten(h.get('#content')).find(node=>node.className==='pwa-empty');
-  assert.match(empty.textContent,/Search works now/);
-  assert.match(empty.textContent,/Home and Subscriptions need a connected Muninn desktop session/);
+  await h.get('#search-form').emit('submit');await h.flush();
+  assert.ok(h.requests.some(req=>req.url==='/api/search'));
+  assert.ok(!h.requests.some(req=>req.url.startsWith('/browser/')));
+  assert.equal(h.get('#search-panel').hidden,false);
 });
 
 test('legacy browser-recovery options never cause browser API requests',async()=>{

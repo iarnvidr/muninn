@@ -76,7 +76,7 @@
   function setConnection(signedIn) {
     state.signedIn=signedIn;
     $('#connection').textContent=!navigator.onLine?'Offline · device copies available':signedIn?'Connected to server':'Server not connected';
-    $('#login-panel').hidden=signedIn||!navigator.onLine;
+    $('#login-panel').hidden=signedIn||!navigator.onLine||!tokenLogin;
     $('#logout').hidden=!signedIn||!tokenLogin;
     $('#queue-panel').hidden=!signedIn||state.view!=='server';
   }
@@ -212,7 +212,7 @@
     if(feeds){renderFeeds();return;}
     const records=device?state.device:state.entries;
     for(const item of records)content.append(card(item,device));
-    if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now. Home and Subscriptions need a connected Muninn desktop session; connect to see server videos, or open On this device for saved videos.','pwa-empty'));
+    if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
   }
   function renderFeeds() {
     const filters=$('#feed-filters');filters.replaceChildren();
