@@ -1604,7 +1604,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn a_403_length_probe_refreshes_once_and_probes_the_new_url() {
         let (url, hits) = probe_server(1, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
-        let body = format!("if [ -f \"$0.resolve\" ]; then {json2}; else : > \"$0.resolve\"; {json1}; fi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
@@ -1618,7 +1618,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn a_403_refresh_rejects_a_different_quality_stream() {
         let (url, _) = probe_server(1, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
-        let body = format!("if [ -f \"$0.resolve\" ]; then {json2}; else : > \"$0.resolve\"; {json1}; fi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
