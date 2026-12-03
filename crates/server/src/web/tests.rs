@@ -109,6 +109,27 @@ async fn native_admin_and_incomplete_playback_are_not_exposed() {
     assert_eq!(h.send(request("POST","/api/cache",Some(&cookie),&"x".repeat(17*1024))).await.status(),StatusCode::PAYLOAD_TOO_LARGE);
 }
 #[test]
+fn authelia_watch_surfaces_are_tokenless_and_media_stays_private() {
+    let h = authelia_harness();
+    let owner = |method, path| authelia_request(method, path, Some("172.29.0.2:45454"), Some("esben"));
+    for (method, path) in [("GET", "/api/library"), ("GET", "/api/watch/abcdefghijk"),
+        ("GET", "/api/video/abcdefghijk")] {
+        assert_ne!(h.send(owner(method, path)).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(h.send(request(method, path, None, "")).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(h.send(owner("GET", "/api/watch/invalid/id")).await.status(), StatusCode::NOT_FOUND);
+    let mut bad_origin = owner("POST", "/api/ingest/playback");
+    bad_origin.headers_mut().insert(header::ORIGIN, HeaderValue::from_static("https://evil.test"));
+    assert_eq!(h.send(bad_origin).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(h.send(owner("GET", "/api/library?token=secret")).await.status(), StatusCode::BAD_REQUEST);
+    for path in ["/h/secret/index/index.m3u8", "/s/secret/abcdefghijk/0"] {
+        assert_eq!(h.send(owner("GET", path)).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(h.send(request("GET", path, None, "")).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(h.send(owner("GET", "/media/abcdefghijk.360")).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
 fn route_allowlist_is_narrow() {
     for path in ["/api/entries","/api/feeds/1","/media/aaaaaaaaaaa.720","/thumb/aaaaaaaaaaa"] { assert!(allowed(&Method::GET,path)); }
     for path in ["/api/entries/../settings","//api/entries","/media/%2fetc","/api/settings","/api/feeds/1/extra","/media/..","/media/."] { assert!(!allowed(&Method::GET,path),"{path}"); }

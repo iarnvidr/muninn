@@ -293,7 +293,11 @@ fn allowed(method: &Method, path: &str) -> bool {
         // Existing Core IDs are video_id.variant (for example aaaaaaaaaaa.720).
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'));
     match parts.as_slice() {
-        ["api", "entries" | "feeds" | "jobs" | "tools"] => read,
+        ["api", "entries" | "feeds" | "jobs" | "tools" | "library"] => read,
+        ["api", "search"] => *method == Method::POST,
+        ["api", "video", video] => read && muninn_core::util::valid_video_id(video),
+        ["api", "watch", video] => (read || *method == Method::POST) && muninn_core::util::valid_video_id(video),
+        ["api", "ingest", "playback"] => *method == Method::POST,
         ["api", "entries" | "feeds", entry] => read && id(entry),
         ["api", "cache"] => *method == Method::POST,
         ["api", "entries", entry, "retry" | "cancel" | "promote"] => *method == Method::POST && id(entry),
