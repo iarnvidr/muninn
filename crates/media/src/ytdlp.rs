@@ -572,7 +572,7 @@ mod tests {
             // And the installed tool is detected and reports its version.
             let status = ToolsStatus::detect(dir.path(), &[]);
             assert!(status.ytdlp.installed);
-            assert_eq!(status.ytdlp.version.as_deref(), None);
+            assert_eq!(status.ytdlp.version.as_deref(), Some("2099.01.01"));
         }
     }
 
