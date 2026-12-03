@@ -180,12 +180,14 @@ class GatewayAutheliaTests(unittest.TestCase):
         )
 
     def test_desktop_gateway_routes_only_owner_requests_to_fixed_upstream(self):
-        self.assertEqual(desktop_path('/desktop/api/session'), '/api/session')
+        self.assertIsNone(desktop_path('/desktop/api/session'))
         self.assertEqual(desktop_path('/desktop/media/tt_7668090902816017671'),
                          '/media/tt_7668090902816017671')
         self.assertEqual(desktop_path('/desktop/api/entries'), '/api/entries')
-        self.assertEqual(desktop_path('/desktop/thumb/tt_7668090902816017671'),
-                         '/thumb/tt_7668090902816017671')
+        self.assertIsNone(desktop_path('/desktop/api/session'))
+        self.assertIsNone(desktop_path('/desktop/api//entries'))
+        self.assertEqual(desktop_path('/desktop/discover/thumb/tt_7668090902816017671'),
+                         '/discover/thumb/tt_7668090902816017671')
         for path in ('/desktop/api/../session', '/desktop/api/%2e%2e/session',
                      '/desktop/api/%2E%2E/session', '/desktop/api/%252e%252e/session',
                      '/desktop/api/%252E%252E/session', '/desktop/api/..%2fsecret',
@@ -204,14 +206,14 @@ class GatewayAutheliaTests(unittest.TestCase):
                     calls.append(url)
                     raise OSError('unreachable')
             request = SimpleNamespace(
-                path='/desktop/api/session', method='GET', raw_path='/desktop/api/session',
+                path='/desktop/api/library', method='GET', raw_path='/desktop/api/library',
                 query_string='', headers=CIMultiDict({'Authorization':'evil', 'Cookie':'local'}),
-                app={'auth_mode':'authelia', 'desktop_url':'http://fixed.invalid',
+                app={'auth_mode':'authelia', 'desktop_enabled':True, 'desktop_url':'http://fixed.invalid',
                      'desktop_token':'secret', 'desktop_http':Http(), 'http':Http()},
                 read=AsyncMock(return_value=b''))
             with self.assertRaises(web.HTTPServiceUnavailable):
                 await proxy(request)
-            self.assertEqual(calls, ['http://fixed.invalid/api/session'])
+            self.assertEqual(calls, ['http://fixed.invalid/api/library'])
         asyncio.run(check())
 
     def test_gateway_auth_is_not_a_spoofable_forwarded_header(self):
