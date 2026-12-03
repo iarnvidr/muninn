@@ -209,7 +209,9 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
         Err(_) => warnings.push("Video database unavailable; logs still included".into()),
     }
     database["media_probes"]=scrub(probe_media(data_dir,probe_candidates),&secrets,&home);
-    let report = json!({"schema_version":2,"app_version":crate::VERSION,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
+    let helper = crate::ytdlp::helper_diagnostics(&crate::ytdlp::ToolsStatus::default(), None, None);
+    let helper = scrub(serde_json::to_value(helper)?, &secrets, &home);
+    let report = json!({"schema_version":2,"app_version":crate::VERSION,"helper":helper,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -299,6 +301,19 @@ pub fn export_to_with_build(data_dir: &Path, destination: Option<&Path>, build: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_includes_helper_diagnostics_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("helper.zip");
+        export(dir.path(), &out).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(out).unwrap()).unwrap();
+        let mut report = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+        assert!(value["helper"].is_object());
+        assert!(value["helper"].get("js_runtime_available").is_some());
+    }
+
     #[test]
     fn build_provenance_is_optional_and_exported_without_rebuilding_core_for_each_sha() {
         let dir = tempfile::tempdir().unwrap();

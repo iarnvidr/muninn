@@ -119,7 +119,7 @@ pub struct HelperDiagnostics {
 
 pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, extractor_args: Option<String>) -> HelperDiagnostics {
     HelperDiagnostics {
-        binary: status.ytdlp.path.clone(),
+        binary: status.ytdlp.path.as_deref().map(|path| Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or("unknown").to_string()),
         version: status.ytdlp.version.clone(),
         js_runtime_available: status.js_runtime.found,
         player_client,

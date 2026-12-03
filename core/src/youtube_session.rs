@@ -107,24 +107,23 @@ impl Core {
         let reader = self.youtube_cookie_reader.read().unwrap_or_else(|e| e.into_inner()).clone();
         let now_seconds = self.now().div_euclid(1000);
         let current = |c: &YoutubeCookie| c.expires.map_or(true, |expiry| expiry <= 0 || expiry > now_seconds);
-        let (text, login_cookies, source) = if let Some(reader) = reader {
+        let (text, login_cookies, source, diagnostics) = if let Some(reader) = reader {
             let cookies = reader().map_err(|_| {
                 self.log_event("warn", "youtube.session", serde_json::json!({"source":"native_browser","state":"unavailable"}));
                 crate::Error::other("Could not read the YouTube browser session. Retry the download.")
             })?;
             let cookies: Vec<_> = cookies.into_iter().filter(|c| current(c) && cookie_line(c).is_some()).collect();
             let login = youtube_login_present(&cookies);
-            (cookies.iter().filter_map(cookie_line).collect::<String>(), login, "native_browser")
+            let diagnostics = cookies.iter().map(|c| serde_json::json!({"name":c.name,"expires":c.expires})).collect::<Vec<_>>();
+            (cookies.iter().filter_map(cookie_line).collect::<String>(), login, "native_browser", diagnostics)
         } else {
             let account = self.account.read().unwrap_or_else(|e| e.into_inner());
             let text = if account.signed_in == Some(true) { account.cookies.iter().filter(|c| current(c)).filter_map(cookie_line).collect::<String>() } else { String::new() };
-            (text, false, "observation")
+            let diagnostics = account.cookies.iter().filter(|c| current(c) && cookie_line(c).is_some())
+                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires})).collect();
+            (text, false, "observation", diagnostics)
         };
         // Names and expiry are useful for diagnosis; values and cookie paths are credentials.
-        let diagnostics: Vec<_> = if let Some(reader) = self.youtube_cookie_reader.read().unwrap_or_else(|e| e.into_inner()).clone() {
-            reader().unwrap_or_default().into_iter().filter(|c| current(c) && cookie_line(c).is_some())
-                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires})).collect()
-        } else { Vec::new() };
         self.log_event("info", "youtube.session", serde_json::json!({"source":source,"jar_supplied":!text.is_empty(),"login_present":login_cookies,"helper_version":self.tools().ytdlp.version,"cookies":diagnostics}));
         write_cookie_file(&text)
     }
@@ -172,6 +171,18 @@ mod tests {
         assert!(!youtube_login_present(&[empty]));
         assert!(!youtube_login_present(&[]));
     }
+    #[test]
+    fn diagnostics_only_describe_cookie_names_and_expiry() {
+        let (_d, core) = test_core(None, None);
+        let mut c = cookie(".youtube.com"); c.expires = Some(12345);
+        *core.youtube_cookie_reader.write().unwrap() = Some(std::sync::Arc::new(move || Ok(vec![c])));
+        let _jar = core.youtube_cookie_file().unwrap();
+        let events = core.logs(100).to_string();
+        assert!(events.contains("SID") && events.contains("12345"));
+        assert!(!events.contains("synthetic-secret"));
+        assert!(!events.contains(&std::env::var("HOME").unwrap_or_default()));
+    }
+
     #[test]
     fn live_reader_works_before_page_observation_and_refreshes_each_helper() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
