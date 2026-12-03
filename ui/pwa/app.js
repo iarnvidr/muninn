@@ -144,7 +144,7 @@
     const actions=el('div',undefined,'pwa-card-actions');
     const saved=state.device.find(d=>d.id===record.id);
     if(!device&&M.validId(record.video_id))actions.append(button('Watch',()=>playWatch(record.video_id,record.title)));
-    if(!device&&M.complete(record)&&!clientProxy)actions.append(button('Play from server',()=>playServer(record)));
+    if(!device&&M.complete(record)&&!clientProxy)actions.append(button('Play from server',()=>playWatch(record.video_id,record.title)));
     if(!device&&M.complete(record)&&clientProxy&&!saved)actions.append(button('Save and play locally',()=>saveAndPlay(record)));
     if(device||saved)actions.append(button('Play local copy',()=>play(device?record:saved)));
     else if(M.complete(record))actions.append(button('Save to device',()=>saveDevice(record)));
@@ -212,7 +212,7 @@
     if(feeds){renderFeeds();return;}
     const records=device?state.device:state.entries;
     for(const item of records)content.append(card(item,device));
-    if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Connect to browse the server, or open On this device for saved videos.','pwa-empty'));
+    if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now. Home and Subscriptions need a connected Muninn desktop session; connect to see server videos, or open On this device for saved videos.','pwa-empty'));
   }
   function renderFeeds() {
     const filters=$('#feed-filters');filters.replaceChildren();

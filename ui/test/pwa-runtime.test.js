@@ -45,6 +45,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
     clear:async()=>stored.clear(),remove:async id=>stored.delete(id),position:async()=>{}
   };
   const navigator={onLine:online,storage:{estimate:async()=>({quota:1000000000,usage:0}),persist:async()=>true},clipboard:{writeText:async url=>copied.push(url)}};
+  const hlsInstances=[];
   const context={document:{hidden:false,head,readyState:'interactive',
       querySelector:selector=>{
         if(selector==='meta[name="muninn-source-browser"]')return marked?{content:'enabled'}:null;
@@ -56,6 +57,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       querySelectorAll:()=>tabs,createElement:tag=>new Element(tag),dispatchEvent:()=>{},
       addEventListener:(name,fn)=>{events[name]=fn;}},
     navigator,location:{search},URLSearchParams,MuninnWebModel:M,MuninnWebStore:DB,Blob,AbortController,DOMException,
+    Hls:class{static isSupported(){return true;}constructor(){hlsInstances.push(this);}loadSource(url){this.url=url;}attachMedia(player){this.player=player;}},
     CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},
     URL:class extends URL{static createObjectURL(blob){assert.ok(blob instanceof Blob);return 'blob:device-copy';}static revokeObjectURL(){}},
     isSecureContext:true,confirm:()=>true,setInterval:()=>0,
@@ -86,7 +88,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
-  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head};
+  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances};
 }
 test('PWA search opens shared watch and refreshes authoritative Library without a device copy',async()=>{
   const h=await app();
@@ -97,6 +99,8 @@ test('PWA search opens shared watch and refreshes authoritative Library without 
   await resultButton.emit('click');await h.flush();
   assert.ok(h.requests.some(r=>r.url==='/api/search'&&r.options.credentials==='same-origin'));
   assert.ok(h.requests.some(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='POST'));
+  assert.equal(h.hlsInstances.length,1);
+  assert.equal(h.hlsInstances[0].url,'/api/watch/aBcD_efg-12/playlist.m3u8');
   assert.equal(h.get('#player').src,'/api/watch/aBcD_efg-12/playlist.m3u8');
   h.get('#player').currentTime=4;await h.get('#player').emit('timeupdate');
   assert.ok(h.requests.some(r=>r.url==='/api/ingest/playback'&&r.options.method==='POST'));
@@ -104,6 +108,15 @@ test('PWA search opens shared watch and refreshes authoritative Library without 
   assert.equal(h.get('#server-count').textContent,1);
   assert.equal(h.saved.length,0);
   assert.ok(!h.requests.some(r=>r.url==='/media/aBcD_efg-12'&&r.options.method==='GET'));
+});
+test('Library Watch uses shared watch playback, HLS fallback, and reports progress',async()=>{
+  const h=await app();
+  assert.ok(h.find('Play from server'));
+  await h.find('Play from server').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='POST'));
+  assert.ok(!h.requests.some(r=>r.url==='/media/aBcD_efg-12'));
+  h.get('#player').currentTime=4;await h.get('#player').emit('timeupdate');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/ingest/playback'&&r.options.method==='POST'));
 });
 test('PWA saves a complete server file, then plays only its persisted device blob offline',async()=>{
   const h=await app();
@@ -152,53 +165,30 @@ test('URL queueing uses protected server API and logout clears downloaded device
   assert.ok(h.requests.some(r=>r.url==='/api/session'&&r.options.method==='DELETE'));
 });
 
-test('stale PWA shell recovers the real owner-only provider browser without the injected marker',async()=>{
+test('PWA never probes browser APIs and presents the honest empty Library state',async()=>{
   const h=await app({browseProbe:true});
-  assert.ok(h.requests.some(req=>req.url==='/browser/state' &&
-    req.options.credentials==='same-origin' && req.options.redirect==='error'));
-  assert.equal(h.tabs.find(tab=>tab.dataset.view==='browse').hidden,false);
-  assert.equal(h.get('#browser-host').hidden,false);
-  assert.equal(h.get('#view-title').textContent,'Browse');
-  assert.ok(h.head.children.some(node=>node.tag==='link' && node.href==='/app/browser.css'));
-  assert.ok(h.head.children.some(node=>node.tag==='meta' && node.name==='muninn-source-browser' && node.content==='enabled'));
-  assert.ok(h.head.children.some(node=>node.tag==='script' && node.src==='/app/discovery.js'));
-  assert.ok(h.head.children.some(node=>node.tag==='script' && node.src==='/app/browser.js'));
+  assert.ok(!h.requests.some(req=>req.url.startsWith('/browser/')));
+  assert.equal(h.get('#view-title').textContent,'Library');
+  const empty=flatten(h.get('#content')).find(node=>node.className==='pwa-empty');
+  assert.match(empty.textContent,/Search works now/);
+  assert.match(empty.textContent,/Home and Subscriptions need a connected Muninn desktop session/);
 });
 
-test('standalone PWA remains library-only if the protected provider API is missing',async()=>{
-  const h=await app({browseProbe:false});
-  assert.ok(h.requests.some(req=>req.url==='/browser/state'));
-  assert.equal(h.tabs.find(tab=>tab.dataset.view==='browse').hidden,true);
-  assert.notEqual(h.get('#view-title').textContent,'Browse');
-  assert.equal(h.head.children.some(node=>node.src==='/app/browser.js'),false);
+test('legacy browser-recovery options never cause browser API requests',async()=>{
+  const h=await app({browseProbe:false,marked:true});
+  assert.ok(!h.requests.some(req=>req.url.startsWith('/browser/')));
 });
 
-for(const asset of ['/app/browser.css','/app/discovery.js','/app/browser.js'])test('stale shell retries a failed '+asset+' without duplicate assets',async()=>{
-  const h=await app({browseProbe:true,failAssetOnce:asset});
-  assert.equal(h.tabs.find(tab=>tab.dataset.view==='browse').hidden,true);
-  assert.match(h.get('#notice').textContent,/Browse assets could not load/);
-  await h.get('#refresh').emit('click');await h.flush();
-  assert.equal(h.tabs.find(tab=>tab.dataset.view==='browse').hidden,false);
-  assert.equal(h.get('#browser-host').hidden,false);
-  assert.equal(h.get('#view-title').textContent,'Browse');
-  for(const url of ['/app/browser.css','/app/discovery.js','/app/browser.js'])
-    assert.equal(h.head.children.filter(node=>node.src===url||node.href===url).length,1);
-  assert.equal(h.head.children.filter(node=>node.name==='muninn-source-browser').length,1);
-});
-
-test('a marked gateway shell retries only the initially missing Browse script',async()=>{
-  const h=await app({marked:true,browseProbe:true,missingInitial:['discovery']});
-  assert.ok(h.requests.some(req=>req.url==='/browser/state'));
-  assert.equal(h.get('#view-title').textContent,'Browse');
-  assert.deepEqual(h.head.children.map(node=>node.src||node.href),['/app/discovery.js']);
-  await h.get('#refresh').emit('click');await h.flush();
-  assert.equal(h.head.children.length,1,'successful recovery does not add duplicate handlers');
+test('legacy gateway markers do not trigger browser API requests',async()=>{
+  const h=await app({marked:false,browseProbe:true});
+  assert.ok(!h.requests.some(req=>req.url.startsWith('/browser/')));
+  assert.equal(h.get('#view-title').textContent,'Library');
 });
 test('healthy gateway-stamped shell neither probes nor reloads mounted Browse assets',async()=>{
   const h=await app({marked:true,browseProbe:true});
   assert.equal(h.get('#view-title').textContent,'Browse');
   assert.equal(h.head.children.length,0);
-  assert.ok(!h.requests.some(req=>req.url==='/browser/state'));
+  assert.ok(!h.requests.some(req=>req.url.startsWith('/browser/')));
   assert.equal(h.get('#pwa-toolbar-websites').clickCount,1,'healthy online startup opens websites once');
   await h.get('#refresh').emit('click');await h.flush();
   assert.equal(h.get('#pwa-toolbar-websites').clickCount,1,'Refresh does not reopen website mode');
@@ -209,18 +199,4 @@ test('normal tracked URL opens websites, explicit captured URL and offline start
     assert.equal(h.get('#pwa-toolbar-websites').clickCount||0,expected);
     if(!online)assert.equal(h.get('#browser-host').hidden,true);
   }
-});
-test('delayed Browse recovery respects a deliberate library selection',async()=>{
-  const h=await app({browseProbe:true,failAssetOnce:'/app/browser.css'});
-  await h.tabs.find(t=>t.dataset.view==='server').emit('click');
-  await h.get('#refresh').emit('click');await h.flush();
-  assert.equal(h.tabs.find(t=>t.dataset.view==='browse').hidden,false);
-  assert.notEqual(h.get('#view-title').textContent,'Browse');
-  assert.equal(h.get('#pwa-toolbar-websites').clickCount||0,0);
-});
-test('marked gateway shell can retry failed recovery again on Refresh',async()=>{
-  const h=await app({marked:true,browseProbe:true,missingInitial:['browser'],failAssetOnce:'/app/browser.js'});
-  assert.match(h.get('#notice').textContent,/Browse assets could not load/);
-  await h.get('#refresh').emit('click');await h.flush();
-  assert.deepEqual(h.head.children.map(node=>node.src||node.href),['/app/browser.js']);
 });
