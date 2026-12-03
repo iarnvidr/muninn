@@ -752,6 +752,7 @@ mod tests {
     use super::*;
     use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
     use http_body_util::BodyExt;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     struct Harness {
