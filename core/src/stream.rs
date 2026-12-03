@@ -327,6 +327,10 @@ pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result:
         .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false })
 }
 
+fn is_stale_probe_url(error: &ProbeError) -> bool {
+    error.message.contains("403")
+}
+
 pub fn probe_len(url: &str, headers: &[(String, String)]) -> Result<u64> {
     probe_len_detail(url, headers).map_err(|e| Error::other(e.message))
 }
@@ -811,23 +815,31 @@ impl Core {
 
     /// Learns a stream's length, retrying only errors that can pass (network trouble, 5xx, 429).
     fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, cancel: &AtomicBool, tuning: &StreamTuning) -> std::result::Result<u64, Failure> {
+        let mut current = st.clone();
+        let mut refreshed = false;
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
-            match probe_len_detail(&st.url, &st.headers) {
+            match probe_len_detail(&current.url, &current.headers) {
                 Ok(len) => return Ok(len),
+                Err(e) if is_stale_probe_url(&e) && !refreshed => {
+                    refreshed = true;
+                    let selector = if job.video_id.starts_with("tt_") { "b[ext=mp4][protocol=https]/b[ext=mp4][protocol=http]/b".into() } else { selector_for(job.state.lock().unwrap_or_else(|e| e.into_inner()).height.unwrap_or(360), false) };
+                    let fresh = self.resolve_streams(job, &selector, cancel, tuning).map_err(|_| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh failed after length probe returned HTTP 403"))?;
+                    current = fresh.streams.into_iter().find(|candidate| candidate.has_video == st.has_video && candidate.has_audio == st.has_audio).ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
+                    match probe_len_detail(&current.url, &current.headers) {
+                        Ok(len) => return Ok(len),
+                        Err(e) => return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message))),
+                    }
+                }
                 Err(e) => {
                     let again = e.transient && n < tuning.probe_attempts;
                     if again {
                         let backoff = tuning.probe_backoff * n;
                         self.stream_event("warn", "source.probe_retry", job, json!({"probe_attempt":n,"backoff_ms":backoff.as_millis() as u64,"error":self.redact_stream_text(&e.message, &job.video_id)}));
-                        if sleep_unless(cancel, backoff) {
-                            return Err(Failure::cancelled());
-                        }
+                        if sleep_unless(cancel, backoff) { return Err(Failure::cancelled()); }
                     }
                     last = Some(e);
-                    if !again {
-                        break;
-                    }
+                    if !again { break; }
                 }
             }
         }
@@ -1579,6 +1591,26 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             }
         });
         (url, hits)
+    }
+
+    #[test]
+    fn http_403_probe_failure_is_classified_as_stale_url() {
+        assert!(is_stale_probe_url(&ProbeError { message: "probing stream length: http status: 403".into(), transient: false }));
+        assert!(!is_stale_probe_url(&ProbeError { message: "probing stream length: http status: 404".into(), transient: false }));
+    }
+
+    #[test]
+    fn a_403_length_probe_refreshes_once_and_probes_the_new_url() {
+        let (url, hits) = probe_server(1, 403);
+        let replacement = probe_server(0, 403).0;
+        let body = format!("echo first >> \"$0.resolve\"
+if [ -f \"$0.resolve\" ]; then {json2}; else {json1}; fi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert_eq!(r.ytdlp_calls(), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
