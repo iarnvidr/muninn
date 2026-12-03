@@ -282,7 +282,7 @@ class TrackedPwaNavigationTests(unittest.IsolatedAsyncioTestCase):
             req=SimpleNamespace(
                 method='GET',path=path,
                 raw_path=path+'?utm_source=chatgpt.com',
-                headers={'Host':'muninn-preview.example.test'},
+                headers=CIMultiDict({'Host':'muninn-preview.example.test'}),
                 app={'auth_mode':'token','authority':'muninn-preview.example.test','http':Http()},
                 read=AsyncMock(return_value=b''))
             response=await proxy(req)
@@ -438,7 +438,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self,*args):pass
         calls=[]
         def get(url,**kw):calls.append((url,kw));return Response()
-        request=SimpleNamespace(headers={'Cookie':'untrusted=1'},app={'authority':'preview.test','http':SimpleNamespace(get=get)})
+        request=SimpleNamespace(headers=CIMultiDict({'Cookie':'untrusted=1'}),app={'authority':'preview.test','http':SimpleNamespace(get=get)})
         with self.assertRaises(web.HTTPUnauthorized):await authenticated(request)
         self.assertEqual(calls[0][0],'http://127.0.0.1:47872/api/session')
         self.assertFalse(calls[0][1]['allow_redirects'])
