@@ -213,7 +213,7 @@ class GatewayAutheliaTests(unittest.TestCase):
                 read=AsyncMock(return_value=b''))
             with self.assertRaises(web.HTTPServiceUnavailable):
                 await proxy(request)
-            self.assertEqual(calls, ['http://fixed.invalid/api/library'])
+            self.assertEqual([str(url) for url in calls], ['http://fixed.invalid/api/library'])
         asyncio.run(check())
 
     def test_gateway_auth_is_not_a_spoofable_forwarded_header(self):
