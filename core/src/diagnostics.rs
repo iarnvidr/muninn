@@ -333,6 +333,17 @@ echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
     }
 
     #[test]
+    fn helper_request_context_fields_survive_scrubbing() {
+        let record = json!({
+            "request_context": true,
+            "request_context_player_client": "web",
+        });
+        let scrubbed = scrub(record, &[], "");
+        assert_eq!(scrubbed["request_context"], true);
+        assert_eq!(scrubbed["request_context_player_client"], "web");
+    }
+
+    #[test]
     fn build_provenance_is_optional_and_exported_without_rebuilding_core_for_each_sha() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("provenance.zip");
