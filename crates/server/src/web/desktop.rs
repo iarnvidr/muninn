@@ -621,7 +621,7 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     }).await.unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "unexpected response"))
 }
 
-fn tools_json(tools: &muninn_media::ytdlp::ToolsStatus) -> Value {
+fn tools_json(tools: &muninn_core::ytdlp::ToolsStatus) -> Value {
     json!({
         "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
             "version": tools.ytdlp.version},
@@ -1028,7 +1028,7 @@ mod tests {
 
     #[test]
     fn tools_projection_includes_runtime_path_without_nonexistent_version() {
-        let mut tools = muninn_media::ytdlp::ToolsStatus::default();
+        let mut tools = muninn_core::ytdlp::ToolsStatus::default();
         tools.js_runtime.found = true;
         tools.js_runtime.name = Some("deno".into());
         tools.js_runtime.path = Some("/usr/bin/deno".into());
