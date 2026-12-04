@@ -291,12 +291,10 @@ type MuninnCi {
   pub taplo: Void @check {
     rustTools
       .withMountedDirectory("/src", ws.directory("/", include: [
-        ".taplo.toml", "_typos.toml", "Cargo.toml", "dagger.toml",
-        "rust-toolchain.toml", "ci/dagger/**/dagger-module.toml",
-        "core/Cargo.toml", "crates/*/Cargo.toml", "src-tauri/Cargo.toml",
+        ".taplo.toml", "_typos.toml", "**/*.toml",
       ], exclude: ["Cargo.lock", "**/target", "**/node_modules", "**/__pycache__"]))
       .withWorkdir("/src")
-      .withExec(["sh", "-ec", "cargo install taplo-cli --version 0.9.3 --locked && taplo lint . && taplo format --check .taplo.toml _typos.toml Cargo.toml dagger.toml rust-toolchain.toml ci/dagger/**/dagger-module.toml core/Cargo.toml crates/*/Cargo.toml src-tauri/Cargo.toml"])
+      .withExec(["sh", "-ec", "cargo install taplo-cli --version 0.9.3 --locked && taplo lint . && taplo format --check .taplo.toml _typos.toml **/*.toml"])
       .sync
     null
   }
