@@ -342,33 +342,36 @@ async def proxy_response(request, upstream, desktop=False):
               and (not desktop or key.lower() not in {"set-cookie", "www-authenticate", "location"})]
     if not desktop and "Content-Length" in upstream.headers:
         copied.append(("Content-Length", upstream.headers["Content-Length"]))
+    rewritten = False
     if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
-        # The injected markup changes the payload length; never retain the
-        # upstream Content-Length (or transfer encoding) on the new response.
-        copied = [(key, value) for key, value in copied if key.lower() not in {"content-length", "content-encoding"}]
+        rewritten = True
         text = await upstream.text()
         if request.app.get("client_proxy"):
             bootstrap = '<meta name="muninn-source-browser" content="enabled"><meta name="muninn-client-proxy" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script>'
         else:
             bootstrap = '<meta name="muninn-source-browser" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script><script src="/app/browser.js" defer></script>'
         text = text.replace("</head>", bootstrap + "</head>")
-        return web.Response(body=text.encode(), status=upstream.status, headers=copied)
-    if (request.method == "GET" and upstream.status == 200
+        body = text.encode()
+    elif (request.method == "GET" and upstream.status == 200
             and re.fullmatch(r"/api/feeds/[1-9][0-9]*", request.path)):
         # Reuse only images that Core already parsed as feed items.
         # Never accept a caller-supplied URL or pass cover origins to Safari.
+        rewritten = True
         body = await upstream.read()
         if len(body) <= 8 * 1024 * 1024:
             try:
                 remember_covers(request.app["covers"], json.loads(body))
             except (TypeError, ValueError):
                 pass
-        return web.Response(body=body, status=upstream.status, headers=copied)
-    if request.path == "/app/sw.js" and upstream.status == 200:
+    elif request.path == "/app/sw.js" and upstream.status == 200:
+        rewritten = True
         text = await upstream.text()
         # The browser edition must have a distinct cache identity, and
         # only its static JS/CSS join the shell; screenshots stay private.
-        return web.Response(body=browser_worker(text, request.app["core_revision"], request.app.get("client_proxy", False)).encode(), headers=copied)
+        body = browser_worker(text, request.app["core_revision"], request.app.get("client_proxy", False)).encode()
+    if rewritten:
+        copied = [(key, value) for key, value in copied if key.lower() not in {"content-length", "content-encoding"}]
+        return web.Response(body=body, status=upstream.status, headers=copied)
     if desktop:
         copied = [(k, v) for k, v in copied if k.lower() != "cache-control"] + [("Cache-Control", "no-store")]
     response = web.StreamResponse(status=upstream.status, headers=copied)

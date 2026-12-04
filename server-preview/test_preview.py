@@ -337,6 +337,37 @@ class DesktopDisabledAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Remote-User", calls[0][2]["headers"])
 
 
+class RewrittenProxyHeadersTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rewritten_responses_drop_upstream_encoding_and_length(self):
+        class Upstream:
+            status = 200
+            headers = CIMultiDict({"Content-Length": "3", "Content-Encoding": "gzip", "Content-Type": "text/plain"})
+            class Content:
+                async def iter_chunked(self, size):
+                    yield b"abc"
+            content = Content()
+            async def text(self): return "abc"
+            async def read(self): return b"abc"
+        class Http:
+            def request(self, *args, **kwargs):
+                class Context:
+                    async def __aenter__(self): return Upstream()
+                    async def __aexit__(self, *args): return False
+                return Context()
+        for path in ("/app/", "/app/sw.js", "/api/feeds/1"):
+            req = SimpleNamespace(method="GET", path=path, raw_path=path,
+                headers=CIMultiDict({"Host": "preview.test"}), app={"http": Http(), "auth_mode": "token",
+                "authority": "preview.test", "client_proxy": True, "core_revision": b"test", "covers": OrderedDict()},
+                read=AsyncMock(return_value=b""))
+            if path == "/app/sw.js":
+                with patch("gateway.browser_worker", return_value="rewritten worker"):
+                    response = await proxy(req)
+            else:
+                response = await proxy(req)
+            self.assertNotIn("Content-Encoding", response.headers)
+            self.assertEqual(int(response.headers["Content-Length"]), len(response.body))
+
+
 class DisabledGatewayCompatibilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_local_response_preserves_connection_nominated_headers_and_length(self):
         class Upstream:
