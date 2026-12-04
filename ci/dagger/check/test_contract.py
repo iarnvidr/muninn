@@ -39,9 +39,29 @@ class DaggerContract(unittest.TestCase):
             "domainTests", "policyTests", "captureTests", "storageTests",
             "mediaTests", "navigationTests", "protocolTests", "clientTests",
             "coreTests", "uiAssetsTests", "serverTests", "cliTests",
-            "desktopTests", "javascript", "packaging", "lint",
+            "desktopTests", "javascript", "packaging", "taplo", "typos", "lint",
         ])
         self.assertNotIn("@check", self.source.split("pub exportCargoCache", 1)[1])
+
+    def test_toml_and_spelling_checks_are_scoped_and_exclude_cargo_lock(self):
+        for name in ("taplo", "typos"):
+            block = self.source.split(f"pub {name}: Void @check", 1)[1].split("\n  }", 1)[0]
+            self.assertIn('withMountedDirectory("/src", ws.directory("/", include:', block)
+            self.assertIn('exclude: ["Cargo.lock"', block)
+            self.assertNotIn("rustBase", block)
+            self.assertNotIn("/run-rust.sh", block)
+        taplo = self.source.split("pub taplo: Void @check", 1)[1].split("pub typos:", 1)[0]
+        self.assertIn("taplo lint --no-auto-config .", taplo)
+        self.assertIn('"**/*.toml"', taplo)
+        self.assertNotIn("taplo format", taplo)
+        self.assertIn('[schema]\nenabled = false', (ROOT / ".taplo.toml").read_text())
+        self.assertIn("0.9.3", taplo)
+        typos = self.source.split("pub typos: Void @check", 1)[1].split("# Report-only", 1)[0]
+        self.assertIn("1.26.0", typos)
+        self.assertIn("typos --config _typos.toml --format brief .", typos)
+        self.assertIn('dagger --progress plain -vvv check --check="$check"', self.linux)
+        self.assertTrue((ROOT / ".taplo.toml").is_file())
+        self.assertTrue((ROOT / "_typos.toml").is_file())
 
     def test_dagger_js_mount_includes_browser_sources_read_by_pwa_tests(self):
         # The container runs Node tests from a source-filtered workspace.

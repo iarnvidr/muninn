@@ -1,0 +1,7 @@
+[formatting]
+indent_string = "  "
+
+[lint]
+
+[schema]
+enabled = false
