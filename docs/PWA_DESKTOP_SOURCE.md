@@ -15,33 +15,50 @@ proxy setup. You sign in to Authelia once, then use the PWA.
 
 ## What must be enabled
 
-These are owner/deployment settings, not settings on your phone or browser. The
-remote listener is opt-in. Confirm the exact tailnet bind-address/port and
-configuration names with the deployment's desktop-remote setup; the details
-land after PR #131 merges. Do not expose the listener to the public internet.
+This is an owner/deployment prerequisite, not a phone/browser setting. It
+requires the build containing PR #131; gateway configuration requires PR #130.
+On the Mac, configure the app's launch
+environment (for example its launch agent) with the opt-in listener variables
+below. Do not expose the listener to the public internet.
 
-1. On the Mac, enable the desktop remote listener using its tailnet address
-   and port. Set its bearer secret **file path** in the listener configuration;
-   create a private secret file with `openssl rand -hex 32 > file; chmod 600`
-   (replace `file` with the configured path). Never put the secret in a URL or
-   share it.
-2. If a snapshot returns `503` with `index pending`, enable the covering-index
-   maintenance flag `MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE=1` and allow the
-   index maintenance to complete. Turn it off again when no longer needed.
-3. Add a Tailscale ACL permitting only the OptiPlex gateway to reach the Mac's
-   listener port. Do not grant general tailnet access to the listener.
-4. In the OptiPlex infrastructure deployment, set `MUNINN_DESKTOP_UPSTREAM`
-   to the Mac listener address and `MUNINN_DESKTOP_TOKEN_FILE` to the mounted
-   bearer-secret file path. Set these through the infra deploy, not in the PWA.
+```sh
+export MUNINN_DESKTOP_REMOTE=bridge
+export MUNINN_DESKTOP_REMOTE_BIND="$(tailscale ip -4):47875"
+export MUNINN_DESKTOP_REMOTE_HOST="$(tailscale ip -4):47875"
+export MUNINN_DESKTOP_REMOTE_TOKEN_FILE="$HOME/.config/muninn/desktop-remote-token"
+mkdir -p -m 700 "$HOME/.config/muninn"
+openssl rand -hex 32 > "$HOME/.config/muninn/desktop-remote-token"
+chmod 600 "$HOME/.config/muninn/desktop-remote-token"
+```
+
+Set these variables in the persistent app-launch configuration; shell exports
+only affect an app launched from that shell. The bind IP must be the Mac's
+Tailscale IP. Add a Tailscale ACL allowing only the OptiPlex gateway to reach
+port 47875. Configure the gateway deployment with `MUNINN_DESKTOP_UPSTREAM`
+set to `http://<Mac-Tailscale-IP>:47875` and `MUNINN_DESKTOP_TOKEN_FILE` set to
+the mounted secret file path. Keep the token file private and never share its
+contents. The gateway variables are deployment-owner configuration; do not
+put them in the PWA.
+
+If authenticated `/api/session` reports `snapshot_indexes: maintenance_required`
+or a snapshot returns `503` with `snapshot index pending`, fully quit Muninn,
+then relaunch with `MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE=1` in its launch
+environment. Wait for maintenance to finish and unset the variable for normal
+launches. Check authenticated `GET /api/session` for `snapshot_indexes` status;
+there is no separate public status endpoint.
 
 ## What you see
 
 - **“No Home capture is available. Open Muninn on your Mac to refresh Home.”**
-  There is no usable captured Home snapshot yet. Open Muninn on the Mac and
-  browse Home to refresh it, then reload the PWA.
-- **“Desktop offline: ...”** (when shown) means the gateway could not reach the
-  Mac source. Wake the Mac, open Muninn, check its tailnet connection and
-  listener, then retry. The precise reason follows the label.
+  and **“No Subscriptions capture is available. Open Muninn on your Mac to
+  refresh Subscriptions.”** mean no saved snapshot exists.
+- **“No items in this capture. Open Muninn on your Mac to refresh Home.”** and
+  **“No items in this capture. Open Muninn on your Mac to refresh Subscriptions.”**
+  mean the snapshot exists but has no items.
+- **“Muninn is unreachable. Connect to Muninn on your Mac to check the Home
+  capture.”** or **“Muninn is unreachable. Connect to Muninn on your Mac to
+  check the Subscriptions capture.”** means the PWA could not check that capture.
+  Wake the Mac, check its tailnet connection and listener, then retry.
 - A displayed Home or Subscriptions feed is captured metadata, not a live
   browser session. Refresh by browsing the corresponding page on the Mac.
 
