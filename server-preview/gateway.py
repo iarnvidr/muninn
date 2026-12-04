@@ -11,7 +11,9 @@ import ipaddress
 import secrets
 import shutil
 import socket
+import stat
 from pathlib import Path
+from urllib.parse import unquote_to_bytes
 from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError, DummyCookieJar
 from yarl import URL
 from browser import Browser
@@ -21,30 +23,51 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 ROOT = Path(__file__).resolve().parent
 
 
-def origin_ip(host):
+ORIGIN = re.compile(
+    r"(?P<scheme>https?)://(?P<host>\[[0-9a-f:.]+\]|[^\s\x00-\x1f\x7f:/?#@\[\]\x5c%]+)"
+    r"(?::(?P<port>[0-9]{1,5}))?/?", re.IGNORECASE,
+)
+HTTP_NETWORKS = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "127.0.0.0/8", "::1/128")))
+
+
+def parse_origin(value):
+    # Check the literal syntax before yarl can normalize a path or erase an
+    # empty query, fragment, or port delimiter.
+    match = ORIGIN.fullmatch(value)
+    if match is None:
+        raise ValueError("Not an exact origin")
+    scheme = match["scheme"].lower()
+    host = match["host"]
+    port = int(match["port"]) if match["port"] is not None else None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Invalid origin port")
+    hostname = host[1:-1] if host.startswith("[") else host
     try:
-        return ipaddress.ip_address(host) if host else None
+        ip = ipaddress.ip_address(hostname)
     except ValueError:
-        return None
+        ip = None
+    if host.startswith("[") and not isinstance(ip, ipaddress.IPv6Address):
+        raise ValueError("Invalid IPv6 origin")
+    # Plain HTTP is only for literal tailnet or loopback addresses.
+    if scheme == "http" and not (ip and any(ip in network for network in HTTP_NETWORKS)):
+        raise ValueError("Remote access requires HTTPS")
+    # Validate IDNA's result too: a Unicode character must not normalize into
+    # an authority/path delimiter. Keep brackets on literal IPv6 addresses.
+    if isinstance(ip, ipaddress.IPv6Address):
+        host = f"[{ip.compressed}]"
+    else:
+        host = hostname.encode("idna").decode("ascii").lower()
+        if not re.fullmatch(r"[a-z0-9._-]+", host):
+            raise ValueError("Invalid origin host")
+    authority = host + (f":{port}" if port is not None else "")
+    return f"{scheme}://{authority}", authority
 
 
 def config():
-    origin = os.environ["MUNINN_WEB_ORIGIN"]
     try:
-        p = URL(origin.rstrip("/"))
-        host, port = p.host, p.explicit_port
-    except (ValueError, TypeError):
-        raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin") from None
-    ip = origin_ip(host)
-    if (p.scheme not in {"https", "http"} or not host or p.user is not None or p.password is not None
-            or p.path not in {"", "/"} or p.raw_path not in {"", "/"}
-            or p.query or p.fragment or p.raw_query_string or p.raw_fragment):
-        raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin")
-    # Plain HTTP is permitted only on WireGuard-protected tailnet or loopback IP transport.
-    if p.scheme != "https" and not (ip and (ip in ipaddress.ip_network("100.64.0.0/10") or ip in ipaddress.ip_network("127.0.0.0/8"))):
-        raise RuntimeError("Remote access requires HTTPS")
-    authority = p.host.lower() + ((":" + str(port)) if port else "")
-    return str(p).rstrip("/"), authority
+        return parse_origin(os.environ["MUNINN_WEB_ORIGIN"])
+    except ValueError:
+        raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact HTTPS or permitted HTTP origin") from None
 
 
 def validate_request(request, origin: str, authority: str):
@@ -91,25 +114,46 @@ def internal_identity_headers(request):
             "X-Muninn-Gateway-Auth": request.app["gateway_secret"]}
 
 
+def is_desktop_path(path):
+    return path == "/desktop" or path.startswith("/desktop/")
+
+
+def desktop_security_headers(headers, *, cacheable=False):
+    headers["X-Content-Type-Options"] = "nosniff"
+    headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    if not cacheable:
+        headers["Cache-Control"] = "no-store"
+
+
 @web.middleware
 async def boundary(request, handler):
-    validate_request(request, request.app["origin"], request.app["authority"])
-    if (request.app["auth_mode"] == "authelia" and request.path != "/health"
-            and not trusted_owner(request)):
-        raise web.HTTPForbidden(text="Untrusted proxy or owner identity")
+    desktop = request.app.get("desktop_enabled") and (
+        is_desktop_path(request.path) or request.path == "/api/sources"
+    )
     try:
-        response = await handler(request)
+        validate_request(request, request.app["origin"], request.app["authority"])
+        if (request.app["auth_mode"] == "authelia" and request.path != "/health"
+                and not trusted_owner(request)):
+            raise web.HTTPForbidden(text="Untrusted proxy or owner identity")
+        try:
+            response = await handler(request)
+        except web.HTTPException:
+            raise
+        except ValueError as error:
+            if desktop:
+                raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE) from None
+            response = web.json_response({"error": str(error)}, status=400)
+        except Exception:
+            # Provider errors, action text and URLs may contain private account data.
+            response = web.json_response({"error": "Server browser operation failed. Reload the tab or reset the browser session."}, status=502)
     except web.HTTPException as error:
-        if request.path.startswith("/desktop/"):
-            error.headers["Cache-Control"] = "no-store"
+        if desktop:
+            desktop_security_headers(error.headers)
         raise
-    except ValueError as error:
-        response = web.json_response({"error": str(error)}, status=400)
-    except Exception:
-        # Provider errors, action text and URLs may contain private account data.
-        response = web.json_response({"error": "Server browser operation failed. Reload the tab or reset the browser session."}, status=502)
     if not response.prepared:
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
+        if desktop:
+            desktop_security_headers(response.headers)
     return response
 
 
@@ -202,10 +246,8 @@ def upstream_headers(request):
     # Rust exposes only /health anonymously; the container's Docker HEALTHCHECK
     # arrives from loopback with no Authelia forwarded identity. Keep every other
     # upstream route authenticated using the verified Traefik socket peer.
-    connection_fields = {token.strip().lower() for value in request.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
     headers = {key: value for key, value in request.headers.items()
                if key.lower() in {"host", "origin", "cookie", "content-type", "range", "if-range", "x-muninn-client", "accept"}
-               and key.lower() not in HOP and key.lower() not in connection_fields
                and (request.app["auth_mode"] != "authelia" or key.lower() != "cookie")}
     if request.app["auth_mode"] == "authelia" and request.path != "/health":
         # Never forward arbitrary identity headers; issue internal authentication
@@ -232,49 +274,61 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
     return text.replace("muninn-pwa-shell-v2", cache).replace("const SHELL = [", shell)
 
 
-def desktop_path(path):
-    # The route namespace is deliberately narrow; path segments are validated
-    # before constructing a URL for the remote web adapter.
-    if re.search(r"%(?:2f|5c)", path, re.IGNORECASE):
-        return None
-    if not path.startswith("/desktop/"):
-        return None
-    parts = path[len("/desktop/"):].split("/")
-    if not parts or any(not re.fullmatch(r"[A-Za-z0-9._~-]+", part) or part in {".", ".."} for part in parts):
-        return None
-    area, *tail = parts
-    if area == "api":
-        if tail in (["library"], ["entries"], ["search"]) or (len(tail) == 2 and tail[0] in {"video", "watch"} and re.fullmatch(r"[A-Za-z0-9_-]+", tail[1])) or (len(tail) >= 2 and tail[0] == "watch" and re.fullmatch(r"[A-Za-z0-9_-]+", tail[1])) or tail and tail[0] == "feeds":
-            return "/api/" + "/".join(tail)
-    if area == "media" and len(tail) == 1:
-        return "/media/" + tail[0]
-    if area == "discover" and len(tail) == 2 and tail[0] == "thumb":
-        return "/discover/thumb/" + tail[1]
+# Match the narrow adapter's video IDs, entry IDs and HLS segment names.
+VIDEO_ID = r"(?:[A-Za-z0-9_-]{11}|tt_[0-9]{15,22})"
+ENTRY_ID = r"(?!\.$)(?![^/]*\.\.)[A-Za-z0-9_:.-]{1,160}"
+SEGMENT = r"(?:init\.mp4|seg_[0-9]{1,10}\.m4s)"
+DESKTOP_ROUTES = re.compile(
+    rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?|video/{VIDEO_ID}"
+    rf"|watch/{VIDEO_ID}(?:/playlist\.m3u8|/seg/{SEGMENT})?)|thumb/{VIDEO_ID})"
+    rf"|POST /api/(?:search|watch/{VIDEO_ID}|ingest/playback)"
+    rf"|(?:GET|HEAD) /media/{ENTRY_ID}"
+)
+DESKTOP_RESPONSE_HEADERS = {
+    "content-type", "content-length", "content-range", "accept-ranges",
+    "etag", "last-modified", "cache-control",
+}
+DESKTOP_BODY_LIMIT = 1024 * 1024
+DESKTOP_UNSAFE_RESPONSE = "Desktop source returned an unsafe response"
+DESKTOP_TOKEN_SHAPE = re.compile(rb"/(?:h|s)/[0-9a-f]+/|[?&]token=|\bbearer\b", re.IGNORECASE)
+JSON_ASCII_ESCAPE = re.compile(rb"\x5c(?:/|u00([0-7][0-9a-fA-F]))")
+
+
+def desktop_path(method, raw_path):
+    # Do not normalize/percent-decode route segments before the credential check.
+    if raw_path.startswith("/desktop/"):
+        path = raw_path[len("/desktop"):]
+        if DESKTOP_ROUTES.fullmatch(f"{method} {path}"):
+            return path
     return None
 
 
-def desktop_method_allowed(method, path):
-    parts = path.strip("/").split("/")
-    if path == "/api/library" or path == "/api/entries" or path.startswith("/api/feeds") or path.startswith("/api/video/") or path.startswith("/discover/thumb/"):
-        return method == "GET"
-    if path.startswith("/api/search"):
-        return method == "POST"
-    if path.startswith("/api/watch/"):
-        return method in {"GET", "POST"}
-    if path.startswith("/media/"):
-        return method in {"GET", "HEAD"}
-    return False
+def connection_fields(headers):
+    return {field.strip().lower() for value in headers.getall("Connection", [])
+            for field in value.split(",") if field.strip()}
 
 
-def desktop_url(origin, path, query):
-    parts = path.lstrip("/").split("/")
-    if any(not part or not re.fullmatch(r"[A-Za-z0-9._~-]+", part) for part in parts):
-        raise ValueError("Invalid desktop path")
-    return URL(origin).with_path("/" + "/".join(parts)).with_query(query)
+def token_shaped(body):
+    # Also inspect ASCII URL characters escaped in JSON or percent-encoded.
+    candidate = body.replace(b"\x00", b"")  # UTF-16/32 ASCII characters
+    unescaped = JSON_ASCII_ESCAPE.sub(
+        lambda match: bytes([int(match[1], 16)]) if match[1] else b"/", candidate
+    )
+    return any(DESKTOP_TOKEN_SHAPE.search(value) for value in (candidate, unquote_to_bytes(unescaped)))
 
 
-def desktop_enabled(mode, origin, token):
-    return mode == "authelia" and bool(origin and token)
+async def checked_desktop_body(upstream):
+    body = bytearray()
+    # read(n) is allowed to return short before EOF. Inspect the complete body,
+    # including markers split across chunks, before preparing a downstream reply.
+    async for chunk in upstream.content.iter_chunked(64 * 1024):
+        if len(body) + len(chunk) > DESKTOP_BODY_LIMIT:
+            raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+        body.extend(chunk)
+    body = bytes(body)
+    if token_shaped(body):
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+    return body
 
 
 async def desktop_status(request):
@@ -283,7 +337,7 @@ async def desktop_status(request):
     try:
         timeout = ClientTimeout(total=2, connect=1, sock_read=1)
         async with request.app["desktop_http"].get(
-            desktop_url(request.app["desktop_url"], "/api/library", ""),
+            URL(request.app["desktop_url"]).with_path("/api/library"),
             headers={"Authorization": "Bearer " + request.app["desktop_token"]},
             allow_redirects=False, timeout=timeout,
         ) as response:
@@ -300,102 +354,136 @@ async def desktop_status(request):
 
 
 async def proxy(request):
-    desktop = desktop_path(request.raw_path.split("?", 1)[0]) if request.app.get("desktop_enabled") else None
-    if request.path.startswith("/desktop/") and request.app.get("desktop_enabled") and desktop is None:
-        raise web.HTTPNotFound()
-    # The Rust adapter remains the operation authority on both cores.
-    connection_fields = {token.strip().lower() for value in request.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
-    headers = upstream_headers(request) if desktop is None else {
-        key: value for key, value in request.headers.items()
-        if key.lower() in {"content-type", "range", "if-range", "accept", "x-muninn-client"} and key.lower() not in HOP and key.lower() not in connection_fields
-    }
-    body = await request.read()
-    if desktop is None:
-        url = "http://127.0.0.1:47872" + request.raw_path
-        client = request.app["http"]
-    else:
-        if not desktop_method_allowed(request.method, desktop):
+    if request.app.get("desktop_enabled") and is_desktop_path(request.path):
+        path = desktop_path(request.method, request.raw_path.split("?", 1)[0])
+        if path is None:
             raise web.HTTPNotFound()
-        if not request.app.get("desktop_url"):
-            raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
-        url = desktop_url(request.app["desktop_url"], desktop, request.query_string)
-        headers["Authorization"] = "Bearer " + request.app["desktop_token"]
-        client = request.app["desktop_http"]
+        return await proxy_desktop(request, path)
+    # The local Rust adapter still owns its operation allowlist, session
+    # lifecycle, CSRF checks and media transfer semantics.
+    headers = upstream_headers(request)
+    body = await request.read()
+    url = "http://127.0.0.1:47872" + request.raw_path
+    async with request.app["http"].request(request.method, url, headers=headers,
+                                           data=body or None, allow_redirects=False) as upstream:
+        return await proxy_response(request, upstream)
+
+
+async def proxy_desktop(request, path):
+    nominated = connection_fields(request.headers)
+    headers = {key: value for key, value in request.headers.items()
+               if key.lower() in {"content-type", "range", "if-range", "accept", "x-muninn-client"}
+               and key.lower() not in nominated}
+    body = await request.read()
+    url = URL(request.app["desktop_url"]).with_path(path).with_query(request.query)
+    headers.update({"Authorization": "Bearer " + request.app["desktop_token"], "Accept-Encoding": "identity"})
     try:
-        async with client.request(request.method, url, headers=headers, data=body or None, allow_redirects=False) as upstream:
-            if desktop is not None and upstream.status in {301, 302, 303, 307, 308}:
+        async with request.app["desktop_http"].request(request.method, url, headers=headers,
+                                                        data=body or None, allow_redirects=False) as upstream:
+            if upstream.status in {301, 302, 303, 307, 308}:
                 raise web.HTTPBadGateway(text="Desktop source unavailable")
-            if desktop is not None and upstream.status >= 500:
+            if upstream.status >= 500:
                 raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
-            return await proxy_response(request, upstream, desktop is not None)
+            return await desktop_response(request, upstream, path)
     except (OSError, ClientError, asyncio.TimeoutError):
-        if desktop is not None:
-            raise web.HTTPServiceUnavailable(text="Desktop source unavailable") from None
-        raise
+        raise web.HTTPServiceUnavailable(text="Desktop source unavailable") from None
 
 
-async def proxy_response(request, upstream, desktop=False):
-    connection_fields = {token.strip().lower() for value in upstream.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
+async def desktop_response(request, upstream, path):
+    # Desktop doesn't forward Content-Encoding, so encoded bytes are neither
+    # safe to scan nor safe to send. Ask for identity and fail closed otherwise.
+    if any(value.strip().lower() != "identity" for value in upstream.headers.getall("Content-Encoding", [])):
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+    nominated = connection_fields(upstream.headers)
     copied = [(key, value) for key, value in upstream.headers.items()
-              if key.lower() not in HOP
-              and (not desktop or key.lower() not in connection_fields)
-              and (not desktop or key.lower() not in {"set-cookie", "www-authenticate", "location"})]
-    if not desktop and "Content-Length" in upstream.headers:
-        copied.append(("Content-Length", upstream.headers["Content-Length"]))
-    rewritten = False
+              if key.lower() in DESKTOP_RESPONSE_HEADERS and key.lower() not in nominated]
+    mime_types = [value.split(";", 1)[0].strip().lower() for value in upstream.headers.getall("Content-Type", [])]
+    textual = any(mime.startswith("text/") or mime == "application/json" or mime.endswith(("+json", "mpegurl"))
+                  for mime in mime_types)
+    media = path.startswith("/media/")
+    binary = (media or path.startswith("/thumb/")) and not textual
+    if not binary:
+        body = await checked_desktop_body(upstream)
+        copied = [(key, value) for key, value in copied if key.lower() != "content-length"]
+        response = web.Response(status=upstream.status, body=body, headers=copied)
+        desktop_security_headers(response.headers)
+        return response
+
+    response = web.StreamResponse(status=upstream.status, headers=copied)
+    desktop_security_headers(response.headers, cacheable=media and 200 <= upstream.status < 400)
+    await response.prepare(request)
+    try:
+        if request.method != "HEAD":
+            async for chunk in upstream.content.iter_chunked(256 * 1024):
+                await response.write(chunk)
+        await response.write_eof()
+    except (ClientError, OSError, asyncio.TimeoutError):
+        if request.transport is not None:
+            request.transport.abort()
+    return response
+
+
+async def proxy_response(request, upstream):
+    copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP]
     if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
-        rewritten = True
         text = await upstream.text()
         if request.app.get("client_proxy"):
             bootstrap = '<meta name="muninn-source-browser" content="enabled"><meta name="muninn-client-proxy" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script>'
         else:
             bootstrap = '<meta name="muninn-source-browser" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script><script src="/app/browser.js" defer></script>'
-        text = text.replace("</head>", bootstrap + "</head>")
-        body = text.encode()
+        body = text.replace("</head>", bootstrap + "</head>").encode()
     elif (request.method == "GET" and upstream.status == 200
             and re.fullmatch(r"/api/feeds/[1-9][0-9]*", request.path)):
         # Reuse only images that Core already parsed as feed items.
-        # Never accept a caller-supplied URL or pass cover origins to Safari.
-        rewritten = True
+        # The response itself is untouched, including any content encoding.
         body = await upstream.read()
         if len(body) <= 8 * 1024 * 1024:
             try:
                 remember_covers(request.app["covers"], json.loads(body))
             except (TypeError, ValueError):
                 pass
+        return web.Response(body=body, status=upstream.status, headers=copied)
     elif request.path == "/app/sw.js" and upstream.status == 200:
-        rewritten = True
         text = await upstream.text()
         # The browser edition must have a distinct cache identity, and
         # only its static JS/CSS join the shell; screenshots stay private.
         body = browser_worker(text, request.app["core_revision"], request.app.get("client_proxy", False)).encode()
-    if rewritten:
-        copied = [(key, value) for key, value in copied if key.lower() not in {"content-length", "content-encoding"}]
-        return web.Response(body=body, status=upstream.status, headers=copied)
-    if desktop:
-        copied = [(k, v) for k, v in copied if k.lower() != "cache-control"] + [("Cache-Control", "no-store")]
-    response = web.StreamResponse(status=upstream.status, headers=copied)
-    await response.prepare(request)
-    if request.method != "HEAD":
-        try:
+    else:
+        response = web.StreamResponse(status=upstream.status, headers=copied)
+        if "Content-Length" in upstream.headers:
+            response.headers["Content-Length"] = upstream.headers["Content-Length"]
+        await response.prepare(request)
+        if request.method != "HEAD":
             async for chunk in upstream.content.iter_chunked(256 * 1024):
                 await response.write(chunk)
-            await response.write_eof()
-        except (ClientError, OSError, asyncio.TimeoutError, ConnectionError):
-            if request.transport is not None:
-                request.transport.abort()
-            return response
-    else:
-        try:
-            await response.write_eof()
-        except (ClientError, OSError, asyncio.TimeoutError, ConnectionError):
-            if request.transport is not None:
-                request.transport.abort()
-            return response
-    return response
+        await response.write_eof()
+        return response
+    # Only HTML and worker responses were rewritten.
+    copied = [(key, value) for key, value in copied if key.lower() != "content-encoding"]
+    return web.Response(body=body, status=upstream.status, headers=copied)
+
+
+def read_desktop_token(path):
+    try:
+        # Inspect the opened file, not just its pathname. Non-blocking open
+        # avoids hanging startup if a configured path is actually a FIFO.
+        with open(path, encoding="utf-8", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as secret_file:
+            mode = os.fstat(secret_file.fileno()).st_mode
+            if not stat.S_ISREG(mode) or mode & 0o077:
+                raise ValueError("Not a private file")
+            contents = secret_file.read(1025)
+            token = contents.strip()
+            if len(contents) > 1024 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+                raise ValueError("Not a bearer token")
+            return token
+    except (OSError, ValueError):
+        raise RuntimeError("MUNINN_DESKTOP_TOKEN_FILE must contain a bearer in a private file") from None
+
 
 def child_environment(client_proxy: bool, inherited: dict[str, str], private: Path):
-    env = {**inherited, "MUNINN_WEB_BIND": "127.0.0.1:47872"}
+    env = {key: value for key, value in inherited.items()
+           if not key.startswith("MUNINN_DESKTOP_") and key not in {"MUNINN_TOKEN", "MUNINN_WEB_TOKEN"}}
+    env["MUNINN_WEB_BIND"] = "127.0.0.1:47872"
     if client_proxy:
         env["MUNINN_CLIENT_CAPTURE_PROXY"] = "1"
         for key in ("MUNINN_BROWSER_CAPTURE", "MUNINN_BROWSER_COOKIE_FILE", "MUNINN_BROWSER_TIKTOK_COOKIE_FILE"):
@@ -497,24 +585,17 @@ def create_app():
     if mode not in {"token", "authelia"}:
         raise RuntimeError("MUNINN_WEB_AUTH must be token or authelia")
     app["auth_mode"] = mode
-    app["desktop_url"] = os.environ.get("MUNINN_DESKTOP_URL", "")
-    app["desktop_token"] = os.environ.get("MUNINN_DESKTOP_TOKEN", "")
-    if app["desktop_url"] and mode == "authelia":
-        try:
-            parsed = URL(app["desktop_url"])
-            _ = parsed.explicit_port
-            ip = origin_ip(parsed.host)
-            if (parsed.scheme not in {"https", "http"} or not parsed.host or parsed.user is not None
-                    or parsed.password is not None or parsed.path not in {"", "/"}
-                    or parsed.raw_path not in {"", "/"} or parsed.query or parsed.fragment
-                    or parsed.raw_query_string or parsed.raw_fragment
-                    or (parsed.scheme != "https" and not (ip and (ip in ipaddress.ip_network("100.64.0.0/10")
-                                                                   or ip in ipaddress.ip_network("127.0.0.0/8"))))):
-                app["desktop_url"] = ""
-        except (ValueError, TypeError):
-            app["desktop_url"] = ""
+    app["desktop_url"] = ""
+    app["desktop_token"] = ""
+    desktop_origin = os.environ.get("MUNINN_DESKTOP_URL")
+    if mode == "authelia" and desktop_origin:
+        with contextlib.suppress(ValueError):
+            app["desktop_url"], _ = parse_origin(desktop_origin)
+        token_file = os.environ.get("MUNINN_DESKTOP_TOKEN_FILE")
+        if app["desktop_url"] and token_file:
+            app["desktop_token"] = read_desktop_token(token_file)
     app["desktop_http"] = None
-    app["desktop_enabled"] = desktop_enabled(mode, app["desktop_url"], app["desktop_token"])
+    app["desktop_enabled"] = bool(app["desktop_url"] and app["desktop_token"])
     # The rejected remote browser is retained only for migration regression tests.
     app["client_proxy"] = os.environ.get("MUNINN_PREVIEW_LEGACY_BROWSER") != "1"
     app["covers"] = OrderedDict()
