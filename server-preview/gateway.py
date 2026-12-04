@@ -343,6 +343,9 @@ async def proxy_response(request, upstream, desktop=False):
     if not desktop and "Content-Length" in upstream.headers:
         copied.append(("Content-Length", upstream.headers["Content-Length"]))
     if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
+        # The injected markup changes the payload length; never retain the
+        # upstream Content-Length (or transfer encoding) on the new response.
+        copied = [(key, value) for key, value in copied if key.lower() not in {"content-length", "content-encoding"}]
         text = await upstream.text()
         if request.app.get("client_proxy"):
             bootstrap = '<meta name="muninn-source-browser" content="enabled"><meta name="muninn-client-proxy" content="enabled"><link rel="stylesheet" href="/app/browser.css"><script src="/app/discovery.js" defer></script>'

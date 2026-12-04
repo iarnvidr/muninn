@@ -383,7 +383,7 @@ class TrackedPwaNavigationTests(unittest.IsolatedAsyncioTestCase):
         paths = []
         class Upstream:
             status = 200
-            headers = CIMultiDict({'Content-Type':'text/html'})
+            headers = CIMultiDict({'Content-Type':'text/html', 'Content-Length':'37'})
             async def __aenter__(self):return self
             async def __aexit__(self,*args):return False
             async def text(self):return '<html><head><title>Muninn</title></head><body>Library</body></html>'
@@ -400,6 +400,8 @@ class TrackedPwaNavigationTests(unittest.IsolatedAsyncioTestCase):
                 read=AsyncMock(return_value=b''))
             response=await proxy(req)
             self.assertEqual(response.status,200)
+            self.assertEqual(response.content_type, 'text/html')
+            self.assertNotIn('Content-Length', response.headers)
             self.assertIn('name="muninn-source-browser" content="enabled"',response.text)
             self.assertIn('/app/discovery.js',response.text)
             self.assertIn('/app/browser.js',response.text)
