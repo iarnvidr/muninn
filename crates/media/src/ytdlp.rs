@@ -115,6 +115,8 @@ pub struct HelperDiagnostics {
     pub js_runtime_available: bool,
     pub player_client: Option<String>,
     pub extractor_args: Option<String>,
+    pub request_context_enabled: bool,
+    pub request_context_player_client: Option<String>,
 }
 
 pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, extractor_args: Option<String>) -> HelperDiagnostics {
@@ -124,6 +126,8 @@ pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, e
         js_runtime_available: status.js_runtime.found,
         player_client,
         extractor_args,
+        request_context_enabled: std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1"),
+        request_context_player_client: Some("web".into()),
     }
 }
 
@@ -372,6 +376,13 @@ pub struct JobSpec {
     pub cookie_file: Option<PathBuf>,
 }
 
+pub fn request_context_args(user_agent: &str, player_client: &str) -> Vec<String> {
+    if !["web", "mweb", "tv", "ios"].contains(&player_client) {
+        return Vec::new();
+    }
+    vec!["--user-agent".into(), user_agent.into(), "--extractor-args".into(), format!("youtube:player_client={player_client}")]
+}
+
 pub fn build_args(spec: &JobSpec) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--ignore-config".into(),
@@ -393,6 +404,9 @@ pub fn build_args(spec: &JobSpec) -> Vec<String> {
         "--print".into(),
         "after_move:MUNINN_DONE\t%(height)s\t%(ext)s\t%(filepath)s".into(),
     ];
+    if std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1") {
+        a.extend(request_context_args("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15", "web"));
+    }
     if let Some(path) = &spec.cookie_file {
         a.extend(["--cookies".into(), path.display().to_string()]);
     }
@@ -560,6 +574,14 @@ mod tests {
         fn get(&self, url: &str, _max: u64) -> Result<Vec<u8>> {
             self.0.lock().unwrap().get(url).cloned().ok_or_else(|| Error::other(format!("404 {url}")))
         }
+    }
+
+    #[test]
+    fn request_context_arguments_are_allowlisted_and_exclude_cookies() {
+        let args = request_context_args("webview-agent", "web");
+        assert_eq!(args, ["--user-agent", "webview-agent", "--extractor-args", "youtube:player_client=web"]);
+        assert!(request_context_args("ua", "junk").is_empty());
+        assert!(!args.join(" ").contains("cookie"));
     }
 
     #[test]
