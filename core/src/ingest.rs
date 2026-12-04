@@ -212,17 +212,14 @@ impl Core {
     // --- rules and cache requests -------------------------------------------------------
 
     pub fn facts_for(&self, video_id: &str) -> VideoFacts {
-        self.facts_for_in(&self.content, video_id)
+        self.lookup_facts(&self.content, video_id, false)
+            .expect("non-strict video facts use local fallbacks")
     }
 
-    pub(crate) fn facts_for_in(&self, content: &ContentCache, video_id: &str) -> VideoFacts {
-        let now = self.now();
-        let item: Option<Item> = content
-            .get_json(KIND_ITEM, video_id, now)
-            .ok()
-            .flatten()
+    pub(crate) fn lookup_facts(&self, content: &ContentCache, video_id: &str, strict: bool) -> Result<VideoFacts> {
+        let item: Option<Item> = crate::bridge::lookup_or_missing(content.get_json(KIND_ITEM, video_id, self.now()), strict)?
             .and_then(|v| serde_json::from_value(v).ok());
-        match item {
+        Ok(match item {
             Some(i) => VideoFacts {
                 video_id: video_id.into(),
                 title: Some(i.title).filter(|t| !t.is_empty()),
@@ -231,7 +228,7 @@ impl Core {
                 duration_seconds: i.duration_seconds,
             },
             None => VideoFacts { video_id: video_id.into(), ..VideoFacts::default() },
-        }
+        })
     }
 
     /// Runs the rules for an encounter and queues what they decide.

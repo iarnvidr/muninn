@@ -196,12 +196,14 @@ impl VideoDb {
     }
 
     pub fn settings(&self) -> Settings {
-        self.kv_get("settings")
-            .ok()
-            .flatten()
+        self.lookup_settings(false).unwrap_or_else(|_| Settings::default().sanitized())
+    }
+
+    pub fn lookup_settings(&self, strict: bool) -> Result<Settings> {
+        Ok(crate::bridge::lookup_or_missing(self.kv_get("settings"), strict)?
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default()
-            .sanitized()
+            .sanitized())
     }
 
     pub fn put_settings(&self, settings: &Settings) -> Result<()> {

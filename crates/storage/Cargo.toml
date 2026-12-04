@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Muninn SQLite content, video and browsing stores"
 
+[features]
+test-support = []
+
 [dependencies]
 muninn-domain = { path = "../domain", features = ["sqlite"] }
 muninn-policy = { path = "../policy" }

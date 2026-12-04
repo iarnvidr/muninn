@@ -1202,6 +1202,97 @@ mod tests {
         assert_eq!(remote_response(retry).status(), StatusCode::OK);
     }
 
+    #[test]
+    fn bridge_page_reader_contention_returns_503_while_reader_is_held() {
+        use std::{sync::mpsc, thread};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = {
+            let reads = reads.clone();
+            thread::spawn(move || reads.read(|_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(())
+            }))
+        };
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let contender = thread::spawn(move || {
+            let mut req = Request::new(Body::empty());
+            req.extensions_mut().insert(BridgePage { limit: 1, offset: 0 });
+            req.extensions_mut().insert(reads);
+            let response = crate::read_bridge_page(&req, |_, _| {
+                panic!("a contended read must never acquire the held guard")
+            }).unwrap();
+            let response = remote_response(response);
+            let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
+            result_tx.send((response.status(), retry_after)).unwrap();
+        });
+
+        // The 250 ms budget must expire while the holder is still blocked.
+        // Allow scheduling slack, but never release the holder to get a response.
+        let result = result_rx.recv_timeout(Duration::from_millis(750));
+        drop(release_tx);
+        let (status, retry_after) = result.expect("reader did not return within the page budget plus scheduling slack");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after.unwrap().to_str().unwrap(), "2");
+        contender.join().unwrap();
+        assert!(muninn_core::bridge::is_retryable(&holder.join().unwrap().unwrap_err()));
+    }
+
+    #[test]
+    fn bridge_page_busy_metadata_returns_503_instead_of_defaults() {
+        use muninn_core::{migrations, videodb::EntryRow};
+        use rusqlite::{Connection, ErrorCode, OpenFlags};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        // All page selection queries are against video.sqlite. Only the
+        // optional content metadata lookup should encounter this lock.
+        let path = dir.path().join("busy-content.sqlite");
+        let mut writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        migrations::migrate(&mut writer, migrations::CONTENT_MIGRATIONS).unwrap();
+        let content = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let reads = Arc::new(BridgeReads::with_test_content(&core.paths.db_dir, content).unwrap());
+        let entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", 1);
+        core.video.insert_entry(&entry).unwrap();
+        let mut req = Request::new(Body::empty());
+        req.extensions_mut().insert(BridgePage { limit: 1, offset: 0 });
+        req.extensions_mut().insert(reads);
+
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let response = crate::with_bridge_page(&req, |page, read| {
+            let result = core.entries_page_view(read, None, page.limit + 1, page.offset);
+            // Make sure this exercises retryable lookup errors, not the
+            // separate path that replaces an expired result with a 503.
+            read.check_budget().unwrap();
+            assert!(matches!(&result, Err(muninn_core::Error::Db(rusqlite::Error::SqliteFailure(code, _)))
+                if code.code == ErrorCode::DatabaseBusy));
+            Ok(page.collection(result?))
+        }).unwrap();
+        let response = remote_response(response);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        let retry = crate::with_bridge_page(&req, |page, read| {
+            Ok(page.collection(core.entries_page_view(read, None, page.limit + 1, page.offset)?))
+        }).unwrap();
+        assert_eq!(remote_response(retry).status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn bridge_expensive_requests_are_off_thread_and_queue_returns_retryable_503() {
         use std::{io::Write, sync::Condvar};

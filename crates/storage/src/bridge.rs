@@ -6,14 +6,21 @@ use crate::{content::ContentCache, videodb::VideoDb};
 use muninn_domain::error::{Error, Result};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 const QUERY_BUDGET: Duration = Duration::from_millis(250);
 const BUSY_TIMEOUT: Duration = Duration::from_millis(25);
+const READER_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 
 pub struct BridgeReads {
     stores: Mutex<(VideoDb, ContentCache)>,
+}
+
+/// A single deadline for acquiring the reader, querying, and finishing a page.
+pub struct PageRead<'a> {
+    reader: &'a BridgeReads,
+    deadline: Instant,
 }
 
 /// The two files are independent WAL databases. Both readers share one page
@@ -26,10 +33,7 @@ pub struct PageDatabases<'a> {
 
 impl PageDatabases<'_> {
     pub fn check_budget(&self) -> Result<()> {
-        if Instant::now() >= self.deadline {
-            return Err(sqlite_failure(ffi::SQLITE_INTERRUPT));
-        }
-        Ok(())
+        check_deadline(self.deadline)
     }
 }
 
@@ -41,33 +45,74 @@ impl BridgeReads {
         // An optional accelerator, not a versioned migration. A busy or
         // unwritable database still works (with the same query deadline).
         let _ = create_access_index(&video_path);
-        Ok(Self {
+        Ok(Self::from_connections(video, content))
+    }
+
+    fn from_connections(video: Connection, content: Connection) -> Self {
+        Self {
             stores: Mutex::new((
                 VideoDb::from_connection(video),
                 ContentCache::from_connection(content),
             )),
-        })
+        }
     }
 
-    /// Run on the bridge's blocking worker. Page reads are serialized only
-    /// with each other, and time spent waiting counts against this budget.
+    // WAL normally lets readers continue during a write. Allow tests to
+    // supply a rollback-journal fixture to force a real SQLITE_BUSY read.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_content(db_dir: &Path, content: Connection) -> Result<Self> {
+        content.busy_timeout(BUSY_TIMEOUT)?;
+        content.pragma_update(None, "query_only", true)?;
+        Ok(Self::from_connections(open_reader(&db_dir.join("video.sqlite"))?, content))
+    }
+
+    pub fn page(&self) -> PageRead<'_> {
+        PageRead { reader: self, deadline: Instant::now() + QUERY_BUDGET }
+    }
+
     pub fn read<T>(&self, read_page: impl FnOnce(&PageDatabases<'_>) -> Result<T>) -> Result<T> {
-        let deadline = Instant::now() + QUERY_BUDGET;
-        let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
-        if Instant::now() >= deadline {
-            return Err(sqlite_failure(ffi::SQLITE_INTERRUPT));
-        }
+        self.page().read(read_page)
+    }
+}
+
+impl PageRead<'_> {
+    pub fn check_budget(&self) -> Result<()> {
+        check_deadline(self.deadline)
+    }
+
+    /// Run database work on the bridge's blocking worker. Return owned data
+    /// before doing filesystem work so other pages can use the reader.
+    pub fn read<T>(&self, read_page: impl FnOnce(&PageDatabases<'_>) -> Result<T>) -> Result<T> {
+        let mut stores = loop {
+            self.check_budget()?;
+            match self.reader.stores.try_lock() {
+                Ok(stores) => break stores,
+                Err(TryLockError::Poisoned(err)) => break err.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = self.deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(READER_RETRY_INTERVAL));
+                }
+            }
+        };
+        self.check_budget()?;
         let (video, content) = &mut *stores;
-        set_deadline(video.connection_mut(), deadline);
-        set_deadline(content.connection_mut(), deadline);
-        let page = PageDatabases { video, content, deadline };
+        set_deadline(video.connection_mut(), self.deadline);
+        set_deadline(content.connection_mut(), self.deadline);
+        let page = PageDatabases { video, content, deadline: self.deadline };
         let result = read_page(&page);
-        // Also cover cheap queries that finish before a progress callback and
-        // view helpers that treat missing optional metadata as normal. Hooks
-        // are replaced on the next read, while holding the same guard.
+        // Cheap queries can finish before a progress callback. Hooks are
+        // replaced on the next read, while holding the same guard.
         page.check_budget()?;
         result
     }
+}
+
+fn check_deadline(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(sqlite_failure(ffi::SQLITE_INTERRUPT));
+    }
+    Ok(())
 }
 
 fn open_reader(path: &Path) -> Result<Connection> {
@@ -110,6 +155,15 @@ fn sqlite_failure(code: i32) -> Error {
 pub fn is_retryable(err: &Error) -> bool {
     matches!(err, Error::Db(rusqlite::Error::SqliteFailure(code, _))
         if matches!(code.code, ErrorCode::OperationInterrupted | ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+}
+
+/// Optional metadata keeps its existing fallback except for retryable SQLite
+/// failures on the bridge, which must not masquerade as absent data.
+pub fn lookup_or_missing<T>(lookup: Result<Option<T>>, strict: bool) -> Result<Option<T>> {
+    match lookup {
+        Err(err) if strict && is_retryable(&err) => Err(err),
+        lookup => Ok(lookup.ok().flatten()),
+    }
 }
 
 #[cfg(test)]

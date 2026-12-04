@@ -12,7 +12,7 @@ pub use backend::EmbeddedBackend;
 use muninn_protocol::{WatchBackend, WatchRequest};
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-use muninn_core::bridge::{self, BridgeReads, PageDatabases};
+use muninn_core::bridge::{self, BridgeReads, PageDatabases, PageRead};
 use muninn_core::engine::{Core, CoreConfig, DEFAULT_PORT};
 use muninn_core::error::Error;
 use muninn_core::range;
@@ -77,12 +77,22 @@ fn read_bridge_page(
     req: &Request,
     read: impl FnOnce(BridgePage, &PageDatabases<'_>) -> muninn_core::Result<Response>,
 ) -> Option<Response> {
+    with_bridge_page(req, |page, read_page| read_page.read(|db| read(page, db)))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn with_bridge_page(
+    req: &Request,
+    read: impl FnOnce(BridgePage, &PageRead<'_>) -> muninn_core::Result<Response>,
+) -> Option<Response> {
     let page = *req.extensions().get::<BridgePage>()?;
     // Never fall back to a desktop connection for a remote page.
     let Some(db) = req.extensions().get::<Arc<BridgeReads>>() else {
         return Some(json_error(StatusCode::INTERNAL_SERVER_ERROR, "missing bridge page reader"));
     };
-    Some(match db.read(|db| read(page, db)) {
+    let read_page = db.page();
+    let result = read(page, &read_page);
+    Some(match read_page.check_budget().and(result) {
         Ok(response) => response,
         Err(err) if bridge::is_retryable(&err) => {
             let mut response = json_error(StatusCode::SERVICE_UNAVAILABLE, "bridge page temporarily unavailable");
@@ -366,8 +376,8 @@ async fn import_tabs(State(core): S, body:Bytes) -> ApiResult {Ok(Json(core.impo
 async fn import_links(State(core):S,body:Bytes)->ApiResult {Ok(Json(core.import_links(parse(&body)?)?))}
 async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(response) = read_bridge_page(&req, |page, db| {
-        Ok(page.collection(core.library_page_view(db, page.limit + 1, page.offset)?))
+    if let Some(response) = with_bridge_page(&req, |page, read| {
+        Ok(page.collection(core.library_page_view(read, page.limit + 1, page.offset)?))
     }) {
         return Ok(response);
     }
@@ -460,8 +470,8 @@ async fn open_pending(State(core): S, Query(q): Query<HashMap<String, String>>) 
 async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
     let state = q.get("state").map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(response) = read_bridge_page(&req, |page, db| {
-        Ok(page.collection(core.entries_page_view(db, state, page.limit + 1, page.offset)?))
+    if let Some(response) = with_bridge_page(&req, |page, read| {
+        Ok(page.collection(core.entries_page_view(read, state, page.limit + 1, page.offset)?))
     }) {
         return Ok(response);
     }

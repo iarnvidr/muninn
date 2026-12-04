@@ -7,6 +7,7 @@
 //! snapshot is kept (pruned only by age/count) and the feed is reported stale
 //! after the refresh interval.
 
+use crate::bridge::lookup_or_missing;
 use muninn_domain::error::Result;
 use crate::migrations::{open_db, open_memory, CONTENT_MIGRATIONS};
 use muninn_domain::model::Item;
@@ -268,10 +269,12 @@ impl ContentCache {
 
     /// The feed wants a refresh when its newest snapshot is older than the interval.
     pub fn feed_is_stale(&self, kind: &str, now: i64, refresh_minutes: u32) -> bool {
-        match self.list_snapshots(Some(kind), 1).ok().and_then(|v| v.into_iter().next()) {
-            None => true,
-            Some(latest) => now - latest.captured_at >= refresh_minutes as i64 * MINUTE_MS,
-        }
+        self.lookup_feed_stale(kind, now, refresh_minutes, false).unwrap_or(true)
+    }
+
+    pub fn lookup_feed_stale(&self, kind: &str, now: i64, refresh_minutes: u32, strict: bool) -> Result<bool> {
+        let latest = lookup_or_missing(self.list_snapshots(Some(kind), 1).map(|v| v.into_iter().next()), strict)?;
+        Ok(latest.map_or(true, |s| now - s.captured_at >= refresh_minutes as i64 * MINUTE_MS))
     }
 
     // --- watch progress --------------------------------------------------------------

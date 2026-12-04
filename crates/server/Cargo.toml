@@ -35,4 +35,6 @@ percent-encoding = "2"
 
 [dev-dependencies]
 http-body-util = "0.1"
+muninn-storage = { path = "../storage", features = ["test-support"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
