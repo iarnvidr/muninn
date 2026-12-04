@@ -552,31 +552,31 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         return error(StatusCode::BAD_REQUEST, "request body not allowed");
     };
     let projection = JsonProjection::for_path(uri.path());
-    if !probe && projection.is_none() && uri.path().starts_with("/api/") {
+    let asset = uri.path().starts_with("/media/") || uri.path().starts_with("/thumb/");
+    if !probe && projection.is_none() && !asset {
         return error(StatusCode::NOT_FOUND, "operation not exposed by this server");
     }
-    let permit = if projection.is_some() {
+    let permit = if probe {
+        None
+    } else {
         match time::timeout(API_QUEUE_TIMEOUT, state.api_slots.clone().acquire_owned()).await {
             Ok(Ok(permit)) => Some(permit),
             _ => return busy(),
         }
-    } else { None };
+    };
     // Do not dispatch with a credential whose cache window has elapsed while
     // reading the body or waiting for the execution budget.
     if let Err(rejection) = authenticate(state, &secrets.bearer).await {
         return rejection;
     }
-    if probe {
+    let Some(permit) = permit else {
         return projected_response(StatusCode::OK, json!({"ok":true,"mode":"server-pwa","auth_mode":"machine",
             "login_required":false,"version":muninn_core::VERSION}), &secrets);
-    }
+    };
     if projection.is_some() && method == Method::HEAD {
         // Compute headers from the projected representation, not the inner
         // response whose HEAD length could reveal the size of redacted data.
         method = Method::GET;
-    }
-    if let Some(rejection) = incomplete_media(&state.core, uri.path()) {
-        return rejection;
     }
     // Forward only constructed headers and validated fields. Never reuse the
     // original request (including its cookie, URI authority, or extensions).
@@ -595,37 +595,38 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         inner.extensions_mut().insert(page);
     }
     let router = state.inner.clone();
-    if let (Some(projection), Some(permit)) = (projection, permit) {
-        let runtime = tokio::runtime::Handle::current();
-        let core = state.core.clone();
-        // Synchronous Core reads/rendering and JSON work must not run on the
-        // loopback/capture workers. A disconnected peer cannot release a slot
-        // while its blocking work is still running.
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if matches!(projection, JsonProjection::Tools) {
-                // Never invoke subprocess probes from the bridge.
-                let tools = core.tools();
-                return projected_response(StatusCode::OK, json!({
-                    "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
-                        "version": tools.ytdlp.version},
-                    "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
-                        "version": tools.ffmpeg.version},
-                    "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
-                        "path": tools.js_runtime.path},
-                    "can_merge": tools.can_merge, "notes": tools.notes,
-                }), &secrets);
+    let runtime = tokio::runtime::Handle::current();
+    let core = state.core.clone();
+    // Keep Core reads, media/thumbnail setup, and JSON work off the
+    // loopback/capture workers. A disconnected peer cannot release its slot
+    // while setup is running. Streaming bodies are returned without polling
+    // them, so the slot is released before streaming starts.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if matches!(projection, Some(JsonProjection::Tools)) {
+            // Never invoke subprocess probes from the bridge.
+            let tools = core.tools();
+            return projected_response(StatusCode::OK, json!({
+                "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
+                    "version": tools.ytdlp.version},
+                "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
+                    "version": tools.ffmpeg.version},
+                "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
+                    "path": tools.js_runtime.path, "version": tools.js_runtime.version},
+                "can_merge": tools.can_merge, "notes": tools.notes,
+            }), &secrets);
+        }
+        if let Some(rejection) = incomplete_media(&core, inner.uri().path()) {
+            return rejection;
+        }
+        runtime.block_on(async move {
+            let response = remote_response(router.oneshot(inner).await.unwrap_or_else(|never| match never {}));
+            match projection {
+                Some(projection) if response.status().is_success() => projection.response(response, page, &secrets).await,
+                _ => response,
             }
-            runtime.block_on(async move {
-                let response = remote_response(router.oneshot(inner).await.unwrap_or_else(|never| match never {}));
-                if response.status().is_success() {
-                    projection.response(response, page, &secrets).await
-                } else { response }
-            })
-        }).await.unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "unexpected response"))
-    } else {
-        remote_response(router.oneshot(inner).await.unwrap_or_else(|never| match never {}))
-    }
+        })
+    }).await.unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "unexpected response"))
 }
 
 fn busy() -> Response {
@@ -1200,6 +1201,86 @@ mod tests {
         gate.1.notify_all();
         for worker in workers {
             assert_eq!(worker.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_assets_share_the_setup_budget_and_release_it_before_streaming() {
+        use muninn_core::{content::KIND_THUMB, videodb::{EntryRow, STATUS_COMPLETE}};
+        use std::{fs, io::Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let video_id = "aaaaaaaaaaa";
+        let data = b"video data";
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+        let mut entry = EntryRow::new(video_id, "360", "360", "manual", core.now());
+        let media_file = core.paths.video_dir.join("fixture.mp4");
+        fs::write(&media_file, data).unwrap();
+        entry.file_path = Some(media_file.display().to_string());
+        entry.status = STATUS_COMPLETE.into();
+        entry.ext = Some("mp4".into());
+        entry.size_bytes = data.len() as u64;
+        core.video.insert_entry(&entry).unwrap();
+        core.content.put_raw(KIND_THUMB, video_id, &jpeg, Some(60_000), core.now()).unwrap();
+
+        let token = muninn_core::util::random_token();
+        let path = dir.path().join("private");
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        writeln!(file, "{token}").unwrap();
+        drop(file);
+        let credential = Arc::new(Credential::new(path));
+        assert!(credential.accepts(&token).await.unwrap());
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let inner = crate::router(core.clone()).layer(axum::middleware::from_fn(
+            move |req: Request, next: axum::middleware::Next| {
+                let entered_tx = entered_tx.clone();
+                async move {
+                    entered_tx.send(std::thread::current().id()).unwrap();
+                    next.run(req).await
+                }
+            },
+        ));
+        let api_slots = Arc::new(Semaphore::new(MAX_API_REQUESTS));
+        let state = DesktopState { inner, core, authority: "bridge.test".into(), credential,
+            deadlines: DEADLINES, api_slots: api_slots.clone() };
+        let media = format!("/media/{}", entry.id);
+        let thumb = format!("/thumb/{video_id}");
+        let missing_media = "/media/bbbbbbbbbbb.360";
+        let request = |path: &str| axum::http::Request::builder().uri(path)
+            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty()).unwrap();
+
+        let held = api_slots.try_acquire_many(MAX_API_REQUESTS as u32).unwrap();
+        let (video, thumbnail, missing) = tokio::join!(
+            authorize_and_forward(&state, request(&media)),
+            authorize_and_forward(&state, request(&thumb)),
+            // Even the completeness lookup for a missing entry must wait.
+            authorize_and_forward(&state, request(missing_media)),
+        );
+        for response in [video, thumbnail, missing] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        }
+        assert!(entered_rx.try_recv().is_err());
+        drop(held);
+        let missing = authorize_and_forward(&state, request(missing_media)).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(entered_rx.try_recv().is_err());
+
+        let caller = std::thread::current().id();
+        for (path, expected) in [(media.as_str(), &data[..]), (thumb.as_str(), &jpeg[..])] {
+            let response = authorize_and_forward(&state, request(path)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_ne!(entered_rx.try_recv().unwrap(), caller);
+            // All setup slots are available even though we have not read the body.
+            let _held = api_slots.try_acquire_many(MAX_API_REQUESTS as u32).unwrap();
+            let bytes = body::to_bytes(response.into_body(), 64).await.unwrap();
+            assert_eq!(bytes.as_ref(), expected);
         }
     }
 

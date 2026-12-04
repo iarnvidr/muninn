@@ -17,6 +17,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const THUMB_QUEUE_CAPACITY: usize = 2_000;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskUsage {
     pub cache_bytes: u64,
@@ -470,7 +472,7 @@ impl Core {
         }
         let (lock, cv) = &self.thumbs;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.1.insert(video_id.to_string()) && q.0.len() < 2000 {
+        if q.0.len() < THUMB_QUEUE_CAPACITY && q.1.insert(video_id.to_string()) {
             q.0.push_back(video_id.to_string());
             cv.notify_one();
         }
@@ -790,6 +792,36 @@ mod tests {
         assert!(core.fetch_one_thumb());
         assert!(!core.fetch_one_thumb());
         assert_eq!(core.thumb_bytes("aaaaaaaaaaa").unwrap(), vec![0xff, 0xd8, 0xff, 0xe0]);
+    }
+
+    #[test]
+    fn thumbnail_queue_overflow_does_not_keep_rejected_ids() {
+        let (_d, core) = test_core(None, Some(Arc::new(FakeThumbs)));
+        for n in 0..THUMB_QUEUE_CAPACITY {
+            core.queue_thumb(&format!("{n:011}"));
+        }
+        let rejected: Vec<_> = (THUMB_QUEUE_CAPACITY..THUMB_QUEUE_CAPACITY + 32)
+            .map(|n| format!("{n:011}"))
+            .collect();
+        for id in &rejected {
+            core.queue_thumb(id);
+        }
+        {
+            let q = core.thumbs.0.lock().unwrap();
+            assert_eq!(q.0.len(), THUMB_QUEUE_CAPACITY);
+            assert_eq!(q.1.len(), THUMB_QUEUE_CAPACITY);
+            assert!(rejected.iter().all(|id| !q.1.contains(id)));
+        }
+
+        for id in &rejected {
+            assert!(core.fetch_one_thumb());
+            core.queue_thumb(id);
+        }
+        let q = core.thumbs.0.lock().unwrap();
+        assert_eq!(q.0.len(), THUMB_QUEUE_CAPACITY);
+        assert_eq!(q.1.len(), THUMB_QUEUE_CAPACITY);
+        assert!(q.0.iter().skip(THUMB_QUEUE_CAPACITY - rejected.len()).eq(&rejected));
+        assert!(rejected.iter().all(|id| q.1.contains(id)));
     }
 
     #[test]
