@@ -284,6 +284,7 @@ pub(super) async fn serve(state: &WebState, req: Request) -> Response {
 const MAX_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 const TIME_TOLERANCE: f64 = 2.0;
 const MAX_HEIGHT: u32 = 4320;
+const MIN_COMPLETION_FRACTION: f64 = 0.5;
 
 // A header gives a nominal duration, not a playable extent. Cache only the
 // header result by file identity; a completion report always gets a new decode.
@@ -332,7 +333,7 @@ impl CachedDurations {
         // settings change cannot make an eligible report miss verification.
         // Let ingest reject grossly out-of-range positions as invalid input.
         let position = report.position_seconds.min(duration);
-        let needs_extent = (report.ended || report.paused.is_some()) && position >= duration * 0.5
+        let needs_extent = (report.ended || report.paused.is_some()) && position / duration >= MIN_COMPLETION_FRACTION
             && report.position_seconds <= duration + TIME_TOLERANCE;
         let extent = if needs_extent {
             core.tools().ffmpeg.path.and_then(|ffmpeg| media.probe_extent(&ffmpeg, path, position))
@@ -410,7 +411,9 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
             if extent + 0.125 < position.min(declared) { return unverified(); }
             report.position_seconds = position.min(extent);
         }
-        (Some(declared), verified_extent.is_some())
+        // An opening decode is sufficient for low progress that cannot reach
+        // either threshold. Higher positions need a decode at the report time.
+        (Some(declared), verified_extent.is_some() || position / declared < MIN_COMPLETION_FRACTION)
     } else if let Some(job) = core.stream_job(&report.video_id) {
         let (attempt, duration) = {
             let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,7 +425,7 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
         if attempt.directory(core, &report.video_id).as_ref() != Some(&job.hls_dir) { return unavailable(); }
         if position > prefix + TIME_TOLERANCE { return bad_time(); }
         report.position_seconds = position.min(prefix);
-        // Keep the known duration for resume; the playlist grants no completion credit.
+        // Keep the known duration for resume; the playlist grants no completion or eviction credit.
         (duration, false)
     } else {
         return unavailable();
@@ -512,5 +515,12 @@ mod tests {
         drop(cache);
         assert_eq!(ingest(&core, &durations, report).status(), StatusCode::OK);
         assert_eq!(core.content.get_progress(id).unwrap().unwrap().duration_seconds, Some(120.0));
+
+        // A report without pause/end state did not run the positional decode.
+        let resume_only = br#"{"video_id":"aaaaaaaaaaa","position_seconds":119}"#;
+        assert_eq!(ingest(&core, &durations, resume_only).status(), StatusCode::OK);
+        assert_eq!(core.content.get_progress(id).unwrap().unwrap().position_seconds, 119.0);
+        let candidate = core.eviction_candidates().into_iter().find(|c| c.id == entry.id).unwrap();
+        assert_eq!(candidate.watched, Some(5.0 / 120.0));
     }
 }

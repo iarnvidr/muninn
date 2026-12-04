@@ -178,7 +178,7 @@ impl Core {
         self.ingest_playback_inner(req, true)
     }
 
-    /// Records resume progress and playback state without granting completion credit.
+    /// Records resume progress and playback state without granting completion or eviction credit.
     pub fn ingest_playback_progress(&self, req: PlaybackIngest) -> Result<Value> {
         self.ingest_playback_inner(req, false)
     }
@@ -204,7 +204,11 @@ impl Core {
             self.resume_cleanup(&req.video_id)?;
         }
         let now = self.now();
-        let first = self.content.record_progress(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?;
+        let first = if allow_completion {
+            self.content.record_progress(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?
+        } else {
+            self.content.record_resume_progress(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?
+        };
         self.browsing.set_position(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?;
         for e in self.video.entries_for_video(&req.video_id)? {
             self.video.touch(&e.id, now)?;

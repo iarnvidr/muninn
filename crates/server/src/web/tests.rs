@@ -596,6 +596,10 @@ async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
         ("Open (/var/lib/muninn/private.mp4)", "[link omitted]"),
         ("Open ~/Videos/private.mp4", "[link omitted]"),
         (r"Open C:\Users\Private\video.mp4", "[link omitted]"),
+        ("Open C:private.mp4", "[link omitted]"),
+        ("Open d:private", "[link omitted]"),
+        (r"Open C:\x", "[link omitted]"),
+        ("Open C:/x", "[link omitted]"),
         ("Watch youtube.com/watch?v=abcdefghijk", "[link omitted]"),
         ("Watch (YOUTU.BE/abcdefghijk)", "[link omitted]"),
         ("Watch videos.example/search?q=birds", "[link omitted]"),
@@ -608,6 +612,12 @@ async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
         ("Watch 192.0.2.10?preview", "[link omitted]"),
         ("Watch [2001:db8::1]:8080", "[link omitted]"),
         ("Watch cache.edge7?preview", "[link omitted]"),
+        ("Watch localhost:8080?preview", "[link omitted]"),
+        ("Watch localhost", "[link omitted]"),
+        ("Watch previewbox:8080", "[link omitted]"),
+        ("Watch previewbox?preview", "[link omitted]"),
+        ("Watch previewbox?", "[link omitted]"),
+        ("Watch preview.example:8080", "[link omitted]"),
         ("Open cdn2.example", "[link omitted]"),
         ("/thumb/aaaaaaaaaaa", "[link omitted]"),
         ("/media/aaaaaaaaaaa.360", "[link omitted]"),
@@ -767,6 +777,7 @@ seg_00001.m4s
 
 #[tokio::test]
 async fn playback_ingest_limits_stream_progress_to_published_segments() {
+    use muninn_core::eviction::{classify, Class};
     use muninn_core::videodb::{EntryRow, STATUS_DOWNLOADING};
     let h = harness();
     let cookie = h.login().await;
@@ -805,6 +816,14 @@ async fn playback_ingest_limits_stream_progress_to_published_segments() {
         assert!(h.core.video.kv_get("completed").unwrap().is_none(), "playlist timing cannot mark playback complete");
         assert_eq!(h.core.cleanup_preview().unwrap(), json!([]), "text in a segment is not decoded media");
     }
+
+    // Download completion and a released lease make this row eligible for
+    // eviction. The saved 19.5/20 resume point must not make it Watched.
+    let now = h.core.now();
+    h.core.video.complete_entry(&entry.id, 100, None).unwrap();
+    let candidate = h.core.eviction_candidates().into_iter().find(|c| c.id == entry.id).unwrap();
+    assert!(candidate.complete && !candidate.active);
+    assert_eq!(classify(&candidate, now), Some(Class::PartiallyWatched));
 }
 
 #[tokio::test]
@@ -934,6 +953,7 @@ fn real_playback_probe_harness() -> (Harness, String) {
 #[cfg(unix)]
 #[tokio::test]
 async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
+    use muninn_core::eviction::{classify, Class};
     use muninn_core::local_playback::probe_cached_media;
     use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
     use std::process::Command;
@@ -983,6 +1003,8 @@ async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
 
     private_body(&h, post("bbbbbbbbbbb", 11.8, true), StatusCode::OK).await;
     assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], "bbbbbbbbbbb.360");
+    let candidate = h.core.eviction_candidates().into_iter().find(|c| c.id == "bbbbbbbbbbb.360").unwrap();
+    assert_eq!(classify(&candidate, h.core.now()), Some(Class::Watched));
 }
 
 #[cfg(unix)]

@@ -18,17 +18,19 @@ const MAX_JSON: usize = 32 * 1024 * 1024;
 
 // Omit the whole display value rather than trying to preserve fragments of
 // paths or links. Treat IPs and digit-bearing hostnames conservatively, even
-// without a scheme. Other dotted words need URL punctuation to be redacted.
+// without a scheme. A port or query delimiter can also identify a single-label host.
 fn contains_private_reference(text: &str) -> bool {
     static REFERENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?ix)
             [/\x5c]\S | \S[/\x5c]
             | www\.
             | \b(?:https?|ftp|file):\S
-            | \b(?:youtube\.com|youtu\.be)\b
+            | \b(?:youtube\.com|youtu\.be|localhost)\b
+            | \b[a-z]:\S
             | \b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b
             | \[[0-9a-f.]*:[0-9a-f:.]+\]
-            | \b(?:[a-z0-9-]+\.)+[a-z0-9-]+\.?(?:[?\x23]|:[0-9]+\b)
+            | \b(?:[a-z0-9-]+\.)*[a-z0-9-]+\.?(?:\?|:[0-9]+\b)
+            | \b(?:[a-z0-9-]+\.)+[a-z0-9-]+\.?\x23
         ",
     ).expect("valid display redaction pattern"));
     static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(

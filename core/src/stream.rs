@@ -698,15 +698,18 @@ impl Core {
         row.rule = decision.rule.clone();
         row.expires_at = self.retention_expiry(self.now(), decision.retention_days);
         row.status = STATUS_DOWNLOADING.into();
-        if let Some(old) = old {
-            // A failed or canceled earlier try (or an index row whose file is gone): start over on the
-            // same row, keeping what the user decided about it.
-            row.protected = old.protected;
-            self.video.delete_entry(&old.id)?;
+        if web {
+            self.video.insert_or_replace_entry(&row, old.is_some())?;
+            publish();
+        } else {
+            if let Some(old) = old {
+                // A failed or canceled earlier try (or an index row whose file is gone): start over on the
+                // same row, keeping what the user decided about it.
+                row.protected = old.protected;
+                self.video.delete_entry(&old.id)?;
+            }
+            self.video.insert_entry(&row)?;
         }
-        self.video.insert_entry(&row)?;
-        // Web polls and later opens must not see a job if either row write failed.
-        if web { publish(); }
         let running = Arc::new(RunningJob { cancel: false.into(), started_at: self.now() });
         self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), running.clone());
         self.stream_event("info", "stream.admitted", &job, json!({"origin":"explicit","queue_position":0}));

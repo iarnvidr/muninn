@@ -389,7 +389,7 @@ impl Core {
             .unwrap_or_default()
             .into_iter()
             .map(|e| {
-                let watched = self.content.get_progress(&e.video_id).ok().flatten().map(|p| p.fraction().unwrap_or(0.5));
+                let watched = self.content.eviction_watch_fraction(&e.video_id).ok().flatten();
                 Candidate {
                     active: self.is_running(&e.id) || self.playback_active(&e.video_id),
                     queued: e.status == STATUS_QUEUED,

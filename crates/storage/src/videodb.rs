@@ -211,7 +211,30 @@ impl VideoDb {
     // --- entries ---------------------------------------------------------------------
 
     pub fn insert_entry(&self, e: &EntryRow) -> Result<()> {
-        self.lock().execute(
+        Self::insert_row(&self.lock(), e)?;
+        Ok(())
+    }
+
+    /// Insert an entry, optionally replacing the incumbent without losing it on failure.
+    pub fn insert_or_replace_entry(&self, e: &EntryRow, replace_incumbent: bool) -> Result<()> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let mut row = e.clone();
+        if replace_incumbent {
+            let protected: Option<bool> = tx.query_row(
+                "DELETE FROM entries WHERE id = ?1 RETURNING protected", [e.id.as_str()], |r| r.get(0),
+            ).optional()?;
+            row.protected = protected.unwrap_or(row.protected);
+        }
+        if Self::insert_row(&tx, &row)? != 1 {
+            return Err(Error::other("replacement entry was not inserted"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_row(conn: &Connection, e: &EntryRow) -> Result<usize> {
+        Ok(conn.execute(
             &format!("INSERT INTO entries ({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"),
             params![
                 e.id, e.video_id, e.variant, e.requested_quality, e.actual_height, e.status, e.error, e.protected as i64, e.origin,
@@ -219,8 +242,7 @@ impl VideoDb {
                 e.progressive as i64, e.created_at, e.last_access_at, e.started_at, e.expires_at, e.retention_days, e.rule, e.title,
                 e.channel, e.duration_seconds
             ],
-        )?;
-        Ok(())
+        )?)
     }
 
     pub fn get_entry(&self, id: &str) -> Result<Option<EntryRow>> {
@@ -448,6 +470,19 @@ mod tests {
         assert_eq!(db.requeue_interrupted().unwrap(), 0);
         db.delete_entry(&e.id).unwrap();
         assert!(db.get_entry(&e.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn entry_replacement_preserves_protection() {
+        let db = VideoDb::in_memory().unwrap();
+        let mut row = EntryRow::new("dQw4w9WgXcQ", "audio", "audio", "play", 1);
+        row.protected = true;
+        db.insert_entry(&row).unwrap();
+        row.protected = false;
+        row.status = STATUS_DOWNLOADING.into();
+        db.insert_or_replace_entry(&row, true).unwrap();
+        row.protected = true;
+        assert_eq!(db.get_entry(&row.id).unwrap(), Some(row));
     }
 
     #[test]

@@ -565,7 +565,9 @@ mod tests {
     fn web_watch_row_write_failure_leaves_no_job_to_join() {
         // TikTok watch metadata is supplied by capture; these opens use no network.
         let id = "tt_123456789012345";
-        for (operation, row) in [("DELETE", "OLD"), ("INSERT", "NEW")] {
+        for (operation, row, with_incumbent) in [
+            ("DELETE", "OLD", true), ("INSERT", "NEW", false), ("INSERT", "NEW", true),
+        ] {
             let (_dir, core) = test_core(None, None);
             let mut settings = core.video.settings();
             settings.min_free_bytes = 0;
@@ -576,11 +578,14 @@ mod tests {
                 tools.ytdlp.installed = true;
                 tools.ffmpeg.path = Some("unused-ffmpeg-fixture".into());
             }
-            if operation == "DELETE" {
+            let entry_id = crate::videodb::entry_id(id, "audio");
+            let incumbent = with_incumbent.then(|| {
                 let mut old = crate::videodb::EntryRow::new(id, "audio", "audio", "manual", 1);
                 old.status = crate::videodb::STATUS_FAILED.into();
+                old.protected = operation == "INSERT";
                 core.video.insert_entry(&old).unwrap();
-            }
+                old
+            });
             let db = rusqlite::Connection::open(core.paths.db_dir.join("video.sqlite")).unwrap();
             db.execute_batch(&format!(
                 "CREATE TRIGGER reject_watch_write BEFORE {operation} ON entries
@@ -597,6 +602,8 @@ mod tests {
                 }
                 assert!(core.stream_job(id).is_none(), "refused {operation} published a job");
                 assert_eq!(core.running_count(), 0);
+                assert_eq!(core.video.get_entry(&entry_id).unwrap(), incumbent,
+                    "refused {operation} changed the entry on attempt {attempt} (incumbent: {with_incumbent})");
             }
         }
     }
