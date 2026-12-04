@@ -57,9 +57,18 @@ pub fn asset(name: &str) -> Option<(&'static str, &'static str)> {
         "mock.js" => Some((JS, MOCK_JS)),
         "hls.min.js" => Some((JS, HLS_JS)),
         "style.css" => Some(("text/css; charset=utf-8", STYLE_CSS)),
-        "Cinzel-OFL.txt" => Some(("text/plain; charset=utf-8", include_str!("../../../ui/fonts/Cinzel-OFL.txt"))),
-        "Inter-OFL.txt" => Some(("text/plain; charset=utf-8", include_str!("../../../ui/fonts/Inter-OFL.txt"))),
-        "IBMPlexMono-OFL.txt" => Some(("text/plain; charset=utf-8", include_str!("../../../ui/fonts/IBMPlexMono-OFL.txt"))),
+        "Cinzel-OFL.txt" => Some((
+            "text/plain; charset=utf-8",
+            include_str!("../../../ui/fonts/Cinzel-OFL.txt"),
+        )),
+        "Inter-OFL.txt" => Some((
+            "text/plain; charset=utf-8",
+            include_str!("../../../ui/fonts/Inter-OFL.txt"),
+        )),
+        "IBMPlexMono-OFL.txt" => Some((
+            "text/plain; charset=utf-8",
+            include_str!("../../../ui/fonts/IBMPlexMono-OFL.txt"),
+        )),
         _ => None,
     }
 }
@@ -71,11 +80,31 @@ mod tests {
     #[test]
     fn every_file_the_page_loads_is_embedded() {
         let (_, html) = asset("").unwrap();
-        for src in html.split("src=\"/ui/").skip(1).chain(html.split("href=\"/ui/").skip(1)) {
+        for src in html
+            .split("src=\"/ui/")
+            .skip(1)
+            .chain(html.split("href=\"/ui/").skip(1))
+        {
             let name = src.split('"').next().unwrap();
-            assert!(asset(name).is_some() || name == "raven.png", "index.html loads /ui/{name} but it is not embedded");
+            assert!(
+                asset(name).is_some() || name == "raven.png",
+                "index.html loads /ui/{name} but it is not embedded"
+            );
         }
-        for name in ["lib.js", "app.js", "queue.js", "watch.js", "feed-graph.js", "pages.js", "browse-custom.js", "updates.js", "boot.js", "mock.js", "hls.min.js", "style.css"] {
+        for name in [
+            "lib.js",
+            "app.js",
+            "queue.js",
+            "watch.js",
+            "feed-graph.js",
+            "pages.js",
+            "browse-custom.js",
+            "updates.js",
+            "boot.js",
+            "mock.js",
+            "hls.min.js",
+            "style.css",
+        ] {
             assert!(!asset(name).unwrap().1.is_empty(), "{name} is empty");
         }
         assert!(asset("vendor/cytoscape.esm.min.mjs").unwrap().1.len() > 100_000);

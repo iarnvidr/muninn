@@ -9,8 +9,9 @@
 
 use crate::error::{Error, Result};
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, NameConstraints, PKCS_ECDSA_P256_SHA256,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+    PKCS_ECDSA_P256_SHA256,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
@@ -54,7 +55,10 @@ impl Ca {
         std::fs::create_dir_all(dir)?;
         let cert_path = Ca::cert_path(dir);
         let key_path = dir.join("ca-key.pem");
-        if let (Ok(cert_pem), Ok(key_pem)) = (std::fs::read_to_string(&cert_path), std::fs::read_to_string(&key_path)) {
+        if let (Ok(cert_pem), Ok(key_pem)) = (
+            std::fs::read_to_string(&cert_path),
+            std::fs::read_to_string(&key_path),
+        ) {
             if let Ok(ca) = Ca::from_pem(dir, cert_pem, &key_pem, permitted) {
                 return Ok(ca);
             }
@@ -68,7 +72,10 @@ impl Ca {
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.name_constraints = Some(NameConstraints {
-            permitted_subtrees: permitted.iter().map(|d| GeneralSubtree::DnsName((*d).to_string())).collect(),
+            permitted_subtrees: permitted
+                .iter()
+                .map(|d| GeneralSubtree::DnsName((*d).to_string()))
+                .collect(),
             excluded_subtrees: vec![],
         });
         let now = OffsetDateTime::now_utc();
@@ -83,14 +90,25 @@ impl Ca {
 
     fn from_pem(dir: &Path, cert_pem: String, key_pem: &str, permitted: &[&str]) -> Result<Ca> {
         let key = rc(KeyPair::from_pem(key_pem))?;
-        let der = pem_to_der(&cert_pem).ok_or_else(|| Error::other("CA certificate is not valid PEM"))?;
+        let der =
+            pem_to_der(&cert_pem).ok_or_else(|| Error::other("CA certificate is not valid PEM"))?;
         // Reject an expired CA so a fresh one is generated.
-        let (_, parsed) = x509_parser::parse_x509_certificate(&der).map_err(|e| Error::other(format!("CA certificate: {e}")))?;
-        if parsed.validity().not_after.timestamp() < OffsetDateTime::now_utc().unix_timestamp() + 30 * 86400 {
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der)
+            .map_err(|e| Error::other(format!("CA certificate: {e}")))?;
+        if parsed.validity().not_after.timestamp()
+            < OffsetDateTime::now_utc().unix_timestamp() + 30 * 86400
+        {
             return Err(Error::other("CA certificate is about to expire"));
         }
-        Ok(Ca { cert_pem, cert_der: der, key, dir: dir.to_path_buf(), leaves: Mutex::new(HashMap::new()),
-            leaf_pems: Mutex::new(HashMap::new()), permitted_dns: permitted.iter().map(|s| (*s).to_owned()).collect() })
+        Ok(Ca {
+            cert_pem,
+            cert_der: der,
+            key,
+            dir: dir.to_path_buf(),
+            leaves: Mutex::new(HashMap::new()),
+            leaf_pems: Mutex::new(HashMap::new()),
+            permitted_dns: permitted.iter().map(|s| (*s).to_owned()).collect(),
+        })
     }
 
     pub fn cert_der(&self) -> &[u8] {
@@ -104,10 +122,22 @@ impl Ca {
     /// A TLS server config for `host`, with a freshly issued (and cached) leaf.
     /// Only advertises HTTP/1.1.
     pub fn server_config(&self, host: &str) -> Result<Arc<rustls::ServerConfig>> {
-        if !self.permitted_dns.iter().any(|d| host == d || host.strip_suffix(d.as_str()).is_some_and(|s| s.ends_with('.'))) {
-            return Err(Error::bad("host outside the capture certificate name constraints"));
+        if !self.permitted_dns.iter().any(|d| {
+            host == d
+                || host
+                    .strip_suffix(d.as_str())
+                    .is_some_and(|s| s.ends_with('.'))
+        }) {
+            return Err(Error::bad(
+                "host outside the capture certificate name constraints",
+            ));
         }
-        if let Some(c) = self.leaves.lock().unwrap_or_else(|e| e.into_inner()).get(host) {
+        if let Some(c) = self
+            .leaves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+        {
             return Ok(c.clone());
         }
         let issuer = rc(Issuer::from_ca_cert_pem(&self.cert_pem, &self.key))?;
@@ -122,7 +152,10 @@ impl Ca {
         params.not_before = now - Duration::hours(1);
         params.not_after = now + Duration::days(LEAF_VALID_DAYS);
         let leaf = rc(params.signed_by(&leaf_key, &issuer))?;
-        let chain = vec![CertificateDer::from(leaf.der().to_vec()), CertificateDer::from(self.cert_der.clone())];
+        let chain = vec![
+            CertificateDer::from(leaf.der().to_vec()),
+            CertificateDer::from(self.cert_der.clone()),
+        ];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
@@ -133,8 +166,14 @@ impl Ca {
             .map_err(|e| Error::other(format!("tls config for {host}: {e}")))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
-        self.leaf_pems.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_string(), leaf.pem());
-        self.leaves.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_string(), config.clone());
+        self.leaf_pems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host.to_string(), leaf.pem());
+        self.leaves
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host.to_string(), config.clone());
         Ok(config)
     }
 }
@@ -144,7 +183,11 @@ impl Ca {
     /// Platform code uses it to pre-approve the exact certificate for a host.
     pub fn leaf_pem(&self, host: &str) -> Option<String> {
         self.server_config(host).ok()?;
-        self.leaf_pems.lock().unwrap_or_else(|e| e.into_inner()).get(host).cloned()
+        self.leaf_pems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host)
+            .cloned()
     }
 }
 
@@ -201,7 +244,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join("ca-key.pem")).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(dir.path().join("ca-key.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "the CA key must be private");
         }
     }
@@ -213,9 +260,15 @@ mod tests {
         let cfg = ca.server_config("www.youtube.com").unwrap();
         assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
         // Cached.
-        assert!(Arc::ptr_eq(&cfg, &ca.server_config("www.youtube.com").unwrap()));
+        assert!(Arc::ptr_eq(
+            &cfg,
+            &ca.server_config("www.youtube.com").unwrap()
+        ));
         let (_, parsed) = x509_parser::parse_x509_certificate(ca.cert_der()).unwrap();
         let text = format!("{:?}", parsed.extensions());
-        assert!(text.contains("youtube.com"), "name constraints are in the CA: {text}");
+        assert!(
+            text.contains("youtube.com"),
+            "name constraints are in the CA: {text}"
+        );
     }
 }
