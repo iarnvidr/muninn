@@ -133,9 +133,10 @@ test('snapshot page response is discarded after switching views',async()=>{
 test('snapshot page response is discarded when a newer capture loads for the same view and source',async()=>{
   const homeA={snapshot:{id:'home-A',source:'YouTube Home',captured_at:'2025-01-02',items:[{video_id:'aBcD_efg-12',title:'Snapshot A'}]},next_offset:10};
   const homeB={snapshot:{id:'home-B',source:'YouTube Home',captured_at:'2025-02-02',items:[{video_id:'B_video-1234',title:'Snapshot B'}]}};
-  const h=await app({snapshots:{home:homeA},deferPage:true});
+  const h=await app({snapshots:{home:homeA},deferPage:true,deferSnapshot:true});
   await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
   const loading=h.find('More captured videos').emit('click');
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');
   h.resolveSnapshot(Response.json(homeB));
   await h.flush();
   h.resolvePage(Response.json({snapshot:homeA.snapshot,items:[{video_id:'C_video-1234',title:'Late snapshot A page'}]}));
