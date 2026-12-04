@@ -823,7 +823,6 @@ impl Core {
     /// Learns a stream's length, retrying only errors that can pass (network trouble, 5xx, 429).
     fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, selector: &str, cancel: &AtomicBool, tuning: &StreamTuning, refreshed: &mut Option<Vec<ResolvedStream>>) -> std::result::Result<u64, Failure> {
         let mut current = st.clone();
-        let mut refreshed = false;
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
             match probe_len_detail(&current.url, &current.headers) {
