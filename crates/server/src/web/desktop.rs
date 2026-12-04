@@ -11,7 +11,7 @@ use axum::{
 };
 use hyper::{body::Body as _, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use muninn_core::{bridge::BridgeReads, quality::Quality, range::{self, ByteRange}, util::{ct_eq, valid_video_id}};
+use muninn_core::{bridge::{BridgeReads, SnapshotIndexStatus}, quality::Quality, range::{self, ByteRange}, util::{ct_eq, valid_video_id}};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -576,13 +576,21 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         return rejection;
     }
     let Some(permit) = permit else {
+        let snapshot_indexes = match state.page_reads.snapshot_index_status() {
+            SnapshotIndexStatus::Pending => "pending",
+            SnapshotIndexStatus::Ready => "ready",
+            SnapshotIndexStatus::MaintenanceRequired => "maintenance_required",
+        };
         return projected_response(StatusCode::OK, json!({"ok":true,"mode":"server-pwa","auth_mode":"machine",
-            "login_required":false,"version":muninn_core::VERSION}), &secrets);
+            "login_required":false,"version":muninn_core::VERSION,"snapshot_indexes":snapshot_indexes}), &secrets);
     };
-    if matches!(projection, Some(JsonProjection::Feeds | JsonProjection::Feed))
-        && !state.page_reads.snapshot_indexes_ready()
-    {
-        return retry_later("snapshot index pending");
+    if matches!(projection, Some(JsonProjection::Feeds | JsonProjection::Feed)) {
+        match state.page_reads.snapshot_index_status() {
+            SnapshotIndexStatus::Pending => return retry_later("snapshot index pending"),
+            SnapshotIndexStatus::MaintenanceRequired => return error(StatusCode::SERVICE_UNAVAILABLE,
+                "snapshot index pending: run the desktop maintenance action"),
+            SnapshotIndexStatus::Ready => {}
+        }
     }
     if projection.is_some() && method == Method::HEAD {
         // Compute headers from the projected representation, not the inner
@@ -1273,6 +1281,48 @@ mod tests {
                 assert_eq!(view["items"][0]["video_id"], "aaaaaaaaaaa");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bridge_snapshot_maintenance_status_is_visible_only_to_the_authenticated_owner() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let reads = BridgeReads::open(&core.paths.db_dir).unwrap()
+            .with_test_snapshot_index_status(SnapshotIndexStatus::MaintenanceRequired);
+        let path = dir.path().join("private");
+        let secret = muninn_core::util::random_token();
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        writeln!(file, "{secret}").unwrap();
+        drop(file);
+        let app = DesktopRemote::router("bridge.test".into(), core, Arc::new(Credential::new(path)), DEADLINES, Arc::new(reads));
+        let request = |uri: &str, authenticated: bool| {
+            let mut request = axum::http::Request::builder().uri(uri).header(header::HOST, "bridge.test");
+            if authenticated {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {secret}"));
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let response = app.clone().oneshot(request("/api/session", false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app.clone().oneshot(request("/api/session", true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["snapshot_indexes"], "maintenance_required");
+        for uri in ["/api/feeds", "/api/feeds/latest", "/api/feeds/1"] {
+            let response = app.clone().oneshot(request(uri, true)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let bytes = body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(view["error"], "snapshot index pending: run the desktop maintenance action");
+        }
+        assert_eq!(app.oneshot(request("/api/jobs", true)).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

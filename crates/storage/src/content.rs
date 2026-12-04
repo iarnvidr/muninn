@@ -60,11 +60,9 @@ macro_rules! snapshot_prefix_bytes {
 }
 
 pub(crate) const BRIDGE_SNAPSHOT_INDEXES: &str = concat!(
-    "BEGIN;
-     CREATE INDEX IF NOT EXISTS bridge_feed_time ON feed_snapshots(captured_at DESC, id DESC, kind, count);
+    "CREATE INDEX IF NOT EXISTS bridge_feed_time ON feed_snapshots(captured_at DESC, id DESC, kind, count);
      CREATE INDEX IF NOT EXISTS bridge_feed_id ON feed_snapshots(id, kind, captured_at, count, octet_length(data), ",
-    snapshot_prefix_bytes!(), ");
-     COMMIT;",
+    snapshot_prefix_bytes!(), ");",
 );
 
 const BRIDGE_SNAPSHOT_LIST: &str =

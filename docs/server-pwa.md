@@ -218,6 +218,20 @@ outside the shared HTTP workers, with four in flight; a two-second queue wait
 returns `503` with `Retry-After`. JSON responses are limited to 16 MiB. Local
 API response bodies and query handling are unchanged.
 
+Live snapshot index builds have a 250 ms SQLite progress deadline. If the
+build is interrupted, the bridge stops trying and snapshot endpoints return
+`503` with `snapshot index pending: run the desktop maintenance action`. The
+authenticated bridge `/api/session` reports `snapshot_indexes` as `pending`,
+`ready`, or `maintenance_required`. Other routes remain available.
+
+To run maintenance, fully quit Muninn (Cmd+Q; closing the window isn't enough)
+and relaunch the macOS app with its usual bridge configuration plus
+`MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE=1`. This opt-in launch may take up to
+30 seconds of index work before the capture proxy, worker threads, or HTTP
+listeners start. Check the bridge session status after launch. Unset the
+maintenance variable for normal launches. The indexes do not change the
+content database's schema version.
+
 For desktop bridge media requests, the `range` log field records parsed
 byte-range values (or `null`), never the raw `Range` header. Local media and
 HLS diagnostics retain their existing raw `range` field.

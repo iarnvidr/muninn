@@ -224,7 +224,7 @@ fn main() {
         .setup(|app| {
             // ~/Library/Application Support/io.github.iarnvidr.muninn (follows the bundle id)
             let data_dir = app.path().app_data_dir()?;
-            let service = Arc::new(Service::start(
+            let service = Arc::new(Service::start_desktop(
                 CoreConfig {
                     data_dir,
                     bundled_bin: bundled_bin(app),

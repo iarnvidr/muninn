@@ -8,10 +8,7 @@ use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use serde_json::Value;
 use std::cell::Cell;
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex, TryLockError,
-};
+use std::sync::{mpsc, Arc, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,14 +18,22 @@ const READER_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 const INDEX_STARTUP_WINDOW: Duration = Duration::from_secs(1);
 const INDEX_STARTUP_BACKOFF: Duration = Duration::from_millis(200);
 const INDEX_BACKGROUND_BACKOFF: Duration = Duration::from_secs(2);
-const INDEX_MAX_BUILD_BUDGET: Duration = Duration::from_secs(30);
+const INDEX_LIVE_BUILD_BUDGET: Duration = Duration::from_millis(250);
+const INDEX_MAINTENANCE_BUDGET: Duration = Duration::from_secs(30);
 // Entries and library pages retain all selected compressed metadata until
 // the guard is released. Bound the total, in addition to the per-item cap.
 const PAGE_ITEM_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotIndexStatus {
+    Pending,
+    Ready,
+    MaintenanceRequired,
+}
+
 pub struct BridgeReads {
     stores: Mutex<(VideoDb, ContentCache)>,
-    snapshot_indexes_ready: Arc<AtomicBool>,
+    snapshot_index_status: Arc<Mutex<SnapshotIndexStatus>>,
     #[cfg(feature = "test-support")]
     snapshot_decode_probe: Option<Box<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-support")]
@@ -75,24 +80,29 @@ impl BridgeReads {
         // work while the required snapshot indexes are pending.
         let _ = create_indexes(&video_path,
             "CREATE INDEX IF NOT EXISTS entries_access_order ON entries(last_access_at DESC, id)",
-            Instant::now() + QUERY_BUDGET);
-        let snapshot_indexes_ready = start_snapshot_index_install(move |deadline| {
-            create_indexes(&content_path, BRIDGE_SNAPSHOT_INDEXES, deadline)
-        })?;
-        Ok(Self::from_connections(video, content, snapshot_indexes_ready))
+            Instant::now() + INDEX_LIVE_BUILD_BUDGET);
+        // A successful maintenance launch needs no content writer at all.
+        let snapshot_index_status = if snapshot_indexes_present(&content)? {
+            Arc::new(Mutex::new(SnapshotIndexStatus::Ready))
+        } else {
+            start_snapshot_index_install(move |deadline| {
+                create_indexes(&content_path, BRIDGE_SNAPSHOT_INDEXES, deadline)
+            })?
+        };
+        Ok(Self::from_connections(video, content, snapshot_index_status))
     }
 
     fn from_connections(
         video: Connection,
         content: Connection,
-        snapshot_indexes_ready: Arc<AtomicBool>,
+        snapshot_index_status: Arc<Mutex<SnapshotIndexStatus>>,
     ) -> Self {
         Self {
             stores: Mutex::new((
                 VideoDb::from_connection(video),
                 ContentCache::from_connection(content),
             )),
-            snapshot_indexes_ready,
+            snapshot_index_status,
             #[cfg(feature = "test-support")]
             snapshot_decode_probe: None,
             #[cfg(feature = "test-support")]
@@ -110,14 +120,32 @@ impl BridgeReads {
         Ok(Self::from_connections(
             open_reader(&db_dir.join("video.sqlite"))?,
             content,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(SnapshotIndexStatus::Pending)),
         ))
+    }
+
+    /// Run only at app startup, before starting any desktop writers or listeners.
+    /// Never call from a live bridge, capture, or playback request.
+    pub fn maintain_snapshot_indexes_at_startup(db_dir: &Path) -> Result<()> {
+        create_indexes(&db_dir.join("content.sqlite"), BRIDGE_SNAPSHOT_INDEXES,
+            Instant::now() + INDEX_MAINTENANCE_BUDGET)
+    }
+
+    pub fn snapshot_index_status(&self) -> SnapshotIndexStatus {
+        *self.snapshot_index_status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// True once both opt-in indexes have committed. Queries still require
     /// the named indexes in SQL, so this is not a table-scan fallback.
     pub fn snapshot_indexes_ready(&self) -> bool {
-        self.snapshot_indexes_ready.load(Ordering::Acquire)
+        self.snapshot_index_status() == SnapshotIndexStatus::Ready
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_snapshot_index_status(mut self, status: SnapshotIndexStatus) -> Self {
+        self.snapshot_index_status = Arc::new(Mutex::new(status));
+        self
     }
 
     /// Observe streaming decode checkpoints for deterministic timeout tests.
@@ -234,12 +262,24 @@ fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn snapshot_indexes_present(content: &Connection) -> Result<bool> {
+    let present = content.query_row(
+        "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'feed_snapshots'
+         AND name IN ('bridge_feed_time', 'bridge_feed_id')",
+        [], |row| row.get(0),
+    ).map_err(Error::from);
+    match present {
+        Err(err) if is_retryable(&err) => Ok(false),
+        result => result,
+    }
+}
+
 fn start_snapshot_index_install(
     mut install: impl FnMut(Instant) -> Result<()> + Send + 'static,
-) -> Result<Arc<AtomicBool>> {
-    let ready = Arc::new(AtomicBool::new(false));
-    let pending = Arc::downgrade(&ready);
-    let (installed, startup) = mpsc::channel();
+) -> Result<Arc<Mutex<SnapshotIndexStatus>>> {
+    let status = Arc::new(Mutex::new(SnapshotIndexStatus::Pending));
+    let pending = Arc::downgrade(&status);
+    let (finished, startup) = mpsc::channel();
     let startup_deadline = Instant::now() + INDEX_STARTUP_WINDOW;
     // One installer per reader, independent of requests and the shared
     // reader lock. Each attempt drops its writer connection before sleeping.
@@ -247,31 +287,22 @@ fn start_snapshot_index_install(
     let _worker = thread::Builder::new()
         .name("bridge-snapshot-indexes".into())
         .spawn(move || {
-            let mut build_budget = QUERY_BUDGET;
-            while let Some(ready) = pending.upgrade() {
-                let now = Instant::now();
-                let starting_up = now < startup_deadline;
-                let deadline = if starting_up {
-                    (now + QUERY_BUDGET).min(startup_deadline)
-                } else {
-                    now + build_budget
-                };
-                match install(deadline) {
-                    Ok(()) => {
-                        ready.store(true, Ordering::Release);
-                        let _ = installed.send(());
-                        return;
-                    }
+            while let Some(status) = pending.upgrade() {
+                let result = install(Instant::now() + INDEX_LIVE_BUILD_BUDGET);
+                let terminal = match result {
+                    Ok(()) => Some(SnapshotIndexStatus::Ready),
                     Err(Error::Db(rusqlite::Error::SqliteFailure(code, _)))
-                        if !starting_up && code.code == ErrorCode::OperationInterrupted =>
-                    {
-                        // An interrupted build rolls back and starts from scratch.
-                        // Give the next background attempt more time, not page reads.
-                        build_budget = (build_budget * 2).min(INDEX_MAX_BUILD_BUDGET);
-                    }
-                    Err(_) => {}
+                        if matches!(code.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => None,
+                    // An interrupted build rolls back. Do not retry it live:
+                    // the busy timeout limits acquiring, not holding, the writer lock.
+                    Err(_) => Some(SnapshotIndexStatus::MaintenanceRequired),
+                };
+                if let Some(terminal) = terminal {
+                    *status.lock().unwrap_or_else(|e| e.into_inner()) = terminal;
+                    let _ = finished.send(());
+                    return;
                 }
-                drop(ready);
+                drop(status);
                 let backoff = if Instant::now() + INDEX_STARTUP_BACKOFF < startup_deadline {
                     INDEX_STARTUP_BACKOFF
                 } else {
@@ -284,20 +315,41 @@ fn start_snapshot_index_install(
     // Even if SQLite is slow to return to its progress hook, startup waits
     // only this long. Timeout leaves snapshot pages pending, not the listener.
     match startup.recv_timeout(startup_deadline.saturating_duration_since(Instant::now())) {
-        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(ready),
+        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(status),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::other("bridge snapshot index installer stopped")),
     }
 }
 
 fn create_indexes(path: &Path, sql: &str, deadline: Instant) -> Result<()> {
+    create_indexes_with_checkpoint(path, sql, deadline, || {})
+}
+
+fn create_indexes_with_checkpoint(
+    path: &Path, sql: &str, deadline: Instant, mut checkpoint: impl FnMut() + Send + 'static,
+) -> Result<()> {
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    set_deadline(&mut conn, deadline);
-    conn.execute_batch(sql)?;
+    check_deadline(deadline)?;
+    // Take the writer lock up front, so the remaining deadline (which also
+    // charges time spent acquiring the lock) covers the entire build.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    check_deadline(deadline)?;
+    tx.progress_handler(1_000, Some(move || {
+        checkpoint();
+        Instant::now() >= deadline
+    }));
+    let built = tx.execute_batch(sql);
+    // Don't interrupt transaction cleanup with an expired progress hook.
+    tx.progress_handler(0, None::<fn() -> bool>);
+    built?;
+    // DDL can finish before the next progress callback. Do not commit once
+    // expired, even then. Dropping the transaction rolls back both indexes.
+    check_deadline(deadline)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -388,7 +440,7 @@ mod tests {
         );
         writer.rollback().unwrap();
         assert!(
-            startup.join().unwrap().unwrap().load(Ordering::Acquire),
+            *startup.join().unwrap().unwrap().lock().unwrap() == SnapshotIndexStatus::Ready,
             "startup should finish with the indexes ready",
         );
     }
@@ -409,23 +461,25 @@ mod tests {
         let (startup_returned, wait_for_startup) = mpsc::channel();
         let (report, attempts) = mpsc::channel();
         let mut wait_for_startup = Some(wait_for_startup);
-        let ready = start_snapshot_index_install(move |deadline| {
+        let status = start_snapshot_index_install(move |deadline| {
             if let Some(wait) = wait_for_startup.take() {
-                // Keep the first attempt in flight until startup returns so
-                // both subsequent attempts run on the background schedule.
-                wait.recv().unwrap();
+                // Hold the first attempt until startup returns, then model a
+                // busy writer so the real CREATE INDEX runs in the background.
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None).into());
             }
             let budget = deadline.saturating_duration_since(Instant::now());
-            // Model a build that needs more than a page budget. Force SQLite
-            // to interrupt CREATE INDEX, rather than relying on fixture speed.
-            let result = create_indexes(&path, BRIDGE_SNAPSHOT_INDEXES,
-                if budget > QUERY_BUDGET { deadline } else { Instant::now() });
+            // Force a real CREATE INDEX to exceed the budget from inside its
+            // progress hook, rather than relying on fixture size or speed.
+            let result = create_indexes_with_checkpoint(&path, BRIDGE_SNAPSHOT_INDEXES, deadline, move || {
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            });
             let interrupted = matches!(&result, Err(Error::Db(rusqlite::Error::SqliteFailure(code, _)))
                 if code.code == ErrorCode::OperationInterrupted);
             let _ = report.send((budget, interrupted, result.is_ok()));
             result
         }).unwrap();
-        let reads = BridgeReads::from_connections(video_reader, content_reader, ready);
+        let reads = BridgeReads::from_connections(video_reader, content_reader, status);
         assert!(!reads.snapshot_indexes_ready());
         let err = reads.read(|db| {
             db.content.bridge_snapshots_page(Some("home"), 1, 0, || db.check_budget())
@@ -433,26 +487,98 @@ mod tests {
         assert!(is_retryable(&err));
         startup_returned.send(()).unwrap();
 
-        let next = || attempts.recv_timeout(Duration::from_secs(5)).unwrap();
-        let (startup_budget, interrupted, success) = next();
-        assert_eq!(startup_budget, Duration::ZERO);
-        assert!(interrupted && !success, "startup build must hit SQLITE_INTERRUPT");
-        let (first_budget, interrupted, success) = next();
-        assert!(first_budget <= QUERY_BUDGET);
-        assert!(interrupted && !success, "first background build must hit SQLITE_INTERRUPT");
-
-        let (retry_budget, interrupted, success) = next();
-        assert!(retry_budget > QUERY_BUDGET && retry_budget <= QUERY_BUDGET * 2);
-        assert!(!interrupted && success, "the longer retry must install the indexes");
-        // Joining the worker indirectly via the channel also establishes that
-        // it published readiness, which happens after reporting the result.
+        let (budget, interrupted, success) = attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(budget <= INDEX_LIVE_BUILD_BUDGET);
+        assert!(interrupted && !success, "background build must hit SQLITE_INTERRUPT");
+        // The channel closes only after the worker publishes the terminal status.
         assert!(matches!(attempts.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)));
+        assert_eq!(reads.snapshot_index_status(), SnapshotIndexStatus::MaintenanceRequired);
+        assert!(reads.read(|db| db.video.jobs_page(1, 0)).unwrap().is_empty());
+        assert!(is_retryable(&reads.read(|db| {
+            db.content.bridge_snapshots_page(Some("home"), 1, 0, || db.check_budget())
+        }).unwrap_err()));
+
+        let version: i64 = content.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        drop(reads);
+        BridgeReads::maintain_snapshot_indexes_at_startup(dir.path()).unwrap();
+        assert_eq!(content.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), version);
+        // Prebuilt indexes are usable even if a desktop writer starts before
+        // the bridge opens. Opening the bridge must not need a content write.
+        content.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let reads = BridgeReads::open(dir.path()).unwrap();
         assert!(reads.snapshot_indexes_ready());
         let page = reads.read(|db| {
             db.content.bridge_snapshots_page(Some("home"), 1, 0, || db.check_budget())
         }).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].captured_at, 1024);
+        content.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn desktop_progress_write_proceeds_during_slow_live_snapshot_index_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("content.sqlite");
+        let desktop = open_db(&path, CONTENT_MIGRATIONS).unwrap();
+        let busy_timeout: i64 = desktop.pragma_query_value(None, "busy_timeout", |row| row.get(0)).unwrap();
+        assert_eq!(busy_timeout, 10_000);
+        desktop.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+             INSERT INTO feed_snapshots(kind, captured_at, count, data)
+             SELECT 'home', i, 0, zeroblob(1) FROM n;",
+        ).unwrap();
+        let busy_timeout = Duration::from_millis(busy_timeout.try_into().unwrap());
+        let mut desktop = ContentCache::from_connection(desktop);
+        let (building, wait_for_build) = mpsc::channel();
+        let (contended, wait_for_contention) = mpsc::channel();
+        let (report, attempted) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            wait_for_build.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Prove this progress write contends with the index build, then
+            // retry the same desktop operation with its normal busy timeout.
+            desktop.connection_mut().busy_timeout(Duration::ZERO).unwrap();
+            let write = |desktop: &ContentCache| desktop.record_resume_progress("aaaaaaaaaaa", 41.0, Some(120.0), None, 1);
+            let err = write(&desktop).unwrap_err();
+            assert!(matches!(err, Error::Db(rusqlite::Error::SqliteFailure(code, _)) if code.code == ErrorCode::DatabaseBusy));
+            desktop.connection_mut().busy_timeout(busy_timeout).unwrap();
+            let started = Instant::now();
+            contended.send(()).unwrap();
+            let result = write(&desktop);
+            let elapsed = started.elapsed();
+            assert!(result.unwrap());
+            assert_eq!(desktop.get_progress("aaaaaaaaaaa").unwrap().unwrap().position_seconds, 41.0);
+            elapsed
+        });
+        let mut probes = Some((building, wait_for_contention));
+        let status = start_snapshot_index_install(move |deadline| {
+            let mut probe = probes.take();
+            let result = create_indexes_with_checkpoint(&path, BRIDGE_SNAPSHOT_INDEXES, deadline, move || {
+                if let Some((building, contention)) = probe.take() {
+                    building.send(()).unwrap();
+                    contention.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                // Simulate slow work until the live progress deadline.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(INDEX_LIVE_BUILD_BUDGET));
+            });
+            let _ = report.send(matches!(&result, Err(Error::Db(rusqlite::Error::SqliteFailure(code, _)))
+                if code.code == ErrorCode::OperationInterrupted));
+            result
+        }).unwrap();
+
+        assert!(attempted.recv_timeout(Duration::from_secs(3)).unwrap(), "live build must be interrupted");
+        assert!(matches!(attempted.recv_timeout(Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected)));
+        assert_eq!(*status.lock().unwrap(), SnapshotIndexStatus::MaintenanceRequired);
+        let elapsed = writer.join().unwrap();
+        assert!(elapsed < busy_timeout, "desktop writer exceeded its busy timeout: {elapsed:?}");
+        // Allow scheduling slack while ruling out the old multi-second budgets.
+        assert!(elapsed < Duration::from_secs(1), "desktop writer stalled for {elapsed:?}");
+        let conn = open_reader(&dir.path().join("content.sqlite")).unwrap();
+        let indexes: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('bridge_feed_time', 'bridge_feed_id')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(indexes, 0, "an interrupted build must leave neither index behind");
     }
 
     #[test]

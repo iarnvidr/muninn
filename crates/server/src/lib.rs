@@ -868,9 +868,32 @@ pub struct Service {
 impl Service {
     /// Opens the stores, starts the scheduler and serves HTTP on 127.0.0.1.
     /// `port` 0 means the default port, falling back to a random free one.
-    pub fn start(mut config: CoreConfig, port: u16) -> muninn_core::error::Result<Service> {
+    pub fn start(config: CoreConfig, port: u16) -> muninn_core::error::Result<Service> {
+        Self::start_before_workers(config, port, |_| {})
+    }
+
+    /// The desktop can opt into maintenance on launch, before Core workers,
+    /// the loopback API, the capture proxy, or the bridge have started.
+    pub fn start_desktop(config: CoreConfig, port: u16) -> muninn_core::error::Result<Service> {
+        Self::start_before_workers(config, port, |_core| {
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE").is_some_and(|v| v == "1") {
+                if !matches!(web::DesktopRemote::from_env(), Ok(Some(_))) {
+                    eprintln!("muninn: snapshot index maintenance requires a configured desktop bridge");
+                } else if BridgeReads::maintain_snapshot_indexes_at_startup(&_core.paths.db_dir).is_ok() {
+                    eprintln!("muninn: desktop bridge snapshot index maintenance complete");
+                } else {
+                    eprintln!("muninn: desktop bridge snapshot index maintenance did not complete");
+                }
+            }
+        })
+    }
+
+    fn start_before_workers(
+        mut config: CoreConfig, port: u16, before_workers: impl FnOnce(&Core),
+    ) -> muninn_core::error::Result<Service> {
         config.spawn_workers = true;
-        let core = Core::open(config)?;
+        let core = Core::open_before_workers(config, 0, before_workers)?;
         let wanted = if port == 0 { DEFAULT_PORT } else { port };
         let listener = TcpListener::bind(("127.0.0.1", wanted)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
         listener.set_nonblocking(true)?;
