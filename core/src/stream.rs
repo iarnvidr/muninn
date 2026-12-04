@@ -280,6 +280,7 @@ pub struct ResolvedStream {
     pub protocol: Option<String>,
     pub has_video: bool,
     pub has_audio: bool,
+    pub has_clen: bool,
 }
 
 pub fn parse_resolved(json: &Value) -> Result<Resolved> {
@@ -287,11 +288,12 @@ pub fn parse_resolved(json: &Value) -> Result<Resolved> {
         let url = f["url"].as_str()?.to_string();
         let format_id = f["format_id"].as_str().map(str::to_owned);
         let headers = f["http_headers"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+        let has_clen = clen_from_url(&url).is_some();
         let len = f["filesize"].as_u64().or_else(|| clen_from_url(&url));
         let protocol = f["protocol"].as_str().map(str::to_owned);
         let has_video = f["vcodec"].as_str().is_some_and(|v| v != "none");
         let has_audio = f["acodec"].as_str().is_some_and(|v| v != "none");
-        Some(ResolvedStream { format_id, url, headers, len, protocol, has_video, has_audio })
+        Some(ResolvedStream { format_id, url, headers, len, protocol, has_video, has_audio, has_clen })
     };
     let formats: Vec<&Value> = match json["requested_formats"].as_array() {
         Some(a) if !a.is_empty() => a.iter().collect(),
@@ -926,6 +928,7 @@ impl Core {
             match probe_len_detail(&current.url, &current.headers) {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) => {
+                    self.record_probe_403(job, n, false, &current);
                     if refreshed.is_none() {
                         let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
                             if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
@@ -939,7 +942,10 @@ impl Core {
                     current = refreshed.as_ref().and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id)).cloned().ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
                     match probe_len_detail(&current.url, &current.headers) {
                         Ok(len) => return Ok(len),
-                        Err(e) => return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message))),
+                        Err(e) => {
+                            if is_stale_probe_url(&e) { self.record_probe_403(job, n, true, &current); }
+                            return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message)));
+                        }
                     }
                 }
                 Err(e) => {
@@ -956,6 +962,17 @@ impl Core {
         }
         let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false, status: None });
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
+    }
+
+    fn record_probe_403(&self, job: &StreamJob, probe_index: usize, refreshed: bool, stream: &ResolvedStream) {
+        let host = stream.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+        let headers: Vec<String> = stream.headers.iter().map(|(name, _)| name.clone()).collect();
+        self.stream_event("warn", "source.probe_403", job, json!({
+            "probe_index":probe_index, "refreshed":refreshed, "header_names":headers,
+            "range_present":true, "cookie_present":stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
+            "redirect_hop_hostname":host, "protocol":stream.protocol, "ext":null,
+            "format_id":stream.format_id, "has_clen":stream.has_clen
+        }));
     }
 
     /// Runs the pipeline; transient failures before any media arrived get one more attempt with
