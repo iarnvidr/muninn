@@ -951,7 +951,7 @@
   }
 
   function playbackStallSample(video, fields) {
-    const ready = Number(video.readyState) >= 1;
+    const ready = video.readyState >= 1;
     const finite = value => Number.isFinite(value) ? value : null;
     const ranges = name => ready ? mediaRanges(video, name).slice(0, 8).map(([start, end]) => [finite(start), finite(end)]) : [];
     const sample = {
@@ -960,6 +960,7 @@
       decoded_frames: ready ? finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount) : null,
       buffered: ranges('buffered'), seekable: ranges('seekable'),
     };
+    delete sample.url;
     let json = JSON.stringify(sample);
     while (json.length > 3900 && (sample.buffered.length || sample.seekable.length)) {
       if (sample.buffered.length >= sample.seekable.length) sample.buffered.pop(); else sample.seekable.pop();

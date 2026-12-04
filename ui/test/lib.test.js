@@ -30,7 +30,7 @@ test('playback stall samples are bounded and source scoped', () => {
   const before = L.playbackStallSample(video, { source_instance: 'one', reason: 'waiting' });
   assert.equal(before.time, null);
   video.readyState = 2;
-  for (const name of ['currentTime', 'duration']) Object.defineProperty(video, name, { configurable: true, value: name === 'currentTime' ? 42 : 90 });
+  for (const name of ['currentTime', 'duration', 'getVideoPlaybackQuality']) Object.defineProperty(video, name, { configurable: true, value: name === 'currentTime' ? 42 : name === 'duration' ? 90 : () => ({ totalVideoFrames: 7 }) });
   for (const name of ['buffered', 'seekable']) Object.defineProperty(video, name, { configurable: true, value: { length: 12, start: i => i, end: i => i + 1 } });
   Object.assign(video, { networkState: 2, paused: false, seeking: false, webkitDecodedFrameCount: 7 });
   const one = L.playbackStallSample(video, { source_instance: 'one', reason: 'stalled', url: 'https://fixture/path?credential=marker' });
