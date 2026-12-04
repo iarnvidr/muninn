@@ -549,19 +549,26 @@ mod desktop_remote {
                 published_text: Some("Safe text".into()), ..Item::default() },
         ]).unwrap();
         let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        let local_app = crate::router(h.core.clone());
         for path in ["/api/feeds", "/api/feeds/latest?kind=search"] {
             let response = app.clone().oneshot(req("GET", path, BIND, Some(&bridge))).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             assert_not_exposed(&bytes, &[&local, &bridge, &encoded_local, &encoded_bridge]);
             let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            if view.is_array() {
-                assert_eq!(view[0]["query"], "[redacted]");
-            } else {
-                assert_eq!(view["query"], "[redacted]");
+            let row = if view.is_array() { &view[0] } else { &view };
+            assert_eq!(row.get("query"), Some(&serde_json::Value::Null));
+            if !view.is_array() {
                 for field in ["title", "channel", "badge"] { assert_eq!(view["items"][0][field], "[redacted]"); }
                 assert_eq!(view["items"][0]["published_text"], "Safe text");
             }
+
+            let response = local_app.clone().oneshot(req("GET", path, "127.0.0.1", Some(&local))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let local_bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let local_view: serde_json::Value = serde_json::from_slice(&local_bytes).unwrap();
+            let local_row = if local_view.is_array() { &local_view[0] } else { &local_view };
+            assert!(local_row["query"].as_str() == Some(query.as_str()), "local snapshot query changed");
         }
     }
 
@@ -732,7 +739,7 @@ mod desktop_remote {
             let row = if view.is_array() { &view[0] } else { &view };
             assert_eq!(row["id"], id);
             assert_eq!(row["source_url"], "https://www.youtube.com/results");
-            assert_eq!(row["query"], "display term");
+            assert_eq!(row.get("query"), Some(&serde_json::Value::Null));
             if !view.is_array() {
                 assert_eq!(row["items"][0]["thumbnail"], "/thumb/aaaaaaaaaaa");
                 assert_eq!(row["items"][0]["source_url"], "https://www.youtube.com/watch?v=aaaaaaaaaaa");
@@ -744,6 +751,7 @@ mod desktop_remote {
             let local_view: serde_json::Value = serde_json::from_slice(&local_bytes).unwrap();
             let local_row = if local_view.is_array() { &local_view[0] } else { &local_view };
             assert!(local_row["source_url"].as_str() == Some(raw_source.as_str()), "local source URL changed");
+            assert_eq!(local_row["query"], "display term");
             if !local_view.is_array() {
                 assert!(local_row["items"][0]["thumbnail"].as_str() == Some(raw_thumbnail.as_str()), "local thumbnail URL changed");
             }

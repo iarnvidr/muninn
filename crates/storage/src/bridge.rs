@@ -2,7 +2,7 @@
 //! mutex, run migrations, or seed settings. Open them after the desktop has
 //! initialized its WAL databases.
 
-use crate::{content::{ContentCache, PageItemBlob, Snapshot, SnapshotBlob}, videodb::VideoDb};
+use crate::{content::{ContentCache, PageItemBlob, Snapshot, SnapshotBlob, BRIDGE_SNAPSHOT_INDEXES}, videodb::VideoDb};
 use muninn_domain::error::{Error, Result};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use serde_json::Value;
@@ -59,11 +59,15 @@ impl PageDatabases<'_> {
 impl BridgeReads {
     pub fn open(db_dir: &Path) -> Result<Self> {
         let video_path = db_dir.join("video.sqlite");
+        let content_path = db_dir.join("content.sqlite");
         let video = open_reader(&video_path)?;
-        let content = open_reader(&db_dir.join("content.sqlite"))?;
-        // An optional accelerator, not a versioned migration. A busy or
-        // unwritable database still works (with the same query deadline).
-        let _ = create_access_index(&video_path);
+        let content = open_reader(&content_path)?;
+        // Opt-in indexes, not versioned migrations. Unrelated pages still
+        // work if the snapshot indexes can't be installed. Snapshot queries
+        // require their indexes rather than falling back to a table scan.
+        let _ = create_indexes(&video_path,
+            "CREATE INDEX IF NOT EXISTS entries_access_order ON entries(last_access_at DESC, id)");
+        let _ = create_indexes(&content_path, BRIDGE_SNAPSHOT_INDEXES);
         Ok(Self::from_connections(video, content))
     }
 
@@ -204,7 +208,7 @@ fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn create_access_index(path: &Path) -> Result<()> {
+fn create_indexes(path: &Path, sql: &str) -> Result<()> {
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -212,9 +216,7 @@ fn create_access_index(path: &Path) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     set_deadline(&mut conn, Instant::now() + QUERY_BUDGET);
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS entries_access_order ON entries(last_access_at DESC, id)",
-    )?;
+    conn.execute_batch(sql)?;
     Ok(())
 }
 
@@ -245,7 +247,7 @@ pub fn lookup_or_missing<T>(lookup: Result<Option<T>>, strict: bool) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{open_db, VIDEO_MIGRATIONS};
+    use crate::migrations::{open_db, CONTENT_MIGRATIONS, VIDEO_MIGRATIONS};
     use crate::videodb::EntryRow;
 
     fn access_index_and_version(conn: &Connection) -> (bool, i64) {
@@ -278,6 +280,37 @@ mod tests {
         drop(bridge);
         let _bridge = BridgeReads::open(dir.path()).unwrap();
         assert_eq!(access_index_and_version(&desktop), (true, version));
+    }
+
+    #[test]
+    fn bridge_snapshot_indexes_are_opt_in_and_never_fall_back_to_table_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let _video = VideoDb::open(&dir.path().join("video.sqlite")).unwrap();
+        let mut content = open_db(&dir.path().join("content.sqlite"), CONTENT_MIGRATIONS).unwrap();
+        let state = |conn: &Connection| {
+            let indexes: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name IN ('bridge_feed_time', 'bridge_feed_id')",
+                [], |r| r.get(0),
+            ).unwrap();
+            let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            (indexes, version)
+        };
+        assert_eq!(state(&content), (0, 1));
+        let writer = content.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let without_indexes = BridgeReads::open(dir.path()).unwrap();
+        assert_eq!(state(&writer), (0, 1));
+        let err = without_indexes.read(|db| {
+            db.content.bridge_snapshots_page(None, 1, 0, || db.check_budget())
+        }).unwrap_err();
+        assert!(is_retryable(&err));
+        assert!(without_indexes.read(|db| db.video.jobs_page(1, 0)).unwrap().is_empty());
+        writer.rollback().unwrap();
+
+        for _ in 0..2 {
+            let bridge = BridgeReads::open(dir.path()).unwrap();
+            assert_eq!(state(&content), (2, 1));
+            assert!(bridge.read(|db| db.content.bridge_snapshots_page(None, 1, 0, || db.check_budget())).unwrap().is_empty());
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ use muninn_domain::util::{DAY_MS, HOUR_MS, MINUTE_MS};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use rusqlite::{blob::Blob, params, Connection, DatabaseName, OptionalExtension};
+use rusqlite::{blob::Blob, params, Connection, DatabaseName, OptionalExtension, Statement};
 use serde::{de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor}, Deserializer, Serialize};
 use serde_json::Value;
 use std::io::{self, BufReader, Read, Write};
@@ -45,9 +45,39 @@ const SNAPSHOT_MAX_AGE_MS: i64 = 30 * DAY_MS;
 const SNAPSHOT_MAX_PER_KIND: i64 = 500;
 // Bridge-only ceilings. Check the actual BLOB size without loading its payload.
 const PAGE_SNAPSHOT_MAX_COMPRESSED: usize = 8 * 1024 * 1024;
+// Incremental BLOB reads start within the original row. Bound the text before
+// data too, so no chunk read has to seek past an arbitrarily large prefix.
+const PAGE_SNAPSHOT_MAX_HEADER_BYTES: i64 = 64 * 1024;
 const PAGE_ITEM_MAX_COMPRESSED: usize = 1024 * 1024;
 const PAGE_ITEM_MAX_DECOMPRESSED: u64 = 4 * 1024 * 1024;
 const PAGE_CHUNK: usize = 8 * 1024;
+
+// octet_length can get a TEXT or BLOB length from its SQLite record type
+// without loading the value. Store only the integer sizes and keep the
+// lookup expression identical to the index definition.
+macro_rules! snapshot_prefix_bytes {
+    () => { "coalesce(octet_length(source_url), 0) + coalesce(octet_length(query), 0)" };
+}
+
+pub(crate) const BRIDGE_SNAPSHOT_INDEXES: &str = concat!(
+    "BEGIN;
+     CREATE INDEX IF NOT EXISTS bridge_feed_time ON feed_snapshots(captured_at DESC, id DESC, kind, count);
+     CREATE INDEX IF NOT EXISTS bridge_feed_id ON feed_snapshots(id, kind, captured_at, count, octet_length(data), ",
+    snapshot_prefix_bytes!(), ");
+     COMMIT;",
+);
+
+const BRIDGE_SNAPSHOT_LIST: &str =
+    "SELECT id, kind, captured_at, count FROM feed_snapshots INDEXED BY bridge_feed_time
+     WHERE (?1 IS NULL OR kind = ?1) ORDER BY captured_at DESC, id DESC LIMIT ?2 OFFSET ?3";
+// The existing kind/time index also covers id (the implicit rowid suffix).
+const BRIDGE_LATEST_SNAPSHOT: &str =
+    "SELECT id, captured_at FROM feed_snapshots INDEXED BY feed_kind_time
+     WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1";
+const BRIDGE_SNAPSHOT_BY_ID: &str = concat!(
+    "SELECT id, kind, captured_at, count, octet_length(data), ", snapshot_prefix_bytes!(),
+    " FROM feed_snapshots INDEXED BY bridge_feed_id WHERE id = ?1",
+);
 
 pub struct ContentCache {
     conn: Mutex<Connection>,
@@ -266,23 +296,16 @@ impl ContentCache {
     }
 
     pub fn bridge_snapshots_page(&self, kind: Option<&str>, limit: i64, offset: i64, check_budget: impl Fn() -> Result<()>) -> Result<Vec<SnapshotMeta>> {
+        check_budget()?;
         let conn = self.lock();
-        let tx = conn.unchecked_transaction()?;
-        let rows = {
-            let mut stmt = tx.prepare(
-                "SELECT id, kind, captured_at, count, typeof(query) = 'text' FROM feed_snapshots
-                 WHERE (?1 IS NULL OR kind = ?1) ORDER BY captured_at DESC, id DESC LIMIT ?2 OFFSET ?3",
-            )?;
-            let rows = stmt.query_map(params![kind, limit, offset], bridge_snapshot_meta)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        rows.into_iter().map(|(mut meta, has_query)| {
+        let mut stmt = prepare_bridge_snapshot(&conn, BRIDGE_SNAPSHOT_LIST, "bridge_feed_time")?;
+        let rows = stmt.query_map(params![kind, limit, offset], bridge_snapshot_meta)?;
+        let mut page = Vec::new();
+        for row in rows {
             check_budget()?;
-            if has_query {
-                meta.query = Some(bridge_snapshot_query(&tx, meta.id)?);
-            }
-            Ok(meta)
-        }).collect()
+            page.push(row?);
+        }
+        Ok(page)
     }
 
     pub fn get_snapshot(&self, id: i64) -> Result<Option<Snapshot>> {
@@ -309,34 +332,40 @@ impl ContentCache {
     }
 
     pub(crate) fn snapshot_blob(&self, id: i64, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
-        self.read_snapshot_blob("WHERE id = ?1", [id], check_budget)
-    }
-
-    pub(crate) fn latest_snapshot_blob(&self, kind: &str, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
-        self.read_snapshot_blob("WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1", [kind], check_budget)
-    }
-
-    fn read_snapshot_blob(&self, clause: &str, args: impl rusqlite::Params, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
         check_budget()?;
         let conn = self.lock();
         let tx = conn.unchecked_transaction()?;
-        // length(BLOB) reads the stored size without copying the payload. Pin
-        // the row version across the size check and both incremental reads.
-        let sql = format!("SELECT id, length(data) FROM feed_snapshots {clause}");
-        let row = tx.query_row(&sql, args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).optional()?;
-        let Some((id, size)) = row else { return Ok(None); };
-        if size > PAGE_SNAPSHOT_MAX_COMPRESSED as i64 {
+        Self::read_snapshot_blob(&tx, id, check_budget)
+    }
+
+    pub(crate) fn latest_snapshot_blob(&self, kind: &str, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
+        check_budget()?;
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let id = tx.query_row(BRIDGE_LATEST_SNAPSHOT, [kind], |r| r.get(0)).optional()?;
+        match id {
+            Some(id) => Self::read_snapshot_blob(&tx, id, check_budget),
+            None => Ok(None),
+        }
+    }
+
+    fn read_snapshot_blob(conn: &Connection, id: i64, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
+        check_budget()?;
+        // The caller pins a WAL version across the indexed size check and
+        // the BLOB open. Only the chosen snapshot's payload touches its row.
+        let mut stmt = prepare_bridge_snapshot(conn, BRIDGE_SNAPSHOT_BY_ID, "bridge_feed_id")?;
+        let row = stmt.query_row([id], |r| {
+            Ok((bridge_snapshot_meta(r)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
+        }).optional()?;
+        let Some((meta, size, header_bytes)) = row else { return Ok(None); };
+        if size > PAGE_SNAPSHOT_MAX_COMPRESSED as i64 || header_bytes > PAGE_SNAPSHOT_MAX_HEADER_BYTES {
             return Err(page_interrupted());
         }
         check_budget()?;
-        let (mut meta, has_query) = tx.query_row(
-            "SELECT id, kind, captured_at, count, typeof(query) = 'text' FROM feed_snapshots WHERE id = ?1",
-            [id], bridge_snapshot_meta,
-        )?;
-        if has_query {
-            meta.query = Some(bridge_snapshot_query(&tx, meta.id)?);
+        let blob = conn.blob_open(DatabaseName::Main, "feed_snapshots", "data", id, true)?;
+        if blob.len() > PAGE_SNAPSHOT_MAX_COMPRESSED {
+            return Err(page_interrupted());
         }
-        let blob = tx.blob_open(DatabaseName::Main, "feed_snapshots", "data", meta.id, true)?;
         let data = read_page_blob(&blob, &check_budget)?;
         Ok(Some(SnapshotBlob { meta, data }))
     }
@@ -350,10 +379,8 @@ impl ContentCache {
     }
 
     pub fn bridge_feed_is_stale(&self, kind: &str, now: i64, refresh_minutes: u32) -> Result<bool> {
-        let latest = self.lock().query_row(
-            "SELECT captured_at FROM feed_snapshots WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1",
-            [kind], |r| r.get::<_, i64>(0),
-        ).optional().map_err(Into::into);
+        let latest = self.lock().query_row(BRIDGE_LATEST_SNAPSHOT, [kind], |r| r.get::<_, i64>(1))
+            .optional().map_err(Into::into);
         Ok(lookup_or_missing(latest, true)?.map_or(true, |at| now - at >= refresh_minutes as i64 * MINUTE_MS))
     }
 
@@ -548,30 +575,30 @@ fn snapshot_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotMeta> {
     Ok(SnapshotMeta { id: r.get(0)?, kind: r.get(1)?, captured_at: r.get(2)?, count: r.get(3)?, source_url: r.get(4)?, query: r.get(5)? })
 }
 
-fn bridge_snapshot_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<(SnapshotMeta, bool)> {
-    // typeof(query) uses the record's type tag; it doesn't load the text.
-    let meta = SnapshotMeta { id: r.get(0)?, kind: r.get(1)?, captured_at: r.get(2)?, count: r.get(3)?, source_url: None, query: None };
-    Ok((meta, r.get(4)?))
+fn prepare_bridge_snapshot<'a>(conn: &'a Connection, sql: &str, index: &str) -> Result<Statement<'a>> {
+    match conn.prepare(sql) {
+        Ok(stmt) => Ok(stmt),
+        Err(err) => {
+            // Bridge init can leave this index uninstalled (e.g. a busy
+            // writer). Return a retryable failure, never a table fallback.
+            let installed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                [index], |r| r.get(0),
+            )?;
+            if installed { Err(err.into()) } else { Err(page_interrupted()) }
+        }
+    }
 }
 
-fn bridge_snapshot_query(conn: &Connection, id: i64) -> Result<String> {
-    // substr(query, ...) alone makes SQLite load the whole column before
-    // truncating it. Read at most four UTF-8 bytes per allowed character,
-    // then apply the SQL character cap to that bounded prefix instead.
-    let blob = conn.blob_open(DatabaseName::Main, "feed_snapshots", "query", id, true)?;
-    let mut prefix = [0; 4 * 256];
-    let len = prefix.len().min(blob.len());
-    if len == 0 { return Ok(String::new()); }
-    blob.read_at_exact(&mut prefix[..len], 0)?;
-    // Any UTF-8 code point clipped at the end of a full buffer follows
-    // at least 256 complete characters and is discarded by substr.
-    let prefix = String::from_utf8_lossy(&prefix[..len]);
-    Ok(conn.query_row("SELECT substr(?1, 1, 256)", [prefix.as_ref()], |r| r.get(0))?)
+fn bridge_snapshot_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotMeta> {
+    // The PWA already has a kind-based title and capture time as a fallback.
+    Ok(SnapshotMeta { id: r.get(0)?, kind: r.get(1)?, captured_at: r.get(2)?, count: r.get(3)?, source_url: None, query: None })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{bridge::{is_retryable, BridgeReads}, videodb::{EntryRow, VideoDb}};
     use serde_json::json;
 
     fn item(id: &str) -> Item {
@@ -651,6 +678,7 @@ mod tests {
     #[test]
     fn bridge_snapshot_headers_bound_text_without_changing_local_reads() {
         let c = ContentCache::in_memory().unwrap();
+        c.lock().execute_batch(BRIDGE_SNAPSHOT_INDEXES).unwrap();
         let prefix = "🦀".repeat(256);
         let query = format!("{prefix}{}", "long query ".repeat(100_000));
         let source = format!("https://example.test/{}", "x".repeat(1024 * 1024));
@@ -663,26 +691,96 @@ mod tests {
         assert_eq!(headers.len(), 3);
         assert_eq!((headers[0].id, headers[0].captured_at, headers[0].count), (id, at, 1));
         assert_eq!(headers[0].kind, "search");
-        assert_eq!(headers[0].query.as_deref(), Some(prefix.as_str()));
+        assert!(headers[0].query.is_none());
         assert!(headers[0].source_url.is_none());
         assert_eq!(headers[1].id, empty);
-        assert_eq!(headers[1].query.as_deref(), Some(""));
+        assert!(headers[1].query.is_none());
         assert_eq!(headers[2].id, older);
         assert!(headers[2].query.is_none());
 
-        for blob in [c.snapshot_blob(id, || Ok(())), c.latest_snapshot_blob("search", || Ok(()))] {
+        for result in [c.snapshot_blob(id, || Ok(())), c.latest_snapshot_blob("search", || Ok(()))] {
+            assert!(matches!(result, Err(ref err) if is_retryable(err)));
+        }
+        let local = c.get_snapshot(id).unwrap().unwrap().meta;
+        assert_eq!(local.source_url.as_deref(), Some(source.as_str()));
+        assert_eq!(local.query.as_deref(), Some(query.as_str()));
+        assert_eq!(c.list_snapshots(Some("search"), 1).unwrap(), vec![local]);
+
+        // Bounded text can still span overflow pages, but decoding uses only
+        // the selected row's compressed data, not either text field.
+        let short_query = &query[..prefix.len() + 8 * 1024];
+        let short_id = c.add_snapshot("search", Some(&source[..8 * 1024]), Some(short_query), at, &items).unwrap();
+        let header = c.bridge_snapshots_page(Some("search"), 1, 0, || Ok(())).unwrap().remove(0);
+        assert_eq!(header.id, short_id);
+        assert!(header.query.is_none() && header.source_url.is_none());
+        for blob in [c.snapshot_blob(short_id, || Ok(())), c.latest_snapshot_blob("search", || Ok(()))] {
             let page = blob.unwrap().unwrap().decode_page(1, 0, || Ok(())).unwrap();
-            assert_eq!(page.meta, headers[0]);
+            assert_eq!(page.meta, header);
             assert_eq!(page.items.as_slice(), items.as_slice());
         }
         assert!(!c.bridge_feed_is_stale("search", at + MINUTE_MS - 1, 1).unwrap());
         assert!(c.bridge_feed_is_stale("search", at + MINUTE_MS, 1).unwrap());
         assert!(c.bridge_feed_is_stale("home", at, 1).unwrap());
+    }
 
-        let local = c.get_snapshot(id).unwrap().unwrap().meta;
-        assert_eq!(local.source_url.as_deref(), Some(source.as_str()));
-        assert_eq!(local.query.as_deref(), Some(query.as_str()));
-        assert_eq!(c.list_snapshots(Some("search"), 1).unwrap(), vec![local]);
+    #[test]
+    fn bridge_snapshot_overflow_headers_do_not_block_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("content.sqlite");
+        let c = ContentCache::open(&path).unwrap();
+        let video = VideoDb::open(&dir.path().join("video.sqlite")).unwrap();
+        let entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", 1);
+        video.insert_entry(&entry).unwrap();
+        let large = "x".repeat(8 * 1024 * 1024);
+        let home = c.add_snapshot("home", None, None, 1, &[]).unwrap();
+        let older = c.add_snapshot("search", None, None, 2, &[]).unwrap();
+        let huge = c.add_snapshot("search", Some(&large), Some(&large), 2, &[]).unwrap();
+        let bridge = BridgeReads::open(dir.path()).unwrap();
+
+        // Assert the real statements never load table rows under the shared
+        // reader lock. Timing an overflow walk would depend on the page cache.
+        let conn = c.lock();
+        let assert_covering = |sql: &str, args: &[&dyn rusqlite::ToSql], index: &str| {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert!(plan[0].contains(&format!("COVERING INDEX {index}")), "{plan:?}");
+        };
+        assert_covering(BRIDGE_SNAPSHOT_LIST, params![None::<&str>, 10, 0], "bridge_feed_time");
+        assert_covering(BRIDGE_SNAPSHOT_LIST, params!["search", 10, 0], "bridge_feed_time");
+        assert_covering(BRIDGE_LATEST_SNAPSHOT, params!["search"], "feed_kind_time");
+        // SQLite does not label expression indexes as covering in all
+        // versions. Check that the size lookup has no table Column opcode.
+        let table_root: i64 = conn.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'feed_snapshots'", [], |r| r.get(0),
+        ).unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN {BRIDGE_SNAPSHOT_BY_ID}")).unwrap();
+        let ops = stmt.query_map([huge], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        for (_, cursor, _) in ops.iter().filter(|(op, _, root)| op == "OpenRead" && *root == table_root) {
+            assert!(!ops.iter().any(|(op, p1, _)| p1 == cursor && (op == "Column" || op == "SeekRowid")), "{ops:?}");
+        }
+        drop(stmt);
+        drop(conn);
+
+        bridge.read(|db| {
+            for (kind, expected) in [(None, vec![huge, older, home]), (Some("search"), vec![huge, older])] {
+                let rows = db.content.bridge_snapshots_page(kind, 10, 0, || db.check_budget())?;
+                assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            }
+            assert!(!db.content.bridge_feed_is_stale("search", 2, 1)?);
+            Ok(())
+        }).unwrap();
+        for latest in [false, true] {
+            let page = bridge.page();
+            let result = if latest { page.latest_snapshot_page("search", 1, 0) } else { page.snapshot_page(huge, 1, 0) };
+            assert!(matches!(result, Err(ref err) if is_retryable(err)));
+            // Reject the oversized prefix, not merely an expired deadline.
+            page.check_budget().unwrap();
+        }
+        assert_eq!(bridge.read(|db| db.video.jobs_page(1, 0)).unwrap(), vec![entry]);
+        assert_eq!(bridge.page().snapshot_page(home, 1, 0).unwrap().unwrap().meta.id, home);
     }
 
     #[test]
