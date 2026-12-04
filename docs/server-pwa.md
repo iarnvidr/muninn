@@ -120,12 +120,17 @@ exposes same-origin Watch playlists and segments, not the native stream/HLS
 routes, local-path imports, settings mutation, tool installation, native open
 hooks, captured browser cookies, or proxy/CA state.
 
-The PWA video detail projection omits metadata descriptions and comment documents
-entirely, so URLs embedded in them are not returned. Structured upstream source
-and thumbnail URLs are not forwarded; media and thumbnail links point to this
-server. Other display strings such as titles are not a general-purpose URL filter.
-Cached playback reports require a local probe that can decode a media sample and
-verify a positive duration before progress is saved. Unverified reports can be retried
+The PWA response contract does not forward upstream URL fields or emit
+upstream links. Media and thumbnail links point to this server. Video detail
+omits descriptions and comment documents; projected JSON replaces display
+values containing explicit network URLs (including `//` and `www.` forms),
+including titles, channel names and feed queries. This is not a filter for
+obfuscated text or arbitrary domain names written as plain text.
+
+Cached playback requires a successful sample decode and positive declared
+local duration. The duration is not proof of the playable tail: reports that
+could trigger cleanup also require a short decode around the reported position.
+Unverified reports make no progress or cleanup changes and can be retried
 (`503` with `Retry-After`); browser-supplied duration never sets the saved bound.
 
 Login attempts and session counts are bounded. Exact Host and Origin checks plus

@@ -122,7 +122,8 @@ pub struct Core {
     pub(crate) tiktok_ca: RwLock<Option<Arc<crate::ca::Ca>>>,
     pub(crate) setup: Mutex<crate::tools_setup::ToolsSetup>,
     pub streams: crate::stream::Streams,
-    pub(crate) meta_fetches: Mutex<HashMap<String, crate::watch::MetaFetch>>,
+    pub(crate) meta_fetches: Mutex<HashMap<String, String>>,
+    pub(crate) web_meta_fetches: Mutex<HashMap<String, crate::watch::MetaFetch>>,
 }
 
 impl Core {
@@ -187,6 +188,7 @@ impl Core {
             setup: Mutex::new(Default::default()),
             streams: Default::default(),
             meta_fetches: Mutex::new(HashMap::new()),
+            web_meta_fetches: Mutex::new(HashMap::new()),
         });
         core.clear_hls();
         core.migrate_watch_retention()?;

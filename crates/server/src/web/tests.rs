@@ -1,6 +1,7 @@
 use super::*;
 use http_body_util::BodyExt;
 use muninn_core::CoreConfig;
+use serde_json::Value;
 
 const ORIGIN: &str = "https://muninn.test";
 const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -120,7 +121,8 @@ async fn private_body(h: &Harness, req: Request, expected: StatusCode) -> (axum:
     // Never use an assertion that prints the response body or the actual token.
     let text = String::from_utf8_lossy(&bytes);
     for private in [h.core.token(), h.core.paths.data_dir.display().to_string(),
-        PRIVATE_URL.into(), PRIVATE_DIAGNOSTIC.into(), "/h/".into(), "/s/".into()] {
+        PRIVATE_URL.into(), "//upstream.invalid".into(), "www.upstream.invalid".into(),
+        PRIVATE_DIAGNOSTIC.into(), "/h/".into(), "/s/".into()] {
         assert!(!text.contains(&private), "response body exposed an internal value");
         for (name, value) in &parts.headers {
             assert!(!name.as_str().contains(&private) && !String::from_utf8_lossy(value.as_bytes()).contains(&private),
@@ -512,15 +514,17 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     let mut settings = h.core.video.settings();
     settings.offline_mode = true;
     h.core.apply_settings(&settings).unwrap();
-    let card = Item { video_id: "bbbbbbbbbbb".into(), title: "Related".into(),
+    let card = Item { video_id: "bbbbbbbbbbb".into(), title: format!("Related: {PRIVATE_URL}/card-title"),
+        channel: Some("Channel at www.upstream.invalid/card-channel".into()),
         thumbnail: Some(format!("{PRIVATE_URL}/related")), ..Default::default() };
-    h.core.ingest_video(VideoIngest { video_id: "aaaaaaaaaaa".into(), title: "Video".into(),
+    h.core.ingest_video(VideoIngest { video_id: "aaaaaaaaaaa".into(), title: format!("Video: {PRIVATE_URL}/title"),
+        channel: Some("Creator at //upstream.invalid/channel".into()),
         thumbnail: Some(format!("{PRIVATE_URL}/metadata")), related: vec![card.clone()],
         description: Some(format!("See {PRIVATE_URL}/description")), ..Default::default() }).unwrap();
     h.core.content.put_json(muninn_core::content::KIND_COMMENTS, "aaaaaaaaaaa",
         &json!({"comments":[{"text":format!("See {PRIVATE_URL}/comment")}]}), None, h.core.now()).unwrap();
     h.core.ingest_feed(FeedIngest { kind: "home".into(), source_url: Some(format!("{PRIVATE_URL}/feed")),
-        items: vec![card], ..Default::default() }).unwrap();
+        query: Some(format!("Looking for {PRIVATE_URL}/query")), items: vec![card], ..Default::default() }).unwrap();
     let diagnostic = format!("{PRIVATE_DIAGNOSTIC} at {}", h.core.paths.data_dir.display());
     let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", 1);
     entry.status = STATUS_FAILED.into();
@@ -534,6 +538,8 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     for (item, expected) in [(&detail["meta"], "/thumb/aaaaaaaaaaa"),
         (&detail["related"][0], "/thumb/bbbbbbbbbbb"), (&detail["meta"]["related"][0], "/thumb/bbbbbbbbbbb")] {
         assert!(item.get("thumbnail").is_none());
+        assert_eq!(item["title"], "[link omitted]");
+        assert_eq!(item["channel"], "[link omitted]");
         assert_eq!(item["thumb_url"], expected);
     }
     assert_eq!(detail["entries"][0]["media_url"], "/media/aaaaaaaaaaa.360");
@@ -543,10 +549,14 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
         let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(list[0]["error"], "Download details unavailable");
     }
-    private_body(&h, request("GET", "/api/feeds", Some(&cookie), ""), StatusCode::OK).await;
+    let (_, bytes) = private_body(&h, request("GET", "/api/feeds", Some(&cookie), ""), StatusCode::OK).await;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()[0]["query"], "[link omitted]");
     let (_, bytes) = private_body(&h, request("GET", "/api/feeds/latest", Some(&cookie), ""), StatusCode::OK).await;
     let feed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(feed.get("source_url").is_none());
+    assert_eq!(feed["query"], "[link omitted]");
+    assert_eq!(feed["items"][0]["title"], "[link omitted]");
+    assert_eq!(feed["items"][0]["channel"], "[link omitted]");
     assert_eq!(feed["items"][0]["thumb_url"], "/thumb/bbbbbbbbbbb");
     let (headers, body) = private_body(&h, request("HEAD", "/api/video/aaaaaaaaaaa", Some(&cookie), ""), StatusCode::OK).await;
     assert_eq!(headers[header::CONTENT_TYPE], "application/json");
@@ -560,10 +570,16 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
 
     // Projection does not mutate the underlying desktop representation.
     let native = h.core.video_detail("aaaaaaaaaaa").unwrap();
+    assert!(native["meta"]["title"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
+    assert!(native["meta"]["channel"].as_str().is_some_and(|text| text.contains("//upstream.invalid")));
     assert!(native["meta"]["thumbnail"].as_str().is_some_and(|url| url.starts_with(PRIVATE_URL)));
     assert!(native["meta"]["description"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
     assert!(native["comments"]["comments"][0]["text"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
     assert!(native["entries"][0]["error"].as_str().is_some_and(|text| text.contains(PRIVATE_DIAGNOSTIC)));
+    let native_feed = h.core.feed_view(h.core.content.latest_snapshot("home").unwrap().unwrap());
+    assert!(native_feed["query"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
+    assert!(native_feed["items"][0]["title"].as_str().is_some_and(|text| text.contains(PRIVATE_URL)));
+    assert!(native_feed["items"][0]["channel"].as_str().is_some_and(|text| text.contains("www.upstream.invalid")));
 }
 
 #[cfg(unix)]
@@ -582,7 +598,10 @@ case "$(cat "$2")" in
     'fixture media'|'broken media')
         echo '  Duration: 00:02:00.00, start: 0.000000' >&2
         echo '  Stream #0:0: Video: h264, yuv420p, 640x360' >&2
-        [ "$(cat "$2")" = 'fixture media' ] && exit 0
+        if [ "$(cat "$2")" = 'fixture media' ]; then
+            echo 'out_time_us=750000' >&2
+            exit 0
+        fi
         ;;
     'duration only') echo '  Duration: 00:02:00.00, start: 0.000000' >&2; exit 0 ;;
 esac
@@ -758,4 +777,132 @@ async fn playback_ingest_never_completes_from_unverified_duration() {
         assert!(!h.core.playback_active(id));
         assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
     }
+}
+
+#[tokio::test]
+async fn web_watch_busy_overrides_old_failures_but_not_active_playback() {
+    use muninn_core::stream::{StreamJob, StreamState};
+
+    let h = harness();
+    let cookie = h.login().await;
+    let id = "tt_123456789012345";
+    let terminal = Arc::new(StreamJob {
+        video_id: id.into(), hls_dir: h.core.paths.cache_dir.join("old"),
+        state: Mutex::new(StreamState {
+            job_id: 1, phase: "failed".into(), reason: Some("helper_exit".into()), ..Default::default()
+        }),
+    });
+    {
+        let mut jobs = h.core.streams.jobs.lock().unwrap();
+        jobs.insert(id.into(), terminal.clone());
+        for n in 0..4 {
+            let video_id = format!("active{n:05}");
+            jobs.insert(video_id.clone(), Arc::new(StreamJob {
+                video_id, hls_dir: h.core.paths.cache_dir.join("active"),
+                state: Mutex::new(StreamState { phase: "caching".into(), ..Default::default() }),
+            }));
+        }
+    }
+    let path = format!("/api/watch/{id}");
+    let (headers, original) = private_body(&h, request("GET", &path, Some(&cookie), ""), StatusCode::OK).await;
+    assert!(!headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(serde_json::from_slice::<Value>(&original).unwrap()["playback"]["reason"], "helper_exit");
+
+    for (phase, reason) in [("failed", "helper_exit"), ("canceled", "canceled")] {
+        {
+            let mut state = terminal.state.lock().unwrap();
+            state.phase = phase.into();
+            state.reason = Some(reason.into());
+        }
+        let native_before = h.core.watch_status(id);
+        for method in ["POST", "GET", "HEAD"] {
+            let (headers, bytes) = private_body(&h, request(method, &path, Some(&cookie), ""), StatusCode::OK).await;
+            assert_eq!(headers[header::RETRY_AFTER], "2");
+            if method == "HEAD" { assert!(bytes.is_empty()); continue; }
+            let status = serde_json::from_slice::<Value>(&bytes).unwrap();
+            assert_eq!(status["playback"]["reason"], "busy");
+            assert_eq!(status["playback"]["retryable"], true);
+        }
+        assert!(h.core.watch_status(id) == native_before, "web refusal changed native terminal status");
+    }
+
+    // Poll while the refusal still exists: even the same job ID, if active,
+    // must not be masked. A newer terminal job must likewise own its status.
+    terminal.state.lock().unwrap().phase = "caching".into();
+    let (headers, bytes) = private_body(&h, request("GET", &path, Some(&cookie), ""), StatusCode::OK).await;
+    assert!(!headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["playback"]["phase"], "caching");
+    {
+        let mut state = terminal.state.lock().unwrap();
+        state.job_id += 1;
+        state.phase = "failed".into();
+        state.reason = Some("helper_exit".into());
+    }
+    let (headers, bytes) = private_body(&h, request("GET", &path, Some(&cookie), ""), StatusCode::OK).await;
+    assert!(!headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["playback"]["reason"], "helper_exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
+    use muninn_core::local_playback::probe_cached_duration;
+    use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
+    use std::{os::unix::fs::symlink, process::Command};
+
+    // The Rust CI image supplies FFmpeg. Use its built-in MPEG-4 encoder,
+    // not an optional codec library. Keep the fixture tiny and fast to make.
+    let ffmpeg = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("ffmpeg")).find(|path| path.is_file())
+        .expect("FFmpeg is required for the truncated MP4 regression");
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("tools");
+    std::fs::create_dir(&bin).unwrap();
+    symlink(ffmpeg.canonicalize().unwrap(), bin.join("ffmpeg")).unwrap();
+    let h = harness_with_tools(dir, vec![bin]);
+    let ffmpeg = h.core.tools().ffmpeg.path.expect("FFmpeg detected");
+    let full = h.core.paths.video_dir.join("complete.mp4");
+    let tail_missing = h.core.paths.video_dir.join("truncated.mp4");
+    let made = Command::new(&ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=32x32:rate=20",
+            "-t", "12", "-c:v", "mpeg4", "-g", "10", "-q:v", "4", "-movflags", "+faststart"])
+        .arg(&full).output().unwrap();
+    assert!(made.status.success(), "could not generate MP4 fixture: {}", String::from_utf8_lossy(&made.stderr));
+    let bytes = std::fs::read(&full).unwrap();
+    // +faststart puts the real 12 s index ahead of mdat; keep that index and
+    // only the first half of the media data, without rewriting the header.
+    let media = bytes.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+    std::fs::write(&tail_missing, &bytes[..media + (bytes.len() - media) / 2]).unwrap();
+    assert_eq!(probe_cached_duration(&ffmpeg, tail_missing.to_str().unwrap()), Some(12.0),
+        "the truncated fixture must have both a decodable opening and an intact declared duration");
+
+    let mut settings = h.core.video.settings();
+    settings.auto_prefetch = false;
+    h.core.apply_settings(&settings).unwrap();
+    for (id, path) in [("aaaaaaaaaaa", tail_missing), ("bbbbbbbbbbb", full)] {
+        let mut entry = EntryRow::new(id, "360", "360", "manual", 1);
+        entry.status = STATUS_COMPLETE.into();
+        entry.file_path = Some(path.display().to_string());
+        h.core.video.insert_entry(&entry).unwrap();
+    }
+    let cookie = h.login().await;
+    let post = |id, position, ended| request("POST", "/api/ingest/playback", Some(&cookie),
+        &json!({"video_id":id,"position_seconds":position,"duration_seconds":12,"started":ended,"paused":true,"ended":ended}).to_string());
+    private_body(&h, post("aaaaaaaaaaa", 1.0, false), StatusCode::OK).await;
+    let first = h.core.content.get_progress("aaaaaaaaaaa").unwrap().unwrap();
+    assert_eq!(first.position_seconds, 1.0);
+    assert_eq!(first.duration_seconds, Some(12.0));
+    h.core.set_now_for_tests(Some(first.updated_at + 1000));
+    let (headers, _) = private_body(&h, post("aaaaaaaaaaa", 11.8, true), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(headers[header::RETRY_AFTER], "2");
+    let unchanged = h.core.content.get_progress("aaaaaaaaaaa").unwrap().unwrap();
+    assert_eq!(unchanged.position_seconds, first.position_seconds);
+    assert_eq!(unchanged.duration_seconds, first.duration_seconds);
+    assert_eq!(unchanged.updated_at, first.updated_at);
+    assert!(h.core.video.kv_get("started:aaaaaaaaaaa").unwrap().is_none());
+    assert!(h.core.playback_active("aaaaaaaaaaa"), "rejection must not end the playback lease");
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
+
+    private_body(&h, post("bbbbbbbbbbb", 11.8, true), StatusCode::OK).await;
+    assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], "bbbbbbbbbbb.360");
 }

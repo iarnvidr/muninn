@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use muninn_core::{local_playback::probe_cached_duration, model::PlaybackIngest, range, stream::{read_hls_manifest, MAX_HLS_MANIFEST}, util::valid_video_id, videodb::split_entry_id, Core};
+use muninn_core::{local_playback::{probe_cached_duration, probe_cached_extent}, model::PlaybackIngest, range, stream::{read_hls_manifest, MAX_HLS_MANIFEST}, util::valid_video_id, videodb::split_entry_id, Core};
 use serde_json::{json, Map, Value};
 use std::{collections::{HashMap, VecDeque}, path::{Path, PathBuf}, sync::Mutex, time::SystemTime};
 use tokio::io::AsyncReadExt;
@@ -285,29 +285,65 @@ const MAX_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 const TIME_TOLERANCE: f64 = 2.0;
 const MAX_HEIGHT: u32 = 4320;
 
-// Entry durations can be seeded by /api/cache, even for files that later
-// finish downloading. Cache probe results by file identity, not video facts.
+// A header gives a nominal duration, not a playable extent. Cache only the
+// header result by file identity; a completion report always gets a new decode.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl FileStamp {
+    fn new(file: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        if !file.is_file() || file.len() == 0 { return None; }
+        Some(Self {
+            modified: file.modified().ok()?,
+            len: file.len(),
+            #[cfg(unix)]
+            inode: (file.dev(), file.ino()),
+        })
+    }
+
+    fn still_matches(&self, path: &str) -> bool {
+        std::fs::metadata(path).ok().and_then(|file| Self::new(&file)).as_ref() == Some(self)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, SystemTime, u64, f64)>>);
+pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, FileStamp, f64)>>);
 
 impl CachedDurations {
-    fn duration(&self, core: &Core, path: &str, file: &std::fs::Metadata) -> Option<f64> {
-        let modified = file.modified().ok()?;
-        let len = file.len();
-        // At most one probe at a time. Contending reports must retry.
+    fn verify(&self, core: &Core, path: &str, file: &std::fs::Metadata, report: &PlaybackIngest) -> Option<(f64, Option<f64>)> {
+        let stamp = FileStamp::new(file)?;
+        // One slot covers both the opening probe and any positional decode.
         let mut cache = self.0.try_lock().ok()?;
-        if let Some((_, _, _, duration)) = cache.iter().find(|(p, m, l, _)| p.as_path() == Path::new(path) && *m == modified && *l == len) {
-            return Some(*duration);
+        let cached = cache.iter().find(|(p, k, _)| p.as_path() == Path::new(path) && k == &stamp)
+            .map(|(_, _, duration)| *duration);
+        let duration = match cached {
+            Some(duration) => duration,
+            None => probe_cached_duration(&core.tools().ffmpeg.path?, path)?,
+        };
+        // 50% is the minimum configurable completion threshold. Use it here
+        // so a concurrent settings change cannot authorize an unprobed report.
+        // Let ingest reject grossly out-of-range positions as invalid input.
+        let position = report.position_seconds.min(duration);
+        let needs_extent = (report.ended || report.paused.is_some()) && position >= duration * 0.5
+            && report.position_seconds <= duration + TIME_TOLERANCE;
+        let extent = if needs_extent {
+            core.tools().ffmpeg.path.and_then(|ffmpeg| probe_cached_extent(&ffmpeg, path, position))
+        } else { None };
+        if !stamp.still_matches(path) { return None; }
+        // A failed tail check doesn't invalidate a successful opening decode.
+        if cached.is_none() {
+            if cache.len() >= 128 { cache.pop_front(); }
+            cache.push_back((path.into(), stamp, duration));
         }
-        let ffmpeg = core.tools().ffmpeg.path?;
-        let duration = probe_cached_duration(&ffmpeg, path)?;
-        let current = std::fs::metadata(path).ok()?;
-        if !current.is_file() || current.len() != len || current.modified().ok()? != modified {
-            return None;
-        }
-        if cache.len() >= 128 { cache.pop_front(); }
-        cache.push_back((path.into(), modified, len, duration));
-        Some(duration)
+        if needs_extent && extent.is_none() { return None; }
+        Some((duration, extent))
     }
 }
 
@@ -366,9 +402,13 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
     let cached = core.best_complete_entry(&report.video_id).and_then(|entry| entry.file_path);
     let duration = if let Some(path) = cached {
         let Ok(file) = std::fs::metadata(&path) else { return unverified(); };
-        if !file.is_file() || file.len() == 0 { return unverified(); }
-        let Some(duration) = durations.duration(core, &path, &file) else { return unverified(); };
-        Some(duration)
+        let Some((declared, verified_extent)) = durations.verify(core, &path, &file, &report) else { return unverified(); };
+        // Allow a small codec/timestamp rounding margin, not the general
+        // client reporting tolerance (which would excuse a missing tail).
+        if verified_extent.is_some_and(|extent| extent + 0.125 < position.min(declared)) {
+            return unverified();
+        }
+        Some(declared)
     } else if let Some(job) = core.stream_job(&report.video_id) {
         let (attempt, duration) = {
             let state = job.state.lock().unwrap_or_else(|e| e.into_inner());

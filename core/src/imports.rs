@@ -140,17 +140,15 @@ impl Core {
             return Err(e);
         }
         let source_removed = req.move_file && std::fs::remove_file(&source).is_ok();
-        let enrichment_rejected = req.enrich && !self.ensure_meta(&id);
+        if req.enrich {
+            self.ensure_meta(&id);
+        }
         self.log_event(
             "info",
             "import.media",
             json!({"entry_id":row.id,"bytes":bytes,"container":row.ext,"video_codec":info["vcodec"],"audio_codec":info["acodec"],"height":row.actual_height,"source_removed":source_removed}),
         );
-        let mut result = json!({"ok":true,"entry":self.entry_view(&row),"source_removed":source_removed});
-        if enrichment_rejected {
-            result["enrichment"] = json!({"state":"busy","retryable":true,"message":"Media imported; reopen the video to retry metadata enrichment"});
-        }
-        Ok(result)
+        Ok(json!({"ok":true,"entry":self.entry_view(&row),"source_removed":source_removed}))
     }
 
     /// Import sleeping tabs; do not create a renderer or start playback for each URL.

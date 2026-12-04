@@ -90,13 +90,19 @@ pub struct StreamJob {
 pub struct StartError {
     pub reason: FailureReason,
     pub message: String,
-    pub(crate) disk_job: Option<Arc<StreamJob>>,
+}
+
+/// A web refusal can supersede only the job it was recorded against.
+struct WebStartError {
+    error: StartError,
+    after_job: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Streams {
     /// Why starting a stream failed, per video, for the watch view.
     pub errors: Mutex<HashMap<String, StartError>>,
+    web_errors: Mutex<HashMap<String, WebStartError>>,
     pub jobs: Mutex<HashMap<String, Arc<StreamJob>>>,
     pub sources: Mutex<HashMap<String, Source>>,
     /// Serializes admission so a double open cannot create two jobs for one video.
@@ -206,7 +212,15 @@ pub fn read_hls_manifest(dir: &Path) -> std::io::Result<String> {
 
 /// How many media segments of the playlist exist, and whether it is finished.
 pub fn playlist_progress(dir: &Path) -> (usize, bool) {
-    let text = read_hls_manifest(dir).unwrap_or_default();
+    let text = std::fs::read_to_string(dir.join("index.m3u8")).unwrap_or_default();
+    count_playlist_progress(&text)
+}
+
+pub(crate) fn playlist_progress_for_web(dir: &Path) -> (usize, bool) {
+    count_playlist_progress(&read_hls_manifest(dir).unwrap_or_default())
+}
+
+fn count_playlist_progress(text: &str) -> (usize, bool) {
     (text.lines().filter(|l| l.ends_with(".m4s")).count(), text.contains("#EXT-X-ENDLIST"))
 }
 
@@ -478,29 +492,58 @@ impl Core {
     /// Starts (or joins) the play-while-caching pipeline for a video. At most one job per video exists:
     /// a re-open joins the active one and waits for one that is being stopped.
     pub fn start_stream(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Result<Arc<StreamJob>> {
-        self.require_online()?;
+        self.start_stream_inner(video_id, audio_only, false).map_err(|(err, _)| err)
+    }
+
+    /// Records web refusal while still holding the admission gate. A later
+    /// start cannot race ahead and then inherit the earlier refusal.
+    pub(crate) fn start_stream_for_web(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Option<FailureReason> {
+        self.start_stream_inner(video_id, audio_only, true).err().and_then(|(_, reason)| reason)
+    }
+
+    fn start_stream_inner(self: &Arc<Self>, video_id: &str, audio_only: bool, web: bool) -> std::result::Result<Arc<StreamJob>, (Error, Option<FailureReason>)> {
+        if !web { self.require_online().map_err(|err| (err, None))?; }
         if !valid_video_id(video_id) {
-            return Err(Error::bad("invalid video_id"));
+            return Err((Error::bad("invalid video_id"), None));
         }
         let deadline = Instant::now() + self.tuning().stop_wait;
-        loop {
+        let result = loop {
             let guard = self.streams.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if web {
+                if let Err(err) = self.require_online() { break (Err(err), guard); }
+            }
             match self.admit_existing(video_id, audio_only) {
                 Admit::Join(job) => {
-                    self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+                    if web { self.clear_web_start_error(video_id); }
                     self.stream_event("info", "stream.joined", &job, json!({"explicit":true}));
-                    return Ok(job);
+                    break (Ok(job), guard);
                 }
-                Admit::Fresh => return self.start_fresh(video_id, audio_only, true),
+                Admit::Fresh => break (self.start_fresh(video_id, audio_only, true, web), guard),
                 Admit::Stopping => {
-                    drop(guard);
                     if Instant::now() >= deadline {
-                        return Err(Error::other("the previous attempt is still stopping; try again in a moment"));
+                        break (Err(Error::other("the previous attempt is still stopping; try again in a moment")), guard);
                     }
+                    drop(guard);
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
-        }
+        };
+        let (result, _guard) = result;
+        if !web { return result.map_err(|err| (err, None)); }
+        result.map_err(|err| {
+            let error = self.log_start_error(video_id, &err);
+            let reason = error.reason;
+            let after_job = self.stream_job(video_id).and_then(|job| {
+                let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(state.phase.as_str(), "failed" | "canceled").then_some(state.job_id)
+            });
+            let mut errors = self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner());
+            if errors.len() >= MAX_START_ERRORS && !errors.contains_key(video_id) {
+                if let Some(evict) = errors.keys().next().cloned() { errors.remove(&evict); }
+            }
+            errors.insert(video_id.to_owned(), WebStartError { error, after_job });
+            (err, Some(reason))
+        })
     }
 
     /// Admit a durable background intent without borrowing foreground priority.
@@ -533,7 +576,7 @@ impl Core {
             || active >= MAX_STREAMS || !tools.ytdlp.installed || tools.ffmpeg.path.is_none() {
             return Ok(());
         }
-        self.start_fresh(&entry.video_id, entry.variant == "audio", false)?;
+        self.start_fresh(&entry.video_id, entry.variant == "audio", false, false)?;
         Ok(())
     }
 
@@ -566,7 +609,7 @@ impl Core {
         stopped
     }
 
-    fn start_fresh(self: &Arc<Self>, video_id: &str, audio_only: bool, allow_preemption: bool) -> Result<Arc<StreamJob>> {
+    fn start_fresh(self: &Arc<Self>, video_id: &str, audio_only: bool, allow_preemption: bool, web: bool) -> Result<Arc<StreamJob>> {
         let active = self
             .streams
             .jobs
@@ -619,18 +662,18 @@ impl Core {
                 ..StreamState::default()
             }),
         });
-        // A refusal must not touch the previous entry or preempt downloads.
+        // A web refusal must not register a failed pipeline, touch the previous
+        // entry, or preempt downloads. Native callers retain the legacy job
+        // shape and lifecycle, including the registered failed disk job.
         let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
         if let Ok(short) = self.enforce_caps(estimate) {
             if short > 0 {
                 let message = format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1);
-                if !allow_preemption { return Err(Error::other(message)); }
-                // Preserve the native failed-job response without registering a
-                // pipeline or retaining rejected jobs outside the bounded map.
-                self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
-                self.fail_stream(&job, &Failure::new(FailureReason::DiskSpace, &message));
-                let message = job.state.lock().unwrap_or_else(|e| e.into_inner()).error.clone().unwrap_or(message);
-                self.remember_start_error(video_id, StartError { reason: FailureReason::DiskSpace, message, disk_job: Some(job.clone()) });
+                if web { return Err(Error::other(message)); }
+                self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
+                self.clear_web_start_error(video_id);
+                self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":self.running_count(),"concurrency":settings.download_concurrency,"preempted_background":0}));
+                self.fail_stream(&job, &Failure::new(FailureReason::DiskSpace, message));
                 return Ok(job);
             }
         }
@@ -639,7 +682,7 @@ impl Core {
         std::fs::create_dir_all(&hls_dir)?;
         let running_jobs = self.running_count();
         self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
-        self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+        self.clear_web_start_error(video_id);
         self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
         // Make the entry visible right away (status downloading) so the UI, the disk caps and the rules see it.
         let decision = retention_for_request(&self.video.rules(), &facts);
@@ -1115,8 +1158,13 @@ impl Core {
         let _ = std::fs::remove_dir_all(self.paths.cache_dir.join("hls"));
     }
 
-    /// Why a start failed before any job existed, as the watch status reports it.
-    pub(crate) fn record_start_error(&self, video_id: &str, error: &Error) -> FailureReason {
+    /// Why a start failed before any job existed, as the native watch reports it.
+    pub(crate) fn record_start_error(&self, video_id: &str, error: &Error) {
+        let error = self.log_start_error(video_id, error);
+        self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_owned(), error);
+    }
+
+    fn log_start_error(&self, video_id: &str, error: &Error) -> StartError {
         let message = self.redact_stream_text(&error.to_string(), video_id);
         let reason = reason_for_start_error(&error.to_string());
         self.log_event(
@@ -1124,17 +1172,26 @@ impl Core {
             "stream.failed",
             json!({"video_id":video_id,"origin":"explicit","phase":"admission","reason":reason.as_str(),"retryable":reason.retryable(),"attempt":0,"elapsed_ms":0,"error":message}),
         );
-        self.remember_start_error(video_id, StartError { reason, message, disk_job: None });
-        reason
+        StartError { reason, message }
     }
 
-    fn remember_start_error(&self, video_id: &str, error: StartError) {
-        // Rejected opens can use distinct IDs too. Do not retain them indefinitely.
-        let mut errors = self.streams.errors.lock().unwrap_or_else(|e| e.into_inner());
-        if errors.len() >= MAX_START_ERRORS && !errors.contains_key(video_id) {
-            if let Some(evict) = errors.keys().next().cloned() { errors.remove(&evict); }
+    fn clear_web_start_error(&self, video_id: &str) {
+        self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn web_start_error_count(&self) -> usize {
+        self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub(crate) fn web_start_error(&self, video_id: &str, state: Option<&StreamState>) -> Option<StartError> {
+        let errors = self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner());
+        let refusal = errors.get(video_id)?;
+        match state {
+            None if refusal.after_job.is_none() => Some(refusal.error.clone()),
+            Some(s) if matches!(s.phase.as_str(), "failed" | "canceled") && refusal.after_job == Some(s.job_id) => Some(refusal.error.clone()),
+            _ => None,
         }
-        errors.insert(video_id.to_string(), error);
     }
 }
 
@@ -1894,7 +1951,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             assert_eq!(status["playback"]["reason"], "disk_space");
             assert_eq!(r.core.watch_status_for_web(&id)["playback"]["reason"], "disk_space");
         }
-        assert_eq!(r.core.streams.errors.lock().unwrap().len(), MAX_START_ERRORS);
+        assert_eq!(r.core.web_start_error_count(), MAX_START_ERRORS);
         assert!(r.core.streams.jobs.lock().unwrap().is_empty());
         assert!(r.core.video.list_entries().unwrap().is_empty());
         assert_eq!(r.ytdlp_calls(), 0);
@@ -1934,11 +1991,20 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         });
         assert!(opened == expected, "native watch open shape changed");
         assert!(core.watch_status(id) == expected, "native watch poll shape changed");
-        assert!(core.stream_job(id).is_none(), "rejection did not register a pipeline");
+        assert!(core.stream_job(id).is_some(), "native refusal retains the failed job");
+        assert_eq!(core.running_count(), 0, "refusal never starts a pipeline");
+        let web_opened = core.watch_open_for_web(id, true).unwrap();
+        let web_message = &web_opened["playback"]["error"];
+        assert!(web_message.as_str().is_some_and(|s| s.contains("not enough disk")));
         let web_error = json!({
-            "state": "error", "ready": false, "error": playback["error"], "reason": "disk_space", "retryable": true,
+            "state": "error", "ready": false, "error": web_message, "reason": "disk_space", "retryable": true,
         });
-        assert!(core.watch_status_for_web(id)["playback"] == web_error, "web disk error shape changed");
+        assert!(web_opened["playback"] == web_error, "web disk error shape changed");
+        assert!(core.watch_status_for_web(id)["playback"] == web_error, "web disk poll shape changed");
+        for n in 0..=MAX_START_ERRORS {
+            core.watch_open_for_web(&format!("tt_{n:015}"), true).unwrap();
+        }
+        assert!(core.watch_status(id) == expected, "web error eviction changed native poll shape");
     }
 
     #[test]

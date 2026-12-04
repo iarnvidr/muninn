@@ -14,6 +14,14 @@ use serde_json::{json, Value};
 // Native lists (including the library) may be larger than a watch document.
 const MAX_JSON: usize = 32 * 1024 * 1024;
 
+// Do not forward URL-bearing display values (including in nested cards or
+// feed queries). Replace the whole value, so delimiters or punctuation cannot
+// leave part of an upstream URL behind. Same-origin paths are unaffected.
+fn contains_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("//") || lower.contains("www.")
+}
+
 fn scrub(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(scrub),
@@ -32,6 +40,7 @@ fn scrub(value: &mut Value) {
             }
             object.values_mut().for_each(scrub);
         }
+        Value::String(text) if contains_url(text) => *text = "[link omitted]".into(),
         _ => (),
     }
 }
