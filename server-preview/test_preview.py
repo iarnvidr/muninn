@@ -263,6 +263,45 @@ class GatewayAutheliaTests(unittest.TestCase):
 
 
 
+class DisabledGatewayCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_response_preserves_connection_nominated_headers_and_length(self):
+        class Upstream:
+            status = 200
+            headers = CIMultiDict({"Connection": "X-Private", "X-Private": "preserve-me",
+                                   "Content-Length": "4", "Content-Type": "text/plain"})
+
+            class Content:
+                async def iter_chunked(self, size):
+                    yield b"data"
+
+            content = Content()
+
+        class Response:
+            prepared = False
+            headers = CIMultiDict()
+
+            def __init__(self, status, headers):
+                self.status, self.headers = status, CIMultiDict(headers)
+                self.body = bytearray()
+
+            async def prepare(self, request):
+                self.prepared = True
+
+            async def write(self, chunk):
+                self.body.extend(chunk)
+
+            async def write_eof(self):
+                pass
+
+        request = SimpleNamespace(path="/api/sources", method="GET", transport=None,
+                                  app={"client_proxy": True})
+        with patch("gateway.web.StreamResponse", Response):
+            response = await __import__("gateway").proxy_response(request, Upstream())
+        self.assertEqual(response.headers["X-Private"], "preserve-me")
+        self.assertEqual(response.headers["Content-Length"], "4")
+        self.assertEqual(response.body, b"data")
+
+
 class TrackedPwaNavigationTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_app_url_query_still_receives_browser_bootstrap(self):
         # The owner opens /app/?utm_source=chatgpt.com from ChatGPT.

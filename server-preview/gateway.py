@@ -17,7 +17,7 @@ from yarl import URL
 from browser import Browser
 from thumbnails import PublicResolver, TIKTOK_ID, MAX_COVER_BYTES, image_type, remember_covers
 
-HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
 ROOT = Path(__file__).resolve().parent
 
 
@@ -328,7 +328,9 @@ async def proxy(request):
 
 async def proxy_response(request, upstream, desktop=False):
     connection_fields = {token.strip().lower() for value in upstream.headers.getall("Connection", []) for token in value.split(",") if token.strip()}
-    copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP and key.lower() not in connection_fields and (not desktop or key.lower() not in {"set-cookie", "www-authenticate", "location"})]
+    copied = [(key, value) for key, value in upstream.headers.items() if key.lower() not in HOP and (desktop or key.lower() not in connection_fields) and (not desktop or key.lower() not in {"set-cookie", "www-authenticate", "location"})]
+    if not desktop and "Content-Length" in upstream.headers:
+        copied.append(("Content-Length", upstream.headers["Content-Length"]))
     if request.path in {"/app/", "/app/index.html"} and upstream.status == 200:
         text = await upstream.text()
         if request.app.get("client_proxy"):
