@@ -1810,7 +1810,9 @@ EOF"#);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
         let events = r.events("source.probe_403");
-        assert_eq!(events.len(), 2);
+        assert!(events.len() >= 2);
+        assert!(events.iter().any(|event| event["refreshed"] == false));
+        assert!(events.iter().any(|event| event["refreshed"] == true));
         for event in events {
             assert_eq!(event["sent_jar_header"], false);
         }
