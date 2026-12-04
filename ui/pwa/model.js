@@ -85,7 +85,19 @@
     if (expected !== actual) throw new Error('Incomplete transfer. Nothing was saved; try again.');
     if (!/^(video|audio)\//i.test(type)) throw new Error('The server did not return a media file.');
   }
-  const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy};
+  function sourceUrl(path, source='local') {
+    if (source !== 'local' && source !== 'desktop') throw new Error('Unknown source.');
+    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.split(/[?#]/,1)[0].split('/').includes('..')) throw new Error('Unsafe source URL.');
+    if (source === 'desktop' && /^\/(?:api|media|discover\/thumb)\//.test(path)) return '/desktop' + path;
+    return path;
+  }
+  function projectedUrl(path, source='local') {
+    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.split(/[?#]/,1)[0].split('/').includes('..')) throw new Error('Unsafe playback URL.');
+    const prefix=source==='desktop'?'/desktop':'';
+    if (prefix && !path.startsWith(prefix+'/')) throw new Error('Playback URL is outside the selected source.');
+    return path;
+  }
+  const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy,sourceUrl,projectedUrl};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.MuninnWebModel = api;
 })(typeof window === 'undefined' ? null : window);

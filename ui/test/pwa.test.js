@@ -55,6 +55,13 @@ test('only completed entries and complete bounded media blobs can become device 
   assert.doesNotThrow(()=>M.validateCopy(100,100,'video/mp4'));
   for(const args of [[100,99,'video/mp4'],[0,0,'video/mp4'],[M.MAX_DEVICE_BYTES+1,M.MAX_DEVICE_BYTES+1,'video/mp4'],[100,100,'text/html']])assert.throws(()=>M.validateCopy(...args));
 });
+test('source projection routes desktop paths and rejects unsafe playback URLs',()=>{
+  assert.equal(M.sourceUrl('/api/library','desktop'),'/desktop/api/library');
+  assert.equal(M.sourceUrl('/media/a','local'),'/media/a');
+  assert.throws(()=>M.sourceUrl('/api/../media/a','desktop'));
+  assert.throws(()=>M.projectedUrl('https://evil.test/a','desktop'));
+  assert.throws(()=>M.projectedUrl('/media/a','desktop'));
+});
 test('manifest installs only the additive /app/ scope',()=>{
   const manifest=JSON.parse(file('manifest.webmanifest'));
   assert.equal(manifest.scope,'/app/');assert.equal(manifest.start_url,'/app/');assert.equal(manifest.display,'standalone');

@@ -63,9 +63,18 @@
     // Standalone PWA cannot provide remote-browser capabilities.
   }
   const notice = (text, bad=false) => { $('#notice').textContent=text; $('#notice').classList.toggle('error',bad); };
+  async function checkSources(){try{const r=await fetch(sourceUrl('/api/sources'),{credentials:'same-origin',cache:'no-store'});if(r.status===404){desktopAvailable=false;$('#source-select').querySelector?.('option[value="desktop"]')?.remove();return;}const data=await r.json();const item=(data.sources||data).find?.(x=>x.id==='desktop');const status=['ok','not_configured','unreachable','auth_error'].includes(item?.status)?item.status:'unreachable';desktopStatus=status;$('#source-status').textContent='Desktop: '+status;}catch{desktopStatus='unreachable';$('#source-status').textContent='Desktop: unreachable';}}
+  $('#source-select').addEventListener('change',()=>{source=$('#source-select').value;window.localStorage?.setItem('muninn-source',source);state.epoch++;snapshotPageSequence++;watchSequence++;state.entries=[];state.feeds=[];state.feed=null;state.snapshot=null;state.refreshing=false;state.watchController?.abort();state.transfer?.abort();stopPlayer();render();refresh();});
   const el = (tag, text, className) => { const n=document.createElement(tag); if(text!==undefined)n.textContent=text; if(className)n.className=className; return n; };
   const button = (text, action) => { const n=el('button',text); n.type='button'; n.addEventListener('click',()=>Promise.resolve().then(action).catch(e=>notice(e.message,true))); return n; };
+  let source=window.localStorage?.getItem('muninn-source')==='desktop'?'desktop':'local', desktopAvailable=true, desktopStatus='unreachable';
+  $('#source-select').value=desktopAvailable?source:'local';
+  const sourceUrl=path=>M.sourceUrl(path,source);
+  let watchSequence=0;
+  function desktopOffline(){return source==='desktop'&&desktopStatus!=='ok';}
   async function api(path, {method='GET',body,signal}={}) {
+    if(desktopOffline())throw new Error('Desktop offline: open Muninn on your Mac and enable the tailnet listener');
+    path=sourceUrl(path);
     const response=await fetch(path,{method,credentials:'same-origin',cache:'no-store',signal,
       headers:{'X-Muninn-Client':'pwa',...(body?{'Content-Type':'application/json'}:{})},
       body:body?JSON.stringify(body):undefined});
@@ -106,7 +115,7 @@
     stopPlayer();
     const player=$('#player');
     player.onloadedmetadata=null;
-    player.src='/media/'+encodeURIComponent(record.id);
+    player.src=sourceUrl('/media/'+encodeURIComponent(record.id));
     state.playing=null;
     $('#playing-title').textContent=record.title||record.video_id;
     $('#player-panel').hidden=false;
@@ -127,7 +136,7 @@
     const article=el('article',undefined,'library-video-card');
     const cover=el('div',undefined,'library-card-image');
     if(!device&&M.validId(record.video_id)) {
-      const img=el('img');img.src='/thumb/'+record.video_id;img.alt='';
+      const img=el('img');img.src=sourceUrl('/thumb/'+record.video_id);img.alt='';
       img.loading='lazy';img.addEventListener('error',()=>img.replaceWith(el('span','Video','pwa-empty-art')));
       cover.append(img);
     } else {
@@ -163,6 +172,7 @@
     info.append(actions);article.append(info);return article;
   }
   async function playWatch(videoId,title) {
+    const sequence=++watchSequence;
     stopPlayer();
     const controller=new AbortController();state.watchController=controller;
     const player=$('#player'), id=encodeURIComponent(videoId);
@@ -183,15 +193,15 @@
       if(['failed','error','canceled','cancelled'].includes(phase)||playback.error)throw new Error(playback.error||'Playback failed.');
       if(Date.now()>=deadline)throw new Error('Playback is taking too long to become ready.');
       await new Promise(resolve=>{const timer=setTimeout(resolve,1000);controller.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve();},{once:true});});
-      if(controller.signal.aborted)return;
+      if(controller.signal.aborted||sequence!==watchSequence)return;
       const current=await api('/api/watch/'+id,{signal:controller.signal});playback=current.playback||current;readWatchMetadata(current);
     }
-    if(controller.signal.aborted)return;
+    if(controller.signal.aborted||sequence!==watchSequence)return;
     const url=playback.url||playback.url_path||status.playback_url;
     if(!url)throw new Error('Playback is not ready yet.');
     $('#playing-title').textContent=title||videoId;
     $('#player-panel').hidden=false;state.playing=videoId;watchVideoId=videoId;
-    if(url.startsWith('/media/'))player.src=url;
+    if(url.startsWith('/media/')||url.startsWith('/desktop/media/'))player.src=M.projectedUrl(sourceUrl(url.startsWith('/desktop/')?url.slice(8):url),source);
     else if(/\.m3u8(?:$|\?)/i.test(url)) {
       if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
       else if(window.Hls?.isSupported?.()) {const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;}
@@ -246,7 +256,7 @@
     content.append(el('p','Checking captured '+title+'…','pwa-empty'));
     try {
       const query=new URLSearchParams({kind});if(source)query.set('source',source);
-      const response=await fetch('/api/feeds/latest?'+query.toString(),{credentials:'same-origin',cache:'no-store'});
+      const response=await fetch(sourceUrl('/api/feeds/latest?'+query.toString()),{credentials:'same-origin',cache:'no-store'});
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
       if(sequence!==snapshotPageSequence||state.view!==kind||state.snapshotKind!==kind||state.snapshotSource!==source)return;
@@ -309,6 +319,7 @@
     try{
       await loadDevice();
       if(navigator.onLine){
+        if(desktopOffline())throw new Error('Desktop offline: open Muninn on your Mac and enable the tailnet listener');
         await api('/api/session');
         setConnection(true);
         const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
@@ -329,7 +340,7 @@
       const estimate=await navigator.storage?.estimate?.();
       if(estimate?.quota&&estimate.quota-(estimate.usage||0)<expected+10*1024*1024)throw new Error('Not enough browser storage. Remove some device copies first.');
       if(controller.signal.aborted||epoch!==state.epoch)throw new DOMException('Cancelled','AbortError');
-      const response=await fetch('/media/'+encodeURIComponent(entry.id),{credentials:'same-origin',cache:'no-store',signal:controller.signal});
+      const response=await fetch(sourceUrl('/media/'+encodeURIComponent(entry.id)),{credentials:'same-origin',cache:'no-store',signal:controller.signal});
       if(response.status!==200)throw new Error(response.status===401?'Session expired. Connect again.':'Server file is not ready for a full transfer.');
       const type=response.headers.get('content-type')||'';
       const length=Number(response.headers.get('content-length'));
@@ -443,6 +454,7 @@
     if(document.readyState==='complete')inspectInitialBrowse();
     else document.addEventListener('DOMContentLoaded',inspectInitialBrowse,{once:true});
   }
+  checkSources();
   refresh();
   recoverBrowse();
   setInterval(()=>{if(!document.hidden&&navigator.onLine&&state.signedIn)refresh();},15000);
