@@ -966,11 +966,13 @@ impl Core {
 
     fn record_probe_403(&self, job: &StreamJob, probe_index: u32, refreshed: bool, stream: &ResolvedStream) {
         let host = stream.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+        let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host);
         let headers: Vec<String> = stream.headers.iter().map(|(name, _)| name.clone()).collect();
         self.stream_event("warn", "source.probe_403", job, json!({
             "probe_index":probe_index, "refreshed":refreshed, "header_names":headers,
             "range_present":true, "sent_jar_header":stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
-            "redirect_host":host, "protocol":stream.protocol, "ext":null,
+            "request_host":host, "protocol":stream.protocol, "ext":null,
             "format_id":stream.format_id, "has_clen":stream.has_clen
         }));
     }
@@ -1782,7 +1784,8 @@ EOF"#);
             assert!(event["header_names"].as_array().unwrap().iter().any(|name| name == "User-Agent"));
             assert_eq!(event["range_present"], true);
             assert_eq!(event["sent_jar_header"], is_refreshed == false);
-            assert!(event["redirect_host"].is_string() || event["redirect_host"].is_null());
+            assert_eq!(event["request_host"], "127.0.0.1");
+            assert!(event.get("redirect_host").is_none());
             assert!(event["format_id"].is_string());
             assert_eq!(event["protocol"], "http");
             assert_eq!(event["has_clen"], false);
