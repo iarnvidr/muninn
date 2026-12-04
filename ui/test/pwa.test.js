@@ -55,6 +55,15 @@ test('only completed entries and complete bounded media blobs can become device 
   assert.doesNotThrow(()=>M.validateCopy(100,100,'video/mp4'));
   for(const args of [[100,99,'video/mp4'],[0,0,'video/mp4'],[M.MAX_DEVICE_BYTES+1,M.MAX_DEVICE_BYTES+1,'video/mp4'],[100,100,'text/html']])assert.throws(()=>M.validateCopy(...args));
 });
+test('source routing and projected playback URLs are constrained to the selected source',()=>{
+  assert.equal(M.sourcePath('local','/api/library'),'/api/library');
+  assert.equal(M.sourcePath('desktop','/api/library'),'/desktop/api/library');
+  assert.equal(M.sourcePath('desktop','//evil.test/x'),null);
+  assert.equal(M.playbackURL('desktop','/desktop/media/file?generation=2'),'/desktop/media/file?generation=2');
+  assert.equal(M.playbackURL('desktop','/desktop/api/watch/id/playlist.m3u8?generation=2'),'/desktop/api/watch/id/playlist.m3u8?generation=2');
+  assert.equal(M.playbackURL('desktop','/media/file'),null);
+  assert.equal(M.playbackURL('local','https://evil.test/media/file'),null);
+});
 test('manifest installs only the additive /app/ scope',()=>{
   const manifest=JSON.parse(file('manifest.webmanifest'));
   assert.equal(manifest.scope,'/app/');assert.equal(manifest.start_url,'/app/');assert.equal(manifest.display,'standalone');

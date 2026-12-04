@@ -85,7 +85,23 @@
     if (expected !== actual) throw new Error('Incomplete transfer. Nothing was saved; try again.');
     if (!/^(video|audio)\//i.test(type)) throw new Error('The server did not return a media file.');
   }
-  const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy};
+  const sourcePath = (source, path) => {
+    if (!['local','desktop'].includes(source) || typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) return null;
+    return (source === 'desktop' ? '/desktop' : '') + path;
+  };
+  function playbackURL(source, value) {
+    if (typeof value !== 'string') return null;
+    let url;
+    try { url = new URL(value, 'https://muninn.invalid'); } catch { return null; }
+    if (url.origin !== 'https://muninn.invalid') return null;
+    const path = url.pathname;
+    const prefix = source === 'desktop' ? '/desktop' : '';
+    const valid = path === prefix + '/media/' + path.split('/').pop() ||
+      path.startsWith(prefix + '/api/watch/') && /\\.m3u8$/.test(path);
+    if (!valid) return null;
+    return path + url.search;
+  }
+  const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy,sourcePath,playbackURL};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.MuninnWebModel = api;
 })(typeof window === 'undefined' ? null : window);
