@@ -57,9 +57,11 @@ async fn shell_is_public_and_api_and_media_are_not() {
     assert_eq!(h.send(legacy).await.status(),StatusCode::UNAUTHORIZED);
 }
 #[tokio::test]
-async fn hls_asset_is_owner_authenticated_javascript() {
+async fn hls_asset_is_served_as_static_javascript() {
     let h=harness();
-    assert_eq!(h.send(request("GET","/app/hls.min.js",None,"")).await.status(),StatusCode::UNAUTHORIZED);
+    let public=h.send(request("GET","/app/hls.min.js",None,"")).await;
+    assert_eq!(public.status(),StatusCode::OK);
+    assert!(public.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"));
     let cookie=h.login().await;
     let response=h.send(request("GET","/app/hls.min.js",Some(&cookie),"")).await;
     assert_eq!(response.status(),StatusCode::OK);
