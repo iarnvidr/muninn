@@ -15,7 +15,7 @@
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,snapshotKind:null,snapshotSource:null,snapshotError:null,
     transfer:null,playerURL:null,playing:null,watchController:null,epoch:0,refreshing:false};
-  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null;
+  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, snapshotPageSequence = 0;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
     browserEnabled=true;
@@ -249,9 +249,17 @@
       meta.append(el('p','Captured: '+(data.snapshot.captured_at||'time not recorded')));
       meta.append(el('p',data.stale?'Stale capture':'Latest capture'));
       content.append(meta);
-      for(const item of data.items||data.snapshot.items||[])content.append(card(item));
-      if(!(data.items||data.snapshot.items||[]).length)content.append(el('p','No items in this capture. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));
-      if(data.next_offset!=null){const next=button('More captured videos',async()=>{const page=new URLSearchParams({kind,snapshot_id:String(data.snapshot.id),offset:String(data.next_offset)});if(source)page.set('source',source);const result=await api('/api/feeds/latest?'+page.toString());if(result.snapshot?.id!==state.snapshot?.id){state.snapshot=null;render();return;}for(const item of result.items||[])content.append(card(item));});content.append(next);}
+      const items=data.items||data.snapshot.items||[];
+      const captureContext=(data.snapshot.source||data.snapshot.source_id||'Muninn')+' · captured '+(data.snapshot.captured_at||'time not recorded');
+      for(const item of items){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
+      if(!items.length)content.append(el('p','No items in this capture. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));
+      if(data.next_offset!=null){const next=button('More captured videos',async()=>{const snapshotId=String(data.snapshot.id),sequence=++snapshotPageSequence;
+        const token={kind,source,snapshotId,sequence};
+        const page=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(data.next_offset)});if(source)page.set('source',source);
+        const result=await api('/api/feeds/latest?'+page.toString());
+        if(sequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
+        for(const item of result.items||[]){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
+      });content.append(next);}
     } catch(error) {content.replaceChildren(el('p',navigator.onLine?'Could not read the '+title+' capture: '+error.message:'Muninn is unreachable. Connect to Muninn on your Mac to check the '+title+' capture.','pwa-empty'));}
   }
   function renderFeeds() {
@@ -373,7 +381,7 @@
   for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
     workspaceChosen=true;
     if(b.dataset.view!=='browse' && requestedBrowse!=='websites')websitesLinkPending=false;
-    state.view=b.dataset.view;render();
+    state.view=b.dataset.view;snapshotPageSequence++;render();
   });
   // Mobile keeps the native rail visible; desktop can collapse the sidebar.
   $('#side-toggle').addEventListener('click',()=>{

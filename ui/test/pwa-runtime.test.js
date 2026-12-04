@@ -17,7 +17,7 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={}}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const siteButton=get('#pwa-toolbar-websites');
@@ -38,6 +38,8 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const bytes=new Uint8Array(64).fill(5);
   const entry={id:'test-entry',video_id:'aBcD_efg-12',title:'A saved video',channel:'A channel',status:complete?'complete':'downloading',size_bytes:64};
   const stored=new Map(),requests=[],events={},copied=[],saved=[];
+  let resolvePage;
+  const pendingPage=new Promise(resolve=>{resolvePage=resolve;});
   let authed=true;
   const DB={
     list:async()=>[...stored.values()].map(x=>x.meta),get:async id=>stored.get(id)?.blob,
@@ -80,6 +82,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       if(url.startsWith('/api/feeds/latest?')){
         const query=new URLSearchParams(url.split('?')[1]),kind=query.get('kind');
         if(!navigator.onLine)throw new Error('offline');
+        if(deferPage&&query.has('offset'))return pendingPage;
         return snapshots[kind] instanceof Error?Promise.reject(snapshots[kind]):Response.json(snapshots[kind]||{snapshot:null});
       }
       if(url.startsWith('/api/feeds'))return Response.json([]);
@@ -94,7 +97,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
-  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances};
+  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances,resolvePage};
 }
 test('YouTube snapshot views use distinct captures, labels, no-snapshot and unreachable states, and shared Desktop watch',async()=>{
   const home={snapshot:{id:'home-1',source:'Desktop account',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video',channel:'Home creator',source_url:'https://youtube.com/feed/home'}]},stale:true};
@@ -112,6 +115,17 @@ test('YouTube snapshot views use distinct captures, labels, no-snapshot and unre
   assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Subscription video'));
   assert.ok(!flatten(h.get('#content')).some(e=>e.textContent==='Home video'));
   assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Latest capture'));
+});
+test('snapshot page response is discarded after switching views',async()=>{
+  const home={snapshot:{id:'home-1',source:'YouTube Home',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video'}]},next_offset:10};
+  const h=await app({snapshots:{home},deferPage:true});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const more=h.find('More captured videos');assert.ok(more);
+  const loading=more.emit('click');
+  await h.tabs.find(t=>t.dataset.view==='server').emit('click');
+  h.resolvePage(Response.json({snapshot:home.snapshot,items:[{video_id:'B_video-1234',title:'Late page'}]}));
+  await loading;
+  assert.ok(!flatten(h.get('#content')).some(e=>e.textContent==='Late page'));
 });
 test('snapshot no-capture is distinct from unreachable source',async()=>{
   const empty=await app({snapshots:{home:{snapshot:null}}});
