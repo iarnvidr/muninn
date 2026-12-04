@@ -17,23 +17,31 @@ use std::sync::LazyLock;
 const MAX_JSON: usize = 32 * 1024 * 1024;
 
 // Omit the whole display value rather than trying to preserve fragments of
-// paths or links. For generic scheme-less hosts, require URL punctuation
-// so ordinary dotted text (for example a filename) needn't be removed.
+// paths or links. Treat IPs and digit-bearing hostnames conservatively, even
+// without a scheme. Other dotted words need URL punctuation to be redacted.
 fn contains_private_reference(text: &str) -> bool {
     static REFERENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?ix)
-            // | www\.
-            | (?:^|[^\p{L}\p{N}_/]) (?:/|~/|[a-z]:[/\x5c]|\x5c{2}) \S
+            [/\x5c]\S | \S[/\x5c]
+            | www\.
             | \b(?:https?|ftp|file):\S
             | \b(?:youtube\.com|youtu\.be)\b
-            | \b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?[/?\x23]
+            | \b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b
+            | \[[0-9a-f.]*:[0-9a-f:.]+\]
+            | \b(?:[a-z0-9-]+\.)+[a-z0-9-]+\.?(?:[?\x23]|:[0-9]+\b)
         ",
     ).expect("valid display redaction pattern"));
-    REFERENCE.is_match(text)
+    static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:[a-z0-9-]+\.)+[a-z0-9-]+\b",
+    ).expect("valid dotted hostname pattern"));
+    REFERENCE.is_match(text) || DOTTED.find_iter(text).any(|host| {
+        let host = host.as_str();
+        host.bytes().any(|b| b.is_ascii_digit()) && host.bytes().any(|b| b.is_ascii_alphabetic())
+    })
 }
 
-// Only the two typed fields emitted by Core's view builders get an exception,
-// and only for the exact route generated from the matching validated ID.
+// Only typed link fields get an exception, and only for the exact route
+// generated from the matching validated ID.
 fn generated_link(key: &str, value: &Value, id: Option<&str>, video_id: Option<&str>) -> bool {
     let Some(value) = value.as_str() else { return false; };
     match key {
@@ -68,6 +76,9 @@ fn scrub(value: &mut Value) {
             let (keep_thumb, keep_media) = (keep("thumb_url"), keep("media_url"));
             for (key, value) in object {
                 if (key == "thumb_url" && keep_thumb) || (key == "media_url" && keep_media) { continue; }
+                // A validated entry ID can also look like a dotted hostname (e.g. abcdefghijk.360).
+                if matches!(key.as_str(), "id" | "entry_id") && value.as_str().is_some_and(|id|
+                    split_entry_id(id).is_some_and(|(_, variant)| variant.is_some())) { continue; }
                 scrub(value);
             }
         }

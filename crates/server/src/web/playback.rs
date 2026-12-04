@@ -328,8 +328,8 @@ impl CachedDurations {
             None => probe_cached_media(&core.tools().ffmpeg.path?, path)?,
         };
         let duration = media.duration;
-        // 50% is the minimum configurable completion threshold. Use it here
-        // so a concurrent settings change cannot authorize an unprobed report.
+        // Probe from the minimum configurable completion threshold so a
+        // settings change cannot make an eligible report miss verification.
         // Let ingest reject grossly out-of-range positions as invalid input.
         let position = report.position_seconds.min(duration);
         let needs_extent = (report.ended || report.paused.is_some()) && position >= duration * 0.5
@@ -352,9 +352,9 @@ fn nonempty_file(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
-/// The recorded EVENT timeline starts at zero. Count only the contiguous
-/// prefix of advertised, nonempty segments (never the target segment length).
-fn playable_prefix(dir: &Path) -> Option<f64> {
+/// Bound resume progress by the contiguous prefix of advertised, nonempty
+/// segments. This is playlist timing, not evidence of decoded video.
+fn published_prefix(dir: &Path) -> Option<f64> {
     let manifest = read_hls_manifest(dir).ok()?;
     let mut lines = manifest.lines();
     if lines.next()? != "#EXTM3U" || !nonempty_file(&dir.join("init.mp4")) { return None; }
@@ -401,7 +401,7 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
     let unavailable = || error(StatusCode::CONFLICT, "No playable media is available for this video");
     let unverified = || retry_after(error(StatusCode::SERVICE_UNAVAILABLE, "Could not verify cached playback; try again shortly"));
     let cached = core.best_complete_entry(&report.video_id).and_then(|entry| entry.file_path);
-    let duration = if let Some(path) = cached {
+    let (duration, allow_completion) = if let Some(path) = cached {
         let Ok(file) = std::fs::metadata(&path) else { return unverified(); };
         let Some((declared, verified_extent)) = durations.verify(core, &path, &file, &report) else { return unverified(); };
         if let Some(extent) = verified_extent {
@@ -410,7 +410,7 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
             if extent + 0.125 < position.min(declared) { return unverified(); }
             report.position_seconds = position.min(extent);
         }
-        Some(declared)
+        (Some(declared), verified_extent.is_some())
     } else if let Some(job) = core.stream_job(&report.video_id) {
         let (attempt, duration) = {
             let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,22 +418,26 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
                 || !matches!(state.phase.as_str(), "caching" | "done") { return unavailable(); }
             (MediaJob::Stream(state.job_id, state.attempt), state.duration_seconds)
         };
-        let Some(extent) = playable_prefix(&job.hls_dir) else { return unavailable(); };
+        let Some(prefix) = published_prefix(&job.hls_dir) else { return unavailable(); };
         if attempt.directory(core, &report.video_id).as_ref() != Some(&job.hls_dir) { return unavailable(); }
-        if position > extent + TIME_TOLERANCE { return bad_time(); }
-        report.position_seconds = position.min(extent);
-        duration
+        if position > prefix + TIME_TOLERANCE { return bad_time(); }
+        report.position_seconds = position.min(prefix);
+        // Keep the known duration for resume; the playlist grants no completion credit.
+        (duration, false)
     } else {
         return unavailable();
     };
-    // Only a growing stream may have unknown full duration: the published
-    // prefix still bounds resume points, and unknown duration prevents cleanup.
     report.duration_seconds = duration.filter(|&d| d.is_finite() && d > 0.0);
     if let Some(d) = report.duration_seconds {
         if position > d + TIME_TOLERANCE { return bad_time(); }
         report.position_seconds = report.position_seconds.min(d);
     }
-    match core.ingest_playback(report) {
+    let result = if allow_completion {
+        core.ingest_playback(report)
+    } else {
+        core.ingest_playback_progress(report)
+    };
+    match result {
         Ok(result) => Json(result).into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not record playback"),
     }

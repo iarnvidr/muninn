@@ -175,6 +175,15 @@ impl Core {
     }
 
     pub fn ingest_playback(&self, req: PlaybackIngest) -> Result<Value> {
+        self.ingest_playback_inner(req, true)
+    }
+
+    /// Records resume progress and playback state without granting completion credit.
+    pub fn ingest_playback_progress(&self, req: PlaybackIngest) -> Result<Value> {
+        self.ingest_playback_inner(req, false)
+    }
+
+    fn ingest_playback_inner(&self, req: PlaybackIngest, allow_completion: bool) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -188,7 +197,7 @@ impl Core {
             leases.retain(|_,until|*until>self.now());
             if req.ended {leases.remove(&req.video_id);} else {leases.insert(req.video_id.clone(),self.now()+120_000);}
         }
-        let reached = req.duration_seconds.is_some_and(|d| req.position_seconds / d >= self.automation().completion_percent as f64 / 100.0);
+        let reached = allow_completion && req.duration_seconds.is_some_and(|d| req.position_seconds / d >= self.automation().completion_percent as f64 / 100.0);
         if reached && (req.ended || req.paused.is_some()) {
             self.mark_completed(&req.video_id)?;
         } else if req.paused == Some(false) {

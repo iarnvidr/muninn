@@ -562,6 +562,46 @@ mod tests {
     }
 
     #[test]
+    fn web_watch_row_write_failure_leaves_no_job_to_join() {
+        // TikTok watch metadata is supplied by capture; these opens use no network.
+        let id = "tt_123456789012345";
+        for (operation, row) in [("DELETE", "OLD"), ("INSERT", "NEW")] {
+            let (_dir, core) = test_core(None, None);
+            let mut settings = core.video.settings();
+            settings.min_free_bytes = 0;
+            core.video.put_settings(&settings).unwrap();
+            {
+                // Bypass tool admission only; a database refusal must never launch a helper.
+                let mut tools = core.tools.write().unwrap();
+                tools.ytdlp.installed = true;
+                tools.ffmpeg.path = Some("unused-ffmpeg-fixture".into());
+            }
+            if operation == "DELETE" {
+                let mut old = crate::videodb::EntryRow::new(id, "audio", "audio", "manual", 1);
+                old.status = crate::videodb::STATUS_FAILED.into();
+                core.video.insert_entry(&old).unwrap();
+            }
+            let db = rusqlite::Connection::open(core.paths.db_dir.join("video.sqlite")).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER reject_watch_write BEFORE {operation} ON entries
+                 WHEN {row}.video_id = '{id}' BEGIN SELECT RAISE(ABORT, 'entry write blocked'); END;"
+            )).unwrap();
+
+            for attempt in 1..=2 {
+                let opened = core.watch_open_for_web(id, true).unwrap();
+                let polled = core.watch_status_for_web(id);
+                for status in [opened, polled] {
+                    assert_eq!(status["playback"]["state"], "error", "{operation} attempt {attempt}");
+                    assert!(status["playback"]["error"].as_str().is_some_and(|s| s.contains("entry write blocked")));
+                    assert_eq!(status["playback"]["retryable"], true);
+                }
+                assert!(core.stream_job(id).is_none(), "refused {operation} published a job");
+                assert_eq!(core.running_count(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn metadata_reservations_bound_workers_and_retained_results() {
         let mut fetches = HashMap::new();
         for n in 0..MAX_META_WORKERS {

@@ -584,10 +584,13 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
 
 #[tokio::test]
 async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
-    use muninn_core::model::{FeedIngest, Item, VideoIngest};
+    use muninn_core::{model::{FeedIngest, Item, VideoIngest}, videodb::EntryRow};
 
     let h = harness();
     let cookie = h.login().await;
+    let id = "aaaaaaaaaaa";
+    let entry = EntryRow::new(id, "360", "360", "manual", 1);
+    h.core.video.insert_entry(&entry).unwrap();
     let get = |path| request("GET", path, Some(&cookie), "");
     for (text, expected) in [
         ("Open (/var/lib/muninn/private.mp4)", "[link omitted]"),
@@ -597,22 +600,38 @@ async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
         ("Watch (YOUTU.BE/abcdefghijk)", "[link omitted]"),
         ("Watch videos.example/search?q=birds", "[link omitted]"),
         ("Open file:/var/lib/muninn/private.mp4", "[link omitted]"),
+        ("Open cache/videos/private.mp4", "[link omitted]"),
+        ("Open ./x/y", "[link omitted]"),
+        ("Open ../x", "[link omitted]"),
+        (r"Open cache\videos\private.mp4", "[link omitted]"),
+        ("Watch 192.0.2.10/private?q=example", "[link omitted]"),
+        ("Watch 192.0.2.10?preview", "[link omitted]"),
+        ("Watch [2001:db8::1]:8080", "[link omitted]"),
+        ("Watch cache.edge7?preview", "[link omitted]"),
+        ("Open cdn2.example", "[link omitted]"),
         ("/thumb/aaaaaaaaaaa", "[link omitted]"),
+        ("/media/aaaaaaaaaaa.360", "[link omitted]"),
         ("Ordinary title: version 1.2", "Ordinary title: version 1.2"),
     ] {
-        let id = "aaaaaaaaaaa";
         h.core.ingest_video(VideoIngest { video_id: id.into(), title: text.into(),
+            channel: Some(text.into()), published_text: Some(text.into()),
             description: Some(text.into()), ..Default::default() }).unwrap();
         h.core.content.put_json(muninn_core::content::KIND_COMMENTS, id,
             &json!({"comments":[{"text":text}]}), None, h.core.now()).unwrap();
         h.core.ingest_feed(FeedIngest { kind: "home".into(), query: Some(text.into()),
-            items: vec![Item { video_id: id.into(), title: text.into(), ..Default::default() }],
-            ..Default::default() }).unwrap();
+            items: vec![Item { video_id: id.into(), title: text.into(), channel: Some(text.into()),
+                ..Default::default() }], ..Default::default() }).unwrap();
 
         let (_, bytes) = private_body(&h, get("/api/video/aaaaaaaaaaa"), StatusCode::OK).await;
         let detail: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(detail["meta"]["title"], expected, "video title: {text}");
+        assert_eq!(detail["meta"]["channel"], expected, "video channel: {text}");
+        assert_eq!(detail["meta"]["published_text"], expected, "video publication: {text}");
         assert_eq!(detail["meta"]["thumb_url"], "/thumb/aaaaaaaaaaa");
+        assert_eq!(detail["entries"][0]["title"], expected, "entry title: {text}");
+        assert_eq!(detail["entries"][0]["id"], entry.id.as_str());
+        assert_eq!(detail["entries"][0]["thumb_url"], "/thumb/aaaaaaaaaaa");
+        assert_eq!(detail["entries"][0]["media_url"], "/media/aaaaaaaaaaa.360");
         assert!(detail["meta"].get("description").is_none());
         assert!(detail.get("comments").is_none());
 
@@ -620,6 +639,7 @@ async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
         let feed: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(feed["query"], expected, "feed query: {text}");
         assert_eq!(feed["items"][0]["title"], expected, "feed title: {text}");
+        assert_eq!(feed["items"][0]["channel"], expected, "feed channel: {text}");
         assert_eq!(feed["items"][0]["thumb_url"], "/thumb/aaaaaaaaaaa");
     }
 }
@@ -713,7 +733,10 @@ async fn playback_ingest_rejects_bad_reports_before_mutating_state() {
     assert_eq!(progress.position_seconds, 120.0);
     assert_eq!(progress.watch_height, Some(720));
     assert!(!h.core.playback_active("aaaaaaaaaaa"));
+    #[cfg(unix)]
     assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], entry.id.as_str());
+    #[cfg(not(unix))]
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]), "the HLS fixture cannot authorize cleanup");
 }
 
 fn playback_stream_fixture(h: &Harness, entry_id: &str, duration: Option<f64>, first_segment: f64) -> Arc<muninn_core::stream::StreamJob> {
@@ -772,8 +795,16 @@ async fn playback_ingest_limits_stream_progress_to_published_segments() {
     assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
 
     std::fs::write(job.hls_dir.join("seg_00001.m4s"), b"now published").unwrap();
-    private_body(&h, post(19.5, 20.0, true), StatusCode::OK).await;
-    assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], entry.id.as_str());
+    for (phase, ended) in [("caching", false), ("caching", true), ("done", true)] {
+        job.state.lock().unwrap().phase = phase.into();
+        private_body(&h, post(19.5, 20.0, ended), StatusCode::OK).await;
+        let progress = h.core.content.get_progress(id).unwrap().unwrap();
+        assert_eq!(progress.position_seconds, 19.5);
+        assert_eq!(progress.duration_seconds, Some(20.0));
+        assert_eq!(h.core.playback_active(id), !ended);
+        assert!(h.core.video.kv_get("completed").unwrap().is_none(), "playlist timing cannot mark playback complete");
+        assert_eq!(h.core.cleanup_preview().unwrap(), json!([]), "text in a segment is not decoded media");
+    }
 }
 
 #[tokio::test]

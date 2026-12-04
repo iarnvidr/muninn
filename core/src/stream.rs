@@ -681,9 +681,12 @@ impl Core {
         let _ = std::fs::remove_dir_all(&hls_dir);
         std::fs::create_dir_all(&hls_dir)?;
         let running_jobs = self.running_count();
-        self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
-        self.clear_web_start_error(video_id);
-        self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
+        let publish = || {
+            self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
+            self.clear_web_start_error(video_id);
+            self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
+        };
+        if !web { publish(); }
         // Make the entry visible right away (status downloading) so the UI, the disk caps and the rules see it.
         let decision = retention_for_request(&self.video.rules(), &facts);
         let origin = if old.as_ref().is_some_and(|entry| entry.origin == "background-tab") { "background-tab" } else { "play" };
@@ -702,6 +705,8 @@ impl Core {
             self.video.delete_entry(&old.id)?;
         }
         self.video.insert_entry(&row)?;
+        // Web polls and later opens must not see a job if either row write failed.
+        if web { publish(); }
         let running = Arc::new(RunningJob { cancel: false.into(), started_at: self.now() });
         self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), running.clone());
         self.stream_event("info", "stream.admitted", &job, json!({"origin":"explicit","queue_position":0}));
