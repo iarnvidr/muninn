@@ -24,6 +24,7 @@ fn fixture() -> Vec<u8> {
 
 #[derive(Clone, Copy)]
 enum Action { Drain, DisconnectAfterPrefix }
+#[derive(Clone, Copy)]
 struct Replay { method: &'static str, range: &'static str, action: Action }
 
 const SYNTHETIC_BROWSER_SHAPED_REPLAY: &[Replay] = &[
