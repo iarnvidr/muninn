@@ -1785,7 +1785,7 @@ EOF"#);
             assert_eq!(event["refreshed"], is_refreshed);
             assert!(event["header_names"].as_array().unwrap().iter().any(|name| name == "User-Agent"));
             assert_eq!(event["range_present"], true);
-            assert_eq!(event["sent_jar_header"], is_refreshed == false);
+            assert_eq!(event["sent_jar_header"], true);
             assert_eq!(event["request_host"], "127.0.0.1");
             assert!(event.get("redirect_host").is_none());
             assert!(event["format_id"].is_string());
@@ -1795,6 +1795,24 @@ EOF"#);
         let log = r.log_text();
         for forbidden in ["fixture-agent-xyz", "private-cookie-value", &url, "secret-path", "/v"] {
             assert!(!log.contains(forbidden), "sensitive request detail leaked: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn probe_403_event_reports_no_cookie_header_when_format_has_none() {
+        let (url, _) = probe_server(2, 403);
+        let (replacement, _) = probe_server(2, 403);
+        let json = |url: &str| format!(r#"cat <<'EOF'
+{{"duration":10.0,"height":360,"requested_formats":[{{"format_id":"135","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"avc1","acodec":"none","http_headers":{{"User-Agent":"fixture-agent-xyz"}}}},{{"format_id":"140","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"none","acodec":"mp4a","http_headers":{{"User-Agent":"fixture-agent-xyz"}}}}]}}
+EOF"#);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{}\nelse\n: > \"$0.resolve\"\n{}\nfi", json(&replacement), json(&url));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        let events = r.events("source.probe_403");
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event["sent_jar_header"], false);
         }
     }
 
