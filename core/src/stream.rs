@@ -1619,7 +1619,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn a_403_length_probe_refreshes_once_and_probes_the_new_url() {
-        let (url, hits) = probe_server(1, 403);
+        let (url, hits) = probe_server(2, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
         let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
         let r = rig(&body, FFMPEG_OK, None);
@@ -1627,7 +1627,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         wait_terminal(&job);
         assert_eq!(phase(&job), "done", "{}", r.log_text());
         assert_eq!(r.ytdlp_calls(), 2);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams must both be probed");
     }
 
@@ -1649,7 +1649,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn a_403_refresh_rejects_a_different_quality_stream() {
-        let (url, _) = probe_server(1, 403);
+        let (url, hits) = probe_server(2, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
         let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
         let r = rig(&body, FFMPEG_OK, None);
@@ -1657,6 +1657,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         wait_terminal(&job);
         assert_eq!(phase(&job), "failed");
         assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement");
     }
 
