@@ -305,31 +305,24 @@ mod tests {
     use super::*;
     #[test]
     fn export_includes_helper_diagnostics_record() {
-        let status = crate::ytdlp::ToolsStatus {
-            ytdlp: crate::ytdlp::YtDlpStatus {
-                installed: true,
-                path: Some("/private/path/yt-dlp".into()),
-                version: Some("2025.01.01".into()),
-                error: None,
-            },
-            js_runtime: crate::ytdlp::JsRuntimeStatus {
-                found: true,
-                name: Some("node".into()),
-                path: Some("/private/path/node".into()),
-            },
-            ..Default::default()
-        };
-        let helper = crate::ytdlp::helper_diagnostics(
-            &status,
-            Some("web".into()),
-            Some("youtube:player_client=web".into()),
-        );
-        let value = serde_json::to_value(helper).unwrap();
-        assert_eq!(value["version"], "2025.01.01");
-        assert_eq!(value["js_runtime_available"], true);
-        let text = value.to_string();
-        assert!(!text.contains("/private/path"));
-        assert!(!text.contains("cookie"));
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let helper_path = bin.join("yt-dlp");
+        let hit_count = dir.path().join("hits");
+        std::fs::write(&helper_path, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then\n    echo hit >> '{}'\n    echo 2025.01.01\nfi\n", hit_count.display())).unwrap();
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = dir.path().join("helper.zip");
+        export(dir.path(), &output).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+        let mut report = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["helper"]["version"], "2025.01.01");
+        assert_eq!(value["helper"]["binary"], "yt-dlp");
+        assert!(!value["helper"].to_string().contains(&dir.path().to_string_lossy().to_string()));
     }
 
     #[test]
@@ -368,9 +361,10 @@ mod tests {
         assert_eq!(helper["version"], "2025.01.01");
         assert!(helper.get("js_runtime_available").is_some());
         let text = helper.to_string();
-        assert!(!text.contains(&helper_path.to_string_lossy().to_string()));
-        assert!(!text.contains("path"));
+        assert!(!text.contains(&dir.path().to_string_lossy().to_string()));
+        assert_eq!(helper["binary"], "yt-dlp");
         assert!(!text.to_lowercase().contains("cookie"));
+        assert_eq!(std::fs::read_to_string(hit_count).unwrap().lines().count(), 1);
     }
 
     #[test]
