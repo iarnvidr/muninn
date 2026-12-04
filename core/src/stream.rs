@@ -273,6 +273,7 @@ pub struct Resolved {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
+    pub format_id: Option<String>,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub len: Option<u64>,
@@ -284,12 +285,13 @@ pub struct ResolvedStream {
 pub fn parse_resolved(json: &Value) -> Result<Resolved> {
     let one = |f: &Value| -> Option<ResolvedStream> {
         let url = f["url"].as_str()?.to_string();
+        let format_id = f["format_id"].as_str().map(str::to_owned);
         let headers = f["http_headers"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
         let len = f["filesize"].as_u64().or_else(|| clen_from_url(&url));
         let protocol = f["protocol"].as_str().map(str::to_owned);
         let has_video = f["vcodec"].as_str().is_some_and(|v| v != "none");
         let has_audio = f["acodec"].as_str().is_some_and(|v| v != "none");
-        Some(ResolvedStream { url, headers, len, protocol, has_video, has_audio })
+        Some(ResolvedStream { format_id, url, headers, len, protocol, has_video, has_audio })
     };
     let formats: Vec<&Value> = match json["requested_formats"].as_array() {
         Some(a) if !a.is_empty() => a.iter().collect(),
@@ -347,6 +349,7 @@ fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::R
 pub struct ProbeError {
     pub message: String,
     pub transient: bool,
+    pub status: Option<u16>,
 }
 
 /// Learns the exact length with a one-byte range request.
@@ -356,12 +359,20 @@ pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result:
             ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
             ureq::Error::Transport(t) => !matches!(t.kind(), ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme),
         };
-        ProbeError { message: format!("probing stream length: {e}"), transient }
+        let status = match &e {
+            ureq::Error::Status(code, _) => Some(*code),
+            ureq::Error::Transport(_) => None,
+        };
+        ProbeError { message: format!("probing stream length: {e}"), transient, status }
     })?;
     resp.header("content-range")
         .and_then(|v| v.rsplit('/').next())
         .and_then(|t| t.trim().parse().ok())
-        .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false })
+        .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false, status: None })
+}
+
+fn is_stale_probe_url(error: &ProbeError) -> bool {
+    error.status == Some(403)
 }
 
 pub fn probe_len(url: &str, headers: &[(String, String)]) -> Result<u64> {
@@ -908,28 +919,42 @@ impl Core {
     }
 
     /// Learns a stream's length, retrying only errors that can pass (network trouble, 5xx, 429).
-    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, cancel: &AtomicBool, tuning: &StreamTuning) -> std::result::Result<u64, Failure> {
+    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, selector: &str, cancel: &AtomicBool, tuning: &StreamTuning, refreshed: &mut Option<Vec<ResolvedStream>>) -> std::result::Result<u64, Failure> {
+        let mut current = st.clone();
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
-            match probe_len_detail(&st.url, &st.headers) {
+            match probe_len_detail(&current.url, &current.headers) {
                 Ok(len) => return Ok(len),
+                Err(e) if is_stale_probe_url(&e) => {
+                    if refreshed.is_none() {
+                        let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
+                            if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
+                                Failure::cancelled()
+                            } else {
+                                failure
+                            }
+                        })?;
+                        *refreshed = Some(fresh.streams);
+                    }
+                    current = refreshed.as_ref().and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id)).cloned().ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
+                    match probe_len_detail(&current.url, &current.headers) {
+                        Ok(len) => return Ok(len),
+                        Err(e) => return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message))),
+                    }
+                }
                 Err(e) => {
                     let again = e.transient && n < tuning.probe_attempts;
                     if again {
                         let backoff = tuning.probe_backoff * n;
                         self.stream_event("warn", "source.probe_retry", job, json!({"probe_attempt":n,"backoff_ms":backoff.as_millis() as u64,"error":self.redact_stream_text(&e.message, &job.video_id)}));
-                        if sleep_unless(cancel, backoff) {
-                            return Err(Failure::cancelled());
-                        }
+                        if sleep_unless(cancel, backoff) { return Err(Failure::cancelled()); }
                     }
                     last = Some(e);
-                    if !again {
-                        break;
-                    }
+                    if !again { break; }
                 }
             }
         }
-        let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false });
+        let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false, status: None });
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
     }
 
@@ -1011,10 +1036,11 @@ impl Core {
         let seen_bytes = Arc::new(AtomicBool::new(false));
         let mut keys = Vec::new();
         let mut inputs = Vec::new();
+        let mut refreshed_streams = None;
         for (i, st) in resolved.streams.iter().enumerate() {
             let len = match st.len {
                 Some(l) => l,
-                None => match self.probe_with_retry(job, st, &running.cancel, tuning) {
+                None => match self.probe_with_retry(job, st, &selector, &running.cancel, tuning, &mut refreshed_streams) {
                     Ok(l) => l,
                     Err(f) => {
                         self.drop_sources(&keys);
@@ -1022,8 +1048,11 @@ impl Core {
                     }
                 },
             };
+            let source = refreshed_streams.as_ref()
+                .and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id))
+                .unwrap_or(st);
             let key = format!("{}-{}/{}", job.video_id, variant, i);
-            self.streams.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Source { url: st.url.clone(), headers: st.headers.clone(), len, first_byte: Some(seen_bytes.clone()) });
+            self.streams.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Source { url: source.url.clone(), headers: source.headers.clone(), len, first_byte: Some(seen_bytes.clone()) });
             inputs.push(format!("http://127.0.0.1:{}/s/{}/{}", self.port(), self.token(), key));
             keys.push(key);
         }
@@ -1527,7 +1556,7 @@ mod tests {
 
     fn ytdlp_json(url: &str, with_len: bool) -> String {
         let len = if with_len { ",\"filesize\":1000" } else { "" };
-        format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":360,\"requested_formats\":[{{\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF")
+        format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":360,\"requested_formats\":[{{\"format_id\":\"135\",\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF")
     }
 
     #[test]
@@ -1701,6 +1730,71 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             }
         });
         (url, hits)
+    }
+
+    #[test]
+    fn http_403_probe_failure_is_classified_as_stale_url() {
+        let (url, _) = probe_server(1, 403);
+        let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(is_stale_probe_url(&error));
+        let (url, _) = probe_server(1, 404);
+        let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(!is_stale_probe_url(&error));
+        let error = ProbeError { message: "transport failed with 403 in diagnostic".into(), transient: true, status: None };
+        assert!(!is_stale_probe_url(&error));
+    }
+
+    #[test]
+    fn a_403_length_probe_refreshes_once_and_probes_the_new_url() {
+        let (url, hits) = probe_server(2, 403);
+        let (replacement, replacement_hits) = probe_server(0, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
+        let ffmpeg = "printf '%s\\n' \"$@\" > \"$0.args\"\nfor a in \"$@\"; do case \"$a\" in http://127.0.0.1:*/s/*) :;; esac; done\necho out_time_us=1000000\nfor a in \"$@\"; do case \"$a\" in *index.m3u8) idx=\"$a\";; *.partial.mp4) out=\"$a\";; esac; done\nprintf '#EXTM3U\\n#EXTINF:3.0,\\nseg_00000.m4s\\n#EXTINF:3.0,\\nseg_00001.m4s\\n#EXT-X-ENDLIST\\n' > \"$idx\"\necho data > \"$out\"";
+        let r = rig(&body, ffmpeg, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert_eq!(r.ytdlp_calls(), 2, "the refreshed format set is reused by both stream probes");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams are each length-probed once; the fake ffmpeg does not fetch");
+        let args = std::fs::read_to_string(r.bin.path().join("ffmpeg.args")).unwrap();
+        assert_eq!(args.matches("http://127.0.0.1:").count(), 2, "ffmpeg inputs: {args}");
+        assert!(!args.contains(&url) && !args.contains(&replacement), "source URLs must not appear directly in ffmpeg arguments: {args}");
+    }
+
+    #[test]
+    fn a_cancelled_403_refresh_stays_cancelled() {
+        let (url, hits) = probe_server(1, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\nwhile :; do sleep 1; done\nelse\n: > \"$0.resolve\"\n{json}\nfi", json=ytdlp_json(&url, false));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        let started = Instant::now();
+        while hits.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.core.cancel(&job.state.lock().unwrap().entry_id).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "canceled");
+        assert_eq!(r.events("stream.failed").len(), 0);
+    }
+
+    #[test]
+    fn a_403_refresh_rejects_a_different_quality_stream() {
+        let (url, hits) = probe_server(2, 403);
+        let (replacement, replacement_hits) = probe_server(0, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"141\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        wait_for("length probe retry event", || !r.events("stream.retrying").is_empty());
+        let retry = r.events("stream.retrying").remove(0);
+        assert_eq!(retry["reason"], "length_probe_failed", "{}", r.log_text());
+        assert_eq!(retry["error"], "stream URL refresh returned no matching stream after HTTP 403", "{}", r.log_text());
+        // Video is probed first; its 403 refresh fails to find format 135, before audio is probed.
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the original video stream is probed before refresh fails; log: {}", r.log_text());
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement in attempt 1; log: {}", r.log_text());
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "the independent retry may resolve a usable stream; log: {}", r.log_text());
     }
 
     #[test]
