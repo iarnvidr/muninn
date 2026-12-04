@@ -950,8 +950,11 @@ impl Core {
                     }
                 },
             };
+            let source = refreshed_streams.as_ref()
+                .and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id))
+                .unwrap_or(st);
             let key = format!("{}-{}/{}", job.video_id, variant, i);
-            self.streams.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Source { url: st.url.clone(), headers: st.headers.clone(), len, first_byte: Some(seen_bytes.clone()) });
+            self.streams.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Source { url: source.url.clone(), headers: source.headers.clone(), len, first_byte: Some(seen_bytes.clone()) });
             inputs.push(format!("http://127.0.0.1:{}/s/{}/{}", self.port(), self.token(), key));
             keys.push(key);
         }
@@ -1624,13 +1627,17 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let (url, hits) = probe_server(2, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
         let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
-        let r = rig(&body, FFMPEG_OK, None);
+        let ffmpeg = "printf '%s\\n' \"$@\" > \"$0.args\"\nfor a in \"$@\"; do case \"$a\" in http://127.0.0.1:*/s/*) :;; esac; done\necho out_time_us=1000000\nfor a in \"$@\"; do case \"$a\" in *index.m3u8) idx=\"$a\";; *.partial.mp4) out=\"$a\";; esac; done\nprintf '#EXTM3U\\n#EXTINF:3.0,\\nseg_00000.m4s\\n#EXTINF:3.0,\\nseg_00001.m4s\\n#EXT-X-ENDLIST\\n' > \"$idx\"\necho data > \"$out\"";
+        let r = rig(&body, ffmpeg, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
         assert_eq!(phase(&job), "done", "{}", r.log_text());
         assert_eq!(r.ytdlp_calls(), 2, "the refreshed format set is reused by both stream probes");
         assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
-        assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams must both be probed");
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 4, "replacement streams must be probed and fetched by ffmpeg");
+        let args = std::fs::read_to_string(r.bin.path().join("ffmpeg.args")).unwrap();
+        assert_eq!(args.matches("http://127.0.0.1:").count(), 2, "ffmpeg inputs: {args}");
+        assert!(!args.contains(&url) && !args.contains(&replacement), "source URLs must not appear directly in ffmpeg arguments: {args}");
     }
 
     #[test]
