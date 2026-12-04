@@ -1,6 +1,6 @@
 //! Mac opt-in: the trusted gateway supplies a bearer over the tailnet. This
 //! listener has no browser shell, login, cookies, or forwarded identity trust.
-use super::{allowed, error, harden, incomplete_media, Core, Response};
+use super::{common_allowed, error, harden, incomplete_media, Core, Response};
 use crate::{BridgePage, BridgeReadRetry, BridgeView, DesktopBridgeRequest};
 use axum::{
     body::{self, Body},
@@ -660,7 +660,7 @@ fn desktop_allowed(method: &Method, path: &str) -> bool {
     match path {
         "/api/library" => matches!(*method, Method::GET | Method::HEAD),
         "/api/search" => *method == Method::POST,
-        _ => allowed(method, path),
+        _ => common_allowed(method, path),
     }
 }
 

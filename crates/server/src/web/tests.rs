@@ -378,6 +378,14 @@ fn route_allowlist_is_narrow() {
     for path in ["/api/entries","/api/feeds/1","/media/aaaaaaaaaaa.720","/thumb/aaaaaaaaaaa"] { assert!(allowed(&Method::GET,path)); }
     for path in ["/api/entries/../settings","//api/entries","/media/%2fetc","/api/settings","/api/feeds/1/extra","/media/..","/media/."] { assert!(!allowed(&Method::GET,path),"{path}"); }
     assert!(!allowed(&Method::DELETE,"/api/entries/abc"));
+    for (method, path) in [
+        (Method::GET, "/api/watch/aaaaaaaaaaa"),
+        (Method::GET, "/api/watch/aaaaaaaaaaa/playlist.m3u8"),
+        (Method::GET, "/api/video/aaaaaaaaaaa"),
+        (Method::POST, "/api/ingest/playback"),
+    ] {
+        assert!(allowed(&method, path), "{method} {path}");
+    }
 }
 
 #[tokio::test]
@@ -519,14 +527,11 @@ async fn authelia_gateway_needs_both_loopback_socket_and_random_internal_secret(
     assert_eq!(send(req).await.unwrap().status(), StatusCode::FORBIDDEN);
 }
 
-<<<<<<< HEAD
 #[cfg(unix)]
 mod desktop_remote {
     use super::*;
-    use crate::web::desktop::DesktopRemote;
-    use crate::web::desktop::CREDENTIAL_TTL;
+    use crate::web::desktop::{DesktopRemote, CREDENTIAL_TTL};
     use muninn_core::{model::Item, videodb::{EntryRow, STATUS_COMPLETE, STATUS_FAILED}};
-    use serde_json::Value;
     use std::{ffi::OsString, fs, io::{Read, Write}, net::{SocketAddr, TcpStream},
         os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt}, path::Path};
 
@@ -625,7 +630,9 @@ mod desktop_remote {
         }
         for (method, path) in [("GET", "/ui/"), ("GET", "/app/"), ("GET", "/api/settings"),
             ("GET", "/api/proxy"), ("GET", "/s/not-a-credential/video/0"), ("GET", "/h/not-a-credential/dir/file"),
-            ("POST", "/api/import/media"), ("POST", "/api/open"), ("POST", "/api/tools/ytdlp/install")] {
+            ("POST", "/api/import/media"), ("POST", "/api/open"), ("POST", "/api/tools/ytdlp/install"),
+            ("GET", "/api/watch/aaaaaaaaaaa"), ("GET", "/api/watch/aaaaaaaaaaa/playlist.m3u8"),
+            ("GET", "/api/video/aaaaaaaaaaa"), ("POST", "/api/ingest/playback")] {
             assert_eq!(send(req(method, path, BIND, Some(&bridge))).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
         }
         for path in ["/api/session", "/api/feeds?limit=1&kind=home", "/api/entries?state=complete"] {
@@ -1180,7 +1187,7 @@ mod desktop_remote {
         assert!(split_wire(&response).0.starts_with("HTTP/1.1 408 "));
     }
 }
-=======
+
 #[tokio::test]
 async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     use muninn_core::{model::{FeedIngest, Item, VideoIngest}, videodb::{EntryRow, STATUS_FAILED}};
@@ -1717,4 +1724,3 @@ async fn cached_playback_completion_uses_decoded_video_extent_not_longer_audio()
     assert_eq!(progress.position_seconds, extent);
     assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
 }
->>>>>>> origin/main

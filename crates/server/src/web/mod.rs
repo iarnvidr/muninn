@@ -16,15 +16,13 @@ use serde_json::json;
 use std::{collections::HashMap, net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tower::ServiceExt;
 
-<<<<<<< HEAD
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod desktop;
-#[cfg(target_os = "macos")]
-pub(crate) use desktop::DesktopRemote;
-=======
 mod playback;
 mod projection;
->>>>>>> origin/main
+
+#[cfg(target_os = "macos")]
+pub(crate) use desktop::DesktopRemote;
 
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_SESSIONS: usize = 32;
@@ -196,14 +194,9 @@ fn harden(mut response: Response) -> Response {
 }
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
-<<<<<<< HEAD
     let state = Arc::new(WebState { inner: crate::router(core.clone()), core, config,
-        sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }) });
-=======
-    let state = Arc::new(WebState { inner: muninn_server::router(core.clone()), core, config,
         sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }),
         cached_durations: Default::default() });
->>>>>>> origin/main
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/app/") }))
         .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
@@ -309,6 +302,18 @@ async fn logout(State(state): State<App>, req: Request) -> Response {
 }
 
 fn allowed(method: &Method, path: &str) -> bool {
+    match path {
+        "/api/library" => matches!(*method, Method::GET | Method::HEAD),
+        "/api/search" | "/api/ingest/playback" => *method == Method::POST,
+        _ if path.starts_with("/api/watch/") => playback::route(method, path).is_some(),
+        _ if path.starts_with("/api/video/") => matches!(*method, Method::GET | Method::HEAD)
+            && path.strip_prefix("/api/video/").is_some_and(muninn_core::util::valid_video_id),
+        _ => common_allowed(method, path),
+    }
+}
+
+// Only the routes intentionally shared with the desktop bridge belong here.
+fn common_allowed(method: &Method, path: &str) -> bool {
     let read = matches!(*method, Method::GET | Method::HEAD);
     if !path.starts_with('/') || path.starts_with("//") { return false; }
     let parts: Vec<_> = path[1..].split('/').collect();
@@ -316,11 +321,7 @@ fn allowed(method: &Method, path: &str) -> bool {
         // Existing Core IDs are video_id.variant (for example aaaaaaaaaaa.720).
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'));
     match parts.as_slice() {
-        ["api", "entries" | "feeds" | "jobs" | "tools" | "library"] => read,
-        ["api", "search"] => *method == Method::POST,
-        ["api", "video", video] => read && muninn_core::util::valid_video_id(video),
-        ["api", "watch", ..] => playback::route(method, path).is_some(),
-        ["api", "ingest", "playback"] => *method == Method::POST,
+        ["api", "entries" | "feeds" | "jobs" | "tools"] => read,
         ["api", "entries" | "feeds", entry] => read && id(entry),
         ["api", "cache"] => *method == Method::POST,
         ["api", "entries", entry, "retry" | "cancel" | "promote"] => *method == Method::POST && id(entry),

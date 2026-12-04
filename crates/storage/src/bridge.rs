@@ -21,6 +21,7 @@ const READER_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 const INDEX_STARTUP_WINDOW: Duration = Duration::from_secs(1);
 const INDEX_STARTUP_BACKOFF: Duration = Duration::from_millis(200);
 const INDEX_BACKGROUND_BACKOFF: Duration = Duration::from_secs(2);
+const INDEX_MAX_BUILD_BUDGET: Duration = Duration::from_secs(30);
 // Entries and library pages retain all selected compressed metadata until
 // the guard is released. Bound the total, in addition to the per-item cap.
 const PAGE_ITEM_BYTES: usize = 16 * 1024 * 1024;
@@ -246,17 +247,29 @@ fn start_snapshot_index_install(
     let _worker = thread::Builder::new()
         .name("bridge-snapshot-indexes".into())
         .spawn(move || {
+            let mut build_budget = QUERY_BUDGET;
             while let Some(ready) = pending.upgrade() {
                 let now = Instant::now();
-                let deadline = if now < startup_deadline {
+                let starting_up = now < startup_deadline;
+                let deadline = if starting_up {
                     (now + QUERY_BUDGET).min(startup_deadline)
                 } else {
-                    now + QUERY_BUDGET
+                    now + build_budget
                 };
-                if install(deadline).is_ok() {
-                    ready.store(true, Ordering::Release);
-                    let _ = installed.send(());
-                    return;
+                match install(deadline) {
+                    Ok(()) => {
+                        ready.store(true, Ordering::Release);
+                        let _ = installed.send(());
+                        return;
+                    }
+                    Err(Error::Db(rusqlite::Error::SqliteFailure(code, _)))
+                        if !starting_up && code.code == ErrorCode::OperationInterrupted =>
+                    {
+                        // An interrupted build rolls back and starts from scratch.
+                        // Give the next background attempt more time, not page reads.
+                        build_budget = (build_budget * 2).min(INDEX_MAX_BUILD_BUDGET);
+                    }
+                    Err(_) => {}
                 }
                 drop(ready);
                 let backoff = if Instant::now() + INDEX_STARTUP_BACKOFF < startup_deadline {
@@ -381,7 +394,72 @@ mod tests {
     }
 
     #[test]
+    fn bridge_snapshot_index_install_recovers_after_background_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("content.sqlite");
+        let _video = VideoDb::open(&dir.path().join("video.sqlite")).unwrap();
+        let content = open_db(&path, CONTENT_MIGRATIONS).unwrap();
+        content.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1024)
+             INSERT INTO feed_snapshots(kind, captured_at, count, data)
+             SELECT 'home', i, 0, zeroblob(1) FROM n;",
+        ).unwrap();
+        let content_reader = open_reader(&path).unwrap();
+        let video_reader = open_reader(&dir.path().join("video.sqlite")).unwrap();
+        let (startup_returned, wait_for_startup) = mpsc::channel();
+        let (report, attempts) = mpsc::channel();
+        let mut wait_for_startup = Some(wait_for_startup);
+        let ready = start_snapshot_index_install(move |deadline| {
+            if let Some(wait) = wait_for_startup.take() {
+                // Keep the first attempt in flight until startup returns so
+                // both subsequent attempts run on the background schedule.
+                wait.recv().unwrap();
+            }
+            let budget = deadline.saturating_duration_since(Instant::now());
+            // Model a build that needs more than a page budget. Force SQLite
+            // to interrupt CREATE INDEX, rather than relying on fixture speed.
+            let result = create_indexes(&path, BRIDGE_SNAPSHOT_INDEXES,
+                if budget > QUERY_BUDGET { deadline } else { Instant::now() });
+            let interrupted = matches!(&result, Err(Error::Db(rusqlite::Error::SqliteFailure(code, _)))
+                if code.code == ErrorCode::OperationInterrupted);
+            let _ = report.send((budget, interrupted, result.is_ok()));
+            result
+        }).unwrap();
+        let reads = BridgeReads::from_connections(video_reader, content_reader, ready);
+        assert!(!reads.snapshot_indexes_ready());
+        let err = reads.read(|db| {
+            db.content.bridge_snapshots_page(Some("home"), 1, 0, || db.check_budget())
+        }).unwrap_err();
+        assert!(is_retryable(&err));
+        startup_returned.send(()).unwrap();
+
+        let next = || attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (startup_budget, interrupted, success) = next();
+        assert_eq!(startup_budget, Duration::ZERO);
+        assert!(interrupted && !success, "startup build must hit SQLITE_INTERRUPT");
+        let (first_budget, interrupted, success) = next();
+        assert!(first_budget <= QUERY_BUDGET);
+        assert!(interrupted && !success, "first background build must hit SQLITE_INTERRUPT");
+
+        let (retry_budget, interrupted, success) = next();
+        assert!(retry_budget > QUERY_BUDGET && retry_budget <= QUERY_BUDGET * 2);
+        assert!(!interrupted && success, "the longer retry must install the indexes");
+        // Joining the worker indirectly via the channel also establishes that
+        // it published readiness, which happens after reporting the result.
+        assert!(matches!(attempts.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)));
+        assert!(reads.snapshot_indexes_ready());
+        let page = reads.read(|db| {
+            db.content.bridge_snapshots_page(Some("home"), 1, 0, || db.check_budget())
+        }).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].captured_at, 1024);
+    }
+
+    #[test]
     fn bridge_snapshot_indexes_are_opt_in_and_never_fall_back_to_table_reads() {
+        // #134 adds a versioned resume-progress migration; the opt-in bridge
+        // indexes must not increment the version beyond it.
+        const CONTENT_VERSION: i64 = 2;
         let dir = tempfile::tempdir().unwrap();
         let _video = VideoDb::open(&dir.path().join("video.sqlite")).unwrap();
         let mut content = open_db(&dir.path().join("content.sqlite"), CONTENT_MIGRATIONS).unwrap();
@@ -393,10 +471,10 @@ mod tests {
             let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
             (indexes, version)
         };
-        assert_eq!(state(&content), (0, 1));
+        assert_eq!(state(&content), (0, CONTENT_VERSION));
         let writer = content.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
         let without_indexes = BridgeReads::open(dir.path()).unwrap();
-        assert_eq!(state(&writer), (0, 1));
+        assert_eq!(state(&writer), (0, CONTENT_VERSION));
         let err = without_indexes.read(|db| {
             db.content.bridge_snapshots_page(None, 1, 0, || db.check_budget())
         }).unwrap_err();
@@ -414,12 +492,12 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         drop(guard);
-        assert_eq!(state(&content), (2, 1));
+        assert_eq!(state(&content), (2, CONTENT_VERSION));
         assert!(without_indexes.read(|db| db.content.bridge_snapshots_page(None, 1, 0, || db.check_budget())).unwrap().is_empty());
 
         for _ in 0..2 {
             let bridge = BridgeReads::open(dir.path()).unwrap();
-            assert_eq!(state(&content), (2, 1));
+            assert_eq!(state(&content), (2, CONTENT_VERSION));
             assert!(bridge.read(|db| db.content.bridge_snapshots_page(None, 1, 0, || db.check_budget())).unwrap().is_empty());
         }
     }

@@ -431,12 +431,12 @@ impl ContentCache {
         Ok(existing.is_none())
     }
 
-<<<<<<< HEAD
     pub fn has_progress(&self, video_id: &str) -> Result<bool> {
         Ok(self.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM progress WHERE video_id = ?1)", [video_id], |r| r.get(0),
         )?)
-=======
+    }
+
     /// `None` means never played. Without trusted duration, keep the same
     /// partial-watch fallback as playback with an unknown duration.
     pub fn eviction_watch_fraction(&self, video_id: &str) -> Result<Option<f64>> {
@@ -445,7 +445,6 @@ impl ContentCache {
             [video_id],
             |r| Ok(progress_fraction(r.get(0)?, r.get(1)?).unwrap_or(0.5)),
         ).optional()?)
->>>>>>> origin/main
     }
 
     pub fn get_progress(&self, video_id: &str) -> Result<Option<Progress>> {
