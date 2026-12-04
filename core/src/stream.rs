@@ -1657,11 +1657,15 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
-        assert_eq!(phase(&job), "failed", "a missing format_id match must fail the probe, not silently use the replacement; log: {}", r.log_text());
-        assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"), "log: {}", r.log_text());
+        wait_for("length probe retry event", || !r.events("stream.retrying").is_empty());
+        let retry = r.events("stream.retrying").remove(0);
+        assert_eq!(retry["reason"], "length_probe_failed", "{}", r.log_text());
+        assert_eq!(retry["error"], "stream URL refresh returned no matching stream after HTTP 403", "{}", r.log_text());
         // Video is probed first; its 403 refresh fails to find format 135, before audio is probed.
         assert_eq!(hits.load(Ordering::SeqCst), 1, "only the original video stream is probed before refresh fails; log: {}", r.log_text());
-        assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement; log: {}", r.log_text());
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement in attempt 1; log: {}", r.log_text());
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "the independent retry may resolve a usable stream; log: {}", r.log_text());
     }
 
     #[test]
