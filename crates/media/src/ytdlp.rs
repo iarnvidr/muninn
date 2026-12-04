@@ -127,7 +127,7 @@ pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, e
         player_client,
         extractor_args,
         request_context: std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1"),
-        request_context_player_client: Some("web".into()),
+        request_context_player_client: (std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1")).then(|| "web".into()),
     }
 }
 
@@ -703,6 +703,26 @@ mod tests {
         assert!(!joined.contains("--merge-output-format"));
         assert_eq!(a[a.len() - 2], "--");
         assert_eq!(a.last().unwrap(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn public_build_args_uses_legacy_argv_when_request_context_env_is_unset() {
+        if std::env::var_os("MUNINN_YTDLP_REQUEST_CONTEXT").is_some() { return; }
+        let spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(), selector: "18/b".into(),
+            merge: false, out_dir: PathBuf::from("/tmp/out"), limit_rate_kbps: None,
+            ffmpeg_dir: None, js_runtime: None, cookie_file: None,
+        };
+        let legacy = vec![
+            "--ignore-config", "--no-playlist", "--no-part", "--no-mtime", "--no-warnings",
+            "--newline", "--progress", "--no-simulate", "-f", "18/b", "-o", "/tmp/out/dQw4w9WgXcQ.360.%(ext)s",
+            "--progress-template", "download:MUNINN_PROGRESS\\t%(progress.downloaded_bytes)s\\t%(progress.total_bytes)s\\t%(progress.total_bytes_estimate)s\\t%(progress.speed)s",
+            "--print", "before_dl:MUNINN_INFO\\t%(format_id)s\\t%(height)s\\t%(ext)s\\t%(filesize)s",
+            "--print", "after_move:MUNINN_DONE\\t%(height)s\\t%(ext)s\\t%(filepath)s", "--",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ].into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(build_args(&spec), build_args_with_context(&spec, false));
+        assert_eq!(build_args(&spec), legacy);
     }
 
     #[test]

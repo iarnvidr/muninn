@@ -325,6 +325,7 @@ echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         assert_eq!(value["helper"]["version"], "2025.01.01");
         assert_eq!(value["helper"]["binary"], "yt-dlp");
         assert_eq!(value["helper"]["request_context"], false);
+        assert_eq!(value["helper"]["request_context_player_client"], Value::Null);
         assert_eq!(value["helper"]["player_client"], "web");
         assert!(!report.contains(&dir.path().to_string_lossy().to_string()));
         assert!(!report.contains("SECRET-PRIVATE-PATH"));
