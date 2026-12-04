@@ -277,12 +277,39 @@ type MuninnCi {
       .withEnvVariable("PATH", "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin")
       .withMountedDirectory("/src", ws.directory("/", include: [
         "build/**", ".github/**", "ci/dagger/**", "dagger.toml",
+        ".taplo.toml", "_typos.toml",
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         "core/**", "crates/**", "src-tauri/**", "ui/**",
         "licenses/**", "LICENSE", "THIRD_PARTY_NOTICES.md",
       ], exclude: ["**/target", "**/__pycache__", "**/node_modules", "src-tauri/gen"]))
       .withWorkdir("/src")
       .withExec(["sh", "-ec", "python3 -m unittest discover -s build -p 'test_*.py' -v && python3 -m unittest discover -s ci/dagger/check -p 'test_*.py' -v && python3 build/updater-smoke/test_protocol.py"])
+      .sync
+    null
+  }
+
+  # TOML and spelling checks use only tracked repository text/config inputs.
+  pub taplo: Void @check {
+    rustTools
+      .withMountedDirectory("/src", ws.directory("/", include: [
+        ".taplo.toml", "_typos.toml", "**/*.toml",
+      ], exclude: ["Cargo.lock", "**/target", "**/node_modules", "**/__pycache__"]))
+      .withWorkdir("/src")
+      .withExec(["sh", "-ec", "cargo install taplo-cli --version 0.9.3 --locked && taplo lint --no-auto-config ."])
+      .sync
+    null
+  }
+
+  pub typos: Void @check {
+    rustTools
+      .withMountedDirectory("/src", ws.directory("/", include: [
+        ".taplo.toml", "_typos.toml", "Cargo.toml", "dagger.toml",
+        "rust-toolchain.toml", "ci/dagger/**", ".github/workflows/**",
+        "build/**", "core/**", "crates/**", "src-tauri/**", "ui/**",
+        "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
+      ], exclude: ["Cargo.lock", "**/target", "**/node_modules", "**/__pycache__", "**/vendor/**", "**/gen/**"]))
+      .withWorkdir("/src")
+      .withExec(["sh", "-ec", "cargo install typos-cli --version 1.26.0 --locked && typos --config _typos.toml --format brief ."])
       .sync
     null
   }

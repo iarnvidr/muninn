@@ -131,7 +131,7 @@ class ProductionReleaseContract(unittest.TestCase):
         self.assertIn("run: dagger --progress logs check", self.checks)
         self.assertNotIn("args: checks --source .", self.checks)
         self.assertNotIn("module: ./ci/dagger/check", self.checks)
-        for check in ("coreTests", "desktopTests", "javascript", "packaging"):
+        for check in ("coreTests", "desktopTests", "javascript", "packaging", "taplo", "typos"):
             self.assertRegex(self.dagger_checks, rf"pub {check}: Void @check")
         self.assertIn("create-check --root", self.checks)
         self.assertIn("muninn-check-candidate-${{ github.run_id }}-${{ github.run_attempt }}", self.checks)
