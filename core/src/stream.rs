@@ -964,7 +964,7 @@ impl Core {
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
     }
 
-    fn record_probe_403(&self, job: &StreamJob, probe_index: usize, refreshed: bool, stream: &ResolvedStream) {
+    fn record_probe_403(&self, job: &StreamJob, probe_index: u32, refreshed: bool, stream: &ResolvedStream) {
         let host = stream.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
         let headers: Vec<String> = stream.headers.iter().map(|(name, _)| name.clone()).collect();
         self.stream_event("warn", "source.probe_403", job, json!({
