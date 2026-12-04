@@ -303,6 +303,7 @@ pub fn export_to_with_build(data_dir: &Path, destination: Option<&Path>, build: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[test]
     fn export_includes_helper_diagnostics_record() {
         use std::os::unix::fs::PermissionsExt;
@@ -311,7 +312,7 @@ mod tests {
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let helper_path = bin.join("yt-dlp");
-        let hit_count = dir.path().join("hits");
+        let hit_count = bin.join("hits");
         std::fs::write(&helper_path, format!("#!/bin/sh\necho hit >> '{}'\nif [ \"$1\" = --version ]; then\n    echo '2025.01.01'
 echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
