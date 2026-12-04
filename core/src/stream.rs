@@ -969,8 +969,8 @@ impl Core {
         let headers: Vec<String> = stream.headers.iter().map(|(name, _)| name.clone()).collect();
         self.stream_event("warn", "source.probe_403", job, json!({
             "probe_index":probe_index, "refreshed":refreshed, "header_names":headers,
-            "range_present":true, "cookie_present":stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
-            "redirect_hop_hostname":host, "protocol":stream.protocol, "ext":null,
+            "range_present":true, "sent_jar_header":stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
+            "redirect_host":host, "protocol":stream.protocol, "ext":null,
             "format_id":stream.format_id, "has_clen":stream.has_clen
         }));
     }
@@ -1759,6 +1759,52 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert!(!is_stale_probe_url(&error));
         let error = ProbeError { message: "transport failed with 403 in diagnostic".into(), transient: true, status: None };
         assert!(!is_stale_probe_url(&error));
+    }
+
+    #[test]
+    fn probe_403_event_records_request_shape_without_values() {
+        let (url, _) = probe_server(2, 403);
+        let (replacement, _) = probe_server(2, 403);
+        let json = |url: &str| format!(r#"cat <<'EOF'
+{{"duration":10.0,"height":360,"requested_formats":[{{"format_id":"135","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"avc1","acodec":"none","http_headers":{{"User-Agent":"fixture-agent-xyz","Cookie":"private-cookie-value"}}}},{{"format_id":"140","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"none","acodec":"mp4a","http_headers":{{"User-Agent":"fixture-agent-xyz"}}}}]}}
+EOF"#);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{}\nelse\n: > \"$0.resolve\"\n{}\nfi", json(&replacement), json(&url));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        let events = r.events("source.probe_403");
+        let original = events.iter().find(|e| e["refreshed"] == false).unwrap();
+        let refreshed = events.iter().find(|e| e["refreshed"] == true).unwrap();
+        for (event, is_refreshed) in [(original, false), (refreshed, true)] {
+            assert_eq!(event["attempt"], 1);
+            assert!(event["probe_index"].is_number());
+            assert_eq!(event["refreshed"], is_refreshed);
+            assert!(event["header_names"].as_array().unwrap().iter().any(|name| name == "User-Agent"));
+            assert_eq!(event["range_present"], true);
+            assert_eq!(event["sent_jar_header"], is_refreshed == false);
+            assert!(event["redirect_host"].is_string() || event["redirect_host"].is_null());
+            assert!(event["format_id"].is_string());
+            assert_eq!(event["protocol"], "http");
+            assert_eq!(event["has_clen"], false);
+        }
+        let log = r.log_text();
+        for forbidden in ["fixture-agent-xyz", "private-cookie-value", &url, "secret-path", "/v"] {
+            assert!(!log.contains(forbidden), "sensitive request detail leaked: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn probe_403_event_survives_log_scrub() {
+        let (url, _) = probe_server(1, 403);
+        let r = rig(&ytdlp_json(&url, false), FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        let event = r.events("source.probe_403").remove(0);
+        assert_eq!(event["range_present"], true);
+        assert_eq!(event["sent_jar_header"], false);
+        let exported = r.core.logs(1000).to_string();
+        assert!(exported.contains("range_present"));
+        assert!(exported.contains("sent_jar_header"));
     }
 
     #[test]
