@@ -365,7 +365,52 @@ class RewrittenProxyHeadersTests(unittest.IsolatedAsyncioTestCase):
             else:
                 response = await proxy(req)
             self.assertNotIn("Content-Encoding", response.headers)
-            self.assertEqual(int(response.headers["Content-Length"]), len(response.body))
+            self.assertTrue("Content-Length" not in response.headers
+                            or int(response.headers["Content-Length"]) == len(response.body))
+
+        # Content-Length is computed when aiohttp prepares the response for the
+        # wire, not when proxy_response() constructs its unprepared response.
+        from aiohttp.test_utils import TestClient, TestServer
+
+        class Upstream:
+            status = 200
+            headers = CIMultiDict({"Content-Length": "3", "Content-Encoding": "gzip",
+                                   "Content-Type": "text/plain"})
+
+            class Content:
+                async def iter_chunked(self, size):
+                    yield b"abc"
+
+            content = Content()
+            async def text(self): return "abc"
+            async def read(self): return b"abc"
+
+        class Http:
+            def request(self, *args, **kwargs):
+                class Context:
+                    async def __aenter__(self): return Upstream()
+                    async def __aexit__(self, *args): return False
+                return Context()
+
+        async def handler(request):
+            request.app.update(http=Http(), auth_mode="token", authority="preview.test",
+                               client_proxy=True, core_revision=b"test", covers=OrderedDict())
+            return await proxy(request)
+
+        app = web.Application()
+        app.router.add_get("/{tail:.*}", handler)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.get("/app/")
+            body = await response.read()
+            self.assertEqual(len(body), int(response.headers["Content-Length"]))
+            self.assertNotIn("Content-Encoding", response.headers)
+            response = await client.get("/app/")
+            self.assertEqual(response.status, 200)
+            self.assertEqual(len(await response.read()), int(response.headers["Content-Length"]))
+        finally:
+            await client.close()
 
 
 class DisabledGatewayCompatibilityTests(unittest.IsolatedAsyncioTestCase):
