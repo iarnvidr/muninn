@@ -324,9 +324,22 @@ echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         let value: Value = serde_json::from_str(&report).unwrap();
         assert_eq!(value["helper"]["version"], "2025.01.01");
         assert_eq!(value["helper"]["binary"], "yt-dlp");
+        assert_eq!(value["helper"]["request_context"], false);
+        assert_eq!(value["helper"]["request_context_player_client"], Value::Null);
         assert!(!report.contains(&dir.path().to_string_lossy().to_string()));
         assert!(!report.contains("SECRET-PRIVATE-PATH"));
         assert_eq!(std::fs::read_to_string(hit_count).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn helper_request_context_fields_survive_scrubbing() {
+        let record = json!({
+            "request_context": true,
+            "request_context_player_client": "web",
+        });
+        let scrubbed = scrub(record, &[], "");
+        assert_eq!(scrubbed["request_context"], true);
+        assert_eq!(scrubbed["request_context_player_client"], "web");
     }
 
     #[test]
