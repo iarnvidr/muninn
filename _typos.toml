@@ -2,5 +2,20 @@
 extend-exclude = ["Cargo.lock", "**/target/**", "**/node_modules/**", "**/vendor/**", "**/gen/**", "**/*.min.js", "**/*.min.mjs", "ui/vendor/**"]
 
 [default.extend-words]
+# yt-dlp audio format selector.
+ba = "ba"
+# HTML media event and internal playback state.
+seeked = "seeked"
+# Player-notes CSS class prefix.
+pn = "pn"
+# YouTube content-length query parameter.
+clen = "clen"
+# Describes invalid ranges and request bodies.
+unparseable = "unparseable"
+Unparseable = "Unparseable"
+# Test data strings and URL encoding fixtures.
+cose = "cose"
+eles = "eles"
+caf = "caf"
 
 [default]
