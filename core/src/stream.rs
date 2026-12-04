@@ -825,7 +825,13 @@ impl Core {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) && !refreshed => {
                     refreshed = true;
-                    let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|_| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh failed after length probe returned HTTP 403"))?;
+                    let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
+                        if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
+                            Failure::cancelled()
+                        } else {
+                            failure
+                        }
+                    })?;
                     current = fresh.streams.into_iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id).ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
                     match probe_len_detail(&current.url, &current.headers) {
                         Ok(len) => return Ok(len),
@@ -1596,8 +1602,12 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn http_403_probe_failure_is_classified_as_stale_url() {
-        assert!(is_stale_probe_url(&ProbeError { message: "probing stream length: http status: 403".into(), transient: false }));
-        assert!(!is_stale_probe_url(&ProbeError { message: "probing stream length: http status: 404".into(), transient: false }));
+        let (url, _) = probe_server(1, 403);
+        let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(is_stale_probe_url(&error));
+        let (url, _) = probe_server(1, 404);
+        let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(!is_stale_probe_url(&error));
     }
 
     #[test]
@@ -1612,6 +1622,22 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert_eq!(r.ytdlp_calls(), 2);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams must both be probed");
+    }
+
+    #[test]
+    fn a_cancelled_403_refresh_stays_cancelled() {
+        let (url, hits) = probe_server(1, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\nwhile :; do sleep 1; done\nelse\n: > \"$0.resolve\"\n{json}\nfi", json=ytdlp_json(&url, false));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        let started = Instant::now();
+        while hits.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.core.cancel(&job.state.lock().unwrap().entry_id).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "canceled");
+        assert_eq!(r.events("stream.failed").len(), 0);
     }
 
     #[test]
