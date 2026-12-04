@@ -107,6 +107,26 @@ pub fn ytdlp_path(bin_dir: &Path) -> PathBuf {
     bin_dir.join("yt-dlp")
 }
 
+/// Redacted helper details suitable for diagnostics: no args or cookie values.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct HelperDiagnostics {
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    pub js_runtime_available: bool,
+    pub player_client: Option<String>,
+    pub extractor_args: Option<String>,
+}
+
+pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, extractor_args: Option<String>) -> HelperDiagnostics {
+    HelperDiagnostics {
+        binary: status.ytdlp.path.as_deref().map(|path| Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or("unknown").to_string()),
+        version: status.ytdlp.version.clone(),
+        js_runtime_available: status.js_runtime.found,
+        player_client,
+        extractor_args,
+    }
+}
+
 /// Directory with the tools shipped inside the app (`Contents/Resources/bin`).
 /// Set once at startup; searched before everything else.
 static BUNDLED_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -555,7 +575,8 @@ mod tests {
     fn installs_after_verifying_the_checksum() {
         let dir = tempfile::tempdir().unwrap();
         let binary = b"#!/bin/sh\necho 2099.01.01\n";
-        let digest = hex(&Sha256::digest(binary));
+        // Fixed SHA-256 known-answer vector.
+        let digest = "a65f5b61819a2df6dcd4093ad280719579554a9ff22552bb480b5e494dd9cd34";
         let base = "https://example.test/dl";
         let fetcher = FakeFetcher::new(&[
             (&format!("{base}/SHA2-256SUMS"), format!("{digest}  yt-dlp_macos\n").as_bytes()),

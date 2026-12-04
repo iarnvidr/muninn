@@ -31,13 +31,17 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CHUNK: u64 = 8 * 1024 * 1024;
 /// Play-while-caching pipelines that may run at once (each is a yt-dlp + an ffmpeg process).
 const MAX_STREAMS: usize = 4;
+const MAX_START_ERRORS: usize = 128;
+static NEXT_STREAM_JOB: AtomicU64 = AtomicU64::new(1);
+/// Bound growing HLS documents before any parsing, including status polling.
+pub const MAX_HLS_MANIFEST: usize = 2 * 1024 * 1024;
 /// Longest error text kept in logs, entries and the watch status.
 const ERROR_TEXT_MAX: usize = 200;
 
@@ -53,6 +57,9 @@ pub struct Source {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct StreamState {
+    /// Process-local identity; the desktop status document does not expose it.
+    #[serde(skip)]
+    pub job_id: u64,
     /// "resolving", "starting", "caching", "done", "failed" or "canceled".
     pub phase: String,
     /// Redacted, bounded text; safe to show and to log.
@@ -71,6 +78,7 @@ pub struct StreamState {
     pub audio_only: bool,
 }
 
+#[derive(Debug)]
 pub struct StreamJob {
     pub video_id: String,
     pub state: Mutex<StreamState>,
@@ -84,10 +92,17 @@ pub struct StartError {
     pub message: String,
 }
 
+/// A web refusal can supersede only the job it was recorded against.
+struct WebStartError {
+    error: StartError,
+    after_job: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Streams {
     /// Why starting a stream failed, per video, for the watch view.
     pub errors: Mutex<HashMap<String, StartError>>,
+    web_errors: Mutex<HashMap<String, WebStartError>>,
     pub jobs: Mutex<HashMap<String, Arc<StreamJob>>>,
     pub sources: Mutex<HashMap<String, Source>>,
     /// Serializes admission so a double open cannot create two jobs for one video.
@@ -95,7 +110,12 @@ pub struct Streams {
     /// Why a running entry was asked to stop (`preempted`, `source_switch`, ...); absent means the user.
     pub cancel_causes: Mutex<HashMap<String, &'static str>>,
     pub tuning: Mutex<StreamTuning>,
+    #[cfg(test)]
+    before_web_claim: Mutex<Option<BeforeWebClaim>>,
 }
+
+#[cfg(test)]
+type BeforeWebClaim = Box<dyn FnOnce() + Send>;
 
 /// What went wrong in one attempt.
 #[derive(Debug, Clone)]
@@ -186,9 +206,26 @@ pub fn recorded_playlist_start(playlist: &str) -> String {
     out
 }
 
+pub fn read_hls_manifest(dir: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    std::fs::File::open(dir.join("index.m3u8"))?.take(MAX_HLS_MANIFEST as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MAX_HLS_MANIFEST {
+        return Err(std::io::Error::other("HLS manifest exceeds the size limit"));
+    }
+    Ok(text)
+}
+
 /// How many media segments of the playlist exist, and whether it is finished.
 pub fn playlist_progress(dir: &Path) -> (usize, bool) {
     let text = std::fs::read_to_string(dir.join("index.m3u8")).unwrap_or_default();
+    count_playlist_progress(&text)
+}
+
+pub(crate) fn playlist_progress_for_web(dir: &Path) -> (usize, bool) {
+    count_playlist_progress(&read_hls_manifest(dir).unwrap_or_default())
+}
+
+fn count_playlist_progress(text: &str) -> (usize, bool) {
     (text.lines().filter(|l| l.ends_with(".m4s")).count(), text.contains("#EXT-X-ENDLIST"))
 }
 
@@ -236,6 +273,7 @@ pub struct Resolved {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
+    pub format_id: Option<String>,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub len: Option<u64>,
@@ -247,12 +285,13 @@ pub struct ResolvedStream {
 pub fn parse_resolved(json: &Value) -> Result<Resolved> {
     let one = |f: &Value| -> Option<ResolvedStream> {
         let url = f["url"].as_str()?.to_string();
+        let format_id = f["format_id"].as_str().map(str::to_owned);
         let headers = f["http_headers"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
         let len = f["filesize"].as_u64().or_else(|| clen_from_url(&url));
         let protocol = f["protocol"].as_str().map(str::to_owned);
         let has_video = f["vcodec"].as_str().is_some_and(|v| v != "none");
         let has_audio = f["acodec"].as_str().is_some_and(|v| v != "none");
-        Some(ResolvedStream { url, headers, len, protocol, has_video, has_audio })
+        Some(ResolvedStream { format_id, url, headers, len, protocol, has_video, has_audio })
     };
     let formats: Vec<&Value> = match json["requested_formats"].as_array() {
         Some(a) if !a.is_empty() => a.iter().collect(),
@@ -310,6 +349,7 @@ fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::R
 pub struct ProbeError {
     pub message: String,
     pub transient: bool,
+    pub status: Option<u16>,
 }
 
 /// Learns the exact length with a one-byte range request.
@@ -319,12 +359,20 @@ pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result:
             ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
             ureq::Error::Transport(t) => !matches!(t.kind(), ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme),
         };
-        ProbeError { message: format!("probing stream length: {e}"), transient }
+        let status = match &e {
+            ureq::Error::Status(code, _) => Some(*code),
+            ureq::Error::Transport(_) => None,
+        };
+        ProbeError { message: format!("probing stream length: {e}"), transient, status }
     })?;
     resp.header("content-range")
         .and_then(|v| v.rsplit('/').next())
         .and_then(|t| t.trim().parse().ok())
-        .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false })
+        .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false, status: None })
+}
+
+fn is_stale_probe_url(error: &ProbeError) -> bool {
+    error.status == Some(403)
 }
 
 pub fn probe_len(url: &str, headers: &[(String, String)]) -> Result<u64> {
@@ -460,28 +508,58 @@ impl Core {
     /// Starts (or joins) the play-while-caching pipeline for a video. At most one job per video exists:
     /// a re-open joins the active one and waits for one that is being stopped.
     pub fn start_stream(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Result<Arc<StreamJob>> {
-        self.require_online()?;
+        self.start_stream_inner(video_id, audio_only, false).map_err(|(err, _)| err)
+    }
+
+    /// Records web refusal while still holding the admission gate. A later
+    /// start cannot race ahead and then inherit the earlier refusal.
+    pub(crate) fn start_stream_for_web(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Option<FailureReason> {
+        self.start_stream_inner(video_id, audio_only, true).err().and_then(|(_, reason)| reason)
+    }
+
+    fn start_stream_inner(self: &Arc<Self>, video_id: &str, audio_only: bool, web: bool) -> std::result::Result<Arc<StreamJob>, (Error, Option<FailureReason>)> {
+        if !web { self.require_online().map_err(|err| (err, None))?; }
         if !valid_video_id(video_id) {
-            return Err(Error::bad("invalid video_id"));
+            return Err((Error::bad("invalid video_id"), None));
         }
         let deadline = Instant::now() + self.tuning().stop_wait;
-        loop {
+        let result = loop {
             let guard = self.streams.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if web {
+                if let Err(err) = self.require_online() { break (Err(err), guard); }
+            }
             match self.admit_existing(video_id, audio_only) {
                 Admit::Join(job) => {
+                    if web { self.clear_web_start_error(video_id); }
                     self.stream_event("info", "stream.joined", &job, json!({"explicit":true}));
-                    return Ok(job);
+                    break (Ok(job), guard);
                 }
-                Admit::Fresh => return self.start_fresh(video_id, audio_only, true),
+                Admit::Fresh => break (self.start_fresh(video_id, audio_only, true, web), guard),
                 Admit::Stopping => {
-                    drop(guard);
                     if Instant::now() >= deadline {
-                        return Err(Error::other("the previous attempt is still stopping; try again in a moment"));
+                        break (Err(Error::other("the previous attempt is still stopping; try again in a moment")), guard);
                     }
+                    drop(guard);
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
-        }
+        };
+        let (result, _guard) = result;
+        if !web { return result.map_err(|err| (err, None)); }
+        result.map_err(|err| {
+            let error = self.log_start_error(video_id, &err);
+            let reason = error.reason;
+            // A stopping job may not have published its terminal phase yet.
+            // Bind the refusal now; polling only uses it after that transition.
+            let after_job = self.stream_job(video_id).map(|job|
+                job.state.lock().unwrap_or_else(|e| e.into_inner()).job_id);
+            let mut errors = self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner());
+            if errors.len() >= MAX_START_ERRORS && !errors.contains_key(video_id) {
+                if let Some(evict) = errors.keys().next().cloned() { errors.remove(&evict); }
+            }
+            errors.insert(video_id.to_owned(), WebStartError { error, after_job });
+            (err, Some(reason))
+        })
     }
 
     /// Admit a durable background intent without borrowing foreground priority.
@@ -514,16 +592,16 @@ impl Core {
             || active >= MAX_STREAMS || !tools.ytdlp.installed || tools.ffmpeg.path.is_none() {
             return Ok(());
         }
-        self.start_fresh(&entry.video_id, entry.variant == "audio", false)?;
+        self.start_fresh(&entry.video_id, entry.variant == "audio", false, false)?;
         Ok(())
     }
 
     /// Explicit playback outranks speculative background downloads: when the concurrency budget is
     /// spent, stop the newest speculative ones (they are queued again and resume later).
-    fn preempt_speculative(&self) -> usize {
+    fn preempt_speculative(&self, unregistered: usize) -> usize {
         let concurrency = self.video.settings().download_concurrency as usize;
         let running: Vec<(String, Arc<RunningJob>)> = self.running.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let over = (running.len() + 1).saturating_sub(concurrency);
+        let over = (running.len() + unregistered).saturating_sub(concurrency);
         if over == 0 {
             return 0;
         }
@@ -547,7 +625,7 @@ impl Core {
         stopped
     }
 
-    fn start_fresh(self: &Arc<Self>, video_id: &str, audio_only: bool, allow_preemption: bool) -> Result<Arc<StreamJob>> {
+    fn start_fresh(self: &Arc<Self>, video_id: &str, audio_only: bool, allow_preemption: bool, web: bool) -> Result<Arc<StreamJob>> {
         let active = self
             .streams
             .jobs
@@ -590,6 +668,7 @@ impl Core {
             video_id: video_id.to_string(),
             hls_dir: hls_dir.clone(),
             state: Mutex::new(StreamState {
+                job_id: NEXT_STREAM_JOB.fetch_add(1, Ordering::Relaxed),
                 phase: "resolving".into(),
                 started_ms: self.now(),
                 variant: variant.clone(),
@@ -599,23 +678,30 @@ impl Core {
                 ..StreamState::default()
             }),
         });
-        // Admission first: a start that cannot get disk space must not preempt background downloads
-        // or touch the previous entry (its row, its protected flag, its partial files).
+        // A web refusal must not register a failed pipeline, touch the previous
+        // entry, or preempt downloads. Native callers retain the legacy job
+        // shape and lifecycle, including the registered failed disk job.
         let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
         if let Ok(short) = self.enforce_caps(estimate) {
             if short > 0 {
+                let message = format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1);
+                if web { return Err(Error::other(message)); }
                 self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
+                self.clear_web_start_error(video_id);
                 self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":self.running_count(),"concurrency":settings.download_concurrency,"preempted_background":0}));
-                self.fail_stream(&job, &Failure::new(FailureReason::DiskSpace, format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1)));
+                self.fail_stream(&job, &Failure::new(FailureReason::DiskSpace, message));
                 return Ok(job);
             }
         }
-        let preempted = if allow_preemption { self.preempt_speculative() } else { 0 };
+        let preempted = if allow_preemption && !web { self.preempt_speculative(1) } else { 0 };
         let _ = std::fs::remove_dir_all(&hls_dir);
         std::fs::create_dir_all(&hls_dir)?;
-        let running_jobs = self.running_count();
-        self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
-        self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
+        let publish = |running_jobs: usize, preempted: usize| {
+            self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
+            self.clear_web_start_error(video_id);
+            self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
+        };
+        if !web { publish(self.running_count(), preempted); }
         // Make the entry visible right away (status downloading) so the UI, the disk caps and the rules see it.
         let decision = retention_for_request(&self.video.rules(), &facts);
         let origin = if old.as_ref().is_some_and(|entry| entry.origin == "background-tab") { "background-tab" } else { "play" };
@@ -627,15 +713,38 @@ impl Core {
         row.rule = decision.rule.clone();
         row.expires_at = self.retention_expiry(self.now(), decision.retention_days);
         row.status = STATUS_DOWNLOADING.into();
-        if let Some(old) = old {
-            // A failed or canceled earlier try (or an index row whose file is gone): start over on the
-            // same row, keeping what the user decided about it.
-            row.protected = old.protected;
-            self.video.delete_entry(&old.id)?;
-        }
-        self.video.insert_entry(&row)?;
+        let claim = if web {
+            #[cfg(test)]
+            if let Some(before_claim) = self.streams.before_web_claim.lock().unwrap().take() {
+                before_claim();
+            }
+            // Hold the scheduler's ownership lock from the check through commit and registration.
+            let claim = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if claim.contains_key(&id) {
+                return Err(Error::Conflict("Muninn is already caching this download; try again in a moment".into()));
+            }
+            self.video.insert_or_replace_entry(&row, old.as_ref())?;
+            Some(claim)
+        } else {
+            if let Some(old) = old {
+                // A failed or canceled earlier try (or an index row whose file is gone): start over on the
+                // same row, keeping what the user decided about it.
+                row.protected = old.protected;
+                self.video.delete_entry(&old.id)?;
+            }
+            self.video.insert_entry(&row)?;
+            None
+        };
         let running = Arc::new(RunningJob { cancel: false.into(), started_at: self.now() });
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), running.clone());
+        let mut claim = claim.unwrap_or_else(|| self.running.lock().unwrap_or_else(|e| e.into_inner()));
+        let running_jobs = claim.len();
+        claim.insert(id.clone(), running.clone());
+        drop(claim);
+        if web {
+            // The directory is ready and the row is committed. This job is already counted.
+            let preempted = if allow_preemption { self.preempt_speculative(0) } else { 0 };
+            publish(running_jobs, preempted);
+        }
         self.stream_event("info", "stream.admitted", &job, json!({"origin":"explicit","queue_position":0}));
         if self.is_offline() {
             self.offline_paused.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
@@ -810,28 +919,42 @@ impl Core {
     }
 
     /// Learns a stream's length, retrying only errors that can pass (network trouble, 5xx, 429).
-    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, cancel: &AtomicBool, tuning: &StreamTuning) -> std::result::Result<u64, Failure> {
+    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, selector: &str, cancel: &AtomicBool, tuning: &StreamTuning, refreshed: &mut Option<Vec<ResolvedStream>>) -> std::result::Result<u64, Failure> {
+        let mut current = st.clone();
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
-            match probe_len_detail(&st.url, &st.headers) {
+            match probe_len_detail(&current.url, &current.headers) {
                 Ok(len) => return Ok(len),
+                Err(e) if is_stale_probe_url(&e) => {
+                    if refreshed.is_none() {
+                        let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
+                            if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
+                                Failure::cancelled()
+                            } else {
+                                failure
+                            }
+                        })?;
+                        *refreshed = Some(fresh.streams);
+                    }
+                    current = refreshed.as_ref().and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id)).cloned().ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
+                    match probe_len_detail(&current.url, &current.headers) {
+                        Ok(len) => return Ok(len),
+                        Err(e) => return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message))),
+                    }
+                }
                 Err(e) => {
                     let again = e.transient && n < tuning.probe_attempts;
                     if again {
                         let backoff = tuning.probe_backoff * n;
                         self.stream_event("warn", "source.probe_retry", job, json!({"probe_attempt":n,"backoff_ms":backoff.as_millis() as u64,"error":self.redact_stream_text(&e.message, &job.video_id)}));
-                        if sleep_unless(cancel, backoff) {
-                            return Err(Failure::cancelled());
-                        }
+                        if sleep_unless(cancel, backoff) { return Err(Failure::cancelled()); }
                     }
                     last = Some(e);
-                    if !again {
-                        break;
-                    }
+                    if !again { break; }
                 }
             }
         }
-        let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false });
+        let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false, status: None });
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
     }
 
@@ -913,10 +1036,11 @@ impl Core {
         let seen_bytes = Arc::new(AtomicBool::new(false));
         let mut keys = Vec::new();
         let mut inputs = Vec::new();
+        let mut refreshed_streams = None;
         for (i, st) in resolved.streams.iter().enumerate() {
             let len = match st.len {
                 Some(l) => l,
-                None => match self.probe_with_retry(job, st, &running.cancel, tuning) {
+                None => match self.probe_with_retry(job, st, &selector, &running.cancel, tuning, &mut refreshed_streams) {
                     Ok(l) => l,
                     Err(f) => {
                         self.drop_sources(&keys);
@@ -924,8 +1048,11 @@ impl Core {
                     }
                 },
             };
+            let source = refreshed_streams.as_ref()
+                .and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id))
+                .unwrap_or(st);
             let key = format!("{}-{}/{}", job.video_id, variant, i);
-            self.streams.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Source { url: st.url.clone(), headers: st.headers.clone(), len, first_byte: Some(seen_bytes.clone()) });
+            self.streams.sources.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), Source { url: source.url.clone(), headers: source.headers.clone(), len, first_byte: Some(seen_bytes.clone()) });
             inputs.push(format!("http://127.0.0.1:{}/s/{}/{}", self.port(), self.token(), key));
             keys.push(key);
         }
@@ -1090,8 +1217,13 @@ impl Core {
         let _ = std::fs::remove_dir_all(self.paths.cache_dir.join("hls"));
     }
 
-    /// Why a start failed before any job existed, as the watch status reports it.
+    /// Why a start failed before any job existed, as the native watch reports it.
     pub(crate) fn record_start_error(&self, video_id: &str, error: &Error) {
+        let error = self.log_start_error(video_id, error);
+        self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_owned(), error);
+    }
+
+    fn log_start_error(&self, video_id: &str, error: &Error) -> StartError {
         let message = self.redact_stream_text(&error.to_string(), video_id);
         let reason = reason_for_start_error(&error.to_string());
         self.log_event(
@@ -1099,7 +1231,26 @@ impl Core {
             "stream.failed",
             json!({"video_id":video_id,"origin":"explicit","phase":"admission","reason":reason.as_str(),"retryable":reason.retryable(),"attempt":0,"elapsed_ms":0,"error":message}),
         );
-        self.streams.errors.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), StartError { reason, message });
+        StartError { reason, message }
+    }
+
+    fn clear_web_start_error(&self, video_id: &str) {
+        self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn web_start_error_count(&self) -> usize {
+        self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub(crate) fn web_start_error(&self, video_id: &str, state: Option<&StreamState>) -> Option<StartError> {
+        let errors = self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner());
+        let refusal = errors.get(video_id)?;
+        match state {
+            None if refusal.after_job.is_none() => Some(refusal.error.clone()),
+            Some(s) if matches!(s.phase.as_str(), "failed" | "canceled") && refusal.after_job == Some(s.job_id) => Some(refusal.error.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -1405,7 +1556,7 @@ mod tests {
 
     fn ytdlp_json(url: &str, with_len: bool) -> String {
         let len = if with_len { ",\"filesize\":1000" } else { "" };
-        format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":360,\"requested_formats\":[{{\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF")
+        format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":360,\"requested_formats\":[{{\"format_id\":\"135\",\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{url}\",\"protocol\":\"http\"{len},\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF")
     }
 
     #[test]
@@ -1582,6 +1733,71 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
 
     #[test]
+    fn http_403_probe_failure_is_classified_as_stale_url() {
+        let (url, _) = probe_server(1, 403);
+        let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(is_stale_probe_url(&error));
+        let (url, _) = probe_server(1, 404);
+        let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(!is_stale_probe_url(&error));
+        let error = ProbeError { message: "transport failed with 403 in diagnostic".into(), transient: true, status: None };
+        assert!(!is_stale_probe_url(&error));
+    }
+
+    #[test]
+    fn a_403_length_probe_refreshes_once_and_probes_the_new_url() {
+        let (url, hits) = probe_server(2, 403);
+        let (replacement, replacement_hits) = probe_server(0, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=ytdlp_json(&replacement, false));
+        let ffmpeg = "printf '%s\\n' \"$@\" > \"$0.args\"\nfor a in \"$@\"; do case \"$a\" in http://127.0.0.1:*/s/*) :;; esac; done\necho out_time_us=1000000\nfor a in \"$@\"; do case \"$a\" in *index.m3u8) idx=\"$a\";; *.partial.mp4) out=\"$a\";; esac; done\nprintf '#EXTM3U\\n#EXTINF:3.0,\\nseg_00000.m4s\\n#EXTINF:3.0,\\nseg_00001.m4s\\n#EXT-X-ENDLIST\\n' > \"$idx\"\necho data > \"$out\"";
+        let r = rig(&body, ffmpeg, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert_eq!(r.ytdlp_calls(), 2, "the refreshed format set is reused by both stream probes");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams are each length-probed once; the fake ffmpeg does not fetch");
+        let args = std::fs::read_to_string(r.bin.path().join("ffmpeg.args")).unwrap();
+        assert_eq!(args.matches("http://127.0.0.1:").count(), 2, "ffmpeg inputs: {args}");
+        assert!(!args.contains(&url) && !args.contains(&replacement), "source URLs must not appear directly in ffmpeg arguments: {args}");
+    }
+
+    #[test]
+    fn a_cancelled_403_refresh_stays_cancelled() {
+        let (url, hits) = probe_server(1, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\nwhile :; do sleep 1; done\nelse\n: > \"$0.resolve\"\n{json}\nfi", json=ytdlp_json(&url, false));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        let started = Instant::now();
+        while hits.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.core.cancel(&job.state.lock().unwrap().entry_id).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "canceled");
+        assert_eq!(r.events("stream.failed").len(), 0);
+    }
+
+    #[test]
+    fn a_403_refresh_rejects_a_different_quality_stream() {
+        let (url, hits) = probe_server(2, 403);
+        let (replacement, replacement_hits) = probe_server(0, 403);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"141\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        wait_for("length probe retry event", || !r.events("stream.retrying").is_empty());
+        let retry = r.events("stream.retrying").remove(0);
+        assert_eq!(retry["reason"], "length_probe_failed", "{}", r.log_text());
+        assert_eq!(retry["error"], "stream URL refresh returned no matching stream after HTTP 403", "{}", r.log_text());
+        // Video is probed first; its 403 refresh fails to find format 135, before audio is probed.
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the original video stream is probed before refresh fails; log: {}", r.log_text());
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement in attempt 1; log: {}", r.log_text());
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "the independent retry may resolve a usable stream; log: {}", r.log_text());
+    }
+
+    #[test]
     fn a_transient_length_probe_failure_is_retried_with_backoff_then_the_stream_starts() {
         let (url, hits) = probe_server(2, 503);
         let r = rig(&ytdlp_json(&url, false), FFMPEG_OK, None);
@@ -1686,6 +1902,39 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
 
     #[test]
+    fn web_busy_refusal_survives_the_stopping_job_becoming_canceled() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        r.core.streams.tuning.lock().unwrap().stop_wait = Duration::ZERO;
+        let id = "tt_123456789012345";
+        let entry = entry_id(id, "360");
+        let job = Arc::new(StreamJob {
+            video_id: id.into(),
+            hls_dir: r.core.paths.cache_dir.join("stopping"),
+            state: Mutex::new(StreamState {
+                job_id: 1, phase: "caching".into(), entry_id: entry.clone(),
+                ..StreamState::default()
+            }),
+        });
+        r.core.streams.jobs.lock().unwrap().insert(id.into(), job.clone());
+        // Control the transition explicitly instead of racing a real worker.
+        r.core.running.lock().unwrap().insert(entry.clone(), Arc::new(RunningJob {
+            cancel: true.into(), started_at: r.core.now(),
+        }));
+        let opened = r.core.watch_open_for_web(id, false).unwrap();
+        assert_eq!(opened["playback"]["phase"], "caching", "do not mask a live job");
+        {
+            let mut state = job.state.lock().unwrap();
+            state.phase = "canceled".into();
+            state.reason = Some("canceled".into());
+        }
+        r.core.running.lock().unwrap().remove(&entry);
+        let polled = r.core.watch_status_for_web(id);
+        assert_eq!(polled["playback"]["reason"], "busy");
+        assert_eq!(polled["playback"]["retryable"], true);
+        assert_eq!(r.core.watch_status(id)["playback"]["reason"], "canceled");
+    }
+
+    #[test]
     fn concurrent_opens_and_retries_yield_exactly_one_active_job() {
         let r = rig(&ytdlp_json("http://127.0.0.1:9/v", true), FFMPEG_HANG, None);
         r.core.streams.tuning.lock().unwrap().no_first_bytes_timeout = Duration::from_secs(60);
@@ -1780,6 +2029,109 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
 
     #[test]
+    fn web_watch_does_not_replace_a_download_that_completes_during_admission() {
+        use std::sync::mpsc;
+
+        struct FinishingDownload(Mutex<mpsc::Receiver<()>>);
+        impl Runner for FinishingDownload {
+            fn run(&self, spec: &JobSpec, events: &mut dyn FnMut(Event), _: &AtomicBool) -> std::result::Result<(), String> {
+                // Publish the final path before completion so eligibility hinges on status, not a path change.
+                events(Event::Info { format_id: "single".into(), height: Some(360), ext: "mp4".into(), expected_bytes: Some(8) });
+                self.0.lock().unwrap().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+                let path = spec.out_dir.join(format!("{}.mp4", spec.entry_id));
+                std::fs::write(&path, b"complete").map_err(|e| e.to_string())?;
+                events(Event::Done { height: Some(360), ext: "mp4".into(), path: path.display().to_string() });
+                Ok(())
+            }
+        }
+
+        // TikTok watch metadata is supplied by capture; do not launch a metadata worker.
+        let id = "tt_123456789012345";
+        let (finish, gate) = mpsc::channel();
+        let r = rig("exit 1", FFMPEG_OK, Some(Arc::new(FinishingDownload(Mutex::new(gate)))));
+        let core = &r.core;
+        let mut settings = core.video.settings();
+        settings.watch_height = 360;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        let mut row = EntryRow::new(id, "360", "360", "manual", core.now());
+        row.protected = true;
+        core.video.insert_entry(&row).unwrap();
+        core.start_queued();
+        let path = core.paths.library_dir.join(format!("{}.mp4", row.id));
+        wait_for("regular worker to publish its output path", || {
+            let incumbent = core.video.get_entry(&row.id).unwrap().unwrap();
+            incumbent.status == STATUS_DOWNLOADING && incumbent.file_path.as_deref() == path.to_str()
+        });
+
+        // Let the regular worker complete and release its claim after Watch has
+        // checked the incumbent but before Watch tries to replace the row.
+        let weak = Arc::downgrade(core);
+        let entry = row.id.clone();
+        *core.streams.before_web_claim.lock().unwrap() = Some(Box::new(move || {
+            let core = weak.upgrade().unwrap();
+            assert!(core.is_running(&entry));
+            finish.send(()).unwrap();
+            wait_for("regular worker to release its claim", || !core.is_running(&entry));
+            assert!(core.video.get_entry(&entry).unwrap().unwrap().is_complete());
+        }));
+        let opened = core.watch_open_for_web(id, false).unwrap();
+        let playback = &opened["playback"];
+        assert_eq!(playback["state"], "cached");
+        assert_eq!(playback["kind"], "file");
+        assert_eq!(playback["entry_id"].as_str(), Some(row.id.as_str()));
+        assert_eq!(playback["ready"], true);
+        let saved = core.video.get_entry(&row.id).unwrap().unwrap();
+        assert!(saved.is_complete() && saved.protected);
+        assert_eq!(saved.file_path.as_deref(), path.to_str());
+        assert_eq!(std::fs::read(path).unwrap().as_slice(), b"complete");
+        assert!(core.stream_job(id).is_none());
+        assert_eq!(core.running_count(), 0);
+        assert_eq!(r.ytdlp_calls(), 0);
+    }
+
+    #[test]
+    fn web_watch_write_failure_does_not_preempt_a_speculative_download() {
+        let runner = Arc::new(Endless(AtomicUsize::new(0)));
+        let r = rig("exit 1", FFMPEG_OK, Some(runner.clone()));
+        let core = &r.core;
+        let mut settings = core.video.settings();
+        settings.download_concurrency = 1;
+        settings.auto_prefetch = true;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        let speculative = EntryRow::new("bbbbbbbbbbb", "360", "360", "prefetch", core.now());
+        core.video.insert_entry(&speculative).unwrap();
+        core.start_queued();
+        wait_for("speculative download running", || runner.0.load(Ordering::SeqCst) == 1);
+        let worker = core.running.lock().unwrap().get(&speculative.id).unwrap().clone();
+        let partial = core.paths.video_dir.join(format!("{}.mp4.part", speculative.id));
+        std::fs::write(&partial, b"partial").unwrap();
+
+        let id = "tt_123456789012345";
+        let db = rusqlite::Connection::open(core.paths.db_dir.join("video.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_watch_entry BEFORE INSERT ON entries WHEN NEW.video_id = '{id}'
+             BEGIN SELECT RAISE(ABORT, 'entry write blocked'); END;"
+        )).unwrap();
+        let opened = core.watch_open_for_web(id, true).unwrap();
+        let canceled = worker.cancel.load(Ordering::SeqCst);
+        let running = core.is_running(&speculative.id);
+        let row = core.video.get_entry(&speculative.id).unwrap().unwrap();
+        let partial_exists = partial.exists();
+        core.shutdown();
+        wait_for("speculative download shutdown", || !core.is_running(&speculative.id));
+
+        assert_eq!(opened["playback"]["state"], "error");
+        assert!(opened["playback"]["error"].as_str().is_some_and(|s| s.contains("entry write blocked")));
+        assert!(core.stream_job(id).is_none());
+        assert!(!canceled && running, "a refused Watch must leave the speculative worker running");
+        assert_eq!(row.status, STATUS_DOWNLOADING, "the speculative entry must not be requeued");
+        assert!(partial_exists, "the worker's partial output must survive the refused Watch");
+        assert!(r.events("download.preempted").is_empty());
+    }
+
+    #[test]
     fn explicit_playback_preempts_speculative_prefetch_when_slots_are_saturated() {
         let runner = Arc::new(Endless(AtomicUsize::new(0)));
         let r = rig(&ytdlp_json("http://127.0.0.1:9/v", true), FFMPEG_HANG, Some(runner.clone()));
@@ -1812,6 +2164,11 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn failed_disk_admission_keeps_the_previous_entry_and_does_not_preempt_downloads() {
+        check_disk_refusal(false);
+        check_disk_refusal(true);
+    }
+
+    fn check_disk_refusal(web: bool) {
         let runner = Arc::new(Endless(AtomicUsize::new(0)));
         let r = rig(&ytdlp_json("http://127.0.0.1:9/v", true), FFMPEG_HANG, Some(runner.clone()));
         let mut s = r.core.video.settings();
@@ -1830,14 +2187,92 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         r.core.video.insert_entry(&failed).unwrap();
         s.min_free_bytes = 1 << 60;
         r.core.video.put_settings(&s).unwrap();
-        let job = r.core.start_stream(ID, false).unwrap();
-        wait_terminal(&job);
-        assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("disk_space"));
+        let now = r.core.now();
+        for kind in [crate::content::KIND_META, crate::content::KIND_COMMENTS] {
+            r.core.content.put_json(kind, ID, &json!({}), Some(60_000), now).unwrap();
+        }
+        let status = if web { r.core.watch_open_for_web(ID, false) } else { r.core.watch_open(ID, false) }.unwrap();
+        assert_eq!(status["playback"]["reason"], "disk_space", "web={web}");
+        assert_eq!(status["playback"]["retryable"], true, "web={web}");
+        assert_eq!(r.core.stream_job(ID).is_none(), web, "only native registers the failed job");
         assert!(r.events("download.preempted").is_empty(), "a refused start must not stop other downloads");
         assert_eq!(r.core.video.get_entry("bbbbbbbbbbb.360").unwrap().unwrap().status, STATUS_DOWNLOADING);
+        let download = r.core.running.lock().unwrap().get("bbbbbbbbbbb.360").cloned().expect("the download keeps running");
+        assert!(!download.cancel.load(Ordering::SeqCst), "the download was not asked to stop");
         let row = r.core.video.get_entry(&format!("{ID}.{variant}")).unwrap().expect("the previous entry survives a refused start");
         assert!(row.protected, "and keeps the library flag");
+        assert_eq!(row.origin, failed.origin, "the protected row was not replaced");
         r.core.shutdown();
+    }
+
+    #[test]
+    fn disk_admission_rejections_only_retain_bounded_start_errors() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        let mut settings = r.core.video.settings();
+        settings.min_free_bytes = 1 << 60;
+        settings.max_disk_bytes = 250_000_000;
+        r.core.video.put_settings(&settings).unwrap();
+        // TikTok watch metadata is supplied by capture; these opens use no network.
+        for n in 0..MAX_START_ERRORS + 22 {
+            let id = format!("tt_{n:015}");
+            let status = r.core.watch_open_for_web(&id, false).unwrap();
+            assert_eq!(status["playback"]["reason"], "disk_space");
+            assert_eq!(r.core.watch_status_for_web(&id)["playback"]["reason"], "disk_space");
+        }
+        assert_eq!(r.core.web_start_error_count(), MAX_START_ERRORS);
+        assert!(r.core.streams.jobs.lock().unwrap().is_empty());
+        assert!(r.core.video.list_entries().unwrap().is_empty());
+        assert_eq!(r.ytdlp_calls(), 0);
+    }
+
+    #[test]
+    fn native_watch_keeps_loading_and_failed_hls_shapes_on_disk_rejection() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        let core = &r.core;
+        let mut settings = core.video.settings();
+        settings.min_free_bytes = 1 << 60;
+        core.video.put_settings(&settings).unwrap();
+        // Metadata for TikTok comes only from capture, not a worker.
+        let id = "tt_123456789012345";
+        let idle = json!({
+            "video_id": id, "meta_state": "loading", "meta_error": null,
+            "comments_loading": false, "comments_count": 0, "has_more_comments": false,
+            "playback": {"state": "none", "ready": false},
+            "completion_policy": core.completion_policy(id),
+        });
+        assert!(core.watch_status(id) == idle, "native Watch idle shape changed");
+        let opened = core.watch_open(id, true).unwrap();
+        let playback = &opened["playback"];
+        let expected_url = format!("/h/{}/{id}.audio/index.m3u8", core.token());
+        // Do not include the native URL in assertion output.
+        assert!(playback["url_path"].as_str() == Some(expected_url.as_str()), "wrong native HLS path");
+        assert!(playback["error"].as_str().is_some_and(|s| s.starts_with("not enough disk:")));
+        assert!(playback["started_ms"].as_i64().is_some());
+        let mut expected = idle;
+        expected["playback"] = json!({
+            "state": "error", "phase": "failed", "kind": "hls", "entry_id": format!("{id}.audio"),
+            "variant": "audio", "height": null, "ready": false, "progress": 0.0,
+            "error": playback["error"], "reason": "disk_space", "retryable": true, "attempt": 1,
+            "segments": 0, "duration_seconds": null, "audio_only": true, "url_path": expected_url,
+            "started_ms": playback["started_ms"], "start_budget_ms": core.tuning().worst_case_start().as_millis() as u64,
+            "first_segment_ms": null, "time_to_first_segment_ms": null,
+        });
+        assert!(opened == expected, "native watch open shape changed");
+        assert!(core.watch_status(id) == expected, "native watch poll shape changed");
+        assert!(core.stream_job(id).is_some(), "native refusal retains the failed job");
+        assert_eq!(core.running_count(), 0, "refusal never starts a pipeline");
+        let web_opened = core.watch_open_for_web(id, true).unwrap();
+        let web_message = &web_opened["playback"]["error"];
+        assert!(web_message.as_str().is_some_and(|s| s.contains("not enough disk")));
+        let web_error = json!({
+            "state": "error", "ready": false, "error": web_message, "reason": "disk_space", "retryable": true,
+        });
+        assert!(web_opened["playback"] == web_error, "web disk error shape changed");
+        assert!(core.watch_status_for_web(id)["playback"] == web_error, "web disk poll shape changed");
+        for n in 0..=MAX_START_ERRORS {
+            core.watch_open_for_web(&format!("tt_{n:015}"), true).unwrap();
+        }
+        assert!(core.watch_status(id) == expected, "web error eviction changed native poll shape");
     }
 
     #[test]

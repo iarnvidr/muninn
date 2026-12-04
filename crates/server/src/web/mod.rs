@@ -16,6 +16,9 @@ use serde_json::json;
 use std::{collections::HashMap, net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tower::ServiceExt;
 
+mod playback;
+mod projection;
+
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_SESSIONS: usize = 32;
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
@@ -104,6 +107,7 @@ struct WebState {
     config: Config,
     inner: Router,
     sessions: Mutex<Sessions>,
+    cached_durations: playback::CachedDurations,
 }
 type App = Arc<WebState>;
 fn error(status: StatusCode, text: &str) -> Response {
@@ -181,7 +185,8 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
     let state = Arc::new(WebState { inner: muninn_server::router(core.clone()), core, config,
-        sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }) });
+        sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }),
+        cached_durations: Default::default() });
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/app/") }))
         .route("/health", get(|| async { Json(json!({"ok":true,"mode":"server-pwa","version":muninn_core::VERSION})) }))
@@ -212,6 +217,7 @@ fn asset(file: &str) -> Response {
         "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../ui/pwa/app.js")),
         "model.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../ui/pwa/model.js")),
         "store.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../ui/pwa/store.js")),
+        "hls.min.js" => ("text/javascript; charset=utf-8", muninn_ui_assets::HLS_JS.as_bytes()),
         "style.css" => ("text/css; charset=utf-8", include_bytes!("../../../../ui/pwa/style.css")),
         // Serve the desktop stylesheet verbatim: the PWA must share the native shell.
         "desktop.css" => ("text/css; charset=utf-8", include_bytes!("../../../../ui/style.css")),
@@ -293,7 +299,11 @@ fn allowed(method: &Method, path: &str) -> bool {
         // Existing Core IDs are video_id.variant (for example aaaaaaaaaaa.720).
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'));
     match parts.as_slice() {
-        ["api", "entries" | "feeds" | "jobs" | "tools"] => read,
+        ["api", "entries" | "feeds" | "jobs" | "tools" | "library"] => read,
+        ["api", "search"] => *method == Method::POST,
+        ["api", "video", video] => read && muninn_core::util::valid_video_id(video),
+        ["api", "watch", ..] => playback::route(method, path).is_some(),
+        ["api", "ingest", "playback"] => *method == Method::POST,
         ["api", "entries" | "feeds", entry] => read && id(entry),
         ["api", "cache"] => *method == Method::POST,
         ["api", "entries", entry, "retry" | "cancel" | "promote"] => *method == Method::POST && id(entry),
@@ -326,8 +336,19 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
             Ok(bytes) => bytes,
             Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
         };
+        if parts.uri.path() == "/api/ingest/playback" {
+            return tokio::task::spawn_blocking(move || playback::ingest(&state.core, &state.cached_durations, &bytes))
+                .await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Could not record playback"));
+        }
         req = Request::from_parts(parts, Body::from(bytes));
     }
+    if playback::route(req.method(), req.uri().path()).is_some() {
+        return playback::serve(&state, req).await;
+    }
+    projection::serve(&state, req).await
+}
+
+async fn forward(state: &WebState, mut req: Request) -> Response {
     req.headers_mut().insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
     req.headers_mut().insert(header::AUTHORIZATION,
         format!("Bearer {}", state.core.token()).parse().expect("core token is ASCII"));
