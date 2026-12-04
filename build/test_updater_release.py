@@ -2,7 +2,7 @@ import json, unittest, sys, tempfile, os
 from pathlib import Path
 import subprocess
 sys.path.insert(0, str(Path(__file__).parent))
-from updater_release import stable, make_feed, release_notes, validate_feed, verify_source_version
+from updater_release import MAX_NOTES_SIZE, stable, make_feed, release_notes, validate_feed, verify_source_version
 
 class UpdaterReleaseTests(unittest.TestCase):
     def test_stable_only(self):
@@ -49,11 +49,28 @@ class UpdaterReleaseTests(unittest.TestCase):
             (notes / "1.2.3.md").unlink()
             subprocess.run(command, check=True)
             self.assertEqual(json.loads(output.read_text())["notes"], "Muninn 1.2.3")
+            for empty_notes in ("", " \t\n"):
+                (notes / "1.2.3.md").write_text(empty_notes)
+                self.assertEqual(release_notes("1.2.3", notes), "Muninn 1.2.3")
             (notes / "1.2.3.md").write_text("line\n" * 5000)
             subprocess.run(command, check=True)
             feed = json.loads(output.read_text())
             self.assertLessEqual(len(feed["notes"].encode()), 16 * 1024)
             self.assertTrue(feed["notes"].endswith("[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"))
+            suffix = "\n\n[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"
+            for source, expected_nonempty in (
+                ("a" * 20000, True),
+                ("a" * (MAX_NOTES_SIZE - len(suffix.encode()) - 1) + "€" + "b" * 1000, True),
+                ("first line\n" + "second line " * 2000 + "\nthird line", True),
+            ):
+                (notes / "1.2.3.md").write_text(source)
+                result = release_notes("1.2.3", notes)
+                result.encode("utf-8").decode("utf-8")
+                self.assertLessEqual(len(result.encode("utf-8")), MAX_NOTES_SIZE)
+                self.assertTrue(result.endswith(suffix))
+                self.assertTrue(result[:-len(suffix)])
+            (notes / "1.2.3.md").write_text("first line\n" + "second line " * 2000 + "\nthird line")
+            self.assertEqual(release_notes("1.2.3", notes).split(suffix)[0], "first line")
 
     def test_release_notes_rejects_traversal_version(self):
         from unittest.mock import patch

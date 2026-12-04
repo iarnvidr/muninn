@@ -52,12 +52,17 @@ def release_notes(version, notes_dir=None):
     try:
         notes = path.read_text()
     except FileNotFoundError:
+        notes = ""
+    if not notes.strip():
         notes = f"Muninn {version}"
     if len(notes.encode("utf-8")) > MAX_NOTES_SIZE:
         suffix = f"\n\n[Full release notes]({RELEASE_URL.format(version)})"
         budget = MAX_NOTES_SIZE - len(suffix.encode("utf-8"))
-        notes = notes.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
-        notes = notes.rsplit("\n", 1)[0] + suffix
+        prefix = notes.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+        last_newline = prefix.rfind("\n")
+        if last_newline >= 0:
+            prefix = prefix[:last_newline]
+        notes = prefix + suffix
     return notes
 
 def make_feed(version, url, signature, pub_date=None, notes_dir=None):
