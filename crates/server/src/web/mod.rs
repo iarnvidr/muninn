@@ -222,6 +222,7 @@ fn asset(file: &str) -> Response {
         "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../ui/pwa/app.js")),
         "model.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../ui/pwa/model.js")),
         "store.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../ui/pwa/store.js")),
+        "hls.min.js" => ("text/javascript; charset=utf-8", muninn_ui_assets::HLS_JS.as_bytes()),
         "style.css" => ("text/css; charset=utf-8", include_bytes!("../../../../ui/pwa/style.css")),
         // Serve the desktop stylesheet verbatim: the PWA must share the native shell.
         "desktop.css" => ("text/css; charset=utf-8", include_bytes!("../../../../ui/style.css")),
