@@ -955,29 +955,29 @@
     const finite = value => Number.isFinite(value) ? value : null;
     const ranges = name => ready ? mediaRanges(video, name).slice(0, 8).map(([start, end]) => [finite(start), finite(end)]) : [];
     const allowed = ['video_id', 'entry_id', 'container', 'kind', 'source_instance', 'window_offset', 'original_time', 'local_compatibility', 'reason', 'version', 'resume_target', 'resume_pending', 'resume_done'];
-    const sample = Object.fromEntries(allowed.filter(key => fields && Object.hasOwn(fields, key)).map(key => [key, fields[key]]));
+    const numeric = new Set(['window_offset', 'original_time', 'resume_target']);
+    const boolean = new Set(['resume_pending', 'resume_done']);
+    const sample = Object.fromEntries(allowed.filter(key => fields && Object.hasOwn(fields, key)).map(key => {
+      const value = fields[key];
+      if (numeric.has(key)) return [key, finite(value)];
+      if (boolean.has(key)) return [key, typeof value === 'boolean' ? value : null];
+      if (key === 'local_compatibility') return [key, typeof value === 'boolean' ? value : null];
+      return [key, typeof value === 'string' ? value.slice(0, 64) : null];
+    }));
     Object.assign(sample, {
       sampled_at: Date.now(), time: ready ? finite(video.currentTime) : null, duration: ready ? finite(video.duration) : null,
       ready_state: video.readyState, network_state: video.networkState, paused: video.paused, seeking: video.seeking,
-      decoded_frames: ready ? finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount) : null,
+      decoded_frames: ready ? (() => { try { return finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount); } catch (_) { return finite(video.webkitDecodedFrameCount); } })() : null,
       buffered: ranges('buffered'), seekable: ranges('seekable'),
     });
     let json = JSON.stringify(sample);
-    while (json.length > 3900 && (sample.buffered.length || sample.seekable.length)) {
-      if (sample.buffered.length >= sample.seekable.length) sample.buffered.pop(); else sample.seekable.pop();
-      json = JSON.stringify(sample);
-    }
-    if (json.length > 3900) {
-      for (const [key, value] of Object.entries(sample)) {
-        if (typeof value === 'string') sample[key] = value.slice(0, 64);
+    for (const key of ['buffered', 'seekable', 'entry_id', 'source_instance', 'reason', 'version', 'video_id', 'container', 'kind', 'window_offset', 'original_time', 'local_compatibility', 'resume_target', 'resume_pending', 'resume_done']) {
+      while (json.length > 3900 && Array.isArray(sample[key]) && sample[key].length) {
+        sample[key].pop(); json = JSON.stringify(sample);
       }
-      json = JSON.stringify(sample);
+      if (json.length > 3900 && Object.hasOwn(sample, key)) { delete sample[key]; json = JSON.stringify(sample); }
     }
-    for (const key of ['source_instance', 'reason', 'buffered', 'seekable', 'decoded_frames', 'duration', 'ready_state', 'network_state', 'paused', 'seeking', 'sampled_at', 'time']) {
-      if (json.length <= 3900) break;
-      delete sample[key];
-      json = JSON.stringify(sample);
-    }
+    if (json.length > 3900) return { sampled_at: Date.now(), time: null, duration: null, ready_state: null, network_state: null, paused: null, seeking: null, decoded_frames: null, buffered: [], seekable: [] };
     return JSON.parse(json);
   }
 

@@ -46,14 +46,27 @@ test('playback stall samples are bounded and source scoped', () => {
   assert.equal('url_path' in unsafe, false);
 });
 
-test('playback stall samples cap oversized fields while preserving numeric core fields', () => {
+test('playback stall samples cap hostile values and recover from a throwing quality getter', () => {
   const video = { readyState: 1, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
-    buffered: { length: 0 }, seekable: { length: 0 } };
-  const sample = L.playbackStallSample(video, { source_instance: 'i'.repeat(10000), resume: 'r'.repeat(10000), reason: 's'.repeat(10000) });
+    buffered: { length: 10000, start: i => i, end: i => i + 1 }, seekable: { length: 10000, start: i => i, end: i => i + 1 },
+    webkitDecodedFrameCount: 17, getVideoPlaybackQuality() { throw Error('unsupported'); } };
+  const sample = L.playbackStallSample(video, {
+    video_id: 'v'.repeat(10000), source_instance: { nested: 'private' }, reason: 'r'.repeat(10000),
+    version: NaN, window_offset: Infinity, resume_target: 7, resume_pending: 'yes', resume_done: true,
+  });
   assert.ok(JSON.stringify(sample).length <= 3900);
   assert.equal(sample.time, 42);
   assert.equal(sample.duration, 90);
   assert.equal(sample.ready_state, 1);
+  assert.equal(sample.decoded_frames, 17);
+  for (const value of Object.values(sample)) {
+    if (Array.isArray(value)) for (const pair of value) assert.ok(pair.every(item => item === null || typeof item === 'number'));
+    else assert.ok(value === null || ['string', 'number', 'boolean'].includes(typeof value));
+  }
+  assert.ok(sample.video_id.length <= 64);
+  assert.equal(sample.source_instance, null);
+  assert.equal(sample.version, null);
+  assert.equal(sample.resume_pending, null);
 });
 
 test('playback diagnostics do not query native ranges before metadata', () => {
