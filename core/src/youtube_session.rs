@@ -182,7 +182,11 @@ mod tests {
         let events = core.logs(100).to_string();
         assert!(events.contains("SID") && events.contains("12345"));
         assert!(!events.contains("synthetic-secret"));
-        assert!(!events.contains(&std::env::var("HOME").unwrap_or_default()));
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                assert!(!events.contains(&home));
+            }
+        }
     }
 
     #[test]

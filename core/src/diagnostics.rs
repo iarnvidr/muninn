@@ -350,7 +350,14 @@ mod tests {
     }
     #[test]
     fn exported_helper_diagnostics_include_safe_status_without_paths_or_cookies() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let helper_path = bin.join("yt-dlp");
+        std::fs::write(&helper_path, "#!/bin/sh\nif [ \"$1\" = --version ]; then\n    echo 2025.01.01\nfi\n").unwrap();
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = dir.path().join("helper.zip");
         export(dir.path(), &output).unwrap();
         let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
@@ -358,9 +365,10 @@ mod tests {
         archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
         let value: Value = serde_json::from_str(&report).unwrap();
         let helper = &value["helper"];
-        assert!(helper.get("version").is_some());
+        assert_eq!(helper["version"], "2025.01.01");
         assert!(helper.get("js_runtime_available").is_some());
         let text = helper.to_string();
+        assert!(!text.contains(&helper_path.to_string_lossy().to_string()));
         assert!(!text.contains("path"));
         assert!(!text.to_lowercase().contains("cookie"));
     }
