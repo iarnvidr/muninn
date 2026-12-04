@@ -17,7 +17,7 @@ from thumbnails import safe_cover_url, remember_covers, image_type, PublicResolv
 from collections import OrderedDict
 import socket
 from unittest.mock import patch
-from gateway import validate_request, authenticated, trusted_owner, internal_identity_headers, upstream_headers, proxy, browser_worker, desktop_path
+from gateway import validate_request, authenticated, trusted_owner, internal_identity_headers, upstream_headers, proxy, browser_worker, desktop_path, create_app, boundary
 from policy import *
 
 
@@ -261,6 +261,33 @@ class GatewayAutheliaTests(unittest.TestCase):
         self.assertEqual(headers["X-Muninn-Gateway-Auth"], "a" * 64)
         self.assertNotIn("Cookie", headers)
 
+
+
+class DesktopDisabledAppTests(unittest.IsolatedAsyncioTestCase):
+    async def test_token_legacy_app_has_no_desktop_hooks_and_health_is_anonymous(self):
+        env = {"MUNINN_WEB_ORIGIN": "https://muninn-preview.test",
+               "MUNINN_WEB_AUTH": "token",
+               "MUNINN_PREVIEW_LEGACY_BROWSER": "1"}
+        with patch.dict(os.environ, env, clear=False):
+            os.environ.pop("MUNINN_DESKTOP_URL", None)
+            os.environ.pop("MUNINN_DESKTOP_TOKEN", None)
+            app = create_app()
+        self.assertEqual(len(app.cleanup_ctx), 1)
+        self.assertFalse(app["desktop_enabled"])
+        self.assertNotIn("/api/sources", {route.resource.canonical for route in app.router.routes()})
+
+        class Response:
+            status = 200
+            headers = CIMultiDict()
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def json(self): return {"ok": True}
+
+        request = make_mocked_request("GET", "/health", headers={"Host": "muninn-preview.test"}, app=app)
+        request.app["http"] = SimpleNamespace(get=lambda *args, **kwargs: Response())
+        response = await boundary(request, lambda req: web.json_response({"ok": True}))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.json(), {"ok": True})
 
 
 class DisabledGatewayCompatibilityTests(unittest.IsolatedAsyncioTestCase):
