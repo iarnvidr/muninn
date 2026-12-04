@@ -312,7 +312,8 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let helper_path = bin.join("yt-dlp");
         let hit_count = dir.path().join("hits");
-        std::fs::write(&helper_path, format!("#!/bin/sh\necho hit >> '{}'\nif [ \"$1\" = --version ]; then\n    echo '2025.01.01 SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
+        std::fs::write(&helper_path, format!("#!/bin/sh\necho hit >> '{}'\nif [ \"$1\" = --version ]; then\n    echo '2025.01.01'
+echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = dir.path().join("helper.zip");
         export(dir.path(), &output).unwrap();
