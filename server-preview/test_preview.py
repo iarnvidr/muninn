@@ -265,13 +265,15 @@ class GatewayAutheliaTests(unittest.TestCase):
 
 class DesktopDisabledAppTests(unittest.IsolatedAsyncioTestCase):
     async def test_token_legacy_app_has_no_desktop_hooks_and_health_is_anonymous(self):
-        env = {"MUNINN_WEB_ORIGIN": "https://muninn-preview.test",
-               "MUNINN_WEB_AUTH": "token",
-               "MUNINN_PREVIEW_LEGACY_BROWSER": "1"}
-        with patch.dict(os.environ, env, clear=False):
-            os.environ.pop("MUNINN_DESKTOP_URL", None)
-            os.environ.pop("MUNINN_DESKTOP_TOKEN", None)
-            app = create_app()
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "token"
+            token_file.write_text("test-token")
+            env = {"MUNINN_WEB_ORIGIN": "https://muninn-preview.test",
+                   "MUNINN_WEB_AUTH": "token",
+                   "MUNINN_WEB_TOKEN_FILE": str(token_file),
+                   "MUNINN_PREVIEW_LEGACY_BROWSER": "1"}
+            with patch.dict(os.environ, env, clear=True):
+                app = create_app()
         self.assertEqual(len(app.cleanup_ctx), 1)
         self.assertFalse(app["desktop_enabled"])
         self.assertNotIn("/api/sources", {route.resource.canonical for route in app.router.routes()})
