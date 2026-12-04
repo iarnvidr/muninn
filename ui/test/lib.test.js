@@ -56,6 +56,31 @@ test('playback stall samples coerce hostile paused and seeking getters to primit
   assert.equal(JSON.stringify(sample).includes('unsafe'), false);
 });
 
+test('playback stall samples safely reject hostile native values in every sampled field', () => {
+  const throwing = { valueOf() { throw Error('valueOf'); }, toString() { throw Error('toString'); } };
+  const hostile = [Symbol('hostile'), throwing, 1n, function hostile() {}];
+  for (const value of hostile) {
+    const video = { readyState: 2, currentTime: 1, duration: 2, networkState: 2, paused: false, seeking: false,
+      webkitDecodedFrameCount: 3, getVideoPlaybackQuality() { return { totalVideoFrames: value }; },
+      buffered: { length: 1, start: () => value, end: () => 1 }, seekable: { length: 1, start: () => 0, end: () => value } };
+    for (const name of ['readyState', 'currentTime', 'duration', 'networkState', 'paused', 'seeking', 'webkitDecodedFrameCount']) {
+      Object.defineProperty(video, name, { configurable: true, get: () => value });
+    }
+    let sample;
+    assert.doesNotThrow(() => { sample = L.playbackStallSample(video, {}); });
+    assert.ok(JSON.stringify(sample).length < 4000);
+    assert.equal(sample.ready_state, null);
+    assert.equal(sample.time, null);
+    assert.equal(sample.duration, null);
+    assert.equal(sample.network_state, null);
+    assert.equal(sample.paused, null);
+    assert.equal(sample.seeking, null);
+  }
+  const video = { readyState: 2, currentTime: 1, duration: 2,
+    buffered: { get length() { return Symbol('length'); } }, seekable: { length: 1, start: () => 0, end: () => 1 } };
+  assert.doesNotThrow(() => L.playbackStallSample(video, {}));
+});
+
 test('playback stall samples survive throwing native media getters and range methods', () => {
   const makeVideo = () => ({ readyState: 2, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
     buffered: { length: 1, start: () => 0, end: () => 5 }, seekable: { length: 1, start: () => 0, end: () => 90 } });

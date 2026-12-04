@@ -963,36 +963,40 @@
   }
 
   function playbackStallSample(video, fields) {
-    const read = (key, fallback = null) => { try { return video[key]; } catch (_) { return fallback; } };
-    const readyState = read('readyState');
-    const ready = Number(readyState) >= 1;
-    const finite = value => Number.isFinite(value) ? value : null;
+    const safeNumber = read => { try { const value = read(); return typeof value === 'number' && Number.isFinite(value) ? value : null; } catch (_) { return null; } };
+    const safeBool = read => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch (_) { return null; } };
+    const readyState = safeNumber(() => video.readyState);
+    const ready = readyState !== null && readyState >= 1;
     const ranges = name => {
       if (!ready) return [];
-      try {
-        const nativeRanges = read(name);
-        const length = nativeRanges && nativeRanges.length;
-        const result = [];
-        for (let i = 0; i < Math.min(length, 8); i++) result.push([finite(nativeRanges.start(i)), finite(nativeRanges.end(i))]);
-        return result;
-      } catch (_) { return []; }
+      const nativeRanges = (() => { try { return video[name]; } catch (_) { return null; } })();
+      const length = safeNumber(() => nativeRanges && nativeRanges.length);
+      if (length === null) return [];
+      const result = [];
+      for (let i = 0; i < Math.min(length, 8); i++) result.push([
+        safeNumber(() => nativeRanges.start(i)), safeNumber(() => nativeRanges.end(i)),
+      ]);
+      return result;
     };
     const allowed = ['video_id', 'entry_id', 'container', 'kind', 'source_instance', 'window_offset', 'original_time', 'local_compatibility', 'reason', 'version', 'resume_target', 'resume_pending', 'resume_done'];
     const numeric = new Set(['window_offset', 'original_time', 'resume_target']);
     const boolean = new Set(['resume_pending', 'resume_done']);
     const sample = Object.fromEntries(allowed.filter(key => fields && Object.hasOwn(fields, key)).map(key => {
       const value = fields[key];
-      if (numeric.has(key)) return [key, finite(value)];
+      if (numeric.has(key)) return [key, typeof value === 'number' && Number.isFinite(value) ? value : null];
       if (boolean.has(key)) return [key, typeof value === 'boolean' ? value : null];
       if (key === 'local_compatibility') return [key, typeof value === 'boolean' ? value : null];
       return [key, typeof value === 'string' ? value.slice(0, 64) : null];
     }));
     Object.assign(sample, {
-      sampled_at: Date.now(), time: ready ? finite(read('currentTime')) : null, duration: ready ? finite(read('duration')) : null,
-      ready_state: finite(readyState), network_state: finite(read('networkState')),
-      paused: (() => { const value = read('paused'); return typeof value === 'boolean' ? value : null; })(),
-      seeking: (() => { const value = read('seeking'); return typeof value === 'boolean' ? value : null; })(),
-      decoded_frames: ready ? (() => { try { return finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount); } catch (_) { return finite(video.webkitDecodedFrameCount); } })() : null,
+      sampled_at: Date.now(), time: ready ? safeNumber(() => video.currentTime) : null, duration: ready ? safeNumber(() => video.duration) : null,
+      ready_state: readyState, network_state: safeNumber(() => video.networkState),
+      paused: safeBool(() => video.paused), seeking: safeBool(() => video.seeking),
+      decoded_frames: ready ? (() => {
+        const quality = (() => { try { return video.getVideoPlaybackQuality?.(); } catch (_) { return null; } })();
+        const frames = safeNumber(() => quality && quality.totalVideoFrames);
+        return frames === null ? safeNumber(() => video.webkitDecodedFrameCount) : frames;
+      })() : null,
       buffered: ranges('buffered'), seekable: ranges('seekable'),
     });
     let json = JSON.stringify(sample);
