@@ -236,19 +236,27 @@ impl Core {
         self.resume_cleanup(video_id)?;
         let cached = self.best_complete_entry(video_id);
         self.log_event("info", "watch.open", json!({"video_id":video_id,"cached":cached.is_some(),"entry_id":cached.as_ref().map(|e|&e.id),"container":cached.as_ref().and_then(|e|e.ext.as_ref()),"bytes":cached.as_ref().map(|e|e.size_bytes)}));
-        let fetch_meta = if let Some(entry) = cached {
-            if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
-                self.prepare_local_playback_for_web(&entry.id)?;
-            }
+        self.finish_web_watch_open(video_id, audio_only, cached)
+    }
+
+    fn finish_web_watch_open(self: &Arc<Self>, video_id: &str, audio_only: bool, cached: Option<EntryRow>) -> Result<Value> {
+        let fetch_meta = cached.is_some()
+            || self.start_stream_for_web(video_id, audio_only) != Some(crate::stream_diag::FailureReason::Busy);
+        // A scheduler download can finish while stream admission is in flight.
+        // Prepare the same completed entry that this response will advertise.
+        let playback = if let Some(entry) = self.best_complete_entry(video_id) {
+            let playback = if needs_web_compatibility(&entry) {
+                self.prepare_local_playback_for_web(&entry.id)?
+            } else {
+                self.cached_watch_playback(&entry, true)
+            };
             let _ = self.video.touch(&entry.id, self.now());
-            true
-        } else {
-            self.start_stream_for_web(video_id, audio_only) != Some(crate::stream_diag::FailureReason::Busy)
-        };
+            Some(playback)
+        } else { None };
         if fetch_meta {
             self.ensure_meta_for_web(video_id);
         }
-        Ok(self.watch_status_for_web(video_id))
+        Ok(self.watch_status_inner(video_id, true, playback))
     }
 
     pub fn best_complete_entry(&self, video_id: &str) -> Option<EntryRow> {
@@ -327,15 +335,31 @@ impl Core {
     }
 
     pub fn watch_status(&self, video_id: &str) -> Value {
-        self.watch_status_inner(video_id, false)
+        self.watch_status_inner(video_id, false, None)
     }
 
     /// Includes web-only idle/retry hints for projection by the server adapter.
     pub fn watch_status_for_web(&self, video_id: &str) -> Value {
-        self.watch_status_inner(video_id, true)
+        self.watch_status_inner(video_id, true, None)
     }
 
-    fn watch_status_inner(&self, video_id: &str, web: bool) -> Value {
+    fn cached_watch_playback(&self, entry: &EntryRow, web: bool) -> Value {
+        let local = if web { self.local_playback_status_for_web(&entry.id) } else { self.local_playback_status(&entry.id) };
+        local.unwrap_or_else(|| {
+            if web && needs_web_compatibility(entry) {
+                // Polling is read-only. Ask the client to reopen rather than
+                // hand it a raw URL or wait for a job that was never started.
+                return json!({"state": "error", "reason": "preparation_required", "retryable": true, "ready": false,
+                    "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height});
+            }
+            json!({
+                "state": "cached", "kind": "file", "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height, "ready": true,
+                "url_path": format!("/media/{}", entry.id), "progress": 1.0,
+            })
+        })
+    }
+
+    fn watch_status_inner(&self, video_id: &str, web: bool, playback: Option<Value>) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
         let (meta_state, meta_error, comments_loading, meta_retryable) = if web {
@@ -359,12 +383,10 @@ impl Core {
             };
             (state, error, fetch.as_deref() == Some(""), false)
         };
-        let playback = if let Some(e) = self.best_complete_entry(video_id) {
-            let local = if web { self.local_playback_status_for_web(&e.id) } else { self.local_playback_status(&e.id) };
-            local.unwrap_or_else(|| json!({
-                "state": "cached", "kind": "file", "entry_id": e.id, "variant": e.variant, "height": e.actual_height, "ready": true,
-                "url_path": format!("/media/{}", e.id), "progress": 1.0,
-            }))
+        let playback = if let Some(playback) = playback {
+            playback
+        } else if let Some(entry) = self.best_complete_entry(video_id) {
+            self.cached_watch_playback(&entry, web)
         } else {
             let stream = self.stream_job(video_id).map(|job| {
                 let state = job.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -398,6 +420,10 @@ impl Core {
         if web { status["meta_retryable"] = json!(meta_retryable); }
         status
     }
+}
+
+fn needs_web_compatibility(entry: &EntryRow) -> bool {
+    matches!(entry.ext.as_deref(), Some("mkv" | "webm"))
 }
 
 #[cfg(test)]
@@ -770,6 +796,78 @@ mod tests {
         // Opening it never starts a stream.
         let (_d2, core2) = test_core(None, None);
         assert!(core2.stream_job("aaaaaaaaaaa").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_watch_prepares_webm_completed_after_its_first_cache_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, core) = test_core(None, None);
+        let mut settings = core.video.settings();
+        settings.offline_mode = true; // No stream or metadata fetches, only local preparation.
+        settings.min_free_bytes = 0;
+        core.apply_settings(&settings).unwrap();
+        let ffmpeg = dir.path().join("ffmpeg-fixture");
+        std::fs::write(&ffmpeg, r#"#!/bin/sh
+for last do :; done
+case "$last" in
+    */index.m3u8)
+        printf '%s' 'segment fixture' > "${last%/*}/seg_00000.m4s"
+        printf '%s' 'init fixture' > "${last%/*}/init.mp4"
+        cat > "$last" <<'EOF'
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:3.0,
+seg_00000.m4s
+#EXT-X-ENDLIST
+EOF
+        ;;
+    *) echo 'Stream #0:0: Video: h264 (High), yuv420p(progressive), 160x90' >&2;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.tools.write().unwrap().ffmpeg.path = Some(ffmpeg.display().to_string());
+
+        let id = "aaaaaaaaaaa";
+        let mut entry = EntryRow::new(id, "360", "360", "manual", core.now());
+        entry.status = crate::videodb::STATUS_DOWNLOADING.into();
+        core.video.insert_entry(&entry).unwrap();
+        let initial_cache_lookup = core.best_complete_entry(id);
+        assert!(initial_cache_lookup.is_none());
+        let path = core.paths.video_dir.join(format!("{}.webm", entry.id));
+        std::fs::write(&path, b"webm fixture").unwrap();
+        core.video.set_file(&entry.id, path.to_str().unwrap(), "webm", Some(12), None, true).unwrap();
+        core.video.complete_entry(&entry.id, 12, None).unwrap();
+
+        let polled = core.watch_status_for_web(id);
+        assert_eq!(polled["playback"]["ready"], false);
+        assert_eq!(polled["playback"]["retryable"], true);
+        assert_eq!(polled["playback"]["reason"], "preparation_required");
+        assert!(polled["playback"].get("url_path").is_none());
+        assert!(core.local_playback_status_for_web(&entry.id).is_none());
+        let native = core.watch_status(id);
+        assert_eq!(native["playback"]["ready"], true);
+        assert!(native["playback"]["url_path"] == "/media/aaaaaaaaaaa.360");
+
+        let opened = core.finish_web_watch_open(id, false, initial_cache_lookup).unwrap();
+        assert_eq!(opened["playback"]["local"], true);
+        assert_eq!(opened["playback"]["kind"], "hls");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = core.watch_status_for_web(id);
+            let playback = &status["playback"];
+            assert_ne!(playback["state"], "error");
+            if playback["ready"] == true {
+                assert_eq!(playback["local"], true);
+                assert_eq!(playback["job_id"], opened["playback"]["job_id"]);
+                assert!(playback["url_path"].as_str().is_some_and(|url| url.ends_with("/index.m3u8")));
+                break;
+            }
+            assert!(Instant::now() < deadline, "compatibility playback was not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

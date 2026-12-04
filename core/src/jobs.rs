@@ -350,14 +350,31 @@ impl Core {
         if entry.protected && !force {
             return Err(Error::Conflict("entry is in the library; evict with force to delete it".into()));
         }
-        if let Some(job) = self.running.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
-            job.cancel.store(true, Ordering::SeqCst);
+        let cap_eviction = cause == "cap_eviction";
+        if !cap_eviction {
+            if let Some(job) = self.running.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+                job.cancel.store(true, Ordering::SeqCst);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.is_running(id) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if self.is_running(id) { return Err(Error::Conflict("download is still stopping; retry deletion in a moment".into())); }
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while self.is_running(id) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        if self.is_running(id) { return Err(Error::Conflict("download is still stopping; retry deletion in a moment".into())); }
+        let mut jobs = self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        // Inspect stream state before taking ownership: background admission can lock state then running.
+        let remove_stream = jobs.get(&entry.video_id).is_some_and(|job|
+            job.state.lock().unwrap_or_else(|e| e.into_inner()).entry_id == entry.id);
+        let claim = cap_eviction.then(|| self.running.lock().unwrap_or_else(|e| e.into_inner()));
+        let entry = if let Some(running) = &claim {
+            // A cap pass may only delete idle entries. Exclude new claims and hold
+            // the scheduler's lock until the files and row have been removed.
+            let row = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
+            if running.contains_key(id) || row.protected || row.status == STATUS_QUEUED || self.playback_active(&row.video_id) {
+                return Err(Error::Conflict("entry is no longer eligible for cap eviction".into()));
+            }
+            row
+        } else { entry };
         for dir in [&self.paths.video_dir, &self.paths.library_dir] {
             self.remove_partial(dir, &entry.id);
         }
@@ -366,14 +383,11 @@ impl Core {
         }
         let hls=crate::stream::hls_dir_for(&self.paths.cache_dir,&entry.video_id,&entry.variant);
         match std::fs::remove_dir_all(&hls) { Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into()) }
-        let removed = {
-            let mut jobs=self.streams.jobs.lock().unwrap_or_else(|e|e.into_inner());
-            if jobs.get(&entry.video_id).is_some_and(|job|job.state.lock().unwrap_or_else(|e|e.into_inner()).entry_id==entry.id) {
-                jobs.remove(&entry.video_id);true
-            } else {false}
-        };
-        if removed {self.streams.sources.lock().unwrap_or_else(|e|e.into_inner()).retain(|key,_|!key.starts_with(&format!("{}/",entry.video_id)));}
+        if remove_stream { jobs.remove(&entry.video_id); }
+        drop(jobs);
+        if remove_stream {self.streams.sources.lock().unwrap_or_else(|e|e.into_inner()).retain(|key,_|!key.starts_with(&format!("{}/",entry.video_id)));}
         self.video.delete_entry(id)?;
+        drop(claim);
         self.log_event("info", "entry.deleted", serde_json::json!({"entry_id":id,"cause":cause,"status":entry.status,"complete":entry.is_complete()}));
         Ok(())
     }
@@ -420,10 +434,17 @@ impl Core {
         let settings = self.video.settings();
         let caps = Caps { max_disk_bytes: settings.max_disk_bytes, min_free_bytes: settings.min_free_bytes };
         let plan = eviction::plan(&self.eviction_candidates(), self.now(), self.video.cache_bytes(), free_space(&self.paths.data_dir), incoming, caps);
+        Ok(self.apply_cap_evictions(plan, incoming, caps))
+    }
+
+    fn apply_cap_evictions(&self, plan: eviction::Plan, incoming: u64, caps: Caps) -> u64 {
+        if plan.evict.is_empty() { return plan.shortfall; }
         for id in &plan.evict {
             let _ = self.evict_for(id, false, "cap_eviction");
         }
-        Ok(plan.shortfall)
+        // A plan's projected savings include skipped or failed deletions. Use
+        // the actual cache and free space after applying the plan instead.
+        eviction::bytes_needed(self.video.cache_bytes(), free_space(&self.paths.data_dir), incoming, caps)
     }
 
     // --- serving -----------------------------------------------------------------------------
@@ -723,6 +744,49 @@ mod tests {
         let caps = Caps { max_disk_bytes: 2000, min_free_bytes: 0 };
         let plan = eviction::plan(&core.eviction_candidates(), core.now(), core.video.cache_bytes(), None, 0, caps);
         assert_eq!(plan.evict, vec!["bbbbbbbbbbb.audio"], "speculative unplayed goes first, though the partially watched one is older");
+    }
+
+    #[test]
+    fn cap_eviction_skips_an_entry_claimed_after_selection() {
+        struct HeldRunner(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl Runner for HeldRunner {
+            fn run(&self, _: &JobSpec, _: &mut dyn FnMut(Event), _: &AtomicBool) -> std::result::Result<(), String> {
+                let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                Err("fixture finished".into())
+            }
+        }
+
+        let (release, hold) = std::sync::mpsc::channel();
+        let (_d, core) = test_core(Some(Arc::new(HeldRunner(std::sync::Mutex::new(hold)))), None);
+        let mut settings = core.video.settings();
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", core.now());
+        entry.status = STATUS_FAILED.into();
+        entry.size_bytes = 10;
+        core.video.insert_entry(&entry).unwrap();
+        let path = core.paths.video_dir.join(format!("{}.mp4.part", entry.id));
+        std::fs::write(&path, b"unfinished").unwrap();
+        let caps = Caps { max_disk_bytes: 10, min_free_bytes: 0 };
+        let plan = eviction::plan(&core.eviction_candidates(), core.now(), 10, None, 10, caps);
+        assert_eq!(plan.evict, vec![entry.id.clone()]);
+        assert_eq!(plan.shortfall, 0);
+
+        core.retry(&entry.id).unwrap();
+        core.start_queued();
+        let worker = core.running.lock().unwrap().get(&entry.id).cloned().expect("scheduler claimed the retry");
+        let shortfall = core.apply_cap_evictions(plan, 10, caps);
+        let canceled = worker.cancel.load(Ordering::SeqCst);
+        let running = core.is_running(&entry.id);
+        let row = core.video.get_entry(&entry.id).unwrap();
+        let partial = std::fs::read(path);
+        release.send(()).unwrap();
+        wait_until(&core, "fixture worker to stop", || !core.is_running(&entry.id));
+
+        assert_eq!(shortfall, 10, "skipped deletion did not free cache capacity");
+        assert!(running && !canceled);
+        assert_eq!(row.unwrap().status, STATUS_DOWNLOADING);
+        assert_eq!(partial.unwrap().as_slice(), b"unfinished");
     }
 
     #[test]
