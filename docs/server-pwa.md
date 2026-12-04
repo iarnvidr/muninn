@@ -112,12 +112,26 @@ verified immutable digest for rollout.
 ## Access boundary
 
 The browser-facing adapter exposes only library/feed reads, cache requests,
-retry/cancel/keep, authenticated range reads of completed files, and thumbnails. It dispatches these into
-the existing localhost router **in-process after authentication**, without opening
-an internal TCP server or capture proxy. The core's original Host/token checks
-are left intact. The gateway deliberately does not expose local-path imports,
-settings mutation, tool installation, native open hooks, captured browser cookies,
-proxy/CA state, or stream/HLS endpoints.
+retry/cancel/keep, authenticated video detail and Watch, playback reports, range
+reads of completed files, and thumbnails. Requests use the shared Core
+**in-process after authentication**, without opening an internal TCP server or
+capture proxy. The core's original Host/token checks are left intact. The gateway
+exposes same-origin Watch playlists and segments, not the native stream/HLS
+routes, local-path imports, settings mutation, tool installation, native open
+hooks, captured browser cookies, or proxy/CA state.
+
+The PWA response contract does not forward upstream URL fields or emit
+upstream links. Media and thumbnail links point to this server. Video detail
+omits descriptions and comment documents; projected JSON replaces display
+values containing explicit network URLs (including `//` and `www.` forms),
+including titles, channel names and feed queries. This is not a filter for
+obfuscated text or arbitrary domain names written as plain text.
+
+Cached playback requires a successful sample decode and positive declared
+local duration. The duration is not proof of the playable tail: reports that
+could trigger cleanup also require a short decode around the reported position.
+Unverified reports make no progress or cleanup changes and can be retried
+(`503` with `Retry-After`); browser-supplied duration never sets the saved bound.
 
 Login attempts and session counts are bounded. Exact Host and Origin checks plus
 `X-Muninn-Client: pwa` protect mutations, including login/logout. No wildcard CORS.

@@ -211,7 +211,40 @@ impl VideoDb {
     // --- entries ---------------------------------------------------------------------
 
     pub fn insert_entry(&self, e: &EntryRow) -> Result<()> {
-        self.lock().execute(
+        Self::insert_row(&self.lock(), e)?;
+        Ok(())
+    }
+
+    /// Insert an entry, replacing an observed incumbent only if its state still matches.
+    /// A complete incumbent is eligible only when its file is missing.
+    pub fn insert_or_replace_entry(&self, e: &EntryRow, incumbent: Option<&EntryRow>) -> Result<()> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let mut row = e.clone();
+        if let Some(old) = incumbent {
+            if old.is_complete() && old.file_path.as_deref().is_some_and(|p| Path::new(p).exists()) {
+                return Err(Error::Conflict("this video is already cached".into()));
+            }
+            // Compare against the observed state so a newly completed download is not replaced.
+            let protected: Option<bool> = tx.query_row(
+                "DELETE FROM entries WHERE id = ?1 AND status = ?2 AND file_path IS ?3 RETURNING protected",
+                params![e.id, old.status, old.file_path], |r| r.get(0),
+            ).optional()?;
+            if let Some(protected) = protected {
+                row.protected = protected;
+            } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)", [e.id.as_str()], |r| r.get::<_, bool>(0))? {
+                return Err(Error::Conflict("the cache entry changed while starting playback; try again".into()));
+            }
+        }
+        if Self::insert_row(&tx, &row)? != 1 {
+            return Err(Error::other("replacement entry was not inserted"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_row(conn: &Connection, e: &EntryRow) -> Result<usize> {
+        Ok(conn.execute(
             &format!("INSERT INTO entries ({ENTRY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"),
             params![
                 e.id, e.video_id, e.variant, e.requested_quality, e.actual_height, e.status, e.error, e.protected as i64, e.origin,
@@ -219,8 +252,7 @@ impl VideoDb {
                 e.progressive as i64, e.created_at, e.last_access_at, e.started_at, e.expires_at, e.retention_days, e.rule, e.title,
                 e.channel, e.duration_seconds
             ],
-        )?;
-        Ok(())
+        )?)
     }
 
     pub fn get_entry(&self, id: &str) -> Result<Option<EntryRow>> {
@@ -448,6 +480,20 @@ mod tests {
         assert_eq!(db.requeue_interrupted().unwrap(), 0);
         db.delete_entry(&e.id).unwrap();
         assert!(db.get_entry(&e.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn entry_replacement_preserves_protection() {
+        let db = VideoDb::in_memory().unwrap();
+        let mut row = EntryRow::new("dQw4w9WgXcQ", "audio", "audio", "play", 1);
+        row.protected = true;
+        db.insert_entry(&row).unwrap();
+        let incumbent = row.clone();
+        row.protected = false;
+        row.status = STATUS_DOWNLOADING.into();
+        db.insert_or_replace_entry(&row, Some(&incumbent)).unwrap();
+        row.protected = true;
+        assert_eq!(db.get_entry(&row.id).unwrap(), Some(row));
     }
 
     #[test]

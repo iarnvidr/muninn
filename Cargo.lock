@@ -2456,6 +2456,7 @@ dependencies = [
  "muninn-core",
  "muninn-protocol",
  "muninn-ui-assets",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

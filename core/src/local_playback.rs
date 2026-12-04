@@ -155,16 +155,20 @@ pub fn resume_position(position: f64, duration: Option<f64>) -> f64 {
     position
 }
 
+fn local_manifest(dir: &std::path::Path, web: bool) -> std::io::Result<String> {
+    if web { crate::stream::read_hls_manifest(dir) } else { std::fs::read_to_string(dir.join("index.m3u8")) }
+}
+
 impl LocalPlayback {
     fn alive(&self) -> bool {
         !self.cancel.load(Ordering::SeqCst) && self.error.lock().unwrap().is_none()
     }
     /// Can this window serve `target` without starting a new job?
-    fn covers(&self, target: f64) -> bool {
+    fn covers(&self, target: f64, web: bool) -> bool {
         if !self.alive() || target + 0.001 < self.offset {
             return false;
         }
-        let Ok(playlist) = std::fs::read_to_string(self.dir.join("index.m3u8")) else {
+        let Ok(playlist) = local_manifest(&self.dir, web) else {
             // Nothing written yet: a running job is reusable if the target is near its start.
             return !self.done.load(Ordering::SeqCst)
                 && (self.mode == Mode::Remux || target <= self.offset + REUSE_AHEAD_SECONDS);
@@ -198,6 +202,14 @@ impl Core {
     /// and client is refused without touching any session, so it cannot hand the UI
     /// a stale generation or cancel the newer request's window.
     pub fn prepare_local_playback_for(self: &Arc<Self>, id: &str, position: Option<f64>, request: Option<(&str, u64)>) -> Result<Value> {
+        self.prepare_local_playback_inner(id, position, request, false)
+    }
+
+    pub(crate) fn prepare_local_playback_for_web(self: &Arc<Self>, id: &str) -> Result<Value> {
+        self.prepare_local_playback_inner(id, None, None, true)
+    }
+
+    fn prepare_local_playback_inner(self: &Arc<Self>, id: &str, position: Option<f64>, request: Option<(&str, u64)>, web: bool) -> Result<Value> {
         let entry = self.resolve_media_entry(id)?;
         if !entry.is_complete() {
             return Err(Error::bad("finish importing this copy first"));
@@ -209,7 +221,16 @@ impl Core {
             .path
             .ok_or_else(|| Error::other("ffmpeg is not ready for local compatibility playback"))?;
         // One preparation at a time: probing and spawning must not interleave.
-        let _gate = self.local_playback_gate.lock().unwrap_or_else(|e| e.into_inner());
+        // Web callers retry rather than queue behind another preparation.
+        let _gate = if web {
+            match self.local_playback_gate.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(Error::Conflict("playback preparation is busy".into())),
+            }
+        } else {
+            self.local_playback_gate.lock().unwrap_or_else(|e| e.into_inner())
+        };
         if let Some((client, seq)) = request {
             let mut set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
             match set.last_request.get(id) {
@@ -239,17 +260,22 @@ impl Core {
         let reusable = set
             .jobs
             .iter()
-            .filter(|job| job.entry_id == id && job.covers(target))
+            .filter(|job| job.entry_id == id && job.covers(target, web))
             .max_by_key(|job| job.generation.load(Ordering::SeqCst))
             .cloned();
         if let Some(job) = reusable {
             self.adopt(&mut set, &job, target);
             self.evict_outputs(&mut set, &job);
-            return Ok(self.job_status(&job));
+            return Ok(self.job_status(&job, web));
         }
         let probe = set.jobs.iter().find(|job| job.entry_id == id).map(|job| job.probe.clone());
         drop(set);
-        let probe = probe.unwrap_or_else(|| probe_media(&ffmpeg, &source));
+        let probe = probe.unwrap_or_else(|| {
+            if !web { return probe_media(&ffmpeg, &source); }
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-nostdin", "-hide_banner", "-i", &source]);
+            run_web_probe(&mut cmd, PROBE_TIMEOUT).map(|(output, _)| parse_probe(&output)).unwrap_or_default()
+        });
         let mode = probe.mode();
         if mode == Mode::Encode {
             ensure_encoder(&ffmpeg, PLATFORM_ENCODER)?;
@@ -337,7 +363,7 @@ impl Core {
             "playback.local.prepare",
             json!({"entry_id":id,"job_id":job.id,"mode":mode.name(),"offset_seconds":offset,"target_seconds":target}),
         );
-        Ok(self.job_status(&job))
+        Ok(self.job_status(&job, web))
     }
 
     /// Makes `job` the current session for its entry: bumps its generation, records
@@ -383,6 +409,14 @@ impl Core {
     /// Status of the current window of an entry; `None` when nothing is prepared
     /// or the latest session was stopped.
     pub fn local_playback_status(&self, id: &str) -> Option<Value> {
+        self.local_playback_status_inner(id, false)
+    }
+
+    pub(crate) fn local_playback_status_for_web(&self, id: &str) -> Option<Value> {
+        self.local_playback_status_inner(id, true)
+    }
+
+    fn local_playback_status_inner(&self, id: &str, web: bool) -> Option<Value> {
         let job = {
             let set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
             // Cancellation belongs to the previous viewing session. Never offer its
@@ -393,13 +427,22 @@ impl Core {
                 .max_by_key(|job| job.generation.load(Ordering::SeqCst))
                 .cloned()?
         };
-        Some(self.job_status(&job))
+        Some(self.job_status(&job, web))
     }
 
-    fn job_status(&self, job: &LocalPlayback) -> Value {
+    /// Resolve a registered window by video and job without opening its manifest.
+    pub fn local_playback_directory(&self, video_id: &str, job_id: u64) -> Option<String> {
+        let set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
+        set.jobs.iter().find(|job| {
+            job.id == job_id && job.alive() && crate::videodb::split_entry_id(&job.entry_id)
+                .is_some_and(|(video, variant)| video == video_id && variant.is_some())
+        }).map(|job| job.dir_name.clone())
+    }
+
+    fn job_status(&self, job: &LocalPlayback, web: bool) -> Value {
         let error = job.error.lock().unwrap().clone();
         let target = *job.target.lock().unwrap();
-        let playlist = std::fs::read_to_string(job.dir.join("index.m3u8")).unwrap_or_default();
+        let playlist = local_manifest(&job.dir, web).unwrap_or_default();
         let state = window_state(&playlist, job.offset, target);
         let prepared_until = job.offset + state.prepared_seconds;
         json!({"state":if error.is_some(){"error"}else if state.finished{"cached"}else if state.segments>0{"streaming"}else{"resolving"},
@@ -540,6 +583,126 @@ fn probe_media(ffmpeg: &str, source: &str) -> MediaProbe {
         }
     }
     parse_probe(&reader.join().unwrap_or_default())
+}
+
+const CACHED_INPUT_OPTIONS: &[&str] = &[
+    "-xerror", "-abort_on", "empty_output_stream", "-protocol_whitelist", "file",
+    "-format_whitelist", "mov,matroska,webm,mp3,ogg,wav,aac,flac",
+];
+
+/// Web-only cached-media header, obtained while testing the opening.
+/// Neither the declared duration nor a successful opening decode verifies the tail.
+#[derive(Clone, Copy)]
+pub struct CachedMedia {
+    pub duration: f64,
+    pub has_video: bool,
+}
+
+pub fn probe_cached_media(ffmpeg: &str, source: &str) -> Option<CachedMedia> {
+    let (probe, _) = decode_cached_sample(ffmpeg, source, 0.0, "1",
+        &["-map", "0:V:0?", "-map", "0:a:0?"])?;
+    Some(CachedMedia { duration: probe.duration?, has_video: probe.video.is_some() })
+}
+
+impl CachedMedia {
+    /// Seek accurately and decode a small window around the reported position.
+    /// Read progress from the video alone (or audio alone for audio-only files),
+    /// so a longer audio track cannot extend the verified video timeline.
+    pub fn probe_extent(self, ffmpeg: &str, source: &str, target: f64) -> Option<f64> {
+        if !target.is_finite() || target < 0.0 { return None; }
+        let start = (target - 0.5).max(0.0);
+        let track: &[&str] = if self.has_video {
+            // Do not synthesize frames or round PTS to a constant frame rate.
+            &["-map", "0:V:0", "-fps_mode:v", "passthrough", "-enc_time_base:v", "-1"]
+        } else {
+            &["-map", "0:a:0"]
+        };
+        let (_, decoded) = decode_cached_sample(ffmpeg, source, start, "0.75", track)?;
+        Some(start + decoded.min(0.75))
+    }
+}
+
+fn decode_cached_sample(ffmpeg: &str, source: &str, start: f64, length: &str, tracks: &[&str]) -> Option<(MediaProbe, f64)> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:2"])
+        .args(CACHED_INPUT_OPTIONS)
+        .args(["-threads", "2", "-ss", &format!("{start:.6}"), "-i", source])
+        .args(tracks)
+        .args(["-t", length, "-f", "null", "-"]);
+    let (output, success) = run_web_probe(&mut cmd, PROBE_TIMEOUT)?;
+    if !success { return None; }
+    let probe = parse_probe(&output);
+    if probe.video.is_none() && probe.audio.is_none() { return None; }
+    let micros = output.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")?.parse::<u64>().ok())?;
+    (micros > 0).then_some((probe, micros as f64 / 1_000_000.0))
+}
+
+#[cfg(unix)]
+fn run_web_probe(cmd: &mut Command, timeout: Duration) -> Option<(String, bool)> {
+    use std::io::ErrorKind;
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let fd = stderr.as_raw_fd();
+    // Only the read end is nonblocking. No background reader can get stuck
+    // if a wrapper exits while a descendant keeps its write end open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let result = if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        None
+    } else {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 8192];
+        let mut eof = false;
+        let mut status = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break None; }
+            if !eof {
+                match stderr.read(&mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        if bytes.len() + n > 65_536 { break None; }
+                        bytes.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                    Err(_) => break None,
+                }
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(_) => break None,
+                }
+            }
+            if let Some(status) = status.filter(|_| eof) {
+                break Some((String::from_utf8_lossy(&bytes).into_owned(), status.success()));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    };
+    if result.is_none() {
+        // Negative PID addresses the process group created at spawn, even if
+        // the wrapper already exited. Closing our pipe also handles descendants
+        // which moved to a different group; there is no read or join left over.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
+        drop(stderr);
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            // Reap without extending the request deadline.
+            let _ = std::thread::Builder::new().name("muninn-probe-reaper".into()).spawn(move || { let _ = child.wait(); });
+        }
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn run_web_probe(_: &mut Command, _: Duration) -> Option<(String, bool)> {
+    // Do not authorize cached completion on platforms without the bounded
+    // pipe and process-group implementation.
+    None
 }
 
 /// Parses the stderr of `ffmpeg -i`: container duration and the first video and
@@ -684,6 +847,16 @@ fn explain_conversion_failure(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn web_probe_deadline_includes_stderr_after_wrapper_exit() {
+        let mut wrapper = Command::new("sh");
+        wrapper.args(["-c", "sleep 8 >&2 & echo wrapper >&2; exit 0"]);
+        let started = Instant::now();
+        assert!(run_web_probe(&mut wrapper, Duration::from_millis(150)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(3), "an inherited stderr pipe extended the probe deadline");
+    }
 
     fn pairs(args: &[String], flag: &str) -> Vec<String> {
         args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
