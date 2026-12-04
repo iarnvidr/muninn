@@ -147,6 +147,14 @@ impl VideoDb {
         Ok(db)
     }
 
+    pub(crate) fn from_connection(conn: Connection) -> Self {
+        Self { conn: Mutex::new(conn) }
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        self.conn.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn seed(&self) -> Result<()> {
         if self.kv_get("rules")?.is_none() {
             self.put_rules(&seed_rules())?;

@@ -74,7 +74,6 @@ pub const VIDEO_MIGRATIONS: &[&str] = &[
     "#,
     // The passive-capture experiment is gone: YouTube's player never runs in Muninn.
     "DROP TABLE IF EXISTS observations; DROP TABLE IF EXISTS chunks;",
-    "CREATE INDEX entries_access_order ON entries(last_access_at DESC, id);",
 ];
 
 /// Content cache: metadata, comments, feed snapshots, thumbnails, transcripts,
@@ -193,6 +192,26 @@ mod tests {
         for list in [VIDEO_MIGRATIONS, CONTENT_MIGRATIONS, BROWSING_MIGRATIONS] {
             let conn = open_memory(list).unwrap();
             assert_eq!(version(&conn), list.len() as i64);
+        }
+    }
+
+    #[test]
+    fn video_startup_preserves_main_schema_version_and_skips_bridge_index() {
+        // main ships video schema version 2; do not derive this expectation
+        // from the migration count under test.
+        const MAIN_VIDEO_VERSION: i64 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.sqlite");
+        drop(open_db(&path, &VIDEO_MIGRATIONS[..MAIN_VIDEO_VERSION as usize]).unwrap());
+
+        for path in [path, dir.path().join("fresh.sqlite")] {
+            let conn = open_db(&path, VIDEO_MIGRATIONS).unwrap();
+            assert_eq!(version(&conn), MAIN_VIDEO_VERSION);
+            let has_bridge_index: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'entries_access_order')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(!has_bridge_index);
         }
     }
 

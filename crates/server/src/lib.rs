@@ -11,6 +11,8 @@ pub mod web;
 pub use backend::EmbeddedBackend;
 use muninn_protocol::{WatchBackend, WatchRequest};
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use muninn_core::bridge::{self, BridgeReads, PageDatabases};
 use muninn_core::engine::{Core, CoreConfig, DEFAULT_PORT};
 use muninn_core::error::Error;
 use muninn_core::range;
@@ -64,6 +66,31 @@ impl BridgePage {
         response.extensions_mut().insert(BridgeView { value, has_more });
         response
     }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Clone)]
+struct BridgeReadRetry;
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_bridge_page(
+    req: &Request,
+    read: impl FnOnce(BridgePage, &PageDatabases<'_>) -> muninn_core::Result<Response>,
+) -> Option<Response> {
+    let page = *req.extensions().get::<BridgePage>()?;
+    // Never fall back to a desktop connection for a remote page.
+    let Some(db) = req.extensions().get::<Arc<BridgeReads>>() else {
+        return Some(json_error(StatusCode::INTERNAL_SERVER_ERROR, "missing bridge page reader"));
+    };
+    Some(match db.read(|db| read(page, db)) {
+        Ok(response) => response,
+        Err(err) if bridge::is_retryable(&err) => {
+            let mut response = json_error(StatusCode::SERVICE_UNAVAILABLE, "bridge page temporarily unavailable");
+            response.extensions_mut().insert(BridgeReadRetry);
+            response
+        }
+        Err(err) => ApiError(err).into_response(),
+    })
 }
 
 pub struct ApiError(Error);
@@ -339,8 +366,10 @@ async fn import_tabs(State(core): S, body:Bytes) -> ApiResult {Ok(Json(core.impo
 async fn import_links(State(core):S,body:Bytes)->ApiResult {Ok(Json(core.import_links(parse(&body)?)?))}
 async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(page) = req.extensions().get::<BridgePage>().copied() {
-        return Ok(page.collection(core.library_page_view(page.limit + 1, page.offset)?));
+    if let Some(response) = read_bridge_page(&req, |page, db| {
+        Ok(page.collection(core.library_page_view(db, page.limit + 1, page.offset)?))
+    }) {
+        return Ok(response);
     }
     let _ = req;
     Ok(Json(json!(core.library_view()?)).into_response())
@@ -431,8 +460,10 @@ async fn open_pending(State(core): S, Query(q): Query<HashMap<String, String>>) 
 async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
     let state = q.get("state").map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(page) = req.extensions().get::<BridgePage>().copied() {
-        return Ok(page.collection(core.entries_page_view(state, page.limit + 1, page.offset)?));
+    if let Some(response) = read_bridge_page(&req, |page, db| {
+        Ok(page.collection(core.entries_page_view(db, state, page.limit + 1, page.offset)?))
+    }) {
+        return Ok(response);
     }
     let _ = req;
     Ok(Json(Value::Array(core.entries_view(state)?)).into_response())
@@ -481,10 +512,12 @@ async fn cancel(State(core): S, Path(id): Path<String>) -> ApiResult {
 async fn feeds(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
     let kind = q.get("kind").filter(|k| !k.is_empty()).map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(page) = req.extensions().get::<BridgePage>().copied() {
-        let rows = core.content.list_snapshots_page(kind, (page.limit + 1) as i64, page.offset as i64)?;
-        let rows = rows.into_iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>().map_err(Error::from)?;
-        return Ok(page.collection(rows));
+    if let Some(response) = read_bridge_page(&req, |page, db| {
+        let rows = db.content.list_snapshots_page(kind, (page.limit + 1) as i64, page.offset as i64)?;
+        let rows = rows.into_iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?;
+        Ok(page.collection(rows))
+    }) {
+        return Ok(response);
     }
     let _ = req;
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 500);
@@ -495,9 +528,11 @@ async fn feed_latest(State(core): S, Query(q): Query<HashMap<String, String>>, r
     let kind = q.get("kind").map_or("home", String::as_str);
     let missing = || Error::not_found(format!("no {kind} snapshot captured yet"));
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(page) = req.extensions().get::<BridgePage>().copied() {
-        let snap = core.content.latest_snapshot_page(kind, page.limit, page.offset)?.ok_or_else(missing)?;
-        return bridge_feed(&core, page, snap);
+    if let Some(response) = read_bridge_page(&req, |page, db| {
+        let snap = db.content.latest_snapshot_page(kind, page.limit, page.offset)?.ok_or_else(missing)?;
+        bridge_feed(&core, page, db, snap)
+    }) {
+        return Ok(response);
     }
     let _ = req;
     let snap = core.content.latest_snapshot(kind)?.ok_or_else(missing)?;
@@ -507,9 +542,11 @@ async fn feed_latest(State(core): S, Query(q): Query<HashMap<String, String>>, r
 async fn feed(State(core): S, Path(id): Path<i64>, req: Request) -> Result<Response, ApiError> {
     let missing = || Error::not_found("no such snapshot");
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(page) = req.extensions().get::<BridgePage>().copied() {
-        let snap = core.content.snapshot_page(id, page.limit, page.offset)?.ok_or_else(missing)?;
-        return bridge_feed(&core, page, snap);
+    if let Some(response) = read_bridge_page(&req, |page, db| {
+        let snap = db.content.snapshot_page(id, page.limit, page.offset)?.ok_or_else(missing)?;
+        bridge_feed(&core, page, db, snap)
+    }) {
+        return Ok(response);
     }
     let _ = req;
     let snap = core.content.get_snapshot(id)?.ok_or_else(missing)?;
@@ -517,9 +554,9 @@ async fn feed(State(core): S, Path(id): Path<i64>, req: Request) -> Result<Respo
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn bridge_feed(core: &Core, page: BridgePage, snap: muninn_core::content::Snapshot) -> Result<Response, ApiError> {
+fn bridge_feed(core: &Core, page: BridgePage, db: &PageDatabases<'_>, snap: muninn_core::content::Snapshot) -> muninn_core::Result<Response> {
     let has_more = snap.meta.count > (page.offset + page.limit) as i64;
-    Ok(page.view(core.feed_page_view(snap)?, has_more))
+    Ok(page.view(core.feed_page_view(db, snap)?, has_more))
 }
 
 async fn video(State(core): S, Path(id): Path<String>) -> ApiResult {
@@ -562,8 +599,10 @@ async fn disk(State(core): S) -> Json<Value> {
 
 async fn jobs(State(core): S, req: Request) -> Result<Response, ApiError> {
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(page) = req.extensions().get::<BridgePage>().copied() {
-        return Ok(page.collection(core.jobs_page_view(page.limit + 1, page.offset)?));
+    if let Some(response) = read_bridge_page(&req, |page, db| {
+        Ok(page.collection(core.jobs_page_view(db, page.limit + 1, page.offset)?))
+    }) {
+        return Ok(response);
     }
     let _ = req;
     Ok(Json(Value::Array(core.jobs_view()?)).into_response())

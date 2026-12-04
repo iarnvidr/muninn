@@ -1,5 +1,6 @@
 //! Declarative completion policies. Same JSON contract for the UI, API and CLI.
 use crate::rules::{Match, VideoFacts};
+use crate::videodb::VideoDb;
 use crate::{Core, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,8 +90,10 @@ impl Core {
             .is_some_and(|until| *until > self.now())
     }
     pub fn automation(&self) -> Automation {
-        self.video
-            .kv_get("automation")
+        Self::automation_in(&self.video)
+    }
+    pub(crate) fn automation_in(video: &VideoDb) -> Automation {
+        video.kv_get("automation")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -131,8 +134,10 @@ impl Core {
         Ok(())
     }
     pub(crate) fn completions(&self) -> BTreeMap<String, i64> {
-        self.video
-            .kv_get("completed")
+        Self::completions_in(&self.video)
+    }
+    pub(crate) fn completions_in(video: &VideoDb) -> BTreeMap<String, i64> {
+        video.kv_get("completed")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())

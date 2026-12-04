@@ -1,5 +1,5 @@
 //! Durable library references, independent of media files and browser tabs.
-use crate::{Core, Error, Result};
+use crate::{bridge::PageDatabases, content::ContentCache, videodb::VideoDb, Core, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -26,8 +26,11 @@ pub struct LibraryLink {
 }
 impl Core {
     fn library_links(&self) -> Result<BTreeMap<String, LibraryLink>> {
-        self.video
-            .kv_get("library-links")?
+        Self::library_links_in(&self.video)
+    }
+
+    fn library_links_in(video: &VideoDb) -> Result<BTreeMap<String, LibraryLink>> {
+        video.kv_get("library-links")?
             .map(|s| serde_json::from_str(&s).map_err(Error::from))
             .unwrap_or_else(|| Ok(BTreeMap::new()))
     }
@@ -118,35 +121,38 @@ impl Core {
         Ok(json!({"ok":true,"video_id":id}))
     }
 
-    pub fn library_page_view(&self, limit: usize, offset: usize) -> Result<Vec<Value>> {
-        let links = self.library_links()?;
-        let rows = self.video.entries_page(limit as i64, offset as i64)?;
-        let completions = self.completions();
-        let mut page: Vec<_> = rows.iter().map(|row| {
-            let mut view = self.entry_view_with_completions(row, &completions);
+    pub fn library_page_view(&self, db: &PageDatabases<'_>, limit: usize, offset: usize) -> Result<Vec<Value>> {
+        let links = Self::library_links_in(db.video)?;
+        let rows = db.video.entries_page(limit as i64, offset as i64)?;
+        let completions = Self::completions_in(db.video);
+        let mut page = Vec::with_capacity(rows.len());
+        for row in &rows {
+            db.check_budget()?;
+            let mut view = self.entry_view_in(db.video, db.content, row, &completions);
             view["saved_link"] = json!(links.contains_key(&row.video_id));
-            view
-        }).collect();
+            page.push(view);
+        }
         if page.len() == limit { return Ok(page); }
         let mut skip = if rows.is_empty() && offset > 0 {
-            offset.saturating_sub(self.video.entry_count()? as usize)
+            offset.saturating_sub(db.video.entry_count()? as usize)
         } else { 0 };
         // Saved links are capped at import. Check membership without loading
         // all cached entries, and render only the links on this page.
         for (id, link) in links {
-            if self.video.has_video_entry(&id)? { continue; }
+            db.check_budget()?;
+            if db.video.has_video_entry(&id)? { continue; }
             if skip > 0 {
                 skip -= 1;
                 continue;
             }
-            page.push(self.library_link_view(&id, link));
+            page.push(self.library_link_view_in(db.content, &id, link));
             if page.len() == limit { break; }
         }
         Ok(page)
     }
 
-    fn library_link_view(&self, id: &str, link: LibraryLink) -> Value {
-        let facts = self.facts_for(id);
+    fn library_link_view_in(&self, content: &ContentCache, id: &str, link: LibraryLink) -> Value {
+        let facts = self.facts_for_in(content, id);
         json!({"id":format!("link:{id}"),"video_id":id,"title":facts.title.or(link.title),"channel":facts.channel,"duration_seconds":facts.duration_seconds,
             "state":"link","status":"link","origin":"link","protected":false,"saved_link":true,"size_bytes":0,"progress":0,"variant":null,
             "created_at":link.added_at,"last_access_at":link.added_at,"thumb_url":format!("/thumb/{id}")})
@@ -168,7 +174,7 @@ impl Core {
             if cached.contains(&id) {
                 continue;
             }
-            entries.push(self.library_link_view(&id, link));
+            entries.push(self.library_link_view_in(&self.content, &id, link));
         }
         Ok(entries)
     }

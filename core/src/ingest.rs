@@ -212,9 +212,12 @@ impl Core {
     // --- rules and cache requests -------------------------------------------------------
 
     pub fn facts_for(&self, video_id: &str) -> VideoFacts {
+        self.facts_for_in(&self.content, video_id)
+    }
+
+    pub(crate) fn facts_for_in(&self, content: &ContentCache, video_id: &str) -> VideoFacts {
         let now = self.now();
-        let item: Option<Item> = self
-            .content
+        let item: Option<Item> = content
             .get_json(KIND_ITEM, video_id, now)
             .ok()
             .flatten()

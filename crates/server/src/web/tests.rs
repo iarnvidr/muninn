@@ -547,6 +547,7 @@ mod desktop_remote {
         for (path, field, first, second) in [
             ("/api/entries?state=partial", "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
             ("/api/library", "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
+            ("/api/jobs", "entry_id", json!("aaaaaaaaaaa.360"), json!("bbbbbbbbbbb.360")),
             ("/api/feeds?kind=home", "id", json!(newer), json!(older)),
             ("/api/feeds/latest?kind=home", "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),
             (details.as_str(), "video_id", json!("aaaaaaaaaaa"), json!("bbbbbbbbbbb")),

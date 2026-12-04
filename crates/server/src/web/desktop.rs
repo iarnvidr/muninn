@@ -1,7 +1,7 @@
 //! Mac opt-in: the trusted gateway supplies a bearer over the tailnet. This
 //! listener has no browser shell, login, cookies, or forwarded identity trust.
 use super::{allowed, error, harden, incomplete_media, Core, Response};
-use crate::{BridgePage, BridgeView};
+use crate::{BridgePage, BridgeReadRetry, BridgeView};
 use axum::{
     body::{self, Body},
     extract::{Request, State},
@@ -11,7 +11,7 @@ use axum::{
 };
 use hyper::{body::Body as _, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use muninn_core::{quality::Quality, range::{self, ByteRange}, util::{ct_eq, valid_video_id}};
+use muninn_core::{bridge::BridgeReads, quality::Quality, range::{self, ByteRange}, util::{ct_eq, valid_video_id}};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,6 +41,7 @@ const BAD_SECRET: &str = "missing or invalid private credential";
 const BAD_INTERFACE: &str = "configured address is not assigned to an active tailnet interface";
 const AUTH_UNAVAILABLE: &str = "credential validation did not complete";
 const BIND_FAILED: &str = "could not open configured socket";
+const PAGE_DB_UNAVAILABLE: &str = "could not open bridge page databases";
 pub(super) const CREDENTIAL_TTL: Duration = Duration::from_secs(2);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 64;
@@ -357,14 +358,17 @@ impl DesktopRemote {
         credential.validate_start(&core).await?;
         let listener = bind_listener(self.addr, interface)?;
         let addr = listener.local_addr().map_err(|_| BIND_FAILED)?;
-        let app = Self::router(self.authority, core, credential, deadlines);
+        let db_dir = core.paths.db_dir.clone();
+        let page_reads = tokio::task::spawn_blocking(move || BridgeReads::open(&db_dir))
+            .await.map_err(|_| PAGE_DB_UNAVAILABLE)?.map_err(|_| PAGE_DB_UNAVAILABLE)?;
+        let app = Self::router(self.authority, core, credential, deadlines, Arc::new(page_reads));
         tokio::spawn(serve(listener, app, deadlines));
         Ok(addr)
     }
 
-    fn router(authority: String, core: Arc<Core>, credential: Arc<Credential>, deadlines: Deadlines) -> Router {
+    fn router(authority: String, core: Arc<Core>, credential: Arc<Credential>, deadlines: Deadlines, page_reads: Arc<BridgeReads>) -> Router {
         let state = Arc::new(DesktopState {
-            inner: crate::router(core.clone()), core, authority, credential, deadlines,
+            inner: crate::router(core.clone()), core, authority, credential, deadlines, page_reads,
             api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
         });
         Router::new().fallback(dispatch).with_state(state)
@@ -387,7 +391,8 @@ impl DesktopRemote {
     #[cfg(test)]
     pub(super) fn into_router(self, core: Arc<Core>) -> Router {
         let credential = Arc::new(Credential::new(self.token_file));
-        Self::router(self.authority, core, credential, DEADLINES)
+        let page_reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
+        Self::router(self.authority, core, credential, DEADLINES, page_reads)
     }
 }
 
@@ -467,6 +472,7 @@ struct DesktopState {
     credential: Arc<Credential>,
     deadlines: Deadlines,
     api_slots: Arc<Semaphore>,
+    page_reads: Arc<BridgeReads>,
 }
 
 async fn dispatch(State(state): State<Arc<DesktopState>>, req: Request) -> Response {
@@ -593,6 +599,7 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     let mut inner = inner.body(body).expect("validated request");
     if let Some(page) = page {
         inner.extensions_mut().insert(page);
+        inner.extensions_mut().insert(state.page_reads.clone());
     }
     let router = state.inner.clone();
     let runtime = tokio::runtime::Handle::current();
@@ -993,6 +1000,9 @@ fn project_feed_source(view: &mut Value) {
 }
 
 fn remote_response(mut response: Response) -> Response {
+    if response.extensions().get::<BridgeReadRetry>().is_some() {
+        return busy();
+    }
     let status = response.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         // The inner range handler's empty 416 carries only the representation
@@ -1094,8 +1104,9 @@ mod tests {
         }).unwrap();
         let credential = Arc::new(Credential::new(dir.path().join("not-read")));
         let _held = credential.refresh.try_acquire().unwrap();
+        let page_reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
         let state = DesktopState {
-            inner: crate::router(core.clone()), core, authority: "bridge.test".into(),
+            inner: crate::router(core.clone()), core, page_reads, authority: "bridge.test".into(),
             credential: credential.clone(), deadlines: DEADLINES,
             api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
         };
@@ -1164,6 +1175,33 @@ mod tests {
         assert_eq!(oversized.status(), StatusCode::BAD_GATEWAY);
     }
 
+    #[test]
+    fn bridge_page_budget_returns_retryable_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
+        let mut req = Request::new(Body::empty());
+        req.extensions_mut().insert(BridgePage { limit: 1, offset: 0 });
+        req.extensions_mut().insert(reads);
+        let response = crate::read_bridge_page(&req, |page, db| {
+            // Make the wall-clock budget expire without relying on a slow
+            // database fixture or the throughput of the CI runner.
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(page.collection(core.jobs_page_view(db, 2, 0)?))
+        }).unwrap();
+        let response = remote_response(response);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+
+        let retry = crate::read_bridge_page(&req, |page, db| {
+            Ok(page.collection(core.jobs_page_view(db, 2, 0)?))
+        }).unwrap();
+        assert_eq!(remote_response(retry).status(), StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn bridge_expensive_requests_are_off_thread_and_queue_returns_retryable_503() {
         use std::{io::Write, sync::Condvar};
@@ -1194,7 +1232,8 @@ mod tests {
                 req.extensions().get::<BridgePage>().unwrap().collection(Vec::new())
             }
         });
-        let state = Arc::new(DesktopState { inner, core, authority: "bridge.test".into(), credential,
+        let page_reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
+        let state = Arc::new(DesktopState { inner, core, page_reads, authority: "bridge.test".into(), credential,
             deadlines: DEADLINES, api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)) });
         let app = Router::new().fallback(dispatch).with_state(state);
         let request = || axum::http::Request::builder().uri("/api/entries")
@@ -1262,7 +1301,8 @@ mod tests {
             },
         ));
         let api_slots = Arc::new(Semaphore::new(MAX_API_REQUESTS));
-        let state = DesktopState { inner, core, authority: "bridge.test".into(), credential,
+        let page_reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
+        let state = DesktopState { inner, core, page_reads, authority: "bridge.test".into(), credential,
             deadlines: DEADLINES, api_slots: api_slots.clone() };
         let media = format!("/media/{}", entry.id);
         let thumb = format!("/thumb/{video_id}");

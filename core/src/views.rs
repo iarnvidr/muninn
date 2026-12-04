@@ -1,12 +1,13 @@
 //! JSON views for the UI and extension, built from the stores.
 
+use crate::bridge::PageDatabases;
 use crate::content::*;
 use crate::engine::Core;
 use crate::error::{Error, Result};
 use crate::model::Item;
 use crate::quality::{serves, Quality};
 use crate::util::valid_video_id;
-use crate::videodb::EntryRow;
+use crate::videodb::{EntryRow, VideoDb};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,15 +27,15 @@ pub fn display_state(e: &EntryRow, played: bool) -> &'static str {
 
 impl Core {
     pub fn entry_view(&self, e: &EntryRow) -> Value {
-        self.entry_view_with_completions(e, &self.completions())
+        self.entry_view_in(&self.video, &self.content, e, &self.completions())
     }
 
-    pub(crate) fn entry_view_with_completions(&self, e: &EntryRow, completions: &BTreeMap<String, i64>) -> Value {
-        let facts = self.facts_for(&e.video_id);
-        let progress = self.content.get_progress(&e.video_id).ok().flatten();
+    pub(crate) fn entry_view_in(&self, video: &VideoDb, content: &ContentCache, e: &EntryRow, completions: &BTreeMap<String, i64>) -> Value {
+        let facts = self.facts_for_in(content, &e.video_id);
+        let progress = content.get_progress(&e.video_id).ok().flatten();
         let completed_at = completions.get(&e.video_id).copied();
-        let cleanup_due = if e.protected || self.automation().action(&facts) != Some(crate::automation::CompletionAction::Delete) { None }
-            else { completed_at.map(|at| at + self.automation().cleanup_delay_seconds as i64*1000) };
+        let cleanup_due = if e.protected || Self::automation_in(video).action(&facts) != Some(crate::automation::CompletionAction::Delete) { None }
+            else { completed_at.map(|at| at + Self::automation_in(video).cleanup_delay_seconds as i64*1000) };
         let watch_height = progress.as_ref().and_then(|p| p.watch_height);
         let cache_quality = Quality::parse(&e.variant).unwrap_or(Quality::None);
         let serve = if e.is_complete() || self.streamable(e) {
@@ -68,9 +69,9 @@ impl Core {
             .collect())
     }
 
-    pub fn entries_page_view(&self, state: Option<&str>, limit: usize, offset: usize) -> Result<Vec<Value>> {
+    pub fn entries_page_view(&self, db: &PageDatabases<'_>, state: Option<&str>, limit: usize, offset: usize) -> Result<Vec<Value>> {
         let selected = match state.filter(|s| !s.is_empty()) {
-            None => self.video.entries_page(limit as i64, offset as i64)?,
+            None => db.video.entries_page(limit as i64, offset as i64)?,
             Some(state) => {
                 // "Played" lives in the content DB. Filter without rendering,
                 // keeping only one batch and the rows we will actually return.
@@ -78,13 +79,15 @@ impl Core {
                 let mut skip = offset;
                 let mut cursor: Option<(i64, String)> = None;
                 while selected.len() < limit {
-                    let batch = self.video.entries_after(cursor.as_ref().map(|(time, id)| (*time, id.as_str())), 200)?;
+                    db.check_budget()?;
+                    let batch = db.video.entries_after(cursor.as_ref().map(|(time, id)| (*time, id.as_str())), 200)?;
                     if batch.is_empty() { break; }
                     cursor = batch.last().map(|e| (e.last_access_at, e.id.clone()));
                     for entry in batch {
+                        db.check_budget()?;
                         let played = entry.is_complete() && !entry.protected
                             && matches!(entry.origin.as_str(), "rule" | "prefetch" | "capture")
-                            && self.content.get_progress(&entry.video_id).ok().flatten().is_some();
+                            && db.content.get_progress(&entry.video_id)?.is_some();
                         if display_state(&entry, played) != state { continue; }
                         if skip > 0 {
                             skip -= 1;
@@ -97,18 +100,25 @@ impl Core {
                 selected
             }
         };
-        let completions = self.completions();
-        Ok(selected.iter().map(|e| self.entry_view_with_completions(e, &completions)).collect())
+        let completions = Self::completions_in(db.video);
+        selected.iter().map(|e| {
+            db.check_budget()?;
+            Ok(self.entry_view_in(db.video, db.content, e, &completions))
+        }).collect()
     }
 
     fn item_view(&self, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
+        Self::item_view_in(&self.content, item, by_video)
+    }
+
+    fn item_view_in(content: &ContentCache, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
         let best = by_video.get(&item.video_id).and_then(|entries| {
             entries
                 .iter()
                 .filter(|e| e.status != "failed" && e.status != "canceled")
                 .max_by_key(|e| (e.is_complete(), Quality::parse(&e.variant).map_or(0, |q| q.height())))
         });
-        let progress = self.content.get_progress(&item.video_id).ok().flatten();
+        let progress = content.get_progress(&item.video_id).ok().flatten();
         let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
         v["thumb_url"] = json!(format!("/thumb/{}", item.video_id));
         v["cached"] = match best {
@@ -124,24 +134,28 @@ impl Core {
     }
 
     pub fn feed_view(&self, snapshot: Snapshot) -> Value {
-        self.feed_view_with_entries(snapshot, &self.entries_by_video())
+        let by_video = self.entries_by_video();
+        let stale = self.feed_stale_in(&self.video, &self.content, &snapshot);
+        let items: Vec<_> = snapshot.items.iter().map(|i| self.item_view(i, &by_video)).collect();
+        feed_json(snapshot.meta, stale, items)
     }
 
-    pub fn feed_page_view(&self, snapshot: Snapshot) -> Result<Value> {
+    pub fn feed_page_view(&self, db: &PageDatabases<'_>, snapshot: Snapshot) -> Result<Value> {
+        db.check_budget()?;
         let ids = snapshot.items.iter().map(|item| item.video_id.clone()).collect::<Vec<_>>();
-        let by_video = group_entries(self.video.entries_for_videos(&ids)?);
-        Ok(self.feed_view_with_entries(snapshot, &by_video))
+        let by_video = group_entries(db.video.entries_for_videos(&ids)?);
+        let stale = self.feed_stale_in(db.video, db.content, &snapshot);
+        let items = snapshot.items.iter().map(|i| {
+            db.check_budget()?;
+            Ok(Self::item_view_in(db.content, i, &by_video))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(feed_json(snapshot.meta, stale, items))
     }
 
-    fn feed_view_with_entries(&self, snapshot: Snapshot, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
-        let settings = self.video.settings();
-        let stale = self.content.feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes);
+    fn feed_stale_in(&self, video: &VideoDb, content: &ContentCache, snapshot: &Snapshot) -> bool {
+        let settings = video.settings();
         // "stale" describes the feed, not this particular (possibly old) snapshot.
-        json!({
-            "id": snapshot.meta.id, "kind": snapshot.meta.kind, "captured_at": snapshot.meta.captured_at,
-            "source_url": snapshot.meta.source_url, "query": snapshot.meta.query, "stale": stale,
-            "items": snapshot.items.iter().map(|i| self.item_view(i, by_video)).collect::<Vec<_>>(),
-        })
+        content.feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes)
     }
 
     pub fn video_detail(&self, video_id: &str) -> Result<Value> {
@@ -183,8 +197,8 @@ impl Core {
         })
     }
 
-    pub fn jobs_page_view(&self, limit: usize, offset: usize) -> Result<Vec<Value>> {
-        Ok(self.video.jobs_page(limit as i64, offset as i64)?.iter().map(job_view).collect())
+    pub fn jobs_page_view(&self, db: &PageDatabases<'_>, limit: usize, offset: usize) -> Result<Vec<Value>> {
+        Ok(db.video.jobs_page(limit as i64, offset as i64)?.iter().map(job_view).collect())
     }
 
     pub fn jobs_view(&self) -> Result<Vec<Value>> {
@@ -196,6 +210,14 @@ impl Core {
         }
         Ok(out)
     }
+}
+
+fn feed_json(meta: SnapshotMeta, stale: bool, items: Vec<Value>) -> Value {
+    json!({
+        "id": meta.id, "kind": meta.kind, "captured_at": meta.captured_at,
+        "source_url": meta.source_url, "query": meta.query, "stale": stale,
+        "items": items,
+    })
 }
 
 fn group_entries(entries: Vec<EntryRow>) -> HashMap<String, Vec<EntryRow>> {

@@ -101,6 +101,14 @@ impl ContentCache {
         Ok(ContentCache { conn: Mutex::new(open_memory(CONTENT_MIGRATIONS)?) })
     }
 
+    pub(crate) fn from_connection(conn: Connection) -> Self {
+        Self { conn: Mutex::new(conn) }
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        self.conn.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
