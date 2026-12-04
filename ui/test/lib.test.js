@@ -40,6 +40,10 @@ test('playback stall samples are bounded and source scoped', () => {
   assert.notEqual(one.source_instance, two.source_instance);
   assert.ok(JSON.stringify(one).length < 4000);
   assert.doesNotMatch(JSON.stringify(one), /fixture|credential|marker/);
+  const unsafe = L.playbackStallSample(video, { reason: 'waiting', path: '/private/movie', credential: 'secret', url_path: '/media/token' });
+  assert.equal('path' in unsafe, false);
+  assert.equal('credential' in unsafe, false);
+  assert.equal('url_path' in unsafe, false);
 });
 
 test('playback stall samples cap oversized fields while preserving numeric core fields', () => {

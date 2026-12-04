@@ -751,10 +751,11 @@
     if (!url) return;
     c.kind = pb.kind;
     c.lastProgressPosition=video.currentTime||0;c.lastProgressAt=Date.now();c.stallReported=false;
-    c.sourceInstance=Date.now().toString(36)+Math.random().toString(36).slice(2);
+    const nextSourceKey = pb.kind + ':' + pb.url_path;
+    if (!c.sourceSet || c.sourceKey !== nextSourceKey) c.sourceInstance=Date.now().toString(36)+Math.random().toString(36).slice(2);
     c.stateEvents={};
     c.sourceSet = true;
-    c.sourceKey = pb.kind + ':' + pb.url_path;
+    c.sourceKey = nextSourceKey;
     const selection=c.sourceGeneration||0, source=c.sourceKey;
     const ownsSource=()=>c===cur && (c.sourceGeneration||0)===selection && c.sourceKey===source;
     c.playbackEntry = pb.entry_id;
