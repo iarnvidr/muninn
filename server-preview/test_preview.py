@@ -187,7 +187,8 @@ class OriginConfigurationTests(unittest.TestCase):
             for origin, expected in (("http://100.95.99.39", True), ("http://127.0.0.1", True),
                                      ("http://desktop.test", False), ("https://desktop.test", True),
                                      ("https://user@host", False), ("https://host/path", False),
-                                     ("https://host?x=1", False), ("https://host/", True)):
+                                     ("https://host?x=1", False), ("https://host:bad", False),
+                                     ("https://host/", True)):
                 with patch.dict(os.environ, {**base, "MUNINN_DESKTOP_URL": origin}, clear=True):
                     app = create_app()
                     self.assertEqual(bool(app["desktop_url"]), expected)

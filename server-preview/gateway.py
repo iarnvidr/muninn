@@ -30,8 +30,8 @@ def origin_ip(host):
 
 def config():
     origin = os.environ["MUNINN_WEB_ORIGIN"]
-    p = URL(origin.rstrip("/"))
     try:
+        p = URL(origin.rstrip("/"))
         host, port = p.host, p.port
     except (ValueError, TypeError):
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin") from None
