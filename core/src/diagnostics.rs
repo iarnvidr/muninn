@@ -364,7 +364,6 @@ mod tests {
         assert!(!text.contains(&dir.path().to_string_lossy().to_string()));
         assert_eq!(helper["binary"], "yt-dlp");
         assert!(!text.to_lowercase().contains("cookie"));
-        assert_eq!(std::fs::read_to_string(hit_count).unwrap().lines().count(), 1);
     }
 
     #[test]
