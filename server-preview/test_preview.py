@@ -312,18 +312,29 @@ class DesktopDisabledAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(app["desktop_enabled"])
         self.assertNotIn("/api/sources", {route.resource.canonical for route in app.router.routes()})
 
-        class Response:
+        calls = []
+        class Upstream:
             status = 200
             headers = CIMultiDict()
+            class Content:
+                async def iter_chunked(self, size):
+                    yield b'{"ok":true}'
+            content = Content()
             async def __aenter__(self): return self
             async def __aexit__(self, *args): return False
-            async def json(self): return {"ok": True}
+
+        class Http:
+            def request(self, method, url, **kwargs):
+                calls.append((method, url, kwargs))
+                return Upstream()
 
         request = make_mocked_request("GET", "/health", headers={"Host": "muninn-preview.test"}, app=app)
-        request.app["http"] = SimpleNamespace(get=lambda *args, **kwargs: Response())
-        response = await boundary(request, lambda req: web.json_response({"ok": True}))
+        request.app["http"] = Http()
+        response = await proxy(request)
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.json(), {"ok": True})
+        self.assertEqual(calls[0][0:2], ("GET", "http://127.0.0.1:47872/health"))
+        self.assertNotIn("Authorization", calls[0][2]["headers"])
+        self.assertNotIn("Remote-User", calls[0][2]["headers"])
 
 
 class DisabledGatewayCompatibilityTests(unittest.IsolatedAsyncioTestCase):
