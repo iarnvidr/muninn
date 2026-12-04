@@ -172,7 +172,8 @@ class OriginConfigurationTests(unittest.TestCase):
 
     def test_http_hostname_and_malformed_origins_are_rejected(self):
         for origin in ("http://muninn-preview.test", "https://user@preview.test",
-                       "https://preview.test/path", "https://preview.test:bad"):
+                       "https://preview.test/path", "https://preview.test?x=1",
+                       "https://preview.test:bad"):
             with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
                 with self.assertRaises(RuntimeError):
                     config()
@@ -184,7 +185,9 @@ class OriginConfigurationTests(unittest.TestCase):
             base = {"MUNINN_WEB_ORIGIN": "https://preview.test", "MUNINN_WEB_AUTH": "authelia",
                     "MUNINN_WEB_TOKEN_FILE": str(token_file)}
             for origin, expected in (("http://100.95.99.39", True), ("http://127.0.0.1", True),
-                                     ("http://desktop.test", False), ("https://desktop.test", True)):
+                                     ("http://desktop.test", False), ("https://desktop.test", True),
+                                     ("https://user@host", False), ("https://host/path", False),
+                                     ("https://host?x=1", False), ("https://host/", True)):
                 with patch.dict(os.environ, {**base, "MUNINN_DESKTOP_URL": origin}, clear=True):
                     app = create_app()
                     self.assertEqual(bool(app["desktop_url"]), expected)

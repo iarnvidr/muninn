@@ -37,13 +37,14 @@ def config():
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin") from None
     ip = origin_ip(host)
     if (p.scheme not in {"https", "http"} or not host or p.user is not None or p.password is not None
-            or p.path or p.query or p.fragment or p.raw_query_string or p.raw_fragment):
+            or p.path not in {"", "/"} or p.raw_path not in {"", "/"}
+            or p.query or p.fragment or p.raw_query_string or p.raw_fragment):
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin")
     # Plain HTTP is permitted only on WireGuard-protected tailnet or loopback IP transport.
     if p.scheme != "https" and not (ip and (ip in ipaddress.ip_network("100.64.0.0/10") or ip in ipaddress.ip_network("127.0.0.0/8"))):
         raise RuntimeError("Remote access requires HTTPS")
     authority = p.host.lower() + ((":" + str(port)) if port else "")
-    return str(p), authority
+    return str(p).rstrip("/"), authority
 
 
 def validate_request(request, origin: str, authority: str):
@@ -498,7 +499,9 @@ def create_app():
             _ = parsed.port
             ip = origin_ip(parsed.host)
             if (parsed.scheme not in {"https", "http"} or not parsed.host or parsed.user is not None
-                    or parsed.password is not None or parsed.path or parsed.query or parsed.fragment
+                    or parsed.password is not None or parsed.path not in {"", "/"}
+                    or parsed.raw_path not in {"", "/"} or parsed.query or parsed.fragment
+                    or parsed.raw_query_string or parsed.raw_fragment
                     or (parsed.scheme != "https" and not (ip and (ip in ipaddress.ip_network("100.64.0.0/10")
                                                                    or ip in ipaddress.ip_network("127.0.0.0/8"))))):
                 app["desktop_url"] = ""
