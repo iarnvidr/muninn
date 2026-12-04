@@ -21,14 +21,21 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 ROOT = Path(__file__).resolve().parent
 
 
+def origin_ip(host):
+    try:
+        return ipaddress.ip_address(host) if host else None
+    except ValueError:
+        return None
+
+
 def config():
     origin = os.environ["MUNINN_WEB_ORIGIN"]
     p = URL(origin.rstrip("/"))
     try:
         host, port = p.host, p.port
-        ip = ipaddress.ip_address(host) if host else None
     except (ValueError, TypeError):
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin") from None
+    ip = origin_ip(host)
     if (p.scheme not in {"https", "http"} or not host or p.user is not None or p.password is not None
             or p.path or p.query or p.fragment or p.raw_query_string or p.raw_fragment):
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin")
@@ -489,8 +496,11 @@ def create_app():
         try:
             parsed = URL(app["desktop_url"])
             _ = parsed.port
+            ip = origin_ip(parsed.host)
             if (parsed.scheme not in {"https", "http"} or not parsed.host or parsed.user is not None
-                    or parsed.password is not None or parsed.path or parsed.query or parsed.fragment):
+                    or parsed.password is not None or parsed.path or parsed.query or parsed.fragment
+                    or (parsed.scheme != "https" and not (ip and (ip in ipaddress.ip_network("100.64.0.0/10")
+                                                                   or ip in ipaddress.ip_network("127.0.0.0/8"))))):
                 app["desktop_url"] = ""
         except (ValueError, TypeError):
             app["desktop_url"] = ""

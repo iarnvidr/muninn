@@ -17,7 +17,7 @@ from thumbnails import safe_cover_url, remember_covers, image_type, PublicResolv
 from collections import OrderedDict
 import socket
 from unittest.mock import patch
-from gateway import validate_request, authenticated, trusted_owner, internal_identity_headers, upstream_headers, proxy, browser_worker, desktop_path, create_app, boundary
+from gateway import validate_request, authenticated, trusted_owner, internal_identity_headers, upstream_headers, proxy, browser_worker, desktop_path, create_app, boundary, config
 from policy import *
 
 
@@ -162,6 +162,32 @@ class PolicyTests(unittest.TestCase):
         validate_request(req('GET',origin=None,header=None),'https://preview.test','preview.test')
         for r in [req(host='evil.test'),req(origin='https://evil.test'),req(origin=None),req(header=None)]:
             with self.assertRaises(web.HTTPForbidden):validate_request(r,'https://preview.test','preview.test')
+
+
+class OriginConfigurationTests(unittest.TestCase):
+    def test_hostname_https_and_trailing_slash_origins_are_accepted(self):
+        for origin in ("https://muninn-preview.test", "https://muninn-preview.test/"):
+            with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
+                self.assertEqual(config(), ("https://muninn-preview.test", "muninn-preview.test"))
+
+    def test_http_hostname_and_malformed_origins_are_rejected(self):
+        for origin in ("http://muninn-preview.test", "https://user@preview.test",
+                       "https://preview.test/path", "https://preview.test:bad"):
+            with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
+                with self.assertRaises(RuntimeError):
+                    config()
+
+    def test_desktop_http_is_limited_to_tailnet_and_loopback_ips(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "token"
+            token_file.write_text("test-token")
+            base = {"MUNINN_WEB_ORIGIN": "https://preview.test", "MUNINN_WEB_AUTH": "authelia",
+                    "MUNINN_WEB_TOKEN_FILE": str(token_file)}
+            for origin, expected in (("http://100.95.99.39", True), ("http://127.0.0.1", True),
+                                     ("http://desktop.test", False), ("https://desktop.test", True)):
+                with patch.dict(os.environ, {**base, "MUNINN_DESKTOP_URL": origin}, clear=True):
+                    app = create_app()
+                    self.assertEqual(bool(app["desktop_url"]), expected)
 
 
 class GatewayAutheliaTests(unittest.TestCase):
