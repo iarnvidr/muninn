@@ -4,8 +4,8 @@
 //! conversion is opt-in so consumers of the models and policy do not need a
 //! database. Native filesystem helpers remain here; this is not a WASM promise.
 
-pub mod error;
 pub mod browsing;
+pub mod error;
 pub mod model;
 pub mod playlist;
 pub mod quality;

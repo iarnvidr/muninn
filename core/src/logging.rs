@@ -5,7 +5,11 @@ use std::io::Write;
 
 impl Core {
     pub fn log_event(&self, level: &str, event: &str, data: Value) {
-        let data = crate::diagnostics::scrub(data, &[self.token.read().unwrap_or_else(|e|e.into_inner()).clone()], &std::env::var("HOME").unwrap_or_default());
+        let data = crate::diagnostics::scrub(
+            data,
+            &[self.token.read().unwrap_or_else(|e| e.into_inner()).clone()],
+            &std::env::var("HOME").unwrap_or_default(),
+        );
         let _guard = self.log_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.paths.data_dir.join("logs");
         let _ = std::fs::create_dir_all(&dir);
@@ -57,9 +61,19 @@ impl Core {
     /// never an error; every repeated failure is coalesced so the bounded log is not flooded.
     pub fn log_api_failure(&self, method: &str, route: &str, status: u16) {
         if status == 404 && route == "/thumb/{id}" {
-            self.log_coalesced("debug", "thumb.missing", "thumb.missing".into(), json!({"status":status}));
+            self.log_coalesced(
+                "debug",
+                "thumb.missing",
+                "thumb.missing".into(),
+                json!({"status":status}),
+            );
         } else {
-            self.log_coalesced("error", "api.failed", format!("{method} {route} {status}"), json!({"method":method,"route":route,"status":status}));
+            self.log_coalesced(
+                "error",
+                "api.failed",
+                format!("{method} {route} {status}"),
+                json!({"method":method,"route":route,"status":status}),
+            );
         }
     }
 
@@ -85,7 +99,13 @@ mod tests {
     use crate::engine::testutil::test_core;
 
     fn events(core: &crate::Core, name: &str) -> Vec<serde_json::Value> {
-        core.logs(1000)["events"].as_array().unwrap().iter().filter(|e| e["event"] == name).cloned().collect()
+        core.logs(1000)["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == name)
+            .cloned()
+            .collect()
     }
 
     #[test]
@@ -97,11 +117,21 @@ mod tests {
         }
         assert!(events(&core, "api.failed").is_empty());
         let missing = events(&core, "thumb.missing");
-        assert_eq!((missing.len(), missing[0]["level"].as_str()), (1, Some("debug")), "50 misses coalesce into one line");
+        assert_eq!(
+            (missing.len(), missing[0]["level"].as_str()),
+            (1, Some("debug")),
+            "50 misses coalesce into one line"
+        );
         core.set_now_for_tests(Some(1_000_000 + 61_000));
         core.log_api_failure("GET", "/thumb/{id}", 404);
         let missing = events(&core, "thumb.missing");
-        assert_eq!((missing.len(), missing[1]["data"]["suppressed_since_last"].as_u64()), (2, Some(49)));
+        assert_eq!(
+            (
+                missing.len(),
+                missing[1]["data"]["suppressed_since_last"].as_u64()
+            ),
+            (2, Some(49))
+        );
     }
 
     #[test]

@@ -29,8 +29,13 @@ impl Core {
         let facts = self.facts_for(&e.video_id);
         let progress = self.content.get_progress(&e.video_id).ok().flatten();
         let completed_at = self.completions().get(&e.video_id).copied();
-        let cleanup_due = if e.protected || self.automation().action(&facts) != Some(crate::automation::CompletionAction::Delete) { None }
-            else { completed_at.map(|at| at + self.automation().cleanup_delay_seconds as i64*1000) };
+        let cleanup_due = if e.protected
+            || self.automation().action(&facts) != Some(crate::automation::CompletionAction::Delete)
+        {
+            None
+        } else {
+            completed_at.map(|at| at + self.automation().cleanup_delay_seconds as i64 * 1000)
+        };
         let watch_height = progress.as_ref().and_then(|p| p.watch_height);
         let cache_quality = Quality::parse(&e.variant).unwrap_or(Quality::None);
         let serve = if e.is_complete() || self.streamable(e) {
@@ -69,13 +74,20 @@ impl Core {
             entries
                 .iter()
                 .filter(|e| e.status != "failed" && e.status != "canceled")
-                .max_by_key(|e| (e.is_complete(), Quality::parse(&e.variant).map_or(0, |q| q.height())))
+                .max_by_key(|e| {
+                    (
+                        e.is_complete(),
+                        Quality::parse(&e.variant).map_or(0, |q| q.height()),
+                    )
+                })
         });
         let progress = self.content.get_progress(&item.video_id).ok().flatten();
         let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
         v["thumb_url"] = json!(format!("/thumb/{}", item.video_id));
         v["cached"] = match best {
-            Some(e) => json!({"id": e.id, "variant": e.variant, "state": display_state(e, progress.is_some()), "progress": e.progress}),
+            Some(e) => {
+                json!({"id": e.id, "variant": e.variant, "state": display_state(e, progress.is_some()), "progress": e.progress})
+            }
             None => Value::Null,
         };
         v["position_seconds"] = json!(progress.map(|p| p.position_seconds));
@@ -93,7 +105,11 @@ impl Core {
     pub fn feed_view(&self, snapshot: Snapshot) -> Value {
         let by_video = self.entries_by_video();
         let settings = self.video.settings();
-        let stale = self.content.feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes);
+        let stale = self.content.feed_is_stale(
+            &snapshot.meta.kind,
+            self.now(),
+            settings.feed_refresh_minutes,
+        );
         // "stale" describes the feed, not this particular (possibly old) snapshot.
         json!({
             "id": snapshot.meta.id, "kind": snapshot.meta.kind, "captured_at": snapshot.meta.captured_at,
@@ -121,8 +137,22 @@ impl Core {
         let best = entries
             .iter()
             .filter(|e| self.streamable(e))
-            .max_by_key(|e| (e.is_complete(), e.actual_height.unwrap_or_else(|| Quality::parse(&e.variant).map_or(0, |q| q.height()))));
-        let serve = serves(best.map(|e| (Quality::parse(&e.variant).unwrap_or(Quality::None), e.actual_height)), watch_height);
+            .max_by_key(|e| {
+                (
+                    e.is_complete(),
+                    e.actual_height
+                        .unwrap_or_else(|| Quality::parse(&e.variant).map_or(0, |q| q.height())),
+                )
+            });
+        let serve = serves(
+            best.map(|e| {
+                (
+                    Quality::parse(&e.variant).unwrap_or(Quality::None),
+                    e.actual_height,
+                )
+            }),
+            watch_height,
+        );
         Ok(json!({
             "video_id": video_id, "meta": meta, "comments": comments,
             "has_more_comments":self.has_more_comments(video_id),
@@ -175,8 +205,17 @@ mod tests {
     #[test]
     fn feed_view_shows_cache_state_and_progress() {
         let (_d, core) = test_core(None, None);
-        let item = |id: &str| Item { video_id: id.into(), title: id.into(), ..Item::default() };
-        core.ingest_feed(FeedIngest { kind: "home".into(), items: vec![item("aaaaaaaaaaa"), item("bbbbbbbbbbb")], ..FeedIngest::default() }).unwrap();
+        let item = |id: &str| Item {
+            video_id: id.into(),
+            title: id.into(),
+            ..Item::default()
+        };
+        core.ingest_feed(FeedIngest {
+            kind: "home".into(),
+            items: vec![item("aaaaaaaaaaa"), item("bbbbbbbbbbb")],
+            ..FeedIngest::default()
+        })
+        .unwrap();
         let mut e = EntryRow::new("aaaaaaaaaaa", "360", "360", "rule", 1);
         e.status = STATUS_COMPLETE.into();
         core.video.insert_entry(&e).unwrap();
@@ -186,13 +225,26 @@ mod tests {
         assert_eq!(view["items"][0]["thumb_url"], "/thumb/aaaaaaaaaaa");
         assert_eq!(view["stale"], false);
         core.set_now_for_tests(Some(core.now() + 2 * 3_600_000));
-        assert_eq!(core.feed_view(core.content.latest_snapshot("home").unwrap().unwrap())["stale"], true);
+        assert_eq!(
+            core.feed_view(core.content.latest_snapshot("home").unwrap().unwrap())["stale"],
+            true
+        );
     }
 
     #[test]
     fn video_detail_reports_cache_quality_against_watch_quality() {
         let (_d, core) = test_core(None, None);
-        core.ingest_video(VideoIngest { video_id: "aaaaaaaaaaa".into(), title: "T".into(), related: vec![Item { video_id: "bbbbbbbbbbb".into(), title: "R".into(), ..Item::default() }], ..VideoIngest::default() }).unwrap();
+        core.ingest_video(VideoIngest {
+            video_id: "aaaaaaaaaaa".into(),
+            title: "T".into(),
+            related: vec![Item {
+                video_id: "bbbbbbbbbbb".into(),
+                title: "R".into(),
+                ..Item::default()
+            }],
+            ..VideoIngest::default()
+        })
+        .unwrap();
         let path = core.paths.video_dir.join("aaaaaaaaaaa.360.mp4");
         std::fs::write(&path, b"x").unwrap();
         let mut e = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", 1);
@@ -200,7 +252,9 @@ mod tests {
         e.file_path = Some(path.display().to_string());
         e.actual_height = Some(360);
         core.video.insert_entry(&e).unwrap();
-        core.content.record_progress("aaaaaaaaaaa", 5.0, Some(100.0), Some(720), 5).unwrap();
+        core.content
+            .record_progress("aaaaaaaaaaa", 5.0, Some(100.0), Some(720), 5)
+            .unwrap();
         let d = core.video_detail("aaaaaaaaaaa").unwrap();
         assert_eq!(d["serves"], "downgrade");
         assert_eq!(d["watch_height"], 720);

@@ -42,7 +42,10 @@ pub fn decode_body(body: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, Strin
         None | Some("") | Some("identity") => Ok(body.to_vec()),
         Some("gzip") | Some("x-gzip") => {
             let mut out = Vec::new();
-            flate2::read::GzDecoder::new(body).take(64 * 1024 * 1024).read_to_end(&mut out).map_err(|e| format!("gzip: {e}"))?;
+            flate2::read::GzDecoder::new(body)
+                .take(64 * 1024 * 1024)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("gzip: {e}"))?;
             Ok(out)
         }
         Some(other) => Err(format!("unsupported content-encoding {other}")),
@@ -50,16 +53,25 @@ pub fn decode_body(body: &[u8], encoding: Option<&str>) -> Result<Vec<u8>, Strin
 }
 
 fn is_watch_or_feed_html(url: &str) -> bool {
-    let Some(u) = extract::parse_url(url) else { return false };
+    let Some(u) = extract::parse_url(url) else {
+        return false;
+    };
     let host = u.host.as_str();
-    (host == "www.youtube.com" || host == "youtube.com" || host == "m.youtube.com") && !u.path.starts_with("/s/") && !u.path.starts_with("/embed")
+    (host == "www.youtube.com" || host == "youtube.com" || host == "m.youtube.com")
+        && !u.path.starts_with("/s/")
+        && !u.path.starts_with("/embed")
 }
 
 impl Core {
     /// Entry point for the proxy. Safe to call from any thread.
     pub fn capture(&self, input: CaptureInput<'_>) -> Capture {
         let now = self.now();
-        let mut cap = Capture { ts: now, url: input.url.chars().take(200).collect(), what: "ignored".into(), ..Capture::default() };
+        let mut cap = Capture {
+            ts: now,
+            url: input.url.chars().take(200).collect(),
+            what: "ignored".into(),
+            ..Capture::default()
+        };
         let result = self.capture_inner(&input, &mut cap);
         if let Err(note) = result {
             cap.note = Some(note);
@@ -77,7 +89,9 @@ impl Core {
         if crate::tiktok::is_tiktok_url(input.url) {
             return crate::tiktok::capture(self, input, cap, &body);
         }
-        let is_html = input.content_type.is_some_and(|c| c.to_ascii_lowercase().contains("text/html"));
+        let is_html = input
+            .content_type
+            .is_some_and(|c| c.to_ascii_lowercase().contains("text/html"));
         if is_html {
             if !is_watch_or_feed_html(input.url) {
                 return Ok(());
@@ -89,26 +103,54 @@ impl Core {
             cap.kind = Some(ctx.kind.as_str().to_string());
             cap.video_id = ctx.video_id.clone();
             if let Some(json) = data.yt_initial_data.as_ref() {
-                self.store_page_json(json, ctx.kind, ctx.query.as_deref(), ctx.video_id.as_deref(), input.url, false, cap)?;
+                self.store_page_json(
+                    json,
+                    ctx.kind,
+                    ctx.query.as_deref(),
+                    ctx.video_id.as_deref(),
+                    input.url,
+                    false,
+                    cap,
+                )?;
             }
             if let Some(player) = data.yt_initial_player_response.as_ref() {
                 self.store_video_meta(player, ctx.video_id.as_deref(), cap)?;
             }
             return Ok(());
         }
-        let classified = extract::classify_request_bytes(input.url, input.request_body, input.referer);
-        let Some(endpoint) = classified.endpoint.clone() else { return Ok(()) };
+        let classified =
+            extract::classify_request_bytes(input.url, input.request_body, input.referer);
+        let Some(endpoint) = classified.endpoint.clone() else {
+            return Ok(());
+        };
         cap.what = endpoint.clone();
-        let json: Value = serde_json::from_slice(&body).map_err(|e| format!("response is not JSON: {e}"))?;
+        let json: Value =
+            serde_json::from_slice(&body).map_err(|e| format!("response is not JSON: {e}"))?;
         let kind = classified.kind.unwrap_or(Kind::Other);
         cap.kind = Some(kind.as_str().to_string());
         cap.video_id = classified.video_id.clone();
         match endpoint.as_str() {
             "browse" | "search" => {
-                self.store_page_json(&json, kind, classified.query.as_deref(), None, input.referer.unwrap_or(input.url), classified.continuation, cap)?;
+                self.store_page_json(
+                    &json,
+                    kind,
+                    classified.query.as_deref(),
+                    None,
+                    input.referer.unwrap_or(input.url),
+                    classified.continuation,
+                    cap,
+                )?;
             }
             "next" => {
-                self.store_page_json(&json, Kind::Related, None, classified.video_id.as_deref(), input.referer.unwrap_or(input.url), classified.continuation, cap)?;
+                self.store_page_json(
+                    &json,
+                    Kind::Related,
+                    None,
+                    classified.video_id.as_deref(),
+                    input.referer.unwrap_or(input.url),
+                    classified.continuation,
+                    cap,
+                )?;
             }
             "player" => self.store_video_meta(&json, classified.video_id.as_deref(), cap)?,
             _ => {}
@@ -118,8 +160,21 @@ impl Core {
 
     /// Feed items, video metadata, related videos and comments from one document.
     #[allow(clippy::too_many_arguments)]
-    fn store_page_json(&self, json: &Value, kind: Kind, query: Option<&str>, video_id: Option<&str>, source_url: &str, continuation: bool, cap: &mut Capture) -> Result<(), String> {
-        self.discover_channels(json, kind == Kind::Subscriptions || source_url.contains("/feed/channels")).map_err(|e|e.to_string())?;
+    fn store_page_json(
+        &self,
+        json: &Value,
+        kind: Kind,
+        query: Option<&str>,
+        video_id: Option<&str>,
+        source_url: &str,
+        continuation: bool,
+        cap: &mut Capture,
+    ) -> Result<(), String> {
+        self.discover_channels(
+            json,
+            kind == Kind::Subscriptions || source_url.contains("/feed/channels"),
+        )
+        .map_err(|e| e.to_string())?;
         let now = self.now();
         if kind == Kind::Related || kind == Kind::Video {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
@@ -127,7 +182,9 @@ impl Core {
                 self.store_video_meta(json, Some(id), cap)?;
                 let found = extract::extract_comments(json);
                 if !found.comments.is_empty() {
-                    cap.comments = self.merge_comments(id, found.comments, found.total, now).map_err(|e| e.to_string())?;
+                    cap.comments = self
+                        .merge_comments(id, found.comments, found.total, now)
+                        .map_err(|e| e.to_string())?;
                 }
             }
             return Ok(());
@@ -156,12 +213,24 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn store_video_meta_pub(&self, json: &Value, video_id: Option<&str>, cap: &mut Capture) -> Result<(), String> {
+    pub(crate) fn store_video_meta_pub(
+        &self,
+        json: &Value,
+        video_id: Option<&str>,
+        cap: &mut Capture,
+    ) -> Result<(), String> {
         self.store_video_meta(json, video_id, cap)
     }
 
-    fn store_video_meta(&self, json: &Value, video_id: Option<&str>, cap: &mut Capture) -> Result<(), String> {
-        let Some(mut meta) = extract::extract_video_meta(json) else { return Ok(()) };
+    fn store_video_meta(
+        &self,
+        json: &Value,
+        video_id: Option<&str>,
+        cap: &mut Capture,
+    ) -> Result<(), String> {
+        let Some(mut meta) = extract::extract_video_meta(json) else {
+            return Ok(());
+        };
         if meta.video_id.is_empty() {
             if let Some(id) = video_id {
                 meta.video_id = id.to_string();
@@ -185,8 +254,17 @@ impl Core {
 
     /// Adds comments to what is cached for the video (first page replaces nothing,
     /// later pages append) and returns how many are stored.
-    pub fn merge_comments(&self, video_id: &str, fresh: Vec<Comment>, total: Option<u64>, now: i64) -> crate::error::Result<usize> {
-        let old: Option<CommentsIngest> = self.content.get_json(KIND_COMMENTS, video_id, now)?.and_then(|v| serde_json::from_value(v).ok());
+    pub fn merge_comments(
+        &self,
+        video_id: &str,
+        fresh: Vec<Comment>,
+        total: Option<u64>,
+        now: i64,
+    ) -> crate::error::Result<usize> {
+        let old: Option<CommentsIngest> = self
+            .content
+            .get_json(KIND_COMMENTS, video_id, now)?
+            .and_then(|v| serde_json::from_value(v).ok());
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut all: Vec<Comment> = Vec::new();
         let old_total = old.as_ref().and_then(|o| o.total);
@@ -196,7 +274,12 @@ impl Core {
             }
         }
         let stored = all.len().min(crate::ingest::MAX_COMMENTS);
-        self.ingest_comments(CommentsIngest { video_id: video_id.into(), captured_at: Some(now), total: total.or(old_total), comments: all })?;
+        self.ingest_comments(CommentsIngest {
+            video_id: video_id.into(),
+            captured_at: Some(now),
+            total: total.or(old_total),
+            comments: all,
+        })?;
         Ok(stored)
     }
 
@@ -246,7 +329,11 @@ mod tests {
             content_type: Some("application/json"),
             content_encoding: Some("gzip"),
         });
-        assert_eq!((cap.what.as_str(), cap.kind.as_deref(), cap.items), ("browse", Some("home"), 2), "{cap:?}");
+        assert_eq!(
+            (cap.what.as_str(), cap.kind.as_deref(), cap.items),
+            ("browse", Some("home"), 2),
+            "{cap:?}"
+        );
         let snap = core.content.latest_snapshot("home").unwrap().unwrap();
         assert_eq!(snap.items.len(), 2);
         assert_eq!(core.recent_captures(5).len(), 1);
@@ -257,7 +344,10 @@ mod tests {
         let (_d, core) = test_core(None, None);
         let data = json!({"currentVideoEndpoint": {"watchEndpoint": {"videoId": "aaaaaaaaaaa"}}, "contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"videoPrimaryInfoRenderer": {"title": {"runs": [{"text": "Hello"}]}}}]}},
             "secondaryResults": {"secondaryResults": {"results": [json!({"compactVideoRenderer": video("ccccccccccc", "Related one")["videoRenderer"].clone()})]}}}}});
-        let html = format!("<html><script>var ytInitialData = {};</script></html>", data);
+        let html = format!(
+            "<html><script>var ytInitialData = {};</script></html>",
+            data
+        );
         let cap = core.capture(CaptureInput {
             url: "https://www.youtube.com/watch?v=aaaaaaaaaaa",
             referer: None,
@@ -268,7 +358,13 @@ mod tests {
         });
         assert_eq!(cap.what, "html");
         assert_eq!(cap.video_id.as_deref(), Some("aaaaaaaaaaa"));
-        assert!(core.content.get_json(KIND_META, "aaaaaaaaaaa", core.now()).unwrap().is_some(), "{cap:?}");
+        assert!(
+            core.content
+                .get_json(KIND_META, "aaaaaaaaaaa", core.now())
+                .unwrap()
+                .is_some(),
+            "{cap:?}"
+        );
         let junk = core.capture(CaptureInput {
             url: "https://www.youtube.com/youtubei/v1/next",
             referer: None,
@@ -283,19 +379,60 @@ mod tests {
     #[test]
     fn unrelated_urls_and_encodings_are_ignored_or_reported() {
         let (_d, core) = test_core(None, None);
-        let c = core.capture(CaptureInput { url: "https://www.youtube.com/s/player/base.js", referer: None, request_body: None, body: b"x", content_type: Some("text/javascript"), content_encoding: None });
+        let c = core.capture(CaptureInput {
+            url: "https://www.youtube.com/s/player/base.js",
+            referer: None,
+            request_body: None,
+            body: b"x",
+            content_type: Some("text/javascript"),
+            content_encoding: None,
+        });
         assert_eq!(c.what, "ignored");
-        let c = core.capture(CaptureInput { url: "https://www.youtube.com/youtubei/v1/browse", referer: None, request_body: None, body: b"x", content_type: Some("application/json"), content_encoding: Some("br") });
+        let c = core.capture(CaptureInput {
+            url: "https://www.youtube.com/youtubei/v1/browse",
+            referer: None,
+            request_body: None,
+            body: b"x",
+            content_type: Some("application/json"),
+            content_encoding: Some("br"),
+        });
         assert!(c.note.unwrap().contains("unsupported"));
     }
 
     #[test]
     fn comment_pages_accumulate() {
         let (_d, core) = test_core(None, None);
-        let mk = |n: usize, off: usize| (0..n).map(|i| Comment { id: Some(format!("c{}", off + i)), author: "a".into(), text: format!("t{}", off + i), ..Comment::default() }).collect::<Vec<_>>();
-        assert_eq!(core.merge_comments("aaaaaaaaaaa", mk(20, 0), Some(500), 1000).unwrap(), 20);
-        assert_eq!(core.merge_comments("aaaaaaaaaaa", mk(20, 10), None, 1000).unwrap(), 30);
-        let got = core.content.get_json(KIND_COMMENTS, "aaaaaaaaaaa", 1001).unwrap().unwrap();
-        assert_eq!((got["comments"].as_array().unwrap().len(), got["total"].clone()), (30, json!(500)));
+        let mk = |n: usize, off: usize| {
+            (0..n)
+                .map(|i| Comment {
+                    id: Some(format!("c{}", off + i)),
+                    author: "a".into(),
+                    text: format!("t{}", off + i),
+                    ..Comment::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            core.merge_comments("aaaaaaaaaaa", mk(20, 0), Some(500), 1000)
+                .unwrap(),
+            20
+        );
+        assert_eq!(
+            core.merge_comments("aaaaaaaaaaa", mk(20, 10), None, 1000)
+                .unwrap(),
+            30
+        );
+        let got = core
+            .content
+            .get_json(KIND_COMMENTS, "aaaaaaaaaaa", 1001)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                got["comments"].as_array().unwrap().len(),
+                got["total"].clone()
+            ),
+            (30, json!(500))
+        );
     }
 }
