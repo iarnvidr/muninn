@@ -1838,8 +1838,24 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
     #[test]
     fn hop_limit_is_enforced() {
-        let error = get_following_redirects("http://127.0.0.1:9/", &[], "bytes=0-0", 5).unwrap_err();
-        assert!(format!("{error}").contains("limit"));
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0; 4096];
+                let _ = stream.read(&mut buf);
+                let n = server_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", n + 1);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let error = get_following_redirects(&format!("http://{addr}/hop/1"), &[], "bytes=0-0", 5).unwrap_err();
+        assert!(format!("{error}").contains("maximum redirect hops"));
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
     }
     #[test]
     fn non_http_scheme_location_is_refused() {
@@ -1847,11 +1863,21 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
     #[test]
     fn authorization_is_not_forwarded_to_a_different_host() {
-        let (_, seen) = target_server("", "");
-        let req_host = "localhost";
-        let headers = vec![("Authorization".into(), "secret".into())];
-        let host = format!("http://{req_host}:9");
-        let _ = (seen, headers, host);
+        let (target, seen) = target_server("", "");
+        let target_port = target.split(':').last().unwrap().split('/').next().unwrap();
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let headers = vec![
+            ("User-Agent".into(), "fixture-agent".into()),
+            ("Authorization".into(), "fixture-secret".into()),
+            ("Cookie".into(), "fixture-cookie=value".into()),
+        ];
+        let (response, _) = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
+        assert_eq!(response.status(), 206);
+        let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(request.contains("user-agent: fixture-agent"), "{request}");
+        assert!(request.contains("range: bytes=0-0"), "{request}");
+        assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("cookie:"), "{request}");
     }
     #[test]
     fn without_the_headers_the_target_answers_403() {
