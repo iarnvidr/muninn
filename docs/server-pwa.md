@@ -204,6 +204,6 @@ outside the shared HTTP workers, with four in flight; a two-second queue wait
 returns `503` with `Retry-After`. JSON responses are limited to 16 MiB. Local
 API response bodies and query handling are unchanged.
 
-An intentional exception to unchanged behavior with the bridge disabled is
-local media/HLS diagnostics: the `range` log field records parsed byte-range
-values (or `null`), never the raw `Range` header.
+For desktop bridge media requests, the `range` log field records parsed
+byte-range values (or `null`), never the raw `Range` header. Local media and
+HLS diagnostics retain their existing raw `range` field.

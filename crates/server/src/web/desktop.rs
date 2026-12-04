@@ -1,7 +1,7 @@
 //! Mac opt-in: the trusted gateway supplies a bearer over the tailnet. This
 //! listener has no browser shell, login, cookies, or forwarded identity trust.
 use super::{allowed, error, harden, incomplete_media, Core, Response};
-use crate::{BridgePage, BridgeReadRetry, BridgeView};
+use crate::{BridgePage, BridgeReadRetry, BridgeView, DesktopBridgeRequest};
 use axum::{
     body::{self, Body},
     extract::{Request, State},
@@ -597,6 +597,7 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         inner = inner.header(header::RANGE, range);
     }
     let mut inner = inner.body(body).expect("validated request");
+    inner.extensions_mut().insert(DesktopBridgeRequest);
     if let Some(page) = page {
         inner.extensions_mut().insert(page);
         inner.extensions_mut().insert(state.page_reads.clone());
@@ -1418,7 +1419,8 @@ mod tests {
         req.extensions_mut().insert(BridgePage { limit: 1, offset: 0 });
         req.extensions_mut().insert(Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap()));
         let read_entries = || crate::with_bridge_page(&req, |page, read| {
-            Ok(page.collection(core.entries_page_view(read, None, page.limit + 1, page.offset)?))
+            let (rows, has_more) = core.entries_page_view(read, None, page.limit, page.offset)?;
+            Ok(page.view(Value::Array(rows), has_more))
         }).unwrap();
 
         let large = 5 * 1024 * 1024;
@@ -1514,13 +1516,14 @@ mod tests {
 
         writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
         let response = crate::with_bridge_page(&req, |page, read| {
-            let result = core.entries_page_view(read, None, page.limit + 1, page.offset);
+            let result = core.entries_page_view(read, None, page.limit, page.offset);
             // Make sure this exercises retryable lookup errors, not the
             // separate path that replaces an expired result with a 503.
             read.check_budget().unwrap();
             assert!(matches!(&result, Err(muninn_core::Error::Db(rusqlite::Error::SqliteFailure(code, _)))
                 if code.code == ErrorCode::DatabaseBusy));
-            Ok(page.collection(result?))
+            let (rows, has_more) = result?;
+            Ok(page.view(Value::Array(rows), has_more))
         }).unwrap();
         let response = remote_response(response);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1528,7 +1531,8 @@ mod tests {
 
         writer.execute_batch("ROLLBACK").unwrap();
         let retry = crate::with_bridge_page(&req, |page, read| {
-            Ok(page.collection(core.entries_page_view(read, None, page.limit + 1, page.offset)?))
+            let (rows, has_more) = core.entries_page_view(read, None, page.limit, page.offset)?;
+            Ok(page.view(Value::Array(rows), has_more))
         }).unwrap();
         assert_eq!(remote_response(retry).status(), StatusCode::OK);
     }

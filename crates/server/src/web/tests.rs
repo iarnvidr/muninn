@@ -260,6 +260,7 @@ mod desktop_remote {
     use crate::web::desktop::DesktopRemote;
     use crate::web::desktop::CREDENTIAL_TTL;
     use muninn_core::{model::Item, videodb::{EntryRow, STATUS_COMPLETE, STATUS_FAILED}};
+    use serde_json::Value;
     use std::{ffi::OsString, fs, io::{Read, Write}, net::{SocketAddr, TcpStream},
         os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt}, path::Path};
 
@@ -402,6 +403,14 @@ mod desktop_remote {
             *r.body_mut() = Body::from(value.to_string());
             r
         };
+        let path = h.core.paths.video_dir.join("range.mp4");
+        fs::write(&path, [0u8; 64]).unwrap();
+        let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", h.core.now());
+        entry.status = STATUS_COMPLETE.into();
+        entry.file_path = Some(path.display().to_string());
+        entry.size_bytes = 64;
+        h.core.video.insert_entry(&entry).unwrap();
+
         let mut bad_range = req("GET", "/media/aaaaaaaaaaa.360", BIND, Some(&token));
         bad_range.headers_mut().insert(header::RANGE, format!("bytes={token}").parse().unwrap());
         for r in [
@@ -423,26 +432,39 @@ mod desktop_remote {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["error"], "resource not found");
 
-        // Also verify the shared media handler can't log a raw Range on its
-        // unchanged localhost path. The bridge never lets this value reach it.
-        let mut r = req("GET", "/media/aaaaaaaaaaa.360", "127.0.0.1", Some(&local));
-        r.headers_mut().insert(header::RANGE, format!("bytes={token}").parse().unwrap());
-        let response = crate::router(h.core.clone()).oneshot(r).await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // The rejected Range must not reach the shared media handler at all.
         let logs = h.core.logs(50);
-        let logged = logs["events"].as_array().unwrap().iter()
-            .find(|event| event["event"] == "media.served").unwrap();
-        assert!(logged["data"]["range"].is_null());
+        assert!(!logs["events"].as_array().unwrap().iter().any(|event| event["event"] == "media.served"));
         assert_not_exposed(logs.to_string().as_bytes(), &[&token, &local]);
 
+        for (range, expected) in [(None, Value::Null), (Some("bytes=12-34"), json!({"start": 12, "end": 34}))] {
+            let mut r = req("GET", "/media/aaaaaaaaaaa.360", BIND, Some(&token));
+            if let Some(range) = range {
+                r.headers_mut().insert(header::RANGE, HeaderValue::from_static(range));
+            }
+            let response = send(r).await.unwrap();
+            assert_eq!(response.status(), if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK });
+            let logs = h.core.logs(50);
+            let logged = logs["events"].as_array().unwrap().iter().rev()
+                .find(|event| event["event"] == "media.served").unwrap();
+            assert_eq!(logged["data"]["range"], expected);
+            assert_not_exposed(logs.to_string().as_bytes(), &[&token, &local]);
+        }
+
+        let router = crate::router(h.core.clone());
         let mut r = req("GET", "/media/aaaaaaaaaaa.360", "127.0.0.1", Some(&local));
         r.headers_mut().insert(header::RANGE, HeaderValue::from_static("bytes=12-34"));
-        let response = crate::router(h.core.clone()).oneshot(r).await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(router.clone().oneshot(r).await.unwrap().status(), StatusCode::PARTIAL_CONTENT);
+        let mut r = req("GET", &format!("/h/{local}/fixture12345/init.mp4"), "127.0.0.1", None);
+        r.headers_mut().insert(header::RANGE, HeaderValue::from_static("bytes=12-34"));
+        assert_eq!(router.oneshot(r).await.unwrap().status(), StatusCode::NOT_FOUND);
         let logs = h.core.logs(50);
-        assert!(logs["events"].as_array().unwrap().iter().any(|event|
-            event["event"] == "media.served" && event["data"]["range"] == json!({"start": 12, "end": 34})
-        ));
+        for name in ["media.served", "hls.served"] {
+            let logged = logs["events"].as_array().unwrap().iter().rev()
+                .find(|event| event["event"] == name).unwrap();
+            assert_eq!(logged["data"]["range"], "bytes=12-34");
+        }
+        assert_not_exposed(logs.to_string().as_bytes(), &[&token, &local]);
     }
 
     #[tokio::test]
@@ -582,6 +604,61 @@ mod desktop_remote {
         assert!(response.headers().get("x-page-limit").is_none());
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn bridge_collection_pages_ignore_oversized_lookahead_metadata() {
+        use muninn_core::{content::KIND_ITEM, library_links::{LinkInput, LinksImport}};
+
+        let h = harness();
+        let token_file = h._dir.path().join("bridge");
+        let bridge = write_private(&token_file);
+        let app = configured(Some("bridge"), BIND, BIND, &token_file).unwrap().unwrap().into_router(h.core.clone());
+        let now = h.core.now();
+        let first = "aaaaaaaaaaa";
+        let second = "bbbbbbbbbbb";
+        h.core.video.insert_entry(&EntryRow::new(first, "360", "360", "manual", now)).unwrap();
+        h.core.video.insert_entry(&EntryRow::new(second, "360", "360", "manual", now)).unwrap();
+        h.core.content.put_json(KIND_ITEM, first, &json!({"title": "Healthy"}), None, now).unwrap();
+
+        let check_page = |path: &str, expected: &'static str| {
+            let separator = if path.contains('?') { '&' } else { '?' };
+            let healthy = req("GET", &format!("{path}{separator}limit=1"), BIND, Some(&bridge));
+            let oversized = req("GET", &format!("{path}{separator}limit=1&offset=1"), BIND, Some(&bridge));
+            let app = app.clone();
+            async move {
+                let page = app.clone().oneshot(healthy).await.unwrap();
+                assert_eq!(page.status(), StatusCode::OK);
+                assert_eq!(page.headers()["x-next-offset"], "1");
+                let bytes = page.into_body().collect().await.unwrap().to_bytes();
+                let rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["video_id"], expected);
+                assert_eq!(rows[0]["title"], "Healthy");
+                let next = app.oneshot(oversized).await.unwrap();
+                assert_eq!(next.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(next.headers()[header::RETRY_AFTER], "2");
+            }
+        };
+        for compressed in [false, true] {
+            if compressed {
+                // The BLOB fits; the inflated JSON exceeds the decode ceiling.
+                h.core.content.put_json(KIND_ITEM, second, &json!({"title": "x".repeat(5 * 1024 * 1024)}), None, now).unwrap();
+            } else {
+                h.core.content.put_raw(KIND_ITEM, second, &vec![b'x'; 1024 * 1024 + 1], None, now).unwrap();
+            }
+            for path in ["/api/entries", "/api/entries?state=partial", "/api/library"] {
+                check_page(path, first).await;
+            }
+        }
+
+        // Also cover a saved-only lookahead after the last cached entry.
+        h.core.video.delete_entry(&format!("{second}.360")).unwrap();
+        h.core.import_links(LinksImport {
+            items: vec![LinkInput::Url(format!("https://www.youtube.com/watch?v={second}"))],
+            collection: "Saved".into(), dry_run: false,
+        }).unwrap();
+        check_page("/api/library", first).await;
     }
 
     #[tokio::test]

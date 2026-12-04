@@ -9,7 +9,7 @@ use crate::model::Item;
 use crate::quality::{serves, Quality};
 use crate::rules::VideoFacts;
 use crate::util::valid_video_id;
-use crate::videodb::{EntryRow, VideoDb};
+use crate::videodb::{EntryRow, VideoDb, STATUS_COMPLETE};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -17,11 +17,19 @@ use std::sync::Arc;
 /// The state shown in the UI: protected, partial (incomplete), speculative
 /// (prefetched, never played) or complete.
 pub fn display_state(e: &EntryRow, played: bool) -> &'static str {
-    if e.protected {
+    entry_state(e.protected, e.is_complete(), &e.origin, played)
+}
+
+fn speculative_origin(origin: &str) -> bool {
+    matches!(origin, "rule" | "prefetch" | "capture")
+}
+
+fn entry_state(protected: bool, complete: bool, origin: &str, played: bool) -> &'static str {
+    if protected {
         "protected"
-    } else if !e.is_complete() {
+    } else if !complete {
         "partial"
-    } else if !played && matches!(e.origin.as_str(), "rule" | "prefetch" | "capture") {
+    } else if !played && speculative_origin(origin) {
         "speculative"
     } else {
         "complete"
@@ -142,43 +150,24 @@ impl Core {
             .collect())
     }
 
-    pub fn entries_page_view(&self, page: &PageRead<'_>, state: Option<&str>, limit: usize, offset: usize) -> Result<Vec<Value>> {
-        let entries = page.read(|db| self.entries_page_data(db, state, limit, offset))?;
-        entries.into_iter().map(|entry| entry.render(self, page)).collect()
-    }
-
-    fn entries_page_data(&self, db: &PageDatabases<'_>, state: Option<&str>, limit: usize, offset: usize) -> Result<Vec<PageEntry>> {
-        let selected = match state.filter(|s| !s.is_empty()) {
-            None => db.video.entries_page(limit as i64, offset as i64)?,
-            Some(state) => {
-                // "Played" lives in the content DB. Filter without rendering,
-                // keeping only one batch and the rows we will actually return.
-                let mut selected = Vec::new();
-                let mut skip = offset;
-                let mut cursor: Option<(i64, String)> = None;
-                while selected.len() < limit {
+    pub fn entries_page_view(&self, page: &PageRead<'_>, state: Option<&str>, limit: usize, offset: usize) -> Result<(Vec<Value>, bool)> {
+        let (entries, has_more) = page.read(|db| {
+            let (rows, has_more) = match state.filter(|s| !s.is_empty()) {
+                None => db.video.bridge_entries_page(limit, offset)?,
+                // State selection needs only ordering, state fields, and
+                // whether a progress row exists, not its playback metadata.
+                Some(state) => db.video.bridge_entries_page_where(limit, offset, |entry| {
                     db.check_budget()?;
-                    let batch = db.video.entries_after(cursor.as_ref().map(|(time, id)| (*time, id.as_str())), 200)?;
-                    if batch.is_empty() { break; }
-                    cursor = batch.last().map(|e| (e.last_access_at, e.id.clone()));
-                    for entry in batch {
-                        db.check_budget()?;
-                        let played = entry.is_complete() && !entry.protected
-                            && matches!(entry.origin.as_str(), "rule" | "prefetch" | "capture")
-                            && db.content.get_progress(&entry.video_id)?.is_some();
-                        if display_state(&entry, played) != state { continue; }
-                        if skip > 0 {
-                            skip -= 1;
-                        } else {
-                            selected.push(entry);
-                            if selected.len() == limit { break; }
-                        }
-                    }
-                }
-                selected
-            }
-        };
-        self.page_entries(db, selected)
+                    let complete = entry.status == STATUS_COMPLETE;
+                    let played = complete && !entry.protected && speculative_origin(&entry.origin)
+                        && db.content.has_progress(&entry.video_id)?;
+                    Ok(entry_state(entry.protected, complete, &entry.origin, played) == state)
+                })?,
+            };
+            Ok((self.page_entries(db, rows)?, has_more))
+        })?;
+        let rows = entries.into_iter().map(|entry| entry.render(self, page)).collect::<Result<_>>()?;
+        Ok((rows, has_more))
     }
 
     fn item_view(&self, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
@@ -221,7 +210,7 @@ impl Core {
         let by_video = group_entries(db.video.entries_for_videos(&ids)?);
         let settings = db.video.lookup_settings(true)?;
         // "stale" describes the feed, not this particular (possibly old) snapshot.
-        let stale = db.content.lookup_feed_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes, true)?;
+        let stale = db.content.bridge_feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes)?;
         let items = snapshot.items.iter().map(|i| {
             db.check_budget()?;
             Self::item_view_in(db.content, i, &by_video, true)

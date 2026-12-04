@@ -39,6 +39,16 @@ pub struct EntryRow {
     pub duration_seconds: Option<u32>,
 }
 
+/// Only the fields used to select bridge entries for a state-filtered page.
+pub struct EntryCandidate {
+    pub id: String,
+    pub last_access_at: i64,
+    pub video_id: String,
+    pub status: String,
+    pub protected: bool,
+    pub origin: String,
+}
+
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_DOWNLOADING: &str = "downloading";
 pub const STATUS_COMPLETE: &str = "complete";
@@ -132,6 +142,31 @@ fn entry_from(r: &Row<'_>) -> rusqlite::Result<EntryRow> {
 
 pub struct VideoDb {
     conn: Mutex<Connection>,
+}
+
+fn read_selected_entries(conn: &Connection, mut ids: Vec<String>, limit: usize) -> Result<(Vec<EntryRow>, bool)> {
+    let has_more = ids.len() > limit;
+    ids.truncate(limit);
+    let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"))?;
+    let rows = ids.into_iter().map(|id| stmt.query_row([id], entry_from)).collect::<rusqlite::Result<_>>()?;
+    Ok((rows, has_more))
+}
+
+fn entry_candidates_after(conn: &Connection, after: Option<(i64, &str)>) -> Result<Vec<EntryCandidate>> {
+    let filter = if after.is_some() {
+        "WHERE last_access_at <= ?1 AND (last_access_at < ?1 OR id > ?2)"
+    } else { "" };
+    let mut stmt = conn.prepare(&format!("SELECT id, last_access_at, video_id, status, protected, origin
+         FROM entries {filter} ORDER BY last_access_at DESC, id LIMIT 200"))?;
+    let candidate = |r: &Row<'_>| Ok(EntryCandidate {
+        id: r.get(0)?, last_access_at: r.get(1)?, video_id: r.get(2)?,
+        status: r.get(3)?, protected: r.get::<_, i64>(4)? != 0, origin: r.get(5)?,
+    });
+    let rows = match after {
+        Some((time, id)) => stmt.query_map(params![time, id], candidate)?,
+        None => stmt.query_map([], candidate)?,
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 impl VideoDb {
@@ -247,19 +282,40 @@ impl VideoDb {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Scan the entry order in bounded batches. The cursor is exclusive.
-    pub fn entries_after(&self, after: Option<(i64, &str)>, limit: i64) -> Result<Vec<EntryRow>> {
+    /// Select bridge page IDs before reading any full rows, and keep both
+    /// steps in one WAL snapshot so concurrent writes cannot change the page.
+    pub fn bridge_entries_page(&self, limit: usize, offset: usize) -> Result<(Vec<EntryRow>, bool)> {
         let conn = self.lock();
-        let order = "ORDER BY last_access_at DESC, id LIMIT ?1";
-        let collect = |filter: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Vec<EntryRow>> {
-            let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries {filter} {order}"))?;
-            let rows = stmt.query_map(args, entry_from)?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let tx = conn.unchecked_transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare("SELECT id FROM entries ORDER BY last_access_at DESC, id LIMIT ?1 OFFSET ?2")?;
+            let rows = stmt.query_map(params![limit as i64 + 1, offset as i64], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
-        match after {
-            Some((time, id)) => collect("WHERE last_access_at <= ?2 AND (last_access_at < ?2 OR id > ?3)", &[&limit, &time, &id]),
-            None => collect("", &[&limit]),
+        read_selected_entries(&tx, ids, limit)
+    }
+
+    /// The filter may consult the content DB but must not reenter this video DB.
+    pub fn bridge_entries_page_where(&self, limit: usize, mut offset: usize, mut matches: impl FnMut(&EntryCandidate) -> Result<bool>) -> Result<(Vec<EntryRow>, bool)> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut ids = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        while ids.len() <= limit {
+            let batch = entry_candidates_after(&tx, cursor.as_ref().map(|(time, id)| (*time, id.as_str())))?;
+            if batch.is_empty() { break; }
+            cursor = batch.last().map(|e| (e.last_access_at, e.id.clone()));
+            for entry in batch {
+                if !matches(&entry)? { continue; }
+                if offset > 0 {
+                    offset -= 1;
+                } else {
+                    ids.push(entry.id);
+                    if ids.len() > limit { break; }
+                }
+            }
         }
+        read_selected_entries(&tx, ids, limit)
     }
 
     pub fn entries_page(&self, limit: i64, offset: i64) -> Result<Vec<EntryRow>> {

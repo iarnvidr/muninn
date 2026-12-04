@@ -265,6 +265,26 @@ impl ContentCache {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn bridge_snapshots_page(&self, kind: Option<&str>, limit: i64, offset: i64, check_budget: impl Fn() -> Result<()>) -> Result<Vec<SnapshotMeta>> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, kind, captured_at, count, typeof(query) = 'text' FROM feed_snapshots
+                 WHERE (?1 IS NULL OR kind = ?1) ORDER BY captured_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt.query_map(params![kind, limit, offset], bridge_snapshot_meta)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        rows.into_iter().map(|(mut meta, has_query)| {
+            check_budget()?;
+            if has_query {
+                meta.query = Some(bridge_snapshot_query(&tx, meta.id)?);
+            }
+            Ok(meta)
+        }).collect()
+    }
+
     pub fn get_snapshot(&self, id: i64) -> Result<Option<Snapshot>> {
         self.read_snapshot("WHERE id = ?1", params![id])
     }
@@ -300,27 +320,41 @@ impl ContentCache {
         check_budget()?;
         let conn = self.lock();
         let tx = conn.unchecked_transaction()?;
-        // The metadata query must not materialize the payload. Pin the row
-        // version until the incremental read is finished.
-        let sql = format!("SELECT id, kind, captured_at, count, source_url, query FROM feed_snapshots {clause}");
-        let Some(meta) = tx.query_row(&sql, args, snapshot_meta).optional()? else { return Ok(None); };
-        check_budget()?;
-        let blob = tx.blob_open(DatabaseName::Main, "feed_snapshots", "data", meta.id, true)?;
-        if blob.len() > PAGE_SNAPSHOT_MAX_COMPRESSED {
+        // length(BLOB) reads the stored size without copying the payload. Pin
+        // the row version across the size check and both incremental reads.
+        let sql = format!("SELECT id, length(data) FROM feed_snapshots {clause}");
+        let row = tx.query_row(&sql, args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).optional()?;
+        let Some((id, size)) = row else { return Ok(None); };
+        if size > PAGE_SNAPSHOT_MAX_COMPRESSED as i64 {
             return Err(page_interrupted());
         }
+        check_budget()?;
+        let (mut meta, has_query) = tx.query_row(
+            "SELECT id, kind, captured_at, count, typeof(query) = 'text' FROM feed_snapshots WHERE id = ?1",
+            [id], bridge_snapshot_meta,
+        )?;
+        if has_query {
+            meta.query = Some(bridge_snapshot_query(&tx, meta.id)?);
+        }
+        let blob = tx.blob_open(DatabaseName::Main, "feed_snapshots", "data", meta.id, true)?;
         let data = read_page_blob(&blob, &check_budget)?;
         Ok(Some(SnapshotBlob { meta, data }))
     }
 
     /// The feed wants a refresh when its newest snapshot is older than the interval.
     pub fn feed_is_stale(&self, kind: &str, now: i64, refresh_minutes: u32) -> bool {
-        self.lookup_feed_stale(kind, now, refresh_minutes, false).unwrap_or(true)
+        match self.list_snapshots(Some(kind), 1).ok().and_then(|v| v.into_iter().next()) {
+            None => true,
+            Some(latest) => now - latest.captured_at >= refresh_minutes as i64 * MINUTE_MS,
+        }
     }
 
-    pub fn lookup_feed_stale(&self, kind: &str, now: i64, refresh_minutes: u32, strict: bool) -> Result<bool> {
-        let latest = lookup_or_missing(self.list_snapshots(Some(kind), 1).map(|v| v.into_iter().next()), strict)?;
-        Ok(latest.map_or(true, |s| now - s.captured_at >= refresh_minutes as i64 * MINUTE_MS))
+    pub fn bridge_feed_is_stale(&self, kind: &str, now: i64, refresh_minutes: u32) -> Result<bool> {
+        let latest = self.lock().query_row(
+            "SELECT captured_at FROM feed_snapshots WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1",
+            [kind], |r| r.get::<_, i64>(0),
+        ).optional().map_err(Into::into);
+        Ok(lookup_or_missing(latest, true)?.map_or(true, |at| now - at >= refresh_minutes as i64 * MINUTE_MS))
     }
 
     // --- watch progress --------------------------------------------------------------
@@ -342,6 +376,12 @@ impl ContentCache {
             params![video_id, position.max(0.0), duration, height, now],
         )?;
         Ok(existing.is_none())
+    }
+
+    pub fn has_progress(&self, video_id: &str) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM progress WHERE video_id = ?1)", [video_id], |r| r.get(0),
+        )?)
     }
 
     pub fn get_progress(&self, video_id: &str) -> Result<Option<Progress>> {
@@ -508,6 +548,27 @@ fn snapshot_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotMeta> {
     Ok(SnapshotMeta { id: r.get(0)?, kind: r.get(1)?, captured_at: r.get(2)?, count: r.get(3)?, source_url: r.get(4)?, query: r.get(5)? })
 }
 
+fn bridge_snapshot_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<(SnapshotMeta, bool)> {
+    // typeof(query) uses the record's type tag; it doesn't load the text.
+    let meta = SnapshotMeta { id: r.get(0)?, kind: r.get(1)?, captured_at: r.get(2)?, count: r.get(3)?, source_url: None, query: None };
+    Ok((meta, r.get(4)?))
+}
+
+fn bridge_snapshot_query(conn: &Connection, id: i64) -> Result<String> {
+    // substr(query, ...) alone makes SQLite load the whole column before
+    // truncating it. Read at most four UTF-8 bytes per allowed character,
+    // then apply the SQL character cap to that bounded prefix instead.
+    let blob = conn.blob_open(DatabaseName::Main, "feed_snapshots", "query", id, true)?;
+    let mut prefix = [0; 4 * 256];
+    let len = prefix.len().min(blob.len());
+    if len == 0 { return Ok(String::new()); }
+    blob.read_at_exact(&mut prefix[..len], 0)?;
+    // Any UTF-8 code point clipped at the end of a full buffer follows
+    // at least 256 complete characters and is discarded by substr.
+    let prefix = String::from_utf8_lossy(&prefix[..len]);
+    Ok(conn.query_row("SELECT substr(?1, 1, 256)", [prefix.as_ref()], |r| r.get(0))?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +646,43 @@ mod tests {
         assert!(c.feed_is_stale("subscriptions", t0, 45));
         c.purge_expired(t0 + 40 * DAY_MS).unwrap();
         assert!(c.list_snapshots(None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bridge_snapshot_headers_bound_text_without_changing_local_reads() {
+        let c = ContentCache::in_memory().unwrap();
+        let prefix = "🦀".repeat(256);
+        let query = format!("{prefix}{}", "long query ".repeat(100_000));
+        let source = format!("https://example.test/{}", "x".repeat(1024 * 1024));
+        let at = 100 * MINUTE_MS;
+        let older = c.add_snapshot("search", None, None, at - 2, &[]).unwrap();
+        let empty = c.add_snapshot("search", None, Some(""), at - 1, &[]).unwrap();
+        let items = [item("aaaaaaaaaaa")];
+        let id = c.add_snapshot("search", Some(&source), Some(&query), at, &items).unwrap();
+        let headers = c.bridge_snapshots_page(Some("search"), 3, 0, || Ok(())).unwrap();
+        assert_eq!(headers.len(), 3);
+        assert_eq!((headers[0].id, headers[0].captured_at, headers[0].count), (id, at, 1));
+        assert_eq!(headers[0].kind, "search");
+        assert_eq!(headers[0].query.as_deref(), Some(prefix.as_str()));
+        assert!(headers[0].source_url.is_none());
+        assert_eq!(headers[1].id, empty);
+        assert_eq!(headers[1].query.as_deref(), Some(""));
+        assert_eq!(headers[2].id, older);
+        assert!(headers[2].query.is_none());
+
+        for blob in [c.snapshot_blob(id, || Ok(())), c.latest_snapshot_blob("search", || Ok(()))] {
+            let page = blob.unwrap().unwrap().decode_page(1, 0, || Ok(())).unwrap();
+            assert_eq!(page.meta, headers[0]);
+            assert_eq!(page.items.as_slice(), items.as_slice());
+        }
+        assert!(!c.bridge_feed_is_stale("search", at + MINUTE_MS - 1, 1).unwrap());
+        assert!(c.bridge_feed_is_stale("search", at + MINUTE_MS, 1).unwrap());
+        assert!(c.bridge_feed_is_stale("home", at, 1).unwrap());
+
+        let local = c.get_snapshot(id).unwrap().unwrap().meta;
+        assert_eq!(local.source_url.as_deref(), Some(source.as_str()));
+        assert_eq!(local.query.as_deref(), Some(query.as_str()));
+        assert_eq!(c.list_snapshots(Some("search"), 1).unwrap(), vec![local]);
     }
 
     #[test]

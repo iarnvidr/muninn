@@ -26,7 +26,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
@@ -34,6 +34,10 @@ use std::sync::Arc;
 
 type S = State<Arc<Core>>;
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+/// Set only on internally rebuilt desktop bridge requests, never from HTTP input.
+#[derive(Clone, Copy)]
+struct DesktopBridgeRequest;
 
 /// Trusted pagination from the desktop bridge. Never populated from a local
 /// client's query or headers; local handlers retain their existing contract.
@@ -377,7 +381,8 @@ async fn import_links(State(core):S,body:Bytes)->ApiResult {Ok(Json(core.import_
 async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = with_bridge_page(&req, |page, read| {
-        Ok(page.collection(core.library_page_view(read, page.limit + 1, page.offset)?))
+        let (rows, has_more) = core.library_page_view(read, page.limit, page.offset)?;
+        Ok(page.view(Value::Array(rows), has_more))
     }) {
         return Ok(response);
     }
@@ -442,8 +447,13 @@ async fn status(State(core): S) -> Json<Value> {
     Json(core.status_view())
 }
 
-async fn cache_request(State(core): S, body: Bytes) -> ApiResult {
-    let (entry, decision) = core.request_cache(parse(&body)?)?;
+async fn cache_request(State(core): S, bridge: Option<Extension<DesktopBridgeRequest>>, body: Bytes) -> ApiResult {
+    let req = parse(&body)?;
+    let (entry, decision) = if bridge.is_some() {
+        core.bridge_request_cache(req)?
+    } else {
+        core.request_cache(req)?
+    };
     Ok(Json(json!({"ok": true, "entry": entry.map(|e| core.entry_view(&e)), "decision": decision})))
 }
 
@@ -471,7 +481,8 @@ async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>, req: 
     let state = q.get("state").map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = with_bridge_page(&req, |page, read| {
-        Ok(page.collection(core.entries_page_view(read, state, page.limit + 1, page.offset)?))
+        let (rows, has_more) = core.entries_page_view(read, state, page.limit, page.offset)?;
+        Ok(page.view(Value::Array(rows), has_more))
     }) {
         return Ok(response);
     }
@@ -523,7 +534,7 @@ async fn feeds(State(core): S, Query(q): Query<HashMap<String, String>>, req: Re
     let kind = q.get("kind").filter(|k| !k.is_empty()).map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = read_bridge_page(&req, |page, db| {
-        let rows = db.content.list_snapshots_page(kind, (page.limit + 1) as i64, page.offset as i64)?;
+        let rows = db.content.bridge_snapshots_page(kind, (page.limit + 1) as i64, page.offset as i64, || db.check_budget())?;
         let rows = rows.into_iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?;
         Ok(page.collection(rows))
     }) {
@@ -776,7 +787,7 @@ async fn hls_file(State(core): S, Path((token, dir, file)): Path<(String, String
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     core.log_event("info","hls.served",json!({"directory":dir,"file":file,"status":resp.status().as_u16(),"method":method.as_str(),"content_type":content_type,
-        "range":range_metadata(&headers),"length":resp.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
+        "range":headers.get(header::RANGE).and_then(|h|h.to_str().ok()),"length":resp.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
     resp
 }
 
@@ -791,20 +802,26 @@ fn range_metadata(headers: &HeaderMap) -> Value {
     }
 }
 
-async fn media(State(core): S, Path(id): Path<String>, method: Method, headers: HeaderMap) -> Response {
+async fn media(State(core): S, Path(id): Path<String>, method: Method, headers: HeaderMap, bridge: Option<Extension<DesktopBridgeRequest>>) -> Response {
     let response=match core.media_file(&id) {
         Ok(file) => range::serve(&method, &headers, file).await,
         Err(e) => ApiError(e).into_response(),
     };
-    core.log_event("info","media.served",json!({"entry_id":id,"method":method.as_str(),"status":response.status().as_u16(),"range":range_metadata(&headers),"content_type":response.headers().get(header::CONTENT_TYPE).and_then(|h|h.to_str().ok()),"content_length":response.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
+    let logged_range = if bridge.is_some() {
+        range_metadata(&headers)
+    } else {
+        json!(headers.get(header::RANGE).and_then(|h| h.to_str().ok()))
+    };
+    core.log_event("info","media.served",json!({"entry_id":id,"method":method.as_str(),"status":response.status().as_u16(),"range":logged_range,"content_type":response.headers().get(header::CONTENT_TYPE).and_then(|h|h.to_str().ok()),"content_length":response.headers().get(header::CONTENT_LENGTH).and_then(|h|h.to_str().ok())}));
     response
 }
 
-async fn thumb(State(core): S, Path(id): Path<String>) -> Response {
+async fn thumb(State(core): S, Path(id): Path<String>, bridge: Option<Extension<DesktopBridgeRequest>>) -> Response {
     if !muninn_core::util::valid_video_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid video id");
     }
-    match core.thumb_bytes(&id) {
+    let bytes = if bridge.is_some() { core.bridge_thumb_bytes(&id) } else { core.thumb_bytes(&id) };
+    match bytes {
         Some(bytes) => Response::builder()
             .header(header::CONTENT_TYPE, "image/jpeg")
             .header(header::CACHE_CONTROL, "private, max-age=86400")

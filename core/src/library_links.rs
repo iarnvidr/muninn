@@ -35,6 +35,12 @@ struct PageLibraryLink {
     item: Option<PageItemBlob>,
 }
 
+struct LibraryPageData {
+    entries: Vec<(PageEntry, bool)>,
+    links: Vec<PageLibraryLink>,
+    has_more: bool,
+}
+
 impl Core {
     fn library_links(&self) -> Result<BTreeMap<String, LibraryLink>> {
         Self::library_links_in(&self.video)
@@ -132,8 +138,8 @@ impl Core {
         Ok(json!({"ok":true,"video_id":id}))
     }
 
-    pub fn library_page_view(&self, page: &PageRead<'_>, limit: usize, offset: usize) -> Result<Vec<Value>> {
-        let (entries, links) = page.read(|db| self.library_page_data(db, limit, offset))?;
+    pub fn library_page_view(&self, page: &PageRead<'_>, limit: usize, offset: usize) -> Result<(Vec<Value>, bool)> {
+        let LibraryPageData { entries, links, has_more } = page.read(|db| self.library_page_data(db, limit, offset))?;
         let mut result = Vec::with_capacity(entries.len() + links.len());
         for (entry, saved) in entries {
             let mut view = entry.render(self, page)?;
@@ -144,7 +150,7 @@ impl Core {
             let facts = Self::page_facts(&id, item, page)?;
             result.push(Self::library_link_view(&id, link, facts));
         }
-        Ok(result)
+        Ok((result, has_more))
     }
 
     fn library_page_data(
@@ -152,32 +158,36 @@ impl Core {
         db: &PageDatabases<'_>,
         limit: usize,
         offset: usize,
-    ) -> Result<(Vec<(PageEntry, bool)>, Vec<PageLibraryLink>)> {
+    ) -> Result<LibraryPageData> {
         let links = Self::library_links_in(db.video)?;
-        let rows = db.video.entries_page(limit as i64, offset as i64)?;
+        let (rows, mut has_more) = db.video.bridge_entries_page(limit, offset)?;
         let entries: Vec<_> = self.page_entries(db, rows)?.into_iter().map(|entry| {
             let saved = links.contains_key(entry.video_id());
             (entry, saved)
         }).collect();
         let mut saved_links = Vec::new();
-        if entries.len() == limit { return Ok((entries, saved_links)); }
-        let mut skip = if entries.is_empty() && offset > 0 {
-            offset.saturating_sub(db.video.entry_count()? as usize)
-        } else { 0 };
-        // Saved links are capped at import. Check membership without loading
-        // all cached entries, and render only the links on this page.
-        for (id, link) in links {
-            db.check_budget()?;
-            if db.video.has_video_entry(&id)? { continue; }
-            if skip > 0 {
-                skip -= 1;
-                continue;
+        if !has_more && !links.is_empty() {
+            let mut skip = if entries.is_empty() && offset > 0 {
+                offset.saturating_sub(db.video.entry_count()? as usize)
+            } else { 0 };
+            // Saved-only links follow cached entries. The first eligible link
+            // past the page establishes has_more without any item lookup.
+            for (id, link) in links {
+                db.check_budget()?;
+                if db.video.has_video_entry(&id)? { continue; }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if entries.len() + saved_links.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                let item = db.item_blob(&id, self.now())?;
+                saved_links.push(PageLibraryLink { id, link, item });
             }
-            let item = db.item_blob(&id, self.now())?;
-            saved_links.push(PageLibraryLink { id, link, item });
-            if entries.len() + saved_links.len() == limit { break; }
         }
-        Ok((entries, saved_links))
+        Ok(LibraryPageData { entries, links: saved_links, has_more })
     }
 
     fn library_link_view(id: &str, link: LibraryLink, facts: VideoFacts) -> Value {
