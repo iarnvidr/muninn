@@ -174,8 +174,10 @@ mod tests {
     #[test]
     fn diagnostics_only_describe_cookie_names_and_expiry() {
         let (_d, core) = test_core(None, None);
-        let mut c = cookie(".youtube.com"); c.expires = Some(12345);
-        *core.youtube_cookie_reader.write().unwrap() = Some(std::sync::Arc::new(move || Ok(vec![c.clone()])));
+        *core.youtube_cookie_reader.write().unwrap() = Some(std::sync::Arc::new(move || {
+            let mut c = cookie(".youtube.com"); c.expires = Some(12345);
+            Ok(vec![c])
+        }));
         let _jar = core.youtube_cookie_file().unwrap();
         let events = core.logs(100).to_string();
         assert!(events.contains("SID") && events.contains("12345"));
