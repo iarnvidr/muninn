@@ -480,6 +480,7 @@
   pip.addEventListener('click', togglePip);
   function detachSource(c) {
     report(); c.sourceSet = false;
+    c.sourceInstance = null;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
     video.pause(); destroyHls(); video.removeAttribute('src'); video.load();
   }

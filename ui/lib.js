@@ -989,7 +989,9 @@
     }));
     Object.assign(sample, {
       sampled_at: Date.now(), time: ready ? finite(read('currentTime')) : null, duration: ready ? finite(read('duration')) : null,
-      ready_state: finite(readyState), network_state: finite(read('networkState')), paused: read('paused'), seeking: read('seeking'),
+      ready_state: finite(readyState), network_state: finite(read('networkState')),
+      paused: (() => { const value = read('paused'); return typeof value === 'boolean' ? value : null; })(),
+      seeking: (() => { const value = read('seeking'); return typeof value === 'boolean' ? value : null; })(),
       decoded_frames: ready ? (() => { try { return finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount); } catch (_) { return finite(video.webkitDecodedFrameCount); } })() : null,
       buffered: ranges('buffered'), seekable: ranges('seekable'),
     });

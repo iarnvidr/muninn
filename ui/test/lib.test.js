@@ -46,6 +46,16 @@ test('playback stall samples are bounded and source scoped', () => {
   assert.equal('url_path' in unsafe, false);
 });
 
+test('playback stall samples coerce hostile paused and seeking getters to primitive booleans or null', () => {
+  const video = { readyState: 2, currentTime: 1, duration: 2 };
+  Object.defineProperty(video, 'paused', { get() { return { unsafe: true }; } });
+  Object.defineProperty(video, 'seeking', { get() { throw Error('hostile getter'); } });
+  const sample = L.playbackStallSample(video, {});
+  assert.equal(sample.paused, null);
+  assert.equal(sample.seeking, null);
+  assert.equal(JSON.stringify(sample).includes('unsafe'), false);
+});
+
 test('playback stall samples survive throwing native media getters and range methods', () => {
   const makeVideo = () => ({ readyState: 2, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
     buffered: { length: 1, start: () => 0, end: () => 5 }, seekable: { length: 1, start: () => 0, end: () => 90 } });
