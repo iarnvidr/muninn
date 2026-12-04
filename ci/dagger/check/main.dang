@@ -277,6 +277,7 @@ type MuninnCi {
       .withEnvVariable("PATH", "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin")
       .withMountedDirectory("/src", ws.directory("/", include: [
         "build/**", ".github/**", "ci/dagger/**", "dagger.toml",
+        ".taplo.toml", "_typos.toml",
         "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
         "core/**", "crates/**", "src-tauri/**", "ui/**",
         "licenses/**", "LICENSE", "THIRD_PARTY_NOTICES.md",
