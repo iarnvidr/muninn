@@ -170,9 +170,10 @@
     let playback=status.playback||status;
     const readWatchMetadata=value=>{
       const details=value.playback||value;
-      watchOffsetSeconds=Number.isFinite(Number(details.offset_seconds))?Number(details.offset_seconds):null;
+      const offset=details.offset_seconds;
+      if(typeof offset==='number'&&Number.isFinite(offset)&&offset>=0)watchOffsetSeconds=offset;
       const duration=details.duration_seconds??details.duration;
-      watchSourceDuration=Number.isFinite(Number(duration))&&Number(duration)>0?Number(duration):null;
+      if(typeof duration==='number'&&Number.isFinite(duration)&&duration>=0)watchSourceDuration=duration;
     };
     readWatchMetadata(status);
     const deadline=Date.now()+120000;

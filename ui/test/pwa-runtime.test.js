@@ -245,6 +245,17 @@ test('watch progress reports source coordinates for resumed HLS and preserves le
   report=legacy.requests.find(r=>r.url==='/api/ingest/playback');
   assert.deepEqual(JSON.parse(report.options.body),{video_id:'aBcD_efg-12',position_seconds:4,duration_seconds:12});
 });
+test('watch polling retains valid source metadata when later statuses omit or invalidate it',async()=>{
+  const h=await app({watchResponses:[
+    {playback:{state:'pending',offset_seconds:600,duration_seconds:3600}},
+    {playback:{state:'pending',offset_seconds:NaN,duration_seconds:-1}},
+    {playback:{ready:true,url:'/watch.m3u8',offset_seconds:'600',duration_seconds:'3600'}}
+  ]});
+  await h.find('Watch').emit('click');await h.flush();
+  h.get('#player').currentTime=12;await h.get('#player').emit('timeupdate');await h.flush();
+  const report=h.requests.find(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(JSON.parse(report.options.body),{video_id:'aBcD_efg-12',position_seconds:612,duration_seconds:3600});
+});
 test('switching watched videos resets resumed playback offset',async()=>{
   const h=await app({watchResponses:[
     {playback:{ready:true,url:'/one.m3u8',offset_seconds:600,duration_seconds:3600}},
