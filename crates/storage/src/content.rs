@@ -122,10 +122,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Display/resume fraction, which may be based on unverified playlist timing.
     pub fn fraction(&self) -> Option<f64> {
-        let d = self.duration_seconds?;
-        (d > 0.0).then(|| (self.position_seconds / d).clamp(0.0, 1.0))
+        progress_fraction(self.position_seconds, self.duration_seconds)
     }
+}
+
+fn progress_fraction(position: f64, duration: Option<f64>) -> Option<f64> {
+    let duration = duration?;
+    (duration > 0.0).then(|| (position / duration).clamp(0.0, 1.0))
 }
 
 fn compress(data: &[u8]) -> Vec<u8> {
@@ -389,33 +394,66 @@ impl ContentCache {
     /// Records playback position. Returns true when this is the first time the
     /// video has been played (the "first play" encounter).
     pub fn record_progress(&self, video_id: &str, position: f64, duration: Option<f64>, height: Option<u32>, now: i64) -> Result<bool> {
-        let conn = self.lock();
-        let existing: Option<i64> = conn
-            .query_row("SELECT first_played_at FROM progress WHERE video_id = ?1", [video_id], |r| r.get(0))
-            .optional()?;
-        conn.execute(
+        self.store_progress(
             "INSERT INTO progress (video_id, position_seconds, duration_seconds, watch_height, first_played_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(video_id) DO UPDATE SET position_seconds = excluded.position_seconds,
                duration_seconds = COALESCE(excluded.duration_seconds, duration_seconds),
+               resume_position_seconds = NULL,
+               resume_duration_seconds = CASE WHEN excluded.duration_seconds IS NULL THEN resume_duration_seconds END,
                watch_height = COALESCE(excluded.watch_height, watch_height),
                updated_at = excluded.updated_at",
-            params![video_id, position.max(0.0), duration, height, now],
-        )?;
+            video_id, position, duration, height, now,
+        )
+    }
+
+    /// Records a resume point without changing the position or duration used for eviction.
+    /// Returns true on first play, like `record_progress`.
+    pub fn record_resume_progress(&self, video_id: &str, position: f64, duration: Option<f64>, height: Option<u32>, now: i64) -> Result<bool> {
+        self.store_progress(
+            "INSERT INTO progress (video_id, position_seconds, resume_position_seconds, resume_duration_seconds,
+                                   watch_height, first_played_at, updated_at)
+             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(video_id) DO UPDATE SET resume_position_seconds = excluded.resume_position_seconds,
+               resume_duration_seconds = COALESCE(excluded.resume_duration_seconds, resume_duration_seconds),
+               watch_height = COALESCE(excluded.watch_height, watch_height),
+               updated_at = excluded.updated_at",
+            video_id, position, duration, height, now,
+        )
+    }
+
+    fn store_progress(&self, sql: &str, video_id: &str, position: f64, duration: Option<f64>, height: Option<u32>, now: i64) -> Result<bool> {
+        let conn = self.lock();
+        let existing: Option<i64> = conn
+            .query_row("SELECT first_played_at FROM progress WHERE video_id = ?1", [video_id], |r| r.get(0))
+            .optional()?;
+        conn.execute(sql, params![video_id, position.max(0.0), duration, height, now])?;
         Ok(existing.is_none())
     }
 
+<<<<<<< HEAD
     pub fn has_progress(&self, video_id: &str) -> Result<bool> {
         Ok(self.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM progress WHERE video_id = ?1)", [video_id], |r| r.get(0),
         )?)
+=======
+    /// `None` means never played. Without trusted duration, keep the same
+    /// partial-watch fallback as playback with an unknown duration.
+    pub fn eviction_watch_fraction(&self, video_id: &str) -> Result<Option<f64>> {
+        Ok(self.lock().query_row(
+            "SELECT position_seconds, duration_seconds FROM progress WHERE video_id = ?1",
+            [video_id],
+            |r| Ok(progress_fraction(r.get(0)?, r.get(1)?).unwrap_or(0.5)),
+        ).optional()?)
+>>>>>>> origin/main
     }
 
     pub fn get_progress(&self, video_id: &str) -> Result<Option<Progress>> {
         Ok(self
             .lock()
             .query_row(
-                "SELECT video_id, position_seconds, duration_seconds, watch_height, first_played_at, updated_at
+                "SELECT video_id, COALESCE(resume_position_seconds, position_seconds),
+                        COALESCE(resume_duration_seconds, duration_seconds), watch_height, first_played_at, updated_at
                  FROM progress WHERE video_id = ?1",
                 [video_id],
                 |r| {
@@ -794,6 +832,36 @@ mod tests {
         assert_eq!(p.watch_height, Some(360));
         assert!((p.fraction().unwrap() - 0.25).abs() < 1e-9);
         assert!(c.get_progress("zzzzzzzzzzz").unwrap().is_none());
+    }
+
+    #[test]
+    fn resume_progress_leaves_eviction_fraction_unchanged() {
+        let c = ContentCache::in_memory().unwrap();
+        let id = "dQw4w9WgXcQ";
+        assert_eq!(c.eviction_watch_fraction(id).unwrap(), None);
+        assert!(c.record_resume_progress(id, 99.0, Some(100.0), Some(360), 1).unwrap());
+        assert_eq!(c.get_progress(id).unwrap().unwrap().fraction(), Some(0.99));
+        assert_eq!(c.eviction_watch_fraction(id).unwrap(), Some(0.5));
+
+        // Unverified duration must not become the denominator for a legacy
+        // report that does not supply its own duration.
+        assert!(!c.record_progress(id, 98.0, None, None, 2).unwrap());
+        let progress = c.get_progress(id).unwrap().unwrap();
+        assert_eq!(progress.position_seconds, 98.0);
+        assert_eq!(progress.duration_seconds, Some(100.0));
+        assert_eq!(c.eviction_watch_fraction(id).unwrap(), Some(0.5));
+
+        assert!(!c.record_progress(id, 20.0, Some(50.0), None, 3).unwrap());
+        assert!(!c.record_resume_progress(id, 49.0, Some(49.0), None, 4).unwrap());
+        assert_eq!(c.get_progress(id).unwrap().unwrap().fraction(), Some(1.0));
+        assert_eq!(c.eviction_watch_fraction(id).unwrap(), Some(0.4));
+
+        assert!(!c.record_progress(id, 49.0, Some(50.0), None, 5).unwrap());
+        let progress = c.get_progress(id).unwrap().unwrap();
+        assert_eq!(progress.fraction(), Some(0.98));
+        assert_eq!(progress.first_played_at, 1);
+        assert_eq!(progress.watch_height, Some(360));
+        assert_eq!(c.eviction_watch_fraction(id).unwrap(), Some(0.98));
     }
 
     #[test]

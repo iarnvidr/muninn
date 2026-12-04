@@ -145,8 +145,8 @@ impl Core {
         let mut comments = req.comments;
         comments.truncate(MAX_COMMENTS);
         for c in &mut comments {
-            c.text.truncate(4000);
-            c.author.truncate(200);
+            c.text.truncate(c.text.floor_char_boundary(4000));
+            c.author.truncate(c.author.floor_char_boundary(200));
         }
         let value = json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total, "comments": comments});
         self.content.put_json(KIND_COMMENTS, &req.video_id, &value, ttl_ms(KIND_COMMENTS, &self.video.settings()), now)?;
@@ -180,6 +180,15 @@ impl Core {
     }
 
     pub fn ingest_playback(&self, req: PlaybackIngest) -> Result<Value> {
+        self.ingest_playback_inner(req, true)
+    }
+
+    /// Records resume progress and playback state without granting completion or eviction credit.
+    pub fn ingest_playback_progress(&self, req: PlaybackIngest) -> Result<Value> {
+        self.ingest_playback_inner(req, false)
+    }
+
+    fn ingest_playback_inner(&self, req: PlaybackIngest, allow_completion: bool) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -193,14 +202,18 @@ impl Core {
             leases.retain(|_,until|*until>self.now());
             if req.ended {leases.remove(&req.video_id);} else {leases.insert(req.video_id.clone(),self.now()+120_000);}
         }
-        let reached = req.duration_seconds.is_some_and(|d| req.position_seconds / d >= self.automation().completion_percent as f64 / 100.0);
+        let reached = allow_completion && req.duration_seconds.is_some_and(|d| req.position_seconds / d >= self.automation().completion_percent as f64 / 100.0);
         if reached && (req.ended || req.paused.is_some()) {
             self.mark_completed(&req.video_id)?;
         } else if req.paused == Some(false) {
             self.resume_cleanup(&req.video_id)?;
         }
         let now = self.now();
-        let first = self.content.record_progress(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?;
+        let first = if allow_completion {
+            self.content.record_progress(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?
+        } else {
+            self.content.record_resume_progress(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?
+        };
         self.browsing.set_position(&req.video_id, req.position_seconds, req.duration_seconds, req.watch_height, now)?;
         for e in self.video.entries_for_video(&req.video_id)? {
             self.video.touch(&e.id, now)?;
@@ -433,6 +446,23 @@ mod tests {
 
     fn feed(kind: &str, items: Vec<Item>) -> FeedIngest {
         FeedIngest { kind: kind.into(), items, ..FeedIngest::default() }
+    }
+
+    #[test]
+    fn comment_ingest_preserves_utf8_at_byte_limits() {
+        let (_dir, core) = test_core(None, None);
+        let text_prefix = "a".repeat(3999);
+        let author_prefix = "b".repeat(198);
+        let comment = Comment {
+            text: format!("{text_prefix}é"),
+            author: format!("{author_prefix}界"),
+            ..Default::default()
+        };
+        let id = "aaaaaaaaaaa";
+        core.ingest_comments(CommentsIngest { video_id: id.into(), comments: vec![comment], ..Default::default() }).unwrap();
+        let doc = core.content.get_json(KIND_COMMENTS, id, core.now()).unwrap().unwrap();
+        assert_eq!(doc["comments"][0]["text"], text_prefix.as_str());
+        assert_eq!(doc["comments"][0]["author"], author_prefix.as_str());
     }
 
     #[test]

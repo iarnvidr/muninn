@@ -2460,8 +2460,12 @@ dependencies = [
  "muninn-protocol",
  "muninn-storage",
  "muninn-ui-assets",
+<<<<<<< HEAD
  "percent-encoding",
  "rusqlite",
+=======
+ "regex",
+>>>>>>> origin/main
  "serde",
  "serde_json",
  "tempfile",

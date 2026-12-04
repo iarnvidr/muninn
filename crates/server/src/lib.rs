@@ -716,6 +716,15 @@ async fn setup_state(State(core): S) -> Json<Value> {
 
 // --- handlers: stream feeder and HLS (token in the path: players follow relative URLs) --------------
 
+/// The headless PWA binds this router separately on loopback for ffmpeg. It
+/// does not attach it (or the rest of the desktop router) to its public listener.
+pub fn feeder_router(core: Arc<Core>) -> Router {
+    Router::new()
+        .route("/s/{token}/{video}/{index}", get(feeder))
+        .layer(middleware::from_fn(outer))
+        .with_state(core)
+}
+
 async fn feeder(State(core): S, Path((token, video, index)): Path<(String, String, String)>, headers: HeaderMap) -> Response {
     if !core.check_token(&token) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized");

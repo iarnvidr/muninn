@@ -115,6 +115,9 @@ pub const CONTENT_MIGRATIONS: &[&str] = &[
         first_seen_at INTEGER NOT NULL
     );
     "#,
+    // Playlist timing is useful for resume, but must not update eviction's position/duration.
+    "ALTER TABLE progress ADD COLUMN resume_position_seconds REAL;
+     ALTER TABLE progress ADD COLUMN resume_duration_seconds REAL;",
 ];
 
 /// Browsing state: tiny. Tab URLs, history, scroll and playback position.
