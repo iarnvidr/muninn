@@ -838,6 +838,8 @@ impl Core {
             ["--ignore-config", "--no-playlist", "--no-warnings", "-f", selector, "-J"].iter().map(|s| s.to_string()).collect();
         let cookies = if video_id.starts_with("tt_") { self.tiktok_cookie_file() } else { self.youtube_cookie_file() }
             .map_err(|_| Failure::new(FailureReason::HelperExit, "Could not prepare the provider session"))?;
+        let request_context = std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1");
+        args.extend(crate::ytdlp::request_context_args_if(request_context, crate::ytdlp::REQUEST_CONTEXT_USER_AGENT, "web"));
         if let Some(jar) = &cookies { args.extend(jar.args()); }
         if let Some(dir) = tools.ffmpeg_dir() {
             args.push("--ffmpeg-location".into());

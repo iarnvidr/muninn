@@ -115,6 +115,8 @@ pub struct HelperDiagnostics {
     pub js_runtime_available: bool,
     pub player_client: Option<String>,
     pub extractor_args: Option<String>,
+    pub request_context: bool,
+    pub request_context_player_client: Option<String>,
 }
 
 pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, extractor_args: Option<String>) -> HelperDiagnostics {
@@ -124,6 +126,8 @@ pub fn helper_diagnostics(status: &ToolsStatus, player_client: Option<String>, e
         js_runtime_available: status.js_runtime.found,
         player_client,
         extractor_args,
+        request_context: std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1"),
+        request_context_player_client: (std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1")).then(|| "web".into()),
     }
 }
 
@@ -372,7 +376,21 @@ pub struct JobSpec {
     pub cookie_file: Option<PathBuf>,
 }
 
+pub fn request_context_args_if(enabled: bool, user_agent: &str, player_client: &str) -> Vec<String> {
+    if !enabled { return Vec::new(); }
+    if !["web", "mweb", "tv", "ios"].contains(&player_client) {
+        return Vec::new();
+    }
+    vec!["--user-agent".into(), user_agent.into(), "--extractor-args".into(), format!("youtube:player_client={player_client}")]
+}
+
+pub const REQUEST_CONTEXT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
+
 pub fn build_args(spec: &JobSpec) -> Vec<String> {
+    build_args_with_context(spec, std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1"))
+}
+
+fn build_args_with_context(spec: &JobSpec, request_context: bool) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--ignore-config".into(),
         "--no-playlist".into(),
@@ -393,6 +411,9 @@ pub fn build_args(spec: &JobSpec) -> Vec<String> {
         "--print".into(),
         "after_move:MUNINN_DONE\t%(height)s\t%(ext)s\t%(filepath)s".into(),
     ];
+    if request_context {
+        a.extend(request_context_args_if(true, REQUEST_CONTEXT_USER_AGENT, "web"));
+    }
     if let Some(path) = &spec.cookie_file {
         a.extend(["--cookies".into(), path.display().to_string()]);
     }
@@ -563,6 +584,19 @@ mod tests {
     }
 
     #[test]
+    fn request_context_arguments_are_allowlisted_and_exclude_cookies() {
+        let args = request_context_args_if(true, "webview-agent", "web");
+        assert_eq!(args, ["--user-agent", "webview-agent", "--extractor-args", "youtube:player_client=web"]);
+        assert!(request_context_args_if(true, "ua", "junk").is_empty());
+        assert!(!args.join(" ").contains("cookie"));
+        let on = request_context_args_if(true, REQUEST_CONTEXT_USER_AGENT, "web");
+        assert_eq!(on, ["--user-agent", REQUEST_CONTEXT_USER_AGENT, "--extractor-args", "youtube:player_client=web"]);
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains('\n'));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("cookie"));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("sid"));
+    }
+
+    #[test]
     fn parses_sha_sums() {
         let text = format!("{}  yt-dlp\n{}  yt-dlp_macos\n{} *yt-dlp.exe\n", "a".repeat(64), "B".repeat(64), "c".repeat(64));
         assert_eq!(parse_sha_sums(&text, "yt-dlp_macos"), Some("b".repeat(64)));
@@ -658,7 +692,7 @@ mod tests {
             js_runtime: Some(("deno".into(), "/opt/homebrew/bin/deno".into())),
             cookie_file: Some(PathBuf::from("/private/session/cookies.txt")),
         };
-        let a = build_args(&spec);
+        let a = build_args_with_context(&spec, false);
         let joined = a.join(" ");
         assert!(joined.contains("--no-part") && joined.contains("--no-playlist") && joined.contains("--ignore-config"));
         assert!(joined.contains("-o /data/cache/video/dQw4w9WgXcQ.360.%(ext)s"));
@@ -672,6 +706,47 @@ mod tests {
     }
 
     #[test]
+    fn public_build_args_uses_legacy_argv_when_request_context_env_is_unset() {
+        if std::env::var_os("MUNINN_YTDLP_REQUEST_CONTEXT").is_some() { return; }
+        let spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(), selector: "18/b".into(),
+            merge: false, out_dir: PathBuf::from("/tmp/out"), limit_rate_kbps: None,
+            ffmpeg_dir: None, js_runtime: None, cookie_file: None,
+        };
+        let legacy = vec![
+            "--ignore-config", "--no-playlist", "--no-part", "--no-mtime", "--no-warnings",
+            "--newline", "--progress", "--no-simulate", "-f", "18/b", "-o", "/tmp/out/dQw4w9WgXcQ.360.%(ext)s",
+            "--progress-template", "download:MUNINN_PROGRESS\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s",
+            "--print", "before_dl:MUNINN_INFO\t%(format_id)s\t%(height)s\t%(ext)s\t%(filesize)s",
+            "--print", "after_move:MUNINN_DONE\t%(height)s\t%(ext)s\t%(filepath)s", "--",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ].into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(build_args(&spec), build_args_with_context(&spec, false));
+        assert_eq!(build_args(&spec), legacy);
+    }
+
+    #[test]
+    fn built_request_context_preserves_legacy_args_and_excludes_cookie_values() {
+        let spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(),
+            selector: "18/b".into(), merge: false, out_dir: PathBuf::from("/tmp/out"),
+            limit_rate_kbps: None, ffmpeg_dir: None, js_runtime: None,
+            cookie_file: None,
+        };
+        let legacy = build_args_with_context(&spec, false);
+        let args = build_args_with_context(&spec, true);
+
+        assert!(args.windows(2).any(|pair| pair == ["--user-agent", REQUEST_CONTEXT_USER_AGENT]));
+        assert!(args.windows(2).any(|pair| pair == ["--extractor-args", "youtube:player_client=web"]));
+        let mut legacy_index = 0;
+        for arg in &args {
+            if legacy_index < legacy.len() && arg == &legacy[legacy_index] { legacy_index += 1; }
+        }
+        assert_eq!(legacy_index, legacy.len());
+        assert!(!args.join(" ").contains("cookie"));
+    }
+
+    #[test]
     fn cookie_argument_is_optional_single_pair_before_separator() {
         let mut spec = JobSpec {
             entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(),
@@ -680,7 +755,7 @@ mod tests {
             js_runtime: Some(("deno".into(), "/bin/deno".into())),
             cookie_file: Some(PathBuf::from("/private/jar")),
         };
-        let args = build_args(&spec);
+        let args = build_args_with_context(&spec, false);
         assert_eq!(args.windows(2).filter(|p| p[0] == "--cookies").count(), 1);
         let cookies = args.iter().position(|a| a == "--cookies").unwrap();
         let separator = args.iter().position(|a| a == "--").unwrap();
@@ -689,7 +764,7 @@ mod tests {
         assert!(args.windows(2).any(|p| p == ["--js-runtimes", "deno:/bin/deno"]));
         assert!(args.contains(&"--ignore-config".into()));
         spec.cookie_file = None;
-        let args = build_args(&spec);
+        let args = build_args_with_context(&spec, false);
         assert!(!args.iter().any(|a| a == "--cookies"));
     }
 
