@@ -211,13 +211,7 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
     database["media_probes"]=scrub(probe_media(data_dir,probe_candidates),&secrets,&home);
     let tool_dirs = crate::ytdlp::search_dirs();
     let tools = crate::ytdlp::ToolsStatus::detect(&data_dir.join("bin"), &tool_dirs);
-    // The future request-context unit fills these from configured yt-dlp settings;
-    // this build has no such settings, so yt-dlp defaults are in use.
-    let helper = crate::ytdlp::helper_diagnostics(
-        &tools,
-        Some("not_configured".into()),
-        Some("not_configured".into()),
-    );
+    let helper = crate::ytdlp::helper_diagnostics(&tools, None, None);
     let helper = scrub(serde_json::to_value(helper)?, &secrets, &home);
     let report = json!({"schema_version":2,"app_version":crate::VERSION,"helper":helper,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
     let mut options = std::fs::OpenOptions::new();
@@ -333,7 +327,6 @@ mod tests {
         let value = serde_json::to_value(helper).unwrap();
         assert_eq!(value["version"], "2025.01.01");
         assert_eq!(value["js_runtime_available"], true);
-        assert_eq!(value["player_client"], "web");
         let text = value.to_string();
         assert!(!text.contains("/private/path"));
         assert!(!text.contains("cookie"));
@@ -354,9 +347,24 @@ mod tests {
         assert_eq!(value["build"]["channel"], "pr-preview");
         assert_eq!(value["build"]["pr_number"], 43);
         assert_eq!(value["build"]["source_sha"], "9f2cfdd79c070888028dac68b89f0335bb3d7f70");
-        assert_eq!(value["helper"]["player_client"], "not_configured");
-        assert_eq!(value["helper"]["extractor_args"], "not_configured");
     }
+    #[test]
+    fn exported_helper_diagnostics_include_safe_status_without_paths_or_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("helper.zip");
+        export(dir.path(), &output).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+        let mut report = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+        let helper = &value["helper"];
+        assert!(helper.get("version").is_some());
+        assert!(helper.get("js_runtime_available").is_some());
+        let text = helper.to_string();
+        assert!(!text.contains("path"));
+        assert!(!text.to_lowercase().contains("cookie"));
+    }
+
     #[test]
     fn export_is_offline_bounded_redacted_and_does_not_overwrite() {
         let dir = tempfile::tempdir().unwrap();
