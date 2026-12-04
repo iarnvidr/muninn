@@ -821,23 +821,25 @@ impl Core {
     }
 
     /// Learns a stream's length, retrying only errors that can pass (network trouble, 5xx, 429).
-    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, selector: &str, cancel: &AtomicBool, tuning: &StreamTuning) -> std::result::Result<u64, Failure> {
+    fn probe_with_retry(&self, job: &StreamJob, st: &ResolvedStream, selector: &str, cancel: &AtomicBool, tuning: &StreamTuning, refreshed: &mut Option<Vec<ResolvedStream>>) -> std::result::Result<u64, Failure> {
         let mut current = st.clone();
         let mut refreshed = false;
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
             match probe_len_detail(&current.url, &current.headers) {
                 Ok(len) => return Ok(len),
-                Err(e) if is_stale_probe_url(&e) && !refreshed => {
-                    refreshed = true;
-                    let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
-                        if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
-                            Failure::cancelled()
-                        } else {
-                            failure
-                        }
-                    })?;
-                    current = fresh.streams.into_iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id).ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
+                Err(e) if is_stale_probe_url(&e) => {
+                    if refreshed.is_none() {
+                        let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
+                            if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
+                                Failure::cancelled()
+                            } else {
+                                failure
+                            }
+                        })?;
+                        *refreshed = Some(fresh.streams);
+                    }
+                    current = refreshed.as_ref().and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id)).cloned().ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
                     match probe_len_detail(&current.url, &current.headers) {
                         Ok(len) => return Ok(len),
                         Err(e) => return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message))),
@@ -937,10 +939,11 @@ impl Core {
         let seen_bytes = Arc::new(AtomicBool::new(false));
         let mut keys = Vec::new();
         let mut inputs = Vec::new();
+        let mut refreshed_streams = None;
         for (i, st) in resolved.streams.iter().enumerate() {
             let len = match st.len {
                 Some(l) => l,
-                None => match self.probe_with_retry(job, st, &selector, &running.cancel, tuning) {
+                None => match self.probe_with_retry(job, st, &selector, &running.cancel, tuning, &mut refreshed_streams) {
                     Ok(l) => l,
                     Err(f) => {
                         self.drop_sources(&keys);
@@ -1626,7 +1629,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
         assert_eq!(phase(&job), "done", "{}", r.log_text());
-        assert_eq!(r.ytdlp_calls(), 2);
+        assert_eq!(r.ytdlp_calls(), 2, "the refreshed format set is reused by both stream probes");
         assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams must both be probed");
     }
@@ -1655,7 +1658,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
-        assert_eq!(phase(&job), "failed");
+        assert_eq!(phase(&job), "failed", "a missing format_id match must fail the probe, not silently use the replacement");
         assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"));
         assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement");
