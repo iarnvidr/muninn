@@ -15,7 +15,7 @@
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,snapshotKind:null,snapshotSource:null,snapshotError:null,
     transfer:null,playerURL:null,playing:null,watchController:null,epoch:0,refreshing:false};
-  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, snapshotPageSequence = 0;
+  let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, watchOffsetSeconds = null, watchSourceDuration = null, snapshotPageSequence = 0;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
     browserEnabled=true;
@@ -84,7 +84,7 @@
     const player=$('#player');player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
     if(state.playerURL)URL.revokeObjectURL(state.playerURL);
-    state.playerURL=null;state.playing=null;watchVideoId=null;state.watchController?.abort();state.watchController=null;$('#player-panel').hidden=true;
+    state.playerURL=null;state.playing=null;watchVideoId=null;watchOffsetSeconds=null;watchSourceDuration=null;state.watchController?.abort();state.watchController=null;$('#player-panel').hidden=true;
   }
   async function play(record) {
     const epoch=state.epoch,blob=await DB.get(record.id);
@@ -168,6 +168,14 @@
     const player=$('#player'), id=encodeURIComponent(videoId);
     const status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
     let playback=status.playback||status;
+    const readWatchMetadata=value=>{
+      const details=value.playback||value;
+      const offset=details.offset_seconds;
+      if(typeof offset==='number'&&Number.isFinite(offset)&&offset>=0)watchOffsetSeconds=offset;
+      const duration=details.duration_seconds??details.duration;
+      if(typeof duration==='number'&&Number.isFinite(duration)&&duration>=0)watchSourceDuration=duration;
+    };
+    readWatchMetadata(status);
     const deadline=Date.now()+120000;
     while(!controller.signal.aborted) {
       const phase=playback.state||playback.phase;
@@ -176,7 +184,7 @@
       if(Date.now()>=deadline)throw new Error('Playback is taking too long to become ready.');
       await new Promise(resolve=>{const timer=setTimeout(resolve,1000);controller.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve();},{once:true});});
       if(controller.signal.aborted)return;
-      const current=await api('/api/watch/'+id,{signal:controller.signal});playback=current.playback||current;
+      const current=await api('/api/watch/'+id,{signal:controller.signal});playback=current.playback||current;readWatchMetadata(current);
     }
     if(controller.signal.aborted)return;
     const url=playback.url||playback.url_path||status.playback_url;
@@ -190,7 +198,7 @@
       else throw new Error('This browser does not support HLS playback.');
     } else player.src=url;
     try{await player.play();}catch{notice('Video ready. Press Play to start playback.');}
-    if(!state.watchProgressListener){state.watchProgressListener=()=>{if(!watchVideoId)return;api('/api/ingest/playback',{method:'POST',body:{video_id:watchVideoId,position_seconds:Math.floor(player.currentTime||0),duration_seconds:Number.isFinite(player.duration)?Math.round(player.duration):null,paused:player.paused}}).catch(()=>{});};player.addEventListener('timeupdate',state.watchProgressListener);}
+    if(!state.watchProgressListener){state.watchProgressListener=()=>{if(!watchVideoId)return;api('/api/ingest/playback',{method:'POST',body:{video_id:watchVideoId,position_seconds:Math.floor((watchOffsetSeconds||0)+(player.currentTime||0)),duration_seconds:watchSourceDuration??(Number.isFinite(player.duration)?Math.round(player.duration):null),paused:player.paused}}).catch(()=>{});};player.addEventListener('timeupdate',state.watchProgressListener);}
     await refresh();
   }
   async function search(query) {
