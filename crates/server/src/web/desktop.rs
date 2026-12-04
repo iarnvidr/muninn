@@ -606,15 +606,7 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         if matches!(projection, Some(JsonProjection::Tools)) {
             // Never invoke subprocess probes from the bridge.
             let tools = core.tools();
-            return projected_response(StatusCode::OK, json!({
-                "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
-                    "version": tools.ytdlp.version},
-                "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
-                    "version": tools.ffmpeg.version},
-                "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
-                    "path": tools.js_runtime.path, "version": tools.js_runtime.version},
-                "can_merge": tools.can_merge, "notes": tools.notes,
-            }), &secrets);
+            return projected_response(StatusCode::OK, tools_json(&tools), &secrets);
         }
         if let Some(rejection) = incomplete_media(&core, inner.uri().path()) {
             return rejection;
@@ -627,6 +619,18 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
             }
         })
     }).await.unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "unexpected response"))
+}
+
+fn tools_json(tools: &muninn_media::ytdlp::ToolsStatus) -> Value {
+    json!({
+        "ytdlp": {"installed": tools.ytdlp.installed, "path": tools.ytdlp.path,
+            "version": tools.ytdlp.version},
+        "ffmpeg": {"found": tools.ffmpeg.found, "path": tools.ffmpeg.path,
+            "version": tools.ffmpeg.version},
+        "js_runtime": {"found": tools.js_runtime.found, "name": tools.js_runtime.name,
+            "path": tools.js_runtime.path},
+        "can_merge": tools.can_merge, "notes": tools.notes,
+    })
 }
 
 fn busy() -> Response {
@@ -1021,6 +1025,18 @@ fn remote_response(mut response: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_projection_includes_runtime_path_without_nonexistent_version() {
+        let mut tools = muninn_media::ytdlp::ToolsStatus::default();
+        tools.js_runtime.found = true;
+        tools.js_runtime.name = Some("deno".into());
+        tools.js_runtime.path = Some("/usr/bin/deno".into());
+        let projected = tools_json(&tools);
+        assert_eq!(projected["js_runtime"], json!({
+            "found": true, "name": "deno", "path": "/usr/bin/deno"
+        }));
+    }
 
     #[test]
     fn credential_rejects_symlink_fifo_and_nonprivate_modes() {
