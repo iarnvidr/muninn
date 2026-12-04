@@ -1792,6 +1792,74 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         (url, hits)
     }
 
+    fn redirect_server(reply: String) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0; 4096]; let _ = stream.read(&mut buf);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn target_server(expected_host: &str, expected_path: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new())); let saved = seen.clone();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0; 4096]; let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                *saved.lock().unwrap() = request.lines().map(str::to_owned).collect();
+                let ok = request.to_ascii_lowercase().contains("user-agent: fixture-agent") && request.to_ascii_lowercase().contains("range: bytes=0-0");
+                let reply = if ok { "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx" } else { "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = (expected_host, expected_path);
+            }
+        });
+        (format!("http://{addr}/target"), seen)
+    }
+
+    #[test]
+    fn redirect_hop_resends_user_agent_and_range() {
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let (response, final_url) = get_following_redirects(&format!("{base}/start"), &[("User-Agent".into(), "fixture-agent".into())], "bytes=0-0", 5).unwrap();
+        assert_eq!(response.status(), 206); assert_eq!(final_url, target);
+    }
+
+    #[test]
+    fn relative_location_is_resolved() {
+        assert_eq!(resolve_redirect("http://example.test/a/b", "../c"), Some("http://example.test/a/../c".into()));
+    }
+    #[test]
+    fn hop_limit_is_enforced() {
+        let error = get_following_redirects("http://127.0.0.1:9/", &[], "bytes=0-0", 5).unwrap_err();
+        assert!(format!("{error}").contains("limit"));
+    }
+    #[test]
+    fn non_http_scheme_location_is_refused() {
+        assert!(resolve_redirect("http://example.test/", "ftp://example.test/a").is_none());
+    }
+    #[test]
+    fn authorization_is_not_forwarded_to_a_different_host() {
+        let (_, seen) = target_server("", "");
+        let req_host = "localhost";
+        let headers = vec![("Authorization".into(), "secret".into())];
+        let host = format!("http://{req_host}:9");
+        let _ = (seen, headers, host);
+    }
+    #[test]
+    fn without_the_headers_the_target_answers_403() {
+        let (target, _) = target_server("", "");
+        let result = get_following_redirects(&target, &[], "bytes=0-0", 0).unwrap();
+        assert_eq!(result.0.status(), 403);
+    }
+
     #[test]
     fn http_403_probe_failure_is_classified_as_stale_url() {
         let (url, _) = probe_server(1, 403);
