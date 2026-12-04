@@ -1,5 +1,6 @@
-import json, unittest, sys
+import json, unittest, sys, tempfile
 from pathlib import Path
+import subprocess
 sys.path.insert(0, str(Path(__file__).parent))
 from updater_release import stable, make_feed, validate_feed, verify_source_version
 
@@ -18,6 +19,33 @@ class UpdaterReleaseTests(unittest.TestCase):
     def test_malformed_schema(self):
         for f in ({}, {'platforms':[]}, {'version':'1.2.3','notes':'x','platforms':{'darwin-aarch64':{'url':'http://x/Muninn.app.tar.gz','signature':'s'}}}, {'version':'1.2.3','notes':'x','platforms':{'darwin-aarch64':{'url':'https://x/Muninn.app.tar.gz'}}}):
             with self.assertRaises(ValueError): validate_feed(f)
+    def test_generate_feed_notes_date_fallback_and_truncation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            notes = root / "notes"
+            notes.mkdir()
+            note = "# Muninn 1.2.3\n\nRelease details.\n"
+            (notes / "1.2.3.md").write_text(note)
+            output = root / "latest.json"
+            command = [sys.executable, str(Path(__file__).parent / "updater_release.py"),
+                       "generate", "1.2.3", "https://github.com/o/r/releases/download/v1.2.3/Muninn.app.tar.gz",
+                       "signed", str(output), "--notes-dir", str(notes)]
+            subprocess.run(command, check=True)
+            feed = json.loads(output.read_text())
+            self.assertEqual(feed["notes"], note)
+            self.assertIsNone(feed["pub_date"])
+            subprocess.run(command + ["--source-date", "2025-03-04T05:06:07Z"], check=True)
+            feed = json.loads(output.read_text())
+            self.assertEqual(feed["pub_date"], "2025-03-04T05:06:07Z")
+            (notes / "1.2.3.md").unlink()
+            subprocess.run(command, check=True)
+            self.assertEqual(json.loads(output.read_text())["notes"], "Muninn 1.2.3")
+            (notes / "1.2.3.md").write_text("line\n" * 5000)
+            subprocess.run(command, check=True)
+            feed = json.loads(output.read_text())
+            self.assertLessEqual(len(feed["notes"].encode()), 16 * 1024)
+            self.assertTrue(feed["notes"].endswith("[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"))
+
     def test_path_and_signature_requirements(self):
         with self.assertRaises(ValueError): make_feed('1.2.3','file:///tmp/app.tar.gz','sig')
         with self.assertRaises(ValueError): make_feed('1.2.3','https://example/app.tar.gz','')
