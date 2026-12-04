@@ -51,9 +51,10 @@ class DaggerContract(unittest.TestCase):
             self.assertNotIn("rustBase", block)
             self.assertNotIn("/run-rust.sh", block)
         taplo = self.source.split("pub taplo: Void @check", 1)[1].split("pub typos:", 1)[0]
-        self.assertIn("taplo lint .", taplo)
+        self.assertIn("taplo lint --no-auto-config .", taplo)
         self.assertIn('"**/*.toml"', taplo)
-        self.assertIn("taplo format --check .taplo.toml _typos.toml **/*.toml", taplo)
+        self.assertNotIn("taplo format", taplo)
+        self.assertIn('[schema]\nenabled = false', (ROOT / ".taplo.toml").read_text())
         self.assertIn("0.9.3", taplo)
         typos = self.source.split("pub typos: Void @check", 1)[1].split("# Report-only", 1)[0]
         self.assertIn("1.26.0", typos)

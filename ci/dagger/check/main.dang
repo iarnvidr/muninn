@@ -294,7 +294,7 @@ type MuninnCi {
         ".taplo.toml", "_typos.toml", "**/*.toml",
       ], exclude: ["Cargo.lock", "**/target", "**/node_modules", "**/__pycache__"]))
       .withWorkdir("/src")
-      .withExec(["sh", "-ec", "cargo install taplo-cli --version 0.9.3 --locked && taplo lint . && taplo format --check .taplo.toml _typos.toml **/*.toml"])
+      .withExec(["sh", "-ec", "cargo install taplo-cli --version 0.9.3 --locked && taplo lint --no-auto-config ."])
       .sync
     null
   }

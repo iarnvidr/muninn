@@ -115,7 +115,7 @@ jobs:
         run: |
           set +e
           dagger check -l --all --format=cli
-          for check in javascript packaging; do
+          for check in javascript packaging taplo typos lint; do
             echo "::group::Dagger $check (diagnosis only)"
             timeout --signal=TERM --kill-after=10s 210s \
               dagger --progress plain check --check="$check" 2>&1
