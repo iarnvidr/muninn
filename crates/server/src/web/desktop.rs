@@ -579,6 +579,11 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
         return projected_response(StatusCode::OK, json!({"ok":true,"mode":"server-pwa","auth_mode":"machine",
             "login_required":false,"version":muninn_core::VERSION}), &secrets);
     };
+    if matches!(projection, Some(JsonProjection::Feeds | JsonProjection::Feed))
+        && !state.page_reads.snapshot_indexes_ready()
+    {
+        return retry_later("snapshot index pending");
+    }
     if projection.is_some() && method == Method::HEAD {
         // Compute headers from the projected representation, not the inner
         // response whose HEAD length could reveal the size of redacted data.
@@ -642,7 +647,11 @@ fn tools_json(tools: &muninn_core::ytdlp::ToolsStatus) -> Value {
 }
 
 fn busy() -> Response {
-    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "bridge execution temporarily busy");
+    retry_later("bridge execution temporarily busy")
+}
+
+fn retry_later(message: &str) -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
     response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
     response
 }
@@ -1201,6 +1210,69 @@ mod tests {
             Ok(page.collection(core.jobs_page_view(db, 2, 0)?))
         }).unwrap();
         assert_eq!(remote_response(retry).status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bridge_snapshot_endpoints_retry_while_indexes_are_pending_then_recover() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let item = muninn_core::model::Item { video_id: "aaaaaaaaaaa".into(), ..Default::default() };
+        let id = core.content.add_snapshot("home", None, None, core.now(), &[item]).unwrap();
+        let db_dir = core.paths.db_dir.clone();
+        let mut content = rusqlite::Connection::open(db_dir.join("content.sqlite")).unwrap();
+        let writer = content.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        // Keep the write lock across the entire startup window.
+        let reads = time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || {
+            BridgeReads::open(&db_dir)
+        })).await.expect("startup kept waiting for the writer").unwrap().unwrap();
+        let reads = Arc::new(reads);
+        assert!(!reads.snapshot_indexes_ready());
+
+        let path = dir.path().join("private");
+        let secret = muninn_core::util::random_token();
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        writeln!(file, "{secret}").unwrap();
+        drop(file);
+        let app = DesktopRemote::router("bridge.test".into(), core, Arc::new(Credential::new(path)), DEADLINES, reads.clone());
+        let request = |uri: &str| axum::http::Request::builder().uri(uri)
+            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty()).unwrap();
+        let detail = format!("/api/feeds/{id}");
+        let snapshots = ["/api/feeds", "/api/feeds/latest", detail.as_str()];
+        for uri in snapshots {
+            let response = app.clone().oneshot(request(uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+            let bytes = body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(view["error"], "snapshot index pending");
+        }
+        assert_eq!(app.clone().oneshot(request("/api/jobs")).await.unwrap().status(), StatusCode::OK);
+        writer.rollback().unwrap();
+
+        time::timeout(Duration::from_secs(6), async {
+            while !reads.snapshot_indexes_ready() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("background index installation never completed");
+        for uri in snapshots {
+            let response = app.clone().oneshot(request(uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let bytes = body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            if uri == "/api/feeds" {
+                assert_eq!(view[0]["id"].as_i64(), Some(id));
+                assert_eq!(view[0]["count"], 1);
+            } else {
+                assert_eq!(view["id"].as_i64(), Some(id));
+                assert_eq!(view["items"][0]["video_id"], "aaaaaaaaaaa");
+            }
+        }
     }
 
     #[tokio::test]

@@ -8,18 +8,26 @@ use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use serde_json::Value;
 use std::cell::Cell;
 use std::path::Path;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, TryLockError,
+};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const QUERY_BUDGET: Duration = Duration::from_millis(250);
 const BUSY_TIMEOUT: Duration = Duration::from_millis(25);
 const READER_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+const INDEX_STARTUP_WINDOW: Duration = Duration::from_secs(1);
+const INDEX_STARTUP_BACKOFF: Duration = Duration::from_millis(200);
+const INDEX_BACKGROUND_BACKOFF: Duration = Duration::from_secs(2);
 // Entries and library pages retain all selected compressed metadata until
 // the guard is released. Bound the total, in addition to the per-item cap.
 const PAGE_ITEM_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct BridgeReads {
     stores: Mutex<(VideoDb, ContentCache)>,
+    snapshot_indexes_ready: Arc<AtomicBool>,
     #[cfg(feature = "test-support")]
     snapshot_decode_probe: Option<Box<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-support")]
@@ -63,20 +71,27 @@ impl BridgeReads {
         let video = open_reader(&video_path)?;
         let content = open_reader(&content_path)?;
         // Opt-in indexes, not versioned migrations. Unrelated pages still
-        // work if the snapshot indexes can't be installed. Snapshot queries
-        // require their indexes rather than falling back to a table scan.
+        // work while the required snapshot indexes are pending.
         let _ = create_indexes(&video_path,
-            "CREATE INDEX IF NOT EXISTS entries_access_order ON entries(last_access_at DESC, id)");
-        let _ = create_indexes(&content_path, BRIDGE_SNAPSHOT_INDEXES);
-        Ok(Self::from_connections(video, content))
+            "CREATE INDEX IF NOT EXISTS entries_access_order ON entries(last_access_at DESC, id)",
+            Instant::now() + QUERY_BUDGET);
+        let snapshot_indexes_ready = start_snapshot_index_install(move |deadline| {
+            create_indexes(&content_path, BRIDGE_SNAPSHOT_INDEXES, deadline)
+        })?;
+        Ok(Self::from_connections(video, content, snapshot_indexes_ready))
     }
 
-    fn from_connections(video: Connection, content: Connection) -> Self {
+    fn from_connections(
+        video: Connection,
+        content: Connection,
+        snapshot_indexes_ready: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             stores: Mutex::new((
                 VideoDb::from_connection(video),
                 ContentCache::from_connection(content),
             )),
+            snapshot_indexes_ready,
             #[cfg(feature = "test-support")]
             snapshot_decode_probe: None,
             #[cfg(feature = "test-support")]
@@ -91,7 +106,17 @@ impl BridgeReads {
     pub fn with_test_content(db_dir: &Path, content: Connection) -> Result<Self> {
         content.busy_timeout(BUSY_TIMEOUT)?;
         content.pragma_update(None, "query_only", true)?;
-        Ok(Self::from_connections(open_reader(&db_dir.join("video.sqlite"))?, content))
+        Ok(Self::from_connections(
+            open_reader(&db_dir.join("video.sqlite"))?,
+            content,
+            Arc::new(AtomicBool::new(false)),
+        ))
+    }
+
+    /// True once both opt-in indexes have committed. Queries still require
+    /// the named indexes in SQL, so this is not a table-scan fallback.
+    pub fn snapshot_indexes_ready(&self) -> bool {
+        self.snapshot_indexes_ready.load(Ordering::Acquire)
     }
 
     /// Observe streaming decode checkpoints for deterministic timeout tests.
@@ -208,14 +233,57 @@ fn open_reader(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn create_indexes(path: &Path, sql: &str) -> Result<()> {
+fn start_snapshot_index_install(
+    mut install: impl FnMut(Instant) -> Result<()> + Send + 'static,
+) -> Result<Arc<AtomicBool>> {
+    let ready = Arc::new(AtomicBool::new(false));
+    let pending = Arc::downgrade(&ready);
+    let (installed, startup) = mpsc::channel();
+    let startup_deadline = Instant::now() + INDEX_STARTUP_WINDOW;
+    // One installer per reader, independent of requests and the shared
+    // reader lock. Each attempt drops its writer connection before sleeping.
+    // The weak reference lets the installer stop when the listener is gone.
+    let _worker = thread::Builder::new()
+        .name("bridge-snapshot-indexes".into())
+        .spawn(move || {
+            while let Some(ready) = pending.upgrade() {
+                let now = Instant::now();
+                let deadline = if now < startup_deadline {
+                    (now + QUERY_BUDGET).min(startup_deadline)
+                } else {
+                    now + QUERY_BUDGET
+                };
+                if install(deadline).is_ok() {
+                    ready.store(true, Ordering::Release);
+                    let _ = installed.send(());
+                    return;
+                }
+                drop(ready);
+                let backoff = if Instant::now() + INDEX_STARTUP_BACKOFF < startup_deadline {
+                    INDEX_STARTUP_BACKOFF
+                } else {
+                    INDEX_BACKGROUND_BACKOFF
+                };
+                thread::sleep(backoff);
+            }
+        })?;
+
+    // Even if SQLite is slow to return to its progress hook, startup waits
+    // only this long. Timeout leaves snapshot pages pending, not the listener.
+    match startup.recv_timeout(startup_deadline.saturating_duration_since(Instant::now())) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(ready),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::other("bridge snapshot index installer stopped")),
+    }
+}
+
+fn create_indexes(path: &Path, sql: &str, deadline: Instant) -> Result<()> {
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    set_deadline(&mut conn, Instant::now() + QUERY_BUDGET);
+    set_deadline(&mut conn, deadline);
     conn.execute_batch(sql)?;
     Ok(())
 }
@@ -283,6 +351,36 @@ mod tests {
     }
 
     #[test]
+    fn bridge_snapshot_index_install_retries_busy_during_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("content.sqlite");
+        let mut content = open_db(&path, CONTENT_MIGRATIONS).unwrap();
+        let writer = content.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let (first_tx, first_rx) = mpsc::channel();
+        let startup = thread::spawn(move || {
+            let mut first_tx = Some(first_tx);
+            start_snapshot_index_install(move |deadline| {
+                let result = create_indexes(&path, BRIDGE_SNAPSHOT_INDEXES, deadline);
+                if let Some(first_tx) = first_tx.take() {
+                    let busy = matches!(&result, Err(Error::Db(rusqlite::Error::SqliteFailure(code, _)))
+                        if code.code == ErrorCode::DatabaseBusy);
+                    first_tx.send(busy).unwrap();
+                }
+                result
+            })
+        });
+        assert!(
+            first_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "first install must hit SQLITE_BUSY",
+        );
+        writer.rollback().unwrap();
+        assert!(
+            startup.join().unwrap().unwrap().load(Ordering::Acquire),
+            "startup should finish with the indexes ready",
+        );
+    }
+
+    #[test]
     fn bridge_snapshot_indexes_are_opt_in_and_never_fall_back_to_table_reads() {
         let dir = tempfile::tempdir().unwrap();
         let _video = VideoDb::open(&dir.path().join("video.sqlite")).unwrap();
@@ -304,7 +402,20 @@ mod tests {
         }).unwrap_err();
         assert!(is_retryable(&err));
         assert!(without_indexes.read(|db| db.video.jobs_page(1, 0)).unwrap().is_empty());
+        assert!(!without_indexes.snapshot_indexes_ready());
+
+        // The installer must recover even without requests and while the
+        // existing reader's mutex is held. Never reopen it to recover.
+        let guard = without_indexes.stores.lock().unwrap();
         writer.rollback().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !without_indexes.snapshot_indexes_ready() {
+            assert!(Instant::now() < deadline, "background index installation never completed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(guard);
+        assert_eq!(state(&content), (2, 1));
+        assert!(without_indexes.read(|db| db.content.bridge_snapshots_page(None, 1, 0, || db.check_budget())).unwrap().is_empty());
 
         for _ in 0..2 {
             let bridge = BridgeReads::open(dir.path()).unwrap();
