@@ -312,6 +312,7 @@ fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::R
 pub struct ProbeError {
     pub message: String,
     pub transient: bool,
+    pub status: Option<u16>,
 }
 
 /// Learns the exact length with a one-byte range request.
@@ -321,16 +322,20 @@ pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result:
             ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
             ureq::Error::Transport(t) => !matches!(t.kind(), ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme),
         };
-        ProbeError { message: format!("probing stream length: {e}"), transient }
+        let status = match &e {
+            ureq::Error::Status(code, _) => Some(*code),
+            ureq::Error::Transport(_) => None,
+        };
+        ProbeError { message: format!("probing stream length: {e}"), transient, status }
     })?;
     resp.header("content-range")
         .and_then(|v| v.rsplit('/').next())
         .and_then(|t| t.trim().parse().ok())
-        .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false })
+        .ok_or_else(|| ProbeError { message: "the stream did not report its length".into(), transient: false, status: None })
 }
 
 fn is_stale_probe_url(error: &ProbeError) -> bool {
-    error.message.contains("403")
+    error.status == Some(403)
 }
 
 pub fn probe_len(url: &str, headers: &[(String, String)]) -> Result<u64> {
@@ -850,7 +855,7 @@ impl Core {
                 }
             }
         }
-        let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false });
+        let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false, status: None });
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
     }
 
@@ -1607,6 +1612,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert!(is_stale_probe_url(&error));
         let (url, _) = probe_server(1, 404);
         let error = probe_len_detail(&url, &[]).unwrap_err();
+        assert!(!is_stale_probe_url(&error));
+        let error = ProbeError { message: "transport failed with 403 in diagnostic".into(), transient: true, status: None };
         assert!(!is_stale_probe_url(&error));
     }
 
