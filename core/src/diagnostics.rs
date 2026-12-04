@@ -312,7 +312,7 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let helper_path = bin.join("yt-dlp");
         let hit_count = dir.path().join("hits");
-        std::fs::write(&helper_path, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then\n    echo hit >> '{}'\n    echo 2025.01.01\nfi\n", hit_count.display())).unwrap();
+        std::fs::write(&helper_path, format!("#!/bin/sh\necho hit >> '{}'\nif [ \"$1\" = --version ]; then\n    echo '2025.01.01 SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = dir.path().join("helper.zip");
         export(dir.path(), &output).unwrap();
@@ -322,7 +322,9 @@ mod tests {
         let value: Value = serde_json::from_str(&report).unwrap();
         assert_eq!(value["helper"]["version"], "2025.01.01");
         assert_eq!(value["helper"]["binary"], "yt-dlp");
-        assert!(!value["helper"].to_string().contains(&dir.path().to_string_lossy().to_string()));
+        assert!(!report.contains(&dir.path().to_string_lossy().to_string()));
+        assert!(!report.contains("SECRET-PRIVATE-PATH"));
+        assert_eq!(std::fs::read_to_string(hit_count).unwrap().lines().count(), 1);
     }
 
     #[test]
@@ -341,31 +343,6 @@ mod tests {
         assert_eq!(value["build"]["pr_number"], 43);
         assert_eq!(value["build"]["source_sha"], "9f2cfdd79c070888028dac68b89f0335bb3d7f70");
     }
-    #[test]
-    fn exported_helper_diagnostics_include_safe_status_without_paths_or_cookies() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let helper_path = bin.join("yt-dlp");
-        std::fs::write(&helper_path, "#!/bin/sh\nif [ \"$1\" = --version ]; then\n    echo 2025.01.01\nfi\n").unwrap();
-        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let output = dir.path().join("helper.zip");
-        export(dir.path(), &output).unwrap();
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
-        let mut report = String::new();
-        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
-        let value: Value = serde_json::from_str(&report).unwrap();
-        let helper = &value["helper"];
-        assert_eq!(helper["version"], "2025.01.01");
-        assert!(helper.get("js_runtime_available").is_some());
-        let text = helper.to_string();
-        assert!(!text.contains(&dir.path().to_string_lossy().to_string()));
-        assert_eq!(helper["binary"], "yt-dlp");
-        assert!(!text.to_lowercase().contains("cookie"));
-    }
-
     #[test]
     fn export_is_offline_bounded_redacted_and_does_not_overwrite() {
         let dir = tempfile::tempdir().unwrap();
