@@ -17,7 +17,7 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,sourceStatuses={},sourcesStatus=200,localStorageValues={}}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const siteButton=get('#pwa-toolbar-websites');
@@ -42,6 +42,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const pendingPage=new Promise(resolve=>{resolvePage=resolve;});
   const pendingSnapshot=new Promise(resolve=>{resolveSnapshot=resolve;});
   let authed=true;
+  const localStorage={...localStorageValues,setItem(k,v){this[k]=String(v);},getItem(k){return this[k]??null;}};
   const DB={
     list:async()=>[...stored.values()].map(x=>x.meta),get:async id=>stored.get(id)?.blob,
     save:async(e,blob)=>{saved.push(e.id);stored.set(e.id,{meta:{...e},blob});},
@@ -59,7 +60,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       },
       querySelectorAll:()=>tabs,createElement:tag=>new Element(tag),dispatchEvent:()=>{},
       addEventListener:(name,fn)=>{events[name]=fn;}},
-    navigator,location:{search},URLSearchParams,MuninnWebModel:M,MuninnWebStore:DB,Blob,AbortController,DOMException,
+    navigator,localStorage,location:{search},URLSearchParams,MuninnWebModel:M,MuninnWebStore:DB,Blob,AbortController,DOMException,
     Hls:hlsSupport?class{static isSupported(){return true;}constructor(){hlsInstances.push(this);}loadSource(url){this.url=url;}attachMedia(player){this.player=player;}destroy(){this.destroyed=true;}}:undefined,
     setTimeout:fn=>{queueMicrotask(fn);return 1;},clearTimeout:()=>{},
     CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},
@@ -71,6 +72,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       if(!navigator.onLine)throw new Error('offline');
       if(url==='/browser/state')return browseProbe?
         Response.json({running:false,tabs:[],width:1280,height:800}):new Response('',{status:404});
+      if(url==='/api/sources'||url==='/desktop/api/sources')return Response.json({sources:[{id:'local',status:'ok'},{id:'desktop',status:sourceStatuses.desktop||'ok'}]},{status:sourcesStatus});
       if(url==='/api/session'){
         if(options.method==='DELETE')authed=false;
         if(options.method==='POST')authed=true;
@@ -100,8 +102,48 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
-  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances,resolvePage,resolveSnapshot};
+  return {get,tabs,requests,stored,events,navigator,localStorage,copied,saved,entry,flush,find,head,hlsInstances,resolvePage,resolveSnapshot};
 }
+test('library, watch and feeds route through selected source and preserve queries',async()=>{
+  const h=await app({localStorageValues:{'muninn-source':'desktop'}});
+  await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/library'));
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/feeds?limit=100'));
+  assert.equal(h.get('#source-select').value,'desktop');
+  await h.find('Play from server').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/watch/aBcD_efg-12'));
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/sources'));
+  assert.equal(M.sourceUrl('/api/feeds/latest?kind=home&token=a%2Fb','desktop'),'/desktop/api/feeds/latest?kind=home&token=a%2Fb');
+  assert.equal(M.sourceUrl('/api/feeds/latest?kind=home&token=a%2Fb','local'),'/api/feeds/latest?kind=home&token=a%2Fb');
+});
+test('source choice persists, desktop offline never falls back, and missing sources hide option',async()=>{
+  const h=await app({sourceStatuses:{desktop:'unreachable'}});
+  h.get('#source-select').value='desktop';await h.get('#source-select').emit('change');await h.flush();
+  assert.equal(h.localStorage.getItem('muninn-source'),'desktop');
+  assert.ok(h.requests.some(r=>r.url==='/api/library'));
+  assert.ok(!h.requests.some(r=>r.url==='/desktop/api/library'));
+  assert.match(h.get('#notice').textContent,/Desktop offline: open Muninn on your Mac and enable the tailnet listener/);
+});
+test('switching source aborts polling and clears source-specific lists',async()=>{
+  const h=await app({localStorageValues:{'muninn-source':'local'},deferSnapshot:true});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  h.get('#source-select').value='desktop';await h.get('#source-select').emit('change');await h.flush();
+  assert.equal(h.get('#source-select').value,'desktop');
+  assert.deepEqual(h.get('#content').children.length,0);
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/feeds/latest?kind=home'));
+});
+test('sources 404 hides Desktop, and unavailable Desktop never falls back locally',async()=>{
+  const missing=await app({sourcesStatus:404});
+  assert.equal(missing.get('#source-select').value,'local');
+  const offline=await app({localStorageValues:{'muninn-source':'desktop'},sourceStatuses:{desktop:'unreachable'}});
+  assert.ok(!offline.requests.some(r=>r.url==='/api/library'));
+  assert.match(offline.get('#notice').textContent,/Desktop offline: open Muninn on your Mac and enable the tailnet listener/);
+});
+test('sourceUrl preserves query strings verbatim for local and prefixes desktop paths only',()=>{
+  const path='/api/feeds/latest?kind=home&token=a%2Fb';
+  assert.equal(M.sourceUrl(path,'local'),path);
+  assert.equal(M.sourceUrl(path,'desktop'),'/desktop'+path);
+});
 test('YouTube snapshot views use distinct captures, labels, no-snapshot and unreachable states, and shared Desktop watch',async()=>{
   const home={snapshot:{id:'home-1',source:'Desktop account',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video',channel:'Home creator',source_url:'https://youtube.com/feed/home'}]},stale:true};
   const subscriptions={snapshot:{id:'subs-1',source:'Desktop account',captured_at:'2025-02-03T04:05:06Z',items:[{video_id:'B_video-1234',title:'Subscription video',channel:'Subscribed creator'}]},stale:false};

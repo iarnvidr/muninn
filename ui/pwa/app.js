@@ -255,7 +255,7 @@
     const title=kind==='home'?'Home':'Subscriptions';
     content.append(el('p','Checking captured '+title+'…','pwa-empty'));
     try {
-      const query=new URLSearchParams({kind});if(source)query.set('source',source);
+      const query=new URLSearchParams({kind});if(source&&source!=='local')query.set('source',source);
       const response=await fetch(sourceUrl('/api/feeds/latest?'+query.toString()),{credentials:'same-origin',cache:'no-store'});
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
@@ -274,7 +274,7 @@
       if(!items.length)content.append(el('p','No items in this capture. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));
       if(data.next_offset!=null){const next=button('More captured videos',async()=>{const snapshotId=String(data.snapshot.id),pageSequence=sequence;
         const token={kind,source,snapshotId,sequence:pageSequence};
-        const page=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(data.next_offset)});if(source)page.set('source',source);
+        const page=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(data.next_offset)});if(source&&source!=='local')page.set('source',source);
         const result=await api('/api/feeds/latest?'+page.toString());
         if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
         for(const item of result.items||[]){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
