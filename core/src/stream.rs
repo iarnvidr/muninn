@@ -333,6 +333,64 @@ fn upstream_agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build()
 }
 
+#[allow(dead_code)]
+fn no_redirect_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .redirects(0)
+        .build()
+}
+
+#[allow(dead_code)]
+fn get_following_redirects(
+    url: &str,
+    headers: &[(String, String)],
+    range: &str,
+    max_hops: usize,
+) -> std::result::Result<(ureq::Response, String), ureq::Error> {
+    let agent = no_redirect_agent();
+    let first_host = url.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_ascii_lowercase());
+    let mut cur = url.to_owned();
+    for hop in 0..=max_hops {
+        let host = cur.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_ascii_lowercase());
+        let filtered: Vec<(String, String)> = headers.iter().filter(|(k, _)| {
+            !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")) && host != first_host)
+        }).cloned().collect();
+        let result = with_headers(agent.get(&cur), &filtered).set("Range", range).call();
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, response)) if matches!(code, 301 | 302 | 303 | 307 | 308) => response,
+            Err(error) => return Err(error),
+        };
+        let code = response.status();
+        if !matches!(code, 301 | 302 | 303 | 307 | 308) { return Ok((response, cur)); }
+        if hop == max_hops { break; }
+        let location = match response.header("Location") { Some(value) => value, None => return Ok((response, cur)) };
+        cur = resolve_redirect(&cur, location).ok_or_else(|| redirect_error("unsupported redirect URL"))?;
+    }
+    Err(redirect_error("maximum redirect hops exceeded"))
+}
+
+#[allow(dead_code)]
+fn redirect_error(message: &str) -> ureq::Error {
+    ureq::Error::Transport(ureq::Transport::new(message))
+}
+
+#[allow(dead_code)]
+fn resolve_redirect(base: &str, location: &str) -> Option<String> {
+    if location.starts_with("http://") || location.starts_with("https://") { return Some(location.to_owned()); }
+    if location.contains("://") { return None; }
+    let (scheme, rest) = base.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let origin = format!("{scheme}://{authority}");
+    if location.starts_with('/') { return Some(format!("{origin}{location}")); }
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
+    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    Some(format!("{origin}{dir}/{location}"))
+}
+
 fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::Request {
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
