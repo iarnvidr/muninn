@@ -17,13 +17,13 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const siteButton=get('#pwa-toolbar-websites');
   siteButton.setAttribute('aria-pressed','false');
   siteButton.click=()=>{siteButton.clickCount=(siteButton.clickCount||0)+1;siteButton.setAttribute('aria-pressed','true');};
-  const tabs=['browse','server','device','feeds'].map(view=>{const b=new Element('button');b.dataset.view=view;b.hidden=view==='browse';return b;});
+  const tabs=['browse','server','device','feeds','home','subscriptions'].map(view=>{const b=new Element('button');b.dataset.view=view;b.hidden=view==='browse';return b;});
   const head=new Element('head');
   head.append=(...elements)=>{
     head.children.push(...elements);
@@ -38,6 +38,9 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const bytes=new Uint8Array(64).fill(5);
   const entry={id:'test-entry',video_id:'aBcD_efg-12',title:'A saved video',channel:'A channel',status:complete?'complete':'downloading',size_bytes:64};
   const stored=new Map(),requests=[],events={},copied=[],saved=[];
+  let resolvePage,resolveSnapshot,latestRequests=0;
+  const pendingPage=new Promise(resolve=>{resolvePage=resolve;});
+  const pendingSnapshot=new Promise(resolve=>{resolveSnapshot=resolve;});
   let authed=true;
   const DB={
     list:async()=>[...stored.values()].map(x=>x.meta),get:async id=>stored.get(id)?.blob,
@@ -77,6 +80,14 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
       if(url.startsWith('/api/watch/')){const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
+      if(url.startsWith('/api/feeds/latest?')){
+        latestRequests++;
+        const query=new URLSearchParams(url.split('?')[1]),kind=query.get('kind');
+        if(!navigator.onLine)throw new Error('offline');
+        if(deferPage&&query.has('offset'))return pendingPage;
+        if(deferSnapshot&&latestRequests>1)return pendingSnapshot;
+        return snapshots[kind] instanceof Error?Promise.reject(snapshots[kind]):Response.json(snapshots[kind]||{snapshot:null});
+      }
       if(url.startsWith('/api/feeds'))return Response.json([]);
       if(url==='/api/cache')return Response.json({entry:{...entry,status:'queued'}});
       if(url==='/media/test-entry')return new Response(truncate?bytes.subarray(0,20):bytes,{headers:{'content-length':'64','content-type':'video/mp4'}});
@@ -89,8 +100,59 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
-  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances};
+  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances,resolvePage,resolveSnapshot};
 }
+test('YouTube snapshot views use distinct captures, labels, no-snapshot and unreachable states, and shared Desktop watch',async()=>{
+  const home={snapshot:{id:'home-1',source:'Desktop account',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video',channel:'Home creator',source_url:'https://youtube.com/feed/home'}]},stale:true};
+  const subscriptions={snapshot:{id:'subs-1',source:'Desktop account',captured_at:'2025-02-03T04:05:06Z',items:[{video_id:'B_video-1234',title:'Subscription video',channel:'Subscribed creator'}]},stale:false};
+  const h=await app({snapshots:{home,subscriptions}});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/feeds/latest?kind=home'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Home video'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Stale capture'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent.includes('2025-01-02')));
+  await h.find('Watch').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='POST'));
+  await h.tabs.find(t=>t.dataset.view==='subscriptions').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/feeds/latest?kind=subscriptions'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Subscription video'));
+  assert.ok(!flatten(h.get('#content')).some(e=>e.textContent==='Home video'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Latest capture'));
+});
+test('snapshot page response is discarded after switching views',async()=>{
+  const home={snapshot:{id:'home-1',source:'YouTube Home',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video'}]},next_offset:10};
+  const h=await app({snapshots:{home},deferPage:true});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const more=h.find('More captured videos');assert.ok(more);
+  const loading=more.emit('click');
+  await h.tabs.find(t=>t.dataset.view==='server').emit('click');
+  h.resolvePage(Response.json({snapshot:home.snapshot,items:[{video_id:'B_video-1234',title:'Late page'}]}));
+  await loading;
+  assert.ok(!flatten(h.get('#content')).some(e=>e.textContent==='Late page'));
+});
+test('snapshot page response is discarded when a newer capture loads for the same view and source',async()=>{
+  const homeA={snapshot:{id:'home-A',source:'YouTube Home',captured_at:'2025-01-02',items:[{video_id:'aBcD_efg-12',title:'Snapshot A'}]},next_offset:10};
+  const homeB={snapshot:{id:'home-B',source:'YouTube Home',captured_at:'2025-02-02',items:[{video_id:'B_video-1234',title:'Snapshot B'}]}};
+  const h=await app({snapshots:{home:homeA},deferPage:true,deferSnapshot:true});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const loading=h.find('More captured videos').emit('click');
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');
+  h.resolveSnapshot(Response.json(homeB));
+  await h.flush();
+  h.resolvePage(Response.json({snapshot:homeA.snapshot,items:[{video_id:'C_video-1234',title:'Late snapshot A page'}]}));
+  await loading;
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Snapshot B'));
+  assert.ok(!flatten(h.get('#content')).some(e=>e.textContent==='Late snapshot A page'));
+});
+test('snapshot no-capture is distinct from unreachable source',async()=>{
+  const empty=await app({snapshots:{home:{snapshot:null}}});
+  await empty.tabs.find(t=>t.dataset.view==='home').emit('click');await empty.flush();
+  assert.match(empty.get('#content').children.at(-1).textContent,/No Home capture/);
+  assert.match(empty.get('#content').children.at(-1).textContent,/Open Muninn on your Mac to refresh Home/);
+  const down=await app({online:false});
+  await down.tabs.find(t=>t.dataset.view==='subscriptions').emit('click');await down.flush();
+  assert.match(down.get('#content').children.at(-1).textContent,/unreachable/);
+});
 test('PWA search opens shared watch and refreshes authoritative Library without a device copy',async()=>{
   const h=await app();
   h.get('#search-query').value='Search result';
