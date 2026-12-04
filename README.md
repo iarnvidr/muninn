@@ -249,7 +249,8 @@ bash build/build-native-macos.sh "$PWD/dist"
 
 GitHub-hosted Linux checks and native Apple Silicon packaging run on pushes and PRs.
 They use read-only permissions, upload build artifacts and never automatically publish
-a release. The Docker cross-build is also available as `build/build-macos.sh`.
+a release. TOML format checking is deferred until a formatting-baseline PR; current
+TOML linting does not reformat manifests. The Docker cross-build is also available as `build/build-macos.sh`.
 
 ## Project
 
