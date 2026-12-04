@@ -716,9 +716,9 @@ mod tests {
         let legacy = vec![
             "--ignore-config", "--no-playlist", "--no-part", "--no-mtime", "--no-warnings",
             "--newline", "--progress", "--no-simulate", "-f", "18/b", "-o", "/tmp/out/dQw4w9WgXcQ.360.%(ext)s",
-            "--progress-template", "download:MUNINN_PROGRESS\\t%(progress.downloaded_bytes)s\\t%(progress.total_bytes)s\\t%(progress.total_bytes_estimate)s\\t%(progress.speed)s",
-            "--print", "before_dl:MUNINN_INFO\\t%(format_id)s\\t%(height)s\\t%(ext)s\\t%(filesize)s",
-            "--print", "after_move:MUNINN_DONE\\t%(height)s\\t%(ext)s\\t%(filepath)s", "--",
+            "--progress-template", "download:MUNINN_PROGRESS\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s",
+            "--print", "before_dl:MUNINN_INFO\t%(format_id)s\t%(height)s\t%(ext)s\t%(filesize)s",
+            "--print", "after_move:MUNINN_DONE\t%(height)s\t%(ext)s\t%(filepath)s", "--",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         ].into_iter().map(String::from).collect::<Vec<_>>();
         assert_eq!(build_args(&spec), build_args_with_context(&spec, false));
