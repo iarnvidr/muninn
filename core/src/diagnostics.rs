@@ -209,7 +209,11 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
         Err(_) => warnings.push("Video database unavailable; logs still included".into()),
     }
     database["media_probes"]=scrub(probe_media(data_dir,probe_candidates),&secrets,&home);
-    let report = json!({"schema_version":2,"app_version":crate::VERSION,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
+    let tool_dirs = crate::ytdlp::search_dirs();
+    let tools = crate::ytdlp::ToolsStatus::detect(&data_dir.join("bin"), &tool_dirs);
+    let helper = crate::ytdlp::helper_diagnostics(&tools, None, None);
+    let helper = scrub(serde_json::to_value(helper)?, &secrets, &home);
+    let report = json!({"schema_version":2,"app_version":crate::VERSION,"helper":helper,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -299,6 +303,32 @@ pub fn export_to_with_build(data_dir: &Path, destination: Option<&Path>, build: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn export_includes_helper_diagnostics_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let helper_path = bin.join("yt-dlp");
+        let hit_count = bin.join("hits");
+        std::fs::write(&helper_path, format!("#!/bin/sh\necho hit >> '{}'\nif [ \"$1\" = --version ]; then\n    echo '2025.01.01'
+echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = dir.path().join("helper.zip");
+        export(dir.path(), &output).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+        let mut report = String::new();
+        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["helper"]["version"], "2025.01.01");
+        assert_eq!(value["helper"]["binary"], "yt-dlp");
+        assert!(!report.contains(&dir.path().to_string_lossy().to_string()));
+        assert!(!report.contains("SECRET-PRIVATE-PATH"));
+        assert_eq!(std::fs::read_to_string(hit_count).unwrap().lines().count(), 1);
+    }
+
     #[test]
     fn build_provenance_is_optional_and_exported_without_rebuilding_core_for_each_sha() {
         let dir = tempfile::tempdir().unwrap();
