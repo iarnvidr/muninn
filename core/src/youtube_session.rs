@@ -124,7 +124,7 @@ impl Core {
             (text, false, "observation", diagnostics)
         };
         // Names and expiry are useful for diagnosis; values and cookie paths are credentials.
-        self.log_event("info", "youtube.session", serde_json::json!({"source":source,"jar_supplied":!text.is_empty(),"login_present":login_cookies,"helper_version":self.tools().ytdlp.version,"cookies":diagnostics}));
+        self.log_event("info", "youtube.session", serde_json::json!({"source":source,"jar_supplied":!text.is_empty(),"login_present":login_cookies,"helper_version":self.tools().ytdlp.version,"jar_entries":diagnostics}));
         write_cookie_file(&text)
     }
 }
@@ -182,14 +182,18 @@ mod tests {
             Ok(vec![c, expired])
         }));
         let _jar = core.youtube_cookie_file().unwrap();
-        let events = core.logs(100).to_string();
-        assert!(events.contains("SID"));
-        assert!(events.contains(&future.to_string()));
-        assert!(!events.contains("EXPIRED"));
-        assert!(!events.contains("synthetic-secret"));
+        let events = core.logs(100);
+        let session = events["events"].as_array().unwrap().iter()
+            .find(|event| event["event"] == "youtube.session").unwrap();
+        let entries = session["data"]["jar_entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "SID");
+        assert_eq!(entries[0]["expires"], future);
+        assert!(!events.to_string().contains("EXPIRED"));
+        assert!(!events.to_string().contains("synthetic-secret"));
         if let Ok(home) = std::env::var("HOME") {
             if !home.is_empty() {
-                assert!(!events.contains(&home));
+                assert!(!events.to_string().contains(&home));
             }
         }
     }
