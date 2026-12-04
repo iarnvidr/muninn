@@ -76,6 +76,7 @@ test('service worker caches only owner-authorized static shell and refuses login
   const requests=w.calls.find(c=>c[0]==='addAll')[1];
   assert.ok(requests.length>=8);
   assert.ok(requests.every(r=>r.credentials==='same-origin'&&r.redirect==='error'&&r.url.startsWith('https://muninn.test/app/')));
+  assert.ok(!requests.some(r=>r.url.endsWith('/app/hls.min.js')),'HLS fallback remains network-only, not part of offline shell');
 });
 test('service worker never intercepts private APIs, media, sessions or foreign requests',()=>{
   const w=worker();
