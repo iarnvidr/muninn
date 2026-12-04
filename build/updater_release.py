@@ -46,6 +46,7 @@ def verify_source_version(bundle_version, requested_version):
         raise ValueError("actual app bundle version must equal requested stable version")
 
 def release_notes(version, notes_dir=None):
+    if not stable(version): raise ValueError("release version must be stable SemVer without preview/prerelease/build metadata")
     path = Path(notes_dir) / f"{version}.md" if notes_dir else Path(__file__).parent / "release-notes" / f"{version}.md"
     try:
         notes = path.read_text()
@@ -61,8 +62,11 @@ def release_notes(version, notes_dir=None):
 def make_feed(version, url, signature, pub_date=None, notes_dir=None):
     if not stable(version): raise ValueError("release version must be stable SemVer without preview/prerelease/build metadata")
     if not isinstance(url, str) or not isinstance(signature, str): raise ValueError("HTTPS URL and signature required")
-    if pub_date:
-        parsed = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
+    if pub_date is not None:
+        try:
+            parsed = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
+        except (ValueError, AttributeError) as exc:
+            raise ValueError("pub_date must be RFC 3339 text") from exc
         if parsed.tzinfo is None: parsed = parsed.replace(tzinfo=timezone.utc)
         pub_date = parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     feed={"version":version,"notes":release_notes(version, notes_dir),"pub_date":pub_date,"platforms":{"darwin-aarch64":{"url":url,"signature":signature}}}

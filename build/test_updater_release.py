@@ -2,7 +2,7 @@ import json, unittest, sys, tempfile
 from pathlib import Path
 import subprocess
 sys.path.insert(0, str(Path(__file__).parent))
-from updater_release import stable, make_feed, validate_feed, verify_source_version
+from updater_release import stable, make_feed, release_notes, validate_feed, verify_source_version
 
 class UpdaterReleaseTests(unittest.TestCase):
     def test_stable_only(self):
@@ -45,6 +45,18 @@ class UpdaterReleaseTests(unittest.TestCase):
             feed = json.loads(output.read_text())
             self.assertLessEqual(len(feed["notes"].encode()), 16 * 1024)
             self.assertTrue(feed["notes"].endswith("[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"))
+
+    def test_release_notes_rejects_traversal_version(self):
+        from unittest.mock import patch
+        with patch.object(Path, "read_text") as read_text:
+            with self.assertRaises(ValueError): release_notes("../../etc/passwd", "/tmp/release-notes")
+            read_text.assert_not_called()
+
+    def test_empty_and_invalid_source_dates_are_rejected(self):
+        for pub_date in ("", "not-a-date"):
+            with self.subTest(pub_date=pub_date):
+                with self.assertRaisesRegex(ValueError, "pub_date must be RFC 3339 text"):
+                    make_feed("1.2.3", "https://example/Muninn.app.tar.gz", "signed", pub_date)
 
     def test_path_and_signature_requirements(self):
         with self.assertRaises(ValueError): make_feed('1.2.3','file:///tmp/app.tar.gz','sig')
