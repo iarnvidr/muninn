@@ -1659,7 +1659,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         wait_terminal(&job);
         assert_eq!(phase(&job), "failed", "a missing format_id match must fail the probe, not silently use the replacement");
         assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"));
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
+        // The video probe gets 403, then the refreshed format_id mismatch fails before audio is probed.
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the original video stream is probed before refresh fails");
         assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement");
     }
 
