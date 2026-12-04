@@ -494,7 +494,7 @@ mod tests {
         let file = std::fs::metadata(&path).unwrap();
         let durations = CachedDurations::default();
         let mut cache = durations.0.lock().unwrap();
-        cache.push_back((path, file.modified().unwrap(), file.len(), 120.0));
+        cache.push_back((path, FileStamp::new(&file).unwrap(), 120.0));
         let report = br#"{"video_id":"aaaaaaaaaaa","position_seconds":5,"started":true,"paused":true}"#;
         let denied = ingest(&core, &durations, report);
         assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
