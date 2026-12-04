@@ -283,14 +283,17 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
 
 # Desktop is for metadata and thumbnails only. Playback stays on local Core.
 VIDEO_ID = r"(?:[A-Za-z0-9_-]{11}|tt_[0-9]{15,22})"
+DESKTOP_VIDEO_ID = re.compile(VIDEO_ID)
 DESKTOP_ROUTES = re.compile(
     rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?|video/{VIDEO_ID})|thumb/{VIDEO_ID})"
     r"|POST /api/search"
 )
-DESKTOP_JSON_MIME = re.compile(
-    r'application/json(?:[ \t]*;[ \t]*charset=(?:[a-z0-9._-]+|"[a-z0-9._-]+"))?', re.IGNORECASE | re.ASCII,
-)
-DESKTOP_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+DESKTOP_JSON_MIME = re.compile(r"application/json(?:[ \t]*;[ \t]*charset=utf-8)?", re.IGNORECASE | re.ASCII)
+DESKTOP_IMAGE_MIMES = {mime: mime for mime in ("image/jpeg", "image/png", "image/webp", "image/gif")}
+DESKTOP_PRIVATE_URL_FIELDS = {"source_url", "thumbnail", "thumb", "thumb_url", "cover", "cover_url", "avatar"}
+DESKTOP_EXTERNAL_URL = re.compile(r"(?:https?:|[/\x5c]{2})", re.IGNORECASE | re.ASCII)
+DESKTOP_URL_LINE_WHITESPACE = str.maketrans("", "", "\t\r\n")
+DESKTOP_URL_LEADING_SPACE = "".join(map(chr, range(33)))
 DESKTOP_BODY_LIMIT = 1024 * 1024
 DESKTOP_JSON_DEADLINE = 30
 DESKTOP_THUMBNAIL_DEADLINE = 60
@@ -339,6 +342,59 @@ async def checked_desktop_body(upstream, bearer):
     return body
 
 
+def project_desktop_json(value, *, search):
+    if isinstance(value, list):
+        return [project_desktop_json(item, search=search) for item in value]
+    if not isinstance(value, dict):
+        return value
+    projected = {}
+    for key, item in value.items():
+        if key in DESKTOP_PRIVATE_URL_FIELDS:
+            continue
+        if key == "url" and isinstance(item, str):
+            # Browsers ignore URL line whitespace and leading C0 controls.
+            candidate = item.translate(DESKTOP_URL_LINE_WHITESPACE).lstrip(DESKTOP_URL_LEADING_SPACE)
+            if DESKTOP_EXTERNAL_URL.match(candidate):
+                continue
+        projected[key] = project_desktop_json(item, search=search)
+    video_id = value.get("video_id")
+    # The search API returns `id` rather than `video_id` for video hits.
+    if video_id is None and search and value.get("kind", "video") == "video":
+        video_id = value.get("id")
+    if isinstance(video_id, str) and DESKTOP_VIDEO_ID.fullmatch(video_id):
+        projected["thumbnail"] = f"/desktop/thumb/{video_id}"
+    return projected
+
+
+def reject_json_constant(_):
+    raise ValueError("Invalid JSON constant")
+
+
+def desktop_json_response_body(body, bearer, *, search):
+    try:
+        value = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
+        projected = project_desktop_json(value, search=search)
+        body = json.dumps(projected, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE) from None
+    # The projection can add a thumbnail URL to every item, so also bound
+    # the outgoing JSON and recheck decoded/re-encoded text for credentials.
+    if len(body) > DESKTOP_BODY_LIMIT or unsafe_desktop_body(body, bearer):
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+    return body
+
+
+def desktop_client_session():
+    # Host is generated from the upstream URL, never the incoming browser Host.
+    return ClientSession(cookie_jar=DummyCookieJar(), trust_env=False, auto_decompress=False,
+                         skip_auto_headers={"User-Agent", "Content-Type"},
+                         timeout=ClientTimeout(total=None, connect=3, sock_read=60))
+
+
+def desktop_auth_headers(bearer, accept):
+    return {"Authorization": "Bearer " + bearer, "Accept": accept, "Accept-Encoding": "identity"}
+
+
 async def desktop_status(request):
     # This endpoint reports connectivity only, not desktop playback capabilities.
     if not request.app.get("desktop_url"):
@@ -347,7 +403,7 @@ async def desktop_status(request):
         timeout = ClientTimeout(total=2, connect=1, sock_read=1)
         async with request.app["desktop_http"].get(
             URL(request.app["desktop_url"]).with_path("/api/library"),
-            headers={"Authorization": "Bearer " + request.app["desktop_token"]},
+            headers=desktop_auth_headers(request.app["desktop_token"], "application/json"),
             allow_redirects=False, timeout=timeout,
         ) as response:
             if response.status == 200:
@@ -379,23 +435,28 @@ async def proxy(request):
 
 
 async def proxy_desktop(request, path):
-    nominated = connection_fields(request.headers)
-    # Always fetch full, unconditional representations. Partial JSON cannot
-    # be safely scanned, and thumbnails do not need ranges or validators.
-    headers = {key: value for key, value in request.headers.items()
-               if key.lower() in {"content-type", "accept", "x-muninn-client"}
-               and key.lower() not in nominated}
     url = URL(request.app["desktop_url"]).with_path(path).with_query(request.query)
     bearer = request.app["desktop_token"]
-    headers.update({"Authorization": "Bearer " + bearer, "Accept-Encoding": "identity"})
     thumbnail = path.startswith("/thumb/")
+    search = path == "/api/search"
+    nominated = connection_fields(request.headers)
+    # Start with gateway-owned auth and negotiation headers, never browser identity
+    # or CSRF headers. Fetch full, unconditional representations for inspection.
+    accept = "image/*" if thumbnail else "application/json"
+    if "accept" not in nominated:
+        accept = request.headers.get("Accept", accept)
+    headers = desktop_auth_headers(bearer, accept)
+    if search:
+        headers["Content-Type"] = "application/json"
+        if "content-type" not in nominated:
+            headers["Content-Type"] = request.headers.get("Content-Type", "application/json")
     deadline = DESKTOP_THUMBNAIL_DEADLINE if thumbnail else DESKTOP_JSON_DEADLINE
     response = None
     headers_sent = False
     try:
         # A client-session timeout alone cannot bound backpressure on writes.
         async with asyncio.timeout(deadline):
-            body = await request.read()
+            body = await request.read() if search else None
             async with request.app["desktop_http"].request(request.method, url, headers=headers,
                                                             data=body or None, allow_redirects=False) as upstream:
                 if upstream.status in {206, 416}:
@@ -407,6 +468,7 @@ async def proxy_desktop(request, path):
                     raise web.HTTPServiceUnavailable(text=DESKTOP_UNAVAILABLE)
                 if not thumbnail:
                     body = await checked_desktop_body(upstream, bearer)
+                    body = desktop_json_response_body(body, bearer, search=search)
                     response_headers["Content-Length"] = str(len(body))
                 response = web.StreamResponse(status=upstream.status, headers=response_headers)
                 await response.prepare(request)
@@ -438,11 +500,13 @@ def desktop_response_headers(upstream, *, thumbnail):
     if len(types) != 1 or "content-type" in nominated:
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     mime = types[0].strip()
-    valid_mime = (mime.lower() in DESKTOP_IMAGE_MIMES if thumbnail
-                  else DESKTOP_JSON_MIME.fullmatch(mime) is not None)
-    if not valid_mime:
+    if thumbnail:
+        canonical = DESKTOP_IMAGE_MIMES.get(mime.lower())
+    else:
+        canonical = "application/json; charset=utf-8" if DESKTOP_JSON_MIME.fullmatch(mime) else None
+    if canonical is None:
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
-    headers = {"Content-Type": mime, "Referrer-Policy": "no-referrer"}
+    headers = {"Content-Type": canonical, "Referrer-Policy": "no-referrer"}
     if thumbnail and "content-length" not in nominated and "Content-Length" in upstream.headers:
         headers["Content-Length"] = upstream.headers["Content-Length"]
     desktop_security_headers(headers, thumbnail=thumbnail)
@@ -632,7 +696,7 @@ def create_app():
     app.router.add_get("/capture/status", client_capture_status)
     if app["desktop_enabled"]:
         async def desktop_context(app):
-            app["desktop_http"] = ClientSession(cookie_jar=DummyCookieJar(), timeout=ClientTimeout(total=None, connect=3, sock_read=60), trust_env=False, auto_decompress=False)
+            app["desktop_http"] = desktop_client_session()
             try:
                 yield
             finally:

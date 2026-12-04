@@ -28,6 +28,38 @@ access to a logged-in browser. Reset removes this server profile and its cookies
 not downloaded videos. Signing out of the PWA revokes the PWA session; it does not
 silently erase the owner's server Google session.
 
+## Desktop source
+
+The optional desktop source uses the **dedicated macOS tailnet adapter from
+PR #131**, not the native loopback API or the standalone server's browser login.
+On the Mac, the owner must:
+
+- Set `MUNINN_DESKTOP_REMOTE=bridge` and `MUNINN_DESKTOP_REMOTE_BIND` to the
+  Mac's Tailscale IP and a fixed port. Verify the address belongs to Tailscale's
+  active tunnel. Restrict that address and port in the tailnet ACL to the
+  OptiPlex only; do not expose the listener through Serve or Funnel.
+- Set `MUNINN_DESKTOP_REMOTE_HOST` to the exact Host the gateway's upstream
+  URL sends (including the non-default port), and
+  `MUNINN_DESKTOP_REMOTE_TOKEN_FILE` to a private, regular mode-`0600` file
+  without an extended ACL. Use a distinct random bearer, not the native Core
+  token.
+
+On the OptiPlex, enable Authelia mode, point `MUNINN_DESKTOP_URL` at that
+listener's origin, and set `MUNINN_DESKTOP_TOKEN_FILE` to a private file with
+the same bearer. The gateway authenticates the browser and enforces same-origin
+PWA writes itself. aiohttp constructs Host from the upstream URL, never from
+the browser's Host. The gateway sends `Authorization: Bearer …`, `Accept`,
+`Accept-Encoding: identity`, and `Content-Type` for POST search, but no browser
+Origin, Referer, cookies, CSRF, forwarding, or identity headers.
+
+Desktop responses are metadata and thumbnails only; playback stays on local
+Core. The gateway checks JSON up to 1 MiB, strips provider source and artwork
+URLs, and emits `/desktop/thumb/<video_id>` links for known video IDs.
+
+Offline tests verify a library GET and search POST on the wire against a fake
+upstream. Verify both operations end to end against the Mac listener after
+PR #131 merges; the fake does not establish live compatibility.
+
 ## Image and deploy
 
 `ci/dagger/server-preview` builds the image using the existing Linux Cargo seed,

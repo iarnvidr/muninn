@@ -22,8 +22,9 @@ import socket
 from unittest.mock import patch
 from gateway import (
     DESKTOP_BODY_LIMIT, DESKTOP_UNSAFE_RESPONSE, authenticated, boundary, browser_worker,
-    child_environment, config, create_app, desktop_path, desktop_status, internal_identity_headers,
-    parse_desktop_origin, proxy, proxy_response, trusted_owner, upstream_headers, validate_request,
+    child_environment, config, create_app, desktop_client_session, desktop_path, desktop_status,
+    internal_identity_headers, parse_desktop_origin, proxy, proxy_response, trusted_owner,
+    upstream_headers, validate_request,
 )
 from policy import *
 
@@ -507,6 +508,38 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
+    async def test_desktop_adapter_headers_on_the_wire(self):
+        calls = []
+
+        async def upstream(request):
+            # Keep the authorization value out of assertions that print values.
+            authorized = request.headers.getall("Authorization", []) == ["Bearer " + self.fixture]
+            headers = sorted((name.lower(), value) for name, value in request.headers.items()
+                             if name.lower() != "authorization")
+            calls.append((request.method, request.path, authorized, headers, await request.read()))
+            return web.json_response({"ok": True})
+
+        upstream_app = web.Application()
+        upstream_app.router.add_route("*", "/{tail:.*}", upstream)
+        async with TestServer(upstream_app) as server, desktop_client_session() as session:
+            with patch.dict(self.app, desktop_url=str(server.make_url("/")), desktop_http=session):
+                browser_headers = {"Accept": "application/json, */*;q=0.1", "Referer": "https://preview.test/app/",
+                                   "X-Forwarded-For": "192.0.2.1", "X-Forwarded-Host": "preview.test",
+                                   "User-Agent": "browser-fixture", "Accept-Encoding": "gzip",
+                                   "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json; charset=utf-8"}
+                search = b'{"query":"fixture","category":"videos"}'
+                for method, path, body in (("GET", "/api/library", None), ("POST", "/api/search", search)):
+                    async with self.client.request(method, "/desktop" + path, headers=browser_headers,
+                                                   data=body) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(await response.json(), {"ok": True})
+
+            common = [("host", server.make_url("/").raw_authority),
+                      ("accept", browser_headers["Accept"]), ("accept-encoding", "identity")]
+            post = common + [("content-type", browser_headers["Content-Type"]), ("content-length", str(len(search)))]
+            self.assertEqual(calls, [("GET", "/api/library", True, sorted(common), b""),
+                                     ("POST", "/api/search", True, sorted(post), search)])
+
     async def test_exact_method_path_allowlist_before_bearer_is_attached(self):
         allowed = [("GET", "/api/library"), ("GET", "/api/entries"), ("GET", "/api/feeds"),
                    ("GET", "/api/feeds/latest"), ("GET", "/api/feeds/12?limit=2"), ("POST", "/api/search"),
@@ -608,13 +641,21 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         self.headers = {"Content-Type": "application/json", "Connection": "Content-Type"}
         await self.assert_unsafe_response("/desktop/api/library")
 
+    async def test_mime_rejects_non_utf8_charset_and_image_parameters(self):
+        self.headers = {"Content-Type": "application/json; charset=" + "a" * 64}
+        await self.assert_unsafe_response("/desktop/api/library")
+        self.headers = {"Content-Type": "image/jpeg; charset=utf-8"}
+        await self.assert_unsafe_response("/desktop/thumb/abcdefghijk", thumbnail=True)
+
     async def test_text_body_size_and_encoding_fail_closed(self):
         path = "/desktop/api/video/abcdefghijk"
-        self.chunks = [b"x" * (DESKTOP_BODY_LIMIT // 2)] * 2
+        body = b'{"title":"' + b"x" * (DESKTOP_BODY_LIMIT - len(b'{"title":""}')) + b'"}'
+        split = DESKTOP_BODY_LIMIT // 2
+        self.chunks = [body[:split], body[split:]]
         async with self.client.get(path) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(len(await response.read()), DESKTOP_BODY_LIMIT)
-        self.chunks.append(b"x")
+        self.chunks.append(b" ")  # Still valid JSON, but now over the limit.
         async with self.client.get(path) as response:
             self.assertEqual(response.status, 502)
             self.assertEqual(await response.text(), DESKTOP_UNSAFE_RESPONSE)
@@ -624,16 +665,73 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 502)
             self.assertEqual(await response.text(), DESKTOP_UNSAFE_RESPONSE)
 
+    async def test_malformed_desktop_json_returns_fixed_502(self):
+        for body in (b'{"title":', b'{"count":NaN}', b'{"title":"\xff"}'):
+            with self.subTest(body=body):
+                self.chunks = [body]
+                await self.assert_unsafe_response("/desktop/api/library")
+
+    async def test_desktop_feed_projects_nested_provider_urls_to_gateway_thumbnails(self):
+        cover = "https://p16-sign.tiktokcdn.com/example.jpeg?x-signature=fixture&x-expires=42"
+        youtube_thumb = "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
+        source = "https://www.tiktok.com/foryou"
+        tiktok_id = "tt_7668090902816017671"
+        youtube_id = "abcdefghijk"
+        feed = {"id": 12, "captured_at": 1234, "count": 2, "source_url": source, "items": [
+            {"video_id": tiktok_id, "title": "TikTok clip", "channel": "Creator", "thumbnail": cover,
+             "thumb_url": "/thumb/" + tiktok_id, "metadata": [{"cover": cover, "cover_url": cover}]},
+            {"video_id": youtube_id, "title": "YouTube clip", "thumbnail": youtube_thumb,
+             "creator": {"thumb": youtube_thumb, "avatar": youtube_thumb, "url": youtube_thumb,
+                         "links": [{"url": "/relative"}, {"url": "\tHtT\nPs:" + youtube_thumb[6:]},
+                                   {"url": "//i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]}},
+        ]}
+        expected = {"id": 12, "captured_at": 1234, "count": 2, "items": [
+            {"video_id": tiktok_id, "title": "TikTok clip", "channel": "Creator",
+             "thumbnail": "/desktop/thumb/" + tiktok_id, "metadata": [{}]},
+            {"video_id": youtube_id, "title": "YouTube clip", "thumbnail": "/desktop/thumb/" + youtube_id,
+             "creator": {"links": [{"url": "/relative"}, {}, {}]}},
+        ]}
+        listed_feed = {key: value for key, value in feed.items() if key != "items"}
+        expected_listing = [{key: value for key, value in expected.items() if key != "items"}]
+        for path, upstream_body, projected in (
+            ("/desktop/api/feeds", [listed_feed], expected_listing),
+            ("/desktop/api/feeds/latest", feed, expected),
+            ("/desktop/api/feeds/12", feed, expected),
+            ("/desktop/api/library", feed["items"], expected["items"]),
+            ("/desktop/api/entries", feed["items"], expected["items"]),
+            ("/desktop/api/video/abcdefghijk", feed["items"][1], expected["items"][1]),
+        ):
+            with self.subTest(path=path):
+                self.chunks = [json.dumps(upstream_body).encode()]
+                async with self.client.get(path) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await response.json(), projected)
+                    self.assertEqual(response.headers["Content-Length"], str(len(await response.read())))
+                    for url in (cover, youtube_thumb, source):
+                        self.assertNotIn(url, await response.text())
+
+    async def test_desktop_search_projects_video_ids_without_rewriting_channels(self):
+        self.chunks = [b'{"items":[{"id":"abcdefghijk","kind":"video","title":"Video"},'
+                       b'{"id":"UCabcdefghijklmnopqrstuv","kind":"channel","title":"Creator"},'
+                       b'{"id":"../unsafe","kind":"video","title":"Invalid ID"}]}']
+        async with self.client.post("/desktop/api/search", json={"query": "fixture", "category": "videos"}) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"items": [
+                {"id": "abcdefghijk", "kind": "video", "title": "Video", "thumbnail": "/desktop/thumb/abcdefghijk"},
+                {"id": "UCabcdefghijklmnopqrstuv", "kind": "channel", "title": "Creator"},
+                {"id": "../unsafe", "kind": "video", "title": "Invalid ID"},
+            ]})
+
     async def test_token_free_metadata_is_forwarded_unchanged_with_correct_framing(self):
         for path, mime, body in (
             ("/api/video/abcdefghijk", "application/json", b'{"id":"abcdefghijk"}'),
-            ("/api/feeds/12", "application/json; charset=utf-8", b'{"entries":[]}'),
+            ("/api/feeds/12", "Application/JSON; Charset=UTF-8", b'{"entries":[]}'),
         ):
             self.headers = {"Content-Type": mime, "Content-Length": "999", "Cache-Control": "public"}
             self.chunks = [body]
             async with self.client.get("/desktop" + path) as response:
                 self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["Content-Type"], mime)
+                self.assertEqual(response.headers["Content-Type"], "application/json; charset=utf-8")
                 self.assert_security_headers(response)
                 self.assertEqual(response.headers["Content-Length"], str(len(body)))
                 self.assertEqual(await response.read(), body)
@@ -659,7 +757,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         body = b"\x00/h/ab12/\xff" + b"\x00" * DESKTOP_BODY_LIMIT
         self.chunks = [body]
         for mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
-            self.headers = {"Content-Type": mime, "Content-Length": str(len(body)),
+            self.headers = {"Content-Type": mime.upper(), "Content-Length": str(len(body)),
                             "ETag": '"edition"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT",
                             "Expires": "Thu, 01 Jan 2037 00:00:00 GMT", "Pragma": "cache",
                             "Cache-Control": "public, max-age=60", "Refresh": "0"}
