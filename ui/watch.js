@@ -639,17 +639,12 @@
   }
 
   function logPlaybackState(c,event,reason) {
-    const haveMetadata = video.readyState >= 1;
     const entry=c.detail?.entries?.find(e=>e.id===c.playbackEntry);
-    M.api('POST','/api/logs',{event:'ui.playback.'+event,message:JSON.stringify({video_id:c.videoId,entry_id:c.playbackEntry,container:entry?.ext,kind:c.kind,
-      code:video.error?.code,message:video.error?.message||'',time:video.currentTime,window_offset:c.win?c.win.offset:0,original_time:mediaPos(),duration:haveMetadata&&Number.isFinite(video.duration)?video.duration:null,
-      ready_state:video.readyState,network_state:video.networkState,paused:video.paused,seeking:video.seeking,width:video.videoWidth,height:video.videoHeight,
-      decoded_frames:haveMetadata?(video.getVideoPlaybackQuality?.().totalVideoFrames??video.webkitDecodedFrameCount):null,
-      buffered:L.mediaRanges(video,'buffered'),seekable:L.mediaRanges(video,'seekable'),local_compatibility:!!c.localEntry,
-      reason,version:M.boot?.version,playback_rate:video.playbackRate,source:video.currentSrc.replaceAll(M.token||'__none__','[redacted]'),
-      backend_state:c.status?.playback?.state,prepared_seconds:c.status?.playback?.prepared_seconds,prepared_until:c.status?.playback?.prepared_until,job_id:c.status?.playback?.job_id,backend_ready:c.status?.playback?.ready,overlay:ov.el.dataset.mode,
-      resume_target:c.resumeTarget,resume_pending:c.resumePending?.target,resume_done:c.resumeDone,
-      user_agent:navigator.userAgent,mp4_support:video.canPlayType('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'),webm_support:video.canPlayType('video/webm; codecs="vp9,opus"')})}).catch(()=>{});
+    const fields={video_id:c.videoId,entry_id:c.playbackEntry,container:entry?.ext,kind:c.kind,source_instance:c.sourceInstance,
+      window_offset:c.win?c.win.offset:0,original_time:mediaPos(),local_compatibility:!!c.localEntry,reason,version:M.boot?.version,
+      resume_target:c.resumeTarget,resume_pending:c.resumePending?.target,resume_done:c.resumeDone};
+    const sample=L.playbackStallSample(video,fields);
+    M.api('POST','/api/logs',{event:'ui.playback.'+event,message:JSON.stringify(sample)}).catch(()=>{});
   }
   for(const event of ['play','pause','loadstart','loadedmetadata','waiting','stalled','seeking','seeked','canplay','ratechange'])video.addEventListener(event,()=>{
     const c=cur;if(!c?.sourceSet)return;
@@ -756,6 +751,8 @@
     if (!url) return;
     c.kind = pb.kind;
     c.lastProgressPosition=video.currentTime||0;c.lastProgressAt=Date.now();c.stallReported=false;
+    c.sourceInstance=Date.now().toString(36)+Math.random().toString(36).slice(2);
+    c.stateEvents={};
     c.sourceSet = true;
     c.sourceKey = pb.kind + ':' + pb.url_path;
     const selection=c.sourceGeneration||0, source=c.sourceKey;

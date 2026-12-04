@@ -950,7 +950,26 @@
     };
   }
 
+  function playbackStallSample(video, fields) {
+    const ready = Number(video.readyState) >= 1;
+    const finite = value => Number.isFinite(value) ? value : null;
+    const ranges = name => ready ? mediaRanges(video, name).slice(0, 8).map(([start, end]) => [finite(start), finite(end)]) : [];
+    const sample = {
+      ...fields, sampled_at: Date.now(), time: ready ? finite(video.currentTime) : null, duration: ready ? finite(video.duration) : null,
+      ready_state: video.readyState, network_state: video.networkState, paused: video.paused, seeking: video.seeking,
+      decoded_frames: ready ? finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount) : null,
+      buffered: ranges('buffered'), seekable: ranges('seekable'),
+    };
+    let json = JSON.stringify(sample);
+    while (json.length > 3900 && (sample.buffered.length || sample.seekable.length)) {
+      if (sample.buffered.length >= sample.seekable.length) sample.buffered.pop(); else sample.seekable.pop();
+      json = JSON.stringify(sample);
+    }
+    return JSON.parse(json);
+  }
+
   return {
+    playbackStallSample,
     observedAccountState, youtubeSessionLabel, settingsReadiness,
     fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
     chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, canHibernate, tabLeadKind, tabMediaIndicator, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
