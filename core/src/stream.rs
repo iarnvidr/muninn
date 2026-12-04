@@ -1653,15 +1653,15 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn a_403_refresh_rejects_a_different_quality_stream() {
         let (url, hits) = probe_server(2, 403);
         let (replacement, replacement_hits) = probe_server(0, 403);
-        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"140\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{json2}\nelse\n: > \"$0.resolve\"\n{json1}\nfi", json1=ytdlp_json(&url, false), json2=format!("cat <<'EOF'\n{{\"duration\":10.0,\"height\":720,\"requested_formats\":[{{\"format_id\":\"136\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"avc1\",\"acodec\":\"none\"}},{{\"format_id\":\"141\",\"url\":\"{replacement}\",\"protocol\":\"http\",\"filesize\":1000,\"vcodec\":\"none\",\"acodec\":\"mp4a\"}}]}}\nEOF"));
         let r = rig(&body, FFMPEG_OK, None);
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
-        assert_eq!(phase(&job), "failed", "a missing format_id match must fail the probe, not silently use the replacement");
-        assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"));
-        // The video probe gets 403, then the refreshed format_id mismatch fails before audio is probed.
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the original video stream is probed before refresh fails");
-        assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement");
+        assert_eq!(phase(&job), "failed", "a missing format_id match must fail the probe, not silently use the replacement; log: {}", r.log_text());
+        assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"), "log: {}", r.log_text());
+        // Video is probed first; its 403 refresh fails to find format 135, before audio is probed.
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "only the original video stream is probed before refresh fails; log: {}", r.log_text());
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 0, "must not probe a different-quality replacement; log: {}", r.log_text());
     }
 
     #[test]
