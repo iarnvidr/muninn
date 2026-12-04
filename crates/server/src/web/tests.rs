@@ -582,6 +582,48 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     assert!(native_feed["items"][0]["channel"].as_str().is_some_and(|text| text.contains("www.upstream.invalid")));
 }
 
+#[tokio::test]
+async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
+    use muninn_core::model::{FeedIngest, Item, VideoIngest};
+
+    let h = harness();
+    let cookie = h.login().await;
+    let get = |path| request("GET", path, Some(&cookie), "");
+    for (text, expected) in [
+        ("Open (/var/lib/muninn/private.mp4)", "[link omitted]"),
+        ("Open ~/Videos/private.mp4", "[link omitted]"),
+        (r"Open C:\Users\Private\video.mp4", "[link omitted]"),
+        ("Watch youtube.com/watch?v=abcdefghijk", "[link omitted]"),
+        ("Watch (YOUTU.BE/abcdefghijk)", "[link omitted]"),
+        ("Watch videos.example/search?q=birds", "[link omitted]"),
+        ("Open file:/var/lib/muninn/private.mp4", "[link omitted]"),
+        ("/thumb/aaaaaaaaaaa", "[link omitted]"),
+        ("Ordinary title: version 1.2", "Ordinary title: version 1.2"),
+    ] {
+        let id = "aaaaaaaaaaa";
+        h.core.ingest_video(VideoIngest { video_id: id.into(), title: text.into(),
+            description: Some(text.into()), ..Default::default() }).unwrap();
+        h.core.content.put_json(muninn_core::content::KIND_COMMENTS, id,
+            &json!({"comments":[{"text":text}]}), None, h.core.now()).unwrap();
+        h.core.ingest_feed(FeedIngest { kind: "home".into(), query: Some(text.into()),
+            items: vec![Item { video_id: id.into(), title: text.into(), ..Default::default() }],
+            ..Default::default() }).unwrap();
+
+        let (_, bytes) = private_body(&h, get("/api/video/aaaaaaaaaaa"), StatusCode::OK).await;
+        let detail: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(detail["meta"]["title"], expected, "video title: {text}");
+        assert_eq!(detail["meta"]["thumb_url"], "/thumb/aaaaaaaaaaa");
+        assert!(detail["meta"].get("description").is_none());
+        assert!(detail.get("comments").is_none());
+
+        let (_, bytes) = private_body(&h, get("/api/feeds/latest"), StatusCode::OK).await;
+        let feed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(feed["query"], expected, "feed query: {text}");
+        assert_eq!(feed["items"][0]["title"], expected, "feed title: {text}");
+        assert_eq!(feed["items"][0]["thumb_url"], "/thumb/aaaaaaaaaaa");
+    }
+}
+
 #[cfg(unix)]
 fn playback_probe_harness() -> Harness {
     use std::os::unix::fs::PermissionsExt;
@@ -844,23 +886,28 @@ async fn web_watch_busy_overrides_old_failures_but_not_active_playback() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
-    use muninn_core::local_playback::probe_cached_duration;
-    use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
-    use std::{os::unix::fs::symlink, process::Command};
-
-    // The Rust CI image supplies FFmpeg. Use its built-in MPEG-4 encoder,
-    // not an optional codec library. Keep the fixture tiny and fast to make.
+fn real_playback_probe_harness() -> (Harness, String) {
+    // The Rust CI image supplies FFmpeg, including the built-in encoders.
     let ffmpeg = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
         .map(|dir| dir.join("ffmpeg")).find(|path| path.is_file())
-        .expect("FFmpeg is required for the truncated MP4 regression");
+        .expect("FFmpeg is required for the cached playback regressions");
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("tools");
     std::fs::create_dir(&bin).unwrap();
-    symlink(ffmpeg.canonicalize().unwrap(), bin.join("ffmpeg")).unwrap();
+    std::os::unix::fs::symlink(ffmpeg.canonicalize().unwrap(), bin.join("ffmpeg")).unwrap();
     let h = harness_with_tools(dir, vec![bin]);
     let ffmpeg = h.core.tools().ffmpeg.path.expect("FFmpeg detected");
+    (h, ffmpeg)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
+    use muninn_core::local_playback::probe_cached_media;
+    use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
+    use std::process::Command;
+
+    let (h, ffmpeg) = real_playback_probe_harness();
     let full = h.core.paths.video_dir.join("complete.mp4");
     let tail_missing = h.core.paths.video_dir.join("truncated.mp4");
     let made = Command::new(&ffmpeg)
@@ -873,7 +920,7 @@ async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
     // only the first half of the media data, without rewriting the header.
     let media = bytes.windows(4).position(|w| w == b"mdat").unwrap() + 4;
     std::fs::write(&tail_missing, &bytes[..media + (bytes.len() - media) / 2]).unwrap();
-    assert_eq!(probe_cached_duration(&ffmpeg, tail_missing.to_str().unwrap()), Some(12.0),
+    assert_eq!(probe_cached_media(&ffmpeg, tail_missing.to_str().unwrap()).map(|media| media.duration), Some(12.0),
         "the truncated fixture must have both a decodable opening and an intact declared duration");
 
     let mut settings = h.core.video.settings();
@@ -905,4 +952,40 @@ async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
 
     private_body(&h, post("bbbbbbbbbbb", 11.8, true), StatusCode::OK).await;
     assert_eq!(h.core.cleanup_preview().unwrap()[0]["entry_id"], "bbbbbbbbbbb.360");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_playback_completion_uses_decoded_video_extent_not_longer_audio() {
+    use muninn_core::{automation::Automation, local_playback::probe_cached_media, videodb::{EntryRow, STATUS_COMPLETE}};
+    use std::process::Command;
+
+    let (h, ffmpeg) = real_playback_probe_harness();
+    let path = h.core.paths.video_dir.join("short-video.mp4");
+    let made = Command::new(&ffmpeg)
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=32x32:rate=20:duration=11.35",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=12", "-c:v", "mpeg4", "-g", "10", "-c:a", "aac"])
+        .arg(&path).output().unwrap();
+    assert!(made.status.success(), "could not generate MP4 fixture: {}", String::from_utf8_lossy(&made.stderr));
+    let media = probe_cached_media(&ffmpeg, path.to_str().unwrap()).unwrap();
+    assert_eq!(media.duration, 12.0);
+    // The reported position crosses 95%, but the video ends within the 125 ms
+    // acceptance margin below it, even though the audio continues to 12 s.
+    let position = 11.41;
+    let extent = media.probe_extent(&ffmpeg, path.to_str().unwrap(), position).unwrap();
+    assert!((position - 0.125..11.4).contains(&extent), "unexpected video extent: {extent}");
+
+    h.core.put_automation(&Automation { completion_percent: 95, ..Default::default() }).unwrap();
+    let id = "aaaaaaaaaaa";
+    let mut entry = EntryRow::new(id, "360", "360", "manual", 1);
+    entry.status = STATUS_COMPLETE.into();
+    entry.file_path = Some(path.display().to_string());
+    h.core.video.insert_entry(&entry).unwrap();
+    let cookie = h.login().await;
+    let report = json!({"video_id":id,"position_seconds":position,"ended":true,"paused":true});
+    private_body(&h, request("POST", "/api/ingest/playback", Some(&cookie), &report.to_string()), StatusCode::OK).await;
+    let progress = h.core.content.get_progress(id).unwrap().unwrap();
+    assert_eq!(progress.duration_seconds, Some(12.0));
+    assert_eq!(progress.position_seconds, extent);
+    assert_eq!(h.core.cleanup_preview().unwrap(), json!([]));
 }

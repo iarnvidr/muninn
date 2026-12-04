@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use muninn_core::{local_playback::{probe_cached_duration, probe_cached_extent}, model::PlaybackIngest, range, stream::{read_hls_manifest, MAX_HLS_MANIFEST}, util::valid_video_id, videodb::split_entry_id, Core};
+use muninn_core::{local_playback::{probe_cached_media, CachedMedia}, model::PlaybackIngest, range, stream::{read_hls_manifest, MAX_HLS_MANIFEST}, util::valid_video_id, videodb::split_entry_id, Core};
 use serde_json::{json, Map, Value};
 use std::{collections::{HashMap, VecDeque}, path::{Path, PathBuf}, sync::Mutex, time::SystemTime};
 use tokio::io::AsyncReadExt;
@@ -314,7 +314,7 @@ impl FileStamp {
 }
 
 #[derive(Default)]
-pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, FileStamp, f64)>>);
+pub(super) struct CachedDurations(Mutex<VecDeque<(PathBuf, FileStamp, CachedMedia)>>);
 
 impl CachedDurations {
     fn verify(&self, core: &Core, path: &str, file: &std::fs::Metadata, report: &PlaybackIngest) -> Option<(f64, Option<f64>)> {
@@ -322,11 +322,12 @@ impl CachedDurations {
         // One slot covers both the opening probe and any positional decode.
         let mut cache = self.0.try_lock().ok()?;
         let cached = cache.iter().find(|(p, k, _)| p.as_path() == Path::new(path) && k == &stamp)
-            .map(|(_, _, duration)| *duration);
-        let duration = match cached {
-            Some(duration) => duration,
-            None => probe_cached_duration(&core.tools().ffmpeg.path?, path)?,
+            .map(|(_, _, media)| *media);
+        let media = match cached {
+            Some(media) => media,
+            None => probe_cached_media(&core.tools().ffmpeg.path?, path)?,
         };
+        let duration = media.duration;
         // 50% is the minimum configurable completion threshold. Use it here
         // so a concurrent settings change cannot authorize an unprobed report.
         // Let ingest reject grossly out-of-range positions as invalid input.
@@ -334,13 +335,13 @@ impl CachedDurations {
         let needs_extent = (report.ended || report.paused.is_some()) && position >= duration * 0.5
             && report.position_seconds <= duration + TIME_TOLERANCE;
         let extent = if needs_extent {
-            core.tools().ffmpeg.path.and_then(|ffmpeg| probe_cached_extent(&ffmpeg, path, position))
+            core.tools().ffmpeg.path.and_then(|ffmpeg| media.probe_extent(&ffmpeg, path, position))
         } else { None };
         if !stamp.still_matches(path) { return None; }
         // A failed tail check doesn't invalidate a successful opening decode.
         if cached.is_none() {
             if cache.len() >= 128 { cache.pop_front(); }
-            cache.push_back((path.into(), stamp, duration));
+            cache.push_back((path.into(), stamp, media));
         }
         if needs_extent && extent.is_none() { return None; }
         Some((duration, extent))
@@ -403,10 +404,11 @@ pub(super) fn ingest(core: &Core, durations: &CachedDurations, bytes: &[u8]) -> 
     let duration = if let Some(path) = cached {
         let Ok(file) = std::fs::metadata(&path) else { return unverified(); };
         let Some((declared, verified_extent)) = durations.verify(core, &path, &file, &report) else { return unverified(); };
-        // Allow a small codec/timestamp rounding margin, not the general
-        // client reporting tolerance (which would excuse a missing tail).
-        if verified_extent.is_some_and(|extent| extent + 0.125 < position.min(declared)) {
-            return unverified();
+        if let Some(extent) = verified_extent {
+            // Use the rounding margin only to accept the report, never to
+            // credit unverified playback toward Core's completion threshold.
+            if extent + 0.125 < position.min(declared) { return unverified(); }
+            report.position_seconds = position.min(extent);
         }
         Some(declared)
     } else if let Some(job) = core.stream_job(&report.video_id) {
@@ -494,7 +496,7 @@ mod tests {
         let file = std::fs::metadata(&path).unwrap();
         let durations = CachedDurations::default();
         let mut cache = durations.0.lock().unwrap();
-        cache.push_back((path, FileStamp::new(&file).unwrap(), 120.0));
+        cache.push_back((path, FileStamp::new(&file).unwrap(), CachedMedia { duration: 120.0, has_video: true }));
         let report = br#"{"video_id":"aaaaaaaaaaa","position_seconds":5,"started":true,"paused":true}"#;
         let denied = ingest(&core, &durations, report);
         assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);

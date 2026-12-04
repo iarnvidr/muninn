@@ -533,10 +533,10 @@ impl Core {
         result.map_err(|err| {
             let error = self.log_start_error(video_id, &err);
             let reason = error.reason;
-            let after_job = self.stream_job(video_id).and_then(|job| {
-                let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                matches!(state.phase.as_str(), "failed" | "canceled").then_some(state.job_id)
-            });
+            // A stopping job may not have published its terminal phase yet.
+            // Bind the refusal now; polling only uses it after that transition.
+            let after_job = self.stream_job(video_id).map(|job|
+                job.state.lock().unwrap_or_else(|e| e.into_inner()).job_id);
             let mut errors = self.streams.web_errors.lock().unwrap_or_else(|e| e.into_inner());
             if errors.len() >= MAX_START_ERRORS && !errors.contains_key(video_id) {
                 if let Some(evict) = errors.keys().next().cloned() { errors.remove(&evict); }
@@ -1778,6 +1778,39 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
 
     #[test]
+    fn web_busy_refusal_survives_the_stopping_job_becoming_canceled() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        r.core.streams.tuning.lock().unwrap().stop_wait = Duration::ZERO;
+        let id = "tt_123456789012345";
+        let entry = entry_id(id, "360");
+        let job = Arc::new(StreamJob {
+            video_id: id.into(),
+            hls_dir: r.core.paths.cache_dir.join("stopping"),
+            state: Mutex::new(StreamState {
+                job_id: 1, phase: "caching".into(), entry_id: entry.clone(),
+                ..StreamState::default()
+            }),
+        });
+        r.core.streams.jobs.lock().unwrap().insert(id.into(), job.clone());
+        // Control the transition explicitly instead of racing a real worker.
+        r.core.running.lock().unwrap().insert(entry.clone(), Arc::new(RunningJob {
+            cancel: true.into(), started_at: r.core.now(),
+        }));
+        let opened = r.core.watch_open_for_web(id, false).unwrap();
+        assert_eq!(opened["playback"]["phase"], "caching", "do not mask a live job");
+        {
+            let mut state = job.state.lock().unwrap();
+            state.phase = "canceled".into();
+            state.reason = Some("canceled".into());
+        }
+        r.core.running.lock().unwrap().remove(&entry);
+        let polled = r.core.watch_status_for_web(id);
+        assert_eq!(polled["playback"]["reason"], "busy");
+        assert_eq!(polled["playback"]["retryable"], true);
+        assert_eq!(r.core.watch_status(id)["playback"]["reason"], "canceled");
+    }
+
+    #[test]
     fn concurrent_opens_and_retries_yield_exactly_one_active_job() {
         let r = rig(&ytdlp_json("http://127.0.0.1:9/v", true), FFMPEG_HANG, None);
         r.core.streams.tuning.lock().unwrap().no_first_bytes_timeout = Duration::from_secs(60);
@@ -1904,6 +1937,11 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn failed_disk_admission_keeps_the_previous_entry_and_does_not_preempt_downloads() {
+        check_disk_refusal(false);
+        check_disk_refusal(true);
+    }
+
+    fn check_disk_refusal(web: bool) {
         let runner = Arc::new(Endless(AtomicUsize::new(0)));
         let r = rig(&ytdlp_json("http://127.0.0.1:9/v", true), FFMPEG_HANG, Some(runner.clone()));
         let mut s = r.core.video.settings();
@@ -1926,14 +1964,17 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         for kind in [crate::content::KIND_META, crate::content::KIND_COMMENTS] {
             r.core.content.put_json(kind, ID, &json!({}), Some(60_000), now).unwrap();
         }
-        let status = r.core.watch_open_for_web(ID, false).unwrap();
-        assert_eq!(status["playback"]["reason"], "disk_space");
-        assert_eq!(status["playback"]["retryable"], true);
-        assert!(r.core.stream_job(ID).is_none());
+        let status = if web { r.core.watch_open_for_web(ID, false) } else { r.core.watch_open(ID, false) }.unwrap();
+        assert_eq!(status["playback"]["reason"], "disk_space", "web={web}");
+        assert_eq!(status["playback"]["retryable"], true, "web={web}");
+        assert_eq!(r.core.stream_job(ID).is_none(), web, "only native registers the failed job");
         assert!(r.events("download.preempted").is_empty(), "a refused start must not stop other downloads");
         assert_eq!(r.core.video.get_entry("bbbbbbbbbbb.360").unwrap().unwrap().status, STATUS_DOWNLOADING);
+        let download = r.core.running.lock().unwrap().get("bbbbbbbbbbb.360").cloned().expect("the download keeps running");
+        assert!(!download.cancel.load(Ordering::SeqCst), "the download was not asked to stop");
         let row = r.core.video.get_entry(&format!("{ID}.{variant}")).unwrap().expect("the previous entry survives a refused start");
         assert!(row.protected, "and keeps the library flag");
+        assert_eq!(row.origin, failed.origin, "the protected row was not replaced");
         r.core.shutdown();
     }
 

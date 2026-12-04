@@ -8,18 +8,42 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use muninn_core::util::valid_video_id;
+use muninn_core::{util::valid_video_id, videodb::split_entry_id};
+use regex::Regex;
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 // Native lists (including the library) may be larger than a watch document.
 const MAX_JSON: usize = 32 * 1024 * 1024;
 
-// Do not forward URL-bearing display values (including in nested cards or
-// feed queries). Replace the whole value, so delimiters or punctuation cannot
-// leave part of an upstream URL behind. Same-origin paths are unaffected.
-fn contains_url(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("//") || lower.contains("www.")
+// Omit the whole display value rather than trying to preserve fragments of
+// paths or links. For generic scheme-less hosts, require URL punctuation
+// so ordinary dotted text (for example a filename) needn't be removed.
+fn contains_private_reference(text: &str) -> bool {
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?ix)
+            // | www\.
+            | (?:^|[^\p{L}\p{N}_/]) (?:/|~/|[a-z]:[/\x5c]|\x5c{2}) \S
+            | \b(?:https?|ftp|file):\S
+            | \b(?:youtube\.com|youtu\.be)\b
+            | \b(?:[a-z0-9-]+\.)+[a-z]{2,}(?::[0-9]+)?[/?\x23]
+        ",
+    ).expect("valid display redaction pattern"));
+    REFERENCE.is_match(text)
+}
+
+// Only the two typed fields emitted by Core's view builders get an exception,
+// and only for the exact route generated from the matching validated ID.
+fn generated_link(key: &str, value: &Value, id: Option<&str>, video_id: Option<&str>) -> bool {
+    let Some(value) = value.as_str() else { return false; };
+    match key {
+        "thumb_url" => value.strip_prefix("/thumb/").is_some_and(|tail|
+            Some(tail) == video_id && valid_video_id(tail)),
+        "media_url" => value.strip_prefix("/media/").is_some_and(|tail|
+            Some(tail) == id && split_entry_id(tail).is_some_and(|(video, variant)|
+                Some(video) == video_id && variant.is_some())),
+        _ => false,
+    }
 }
 
 fn scrub(value: &mut Value) {
@@ -38,9 +62,16 @@ fn scrub(value: &mut Value) {
             if let Some(diagnostic) = object.get_mut("error").filter(|v| !v.is_null()) {
                 *diagnostic = json!("Download details unavailable");
             }
-            object.values_mut().for_each(scrub);
+            let id = object.get("id").and_then(Value::as_str);
+            let video_id = object.get("video_id").and_then(Value::as_str);
+            let keep = |key| object.get(key).is_some_and(|value| generated_link(key, value, id, video_id));
+            let (keep_thumb, keep_media) = (keep("thumb_url"), keep("media_url"));
+            for (key, value) in object {
+                if (key == "thumb_url" && keep_thumb) || (key == "media_url" && keep_media) { continue; }
+                scrub(value);
+            }
         }
-        Value::String(text) if contains_url(text) => *text = "[link omitted]".into(),
+        Value::String(text) if contains_private_reference(text) => *text = "[link omitted]".into(),
         _ => (),
     }
 }

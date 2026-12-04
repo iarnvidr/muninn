@@ -590,28 +590,45 @@ const CACHED_INPUT_OPTIONS: &[&str] = &[
     "-format_whitelist", "mov,matroska,webm,mp3,ogg,wav,aac,flac",
 ];
 
-/// The container's declared duration, obtained while testing the opening.
-/// Neither this duration nor a successful opening decode verifies the tail.
-pub fn probe_cached_duration(ffmpeg: &str, source: &str) -> Option<f64> {
-    let (probe, _) = decode_cached_sample(ffmpeg, source, 0.0, "1")?;
-    probe.duration
+/// Web-only cached-media header, obtained while testing the opening.
+/// Neither the declared duration nor a successful opening decode verifies the tail.
+#[derive(Clone, Copy)]
+pub struct CachedMedia {
+    pub duration: f64,
+    pub has_video: bool,
 }
 
-/// Seek accurately and decode a small window around the reported position.
-/// Return its observed endpoint in source time, NOT the header duration.
-pub fn probe_cached_extent(ffmpeg: &str, source: &str, target: f64) -> Option<f64> {
-    if !target.is_finite() || target < 0.0 { return None; }
-    let start = (target - 0.5).max(0.0);
-    let (_, decoded) = decode_cached_sample(ffmpeg, source, start, "0.75")?;
-    Some(start + decoded.min(0.75))
+pub fn probe_cached_media(ffmpeg: &str, source: &str) -> Option<CachedMedia> {
+    let (probe, _) = decode_cached_sample(ffmpeg, source, 0.0, "1",
+        &["-map", "0:V:0?", "-map", "0:a:0?"])?;
+    Some(CachedMedia { duration: probe.duration?, has_video: probe.video.is_some() })
 }
 
-fn decode_cached_sample(ffmpeg: &str, source: &str, start: f64, length: &str) -> Option<(MediaProbe, f64)> {
+impl CachedMedia {
+    /// Seek accurately and decode a small window around the reported position.
+    /// Read progress from the video alone (or audio alone for audio-only files),
+    /// so a longer audio track cannot extend the verified video timeline.
+    pub fn probe_extent(self, ffmpeg: &str, source: &str, target: f64) -> Option<f64> {
+        if !target.is_finite() || target < 0.0 { return None; }
+        let start = (target - 0.5).max(0.0);
+        let track: &[&str] = if self.has_video {
+            // Do not synthesize frames or round PTS to a constant frame rate.
+            &["-map", "0:V:0", "-fps_mode:v", "passthrough", "-enc_time_base:v", "-1"]
+        } else {
+            &["-map", "0:a:0"]
+        };
+        let (_, decoded) = decode_cached_sample(ffmpeg, source, start, "0.75", track)?;
+        Some(start + decoded.min(0.75))
+    }
+}
+
+fn decode_cached_sample(ffmpeg: &str, source: &str, start: f64, length: &str, tracks: &[&str]) -> Option<(MediaProbe, f64)> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:2"])
         .args(CACHED_INPUT_OPTIONS)
         .args(["-threads", "2", "-ss", &format!("{start:.6}"), "-i", source])
-        .args(["-map", "0:V:0?", "-map", "0:a:0?", "-t", length, "-f", "null", "-"]);
+        .args(tracks)
+        .args(["-t", length, "-f", "null", "-"]);
     let (output, success) = run_web_probe(&mut cmd, PROBE_TIMEOUT)?;
     if !success { return None; }
     let probe = parse_probe(&output);
