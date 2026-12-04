@@ -136,6 +136,18 @@
     }
   }
 
+  function tabTooltip(title, tab, media, sleeping) {
+    const attention = [];
+    if (sleeping) attention.push('Browser view unloaded; page state cached');
+    else if (tab && tab.state === 'restoring') attention.push('Waking');
+    if (media && ['downloading', 'queued', 'failed', 'missing', 'audio'].includes(media.state)) {
+      attention.push(media.state === 'downloading'
+        ? 'Downloading video' + (/\d+%$/.test(media.label) ? ' ' + media.label : '')
+        : media.description);
+    }
+    return title + (attention.length ? '\n' + attention.join('\n') : '');
+  }
+
   /** A cache-state change can happen without any tab change or native revision. */
   function tabMediaFingerprint(tabs) {
     return (tabs || []).filter(tab => tab.face === 'watch').map(tab => {
@@ -953,7 +965,7 @@
   return {
     observedAccountState, youtubeSessionLabel, settingsReadiness,
     fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
-    chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, canHibernate, tabLeadKind, tabMediaIndicator, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
+    chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
     SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,
     cacheBadge, itemView, commentView, viewsLine, entryView, promotableEntry, inLibrary, cleanupPoint, pickSnapshot,
