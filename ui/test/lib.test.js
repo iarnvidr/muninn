@@ -42,6 +42,16 @@ test('playback stall samples are bounded and source scoped', () => {
   assert.doesNotMatch(JSON.stringify(one), /fixture|credential|marker/);
 });
 
+test('playback stall samples cap oversized fields while preserving numeric core fields', () => {
+  const video = { readyState: 1, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
+    buffered: { length: 0 }, seekable: { length: 0 } };
+  const sample = L.playbackStallSample(video, { source_instance: 'i'.repeat(10000), resume: 'r'.repeat(10000), reason: 's'.repeat(10000) });
+  assert.ok(JSON.stringify(sample).length <= 3900);
+  assert.equal(sample.time, 42);
+  assert.equal(sample.duration, 90);
+  assert.equal(sample.ready_state, 1);
+});
+
 test('playback diagnostics do not query native ranges before metadata', () => {
   const video = { readyState: 0 };
   for (const name of ['buffered', 'seekable']) {

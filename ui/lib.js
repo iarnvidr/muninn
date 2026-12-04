@@ -966,6 +966,17 @@
       if (sample.buffered.length >= sample.seekable.length) sample.buffered.pop(); else sample.seekable.pop();
       json = JSON.stringify(sample);
     }
+    if (json.length > 3900) {
+      for (const [key, value] of Object.entries(sample)) {
+        if (typeof value === 'string') sample[key] = value.slice(0, 64);
+      }
+      json = JSON.stringify(sample);
+    }
+    for (const key of ['source_instance', 'reason', 'buffered', 'seekable', 'decoded_frames', 'duration', 'ready_state', 'network_state', 'paused', 'seeking', 'sampled_at', 'time']) {
+      if (json.length <= 3900) break;
+      delete sample[key];
+      json = JSON.stringify(sample);
+    }
     return JSON.parse(json);
   }
 
