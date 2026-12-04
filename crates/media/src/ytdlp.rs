@@ -591,7 +591,9 @@ mod tests {
         assert!(!args.join(" ").contains("cookie"));
         let on = request_context_args_if(true, REQUEST_CONTEXT_USER_AGENT, "web");
         assert_eq!(on, ["--user-agent", REQUEST_CONTEXT_USER_AGENT, "--extractor-args", "youtube:player_client=web"]);
-        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("cookie") && !REQUEST_CONTEXT_USER_AGENT.contains("/"));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains('\n'));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("cookie"));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("sid"));
     }
 
     #[test]
