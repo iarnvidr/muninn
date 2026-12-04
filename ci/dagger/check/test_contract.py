@@ -58,7 +58,8 @@ class DaggerContract(unittest.TestCase):
         self.assertIn("0.9.3", taplo)
         typos = self.source.split("pub typos: Void @check", 1)[1].split("# Report-only", 1)[0]
         self.assertIn("1.26.0", typos)
-        self.assertIn("typos --config _typos.toml .", typos)
+        self.assertIn("typos --config _typos.toml --format brief .", typos)
+        self.assertIn('dagger --progress plain -vvv check --check="$check"', self.linux)
         self.assertTrue((ROOT / ".taplo.toml").is_file())
         self.assertTrue((ROOT / "_typos.toml").is_file())
 

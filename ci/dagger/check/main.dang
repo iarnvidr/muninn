@@ -308,7 +308,7 @@ type MuninnCi {
         "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
       ], exclude: ["Cargo.lock", "**/target", "**/node_modules", "**/__pycache__", "**/vendor/**", "**/gen/**"]))
       .withWorkdir("/src")
-      .withExec(["sh", "-ec", "cargo install typos-cli --version 1.26.0 --locked && typos --config _typos.toml ."])
+      .withExec(["sh", "-ec", "cargo install typos-cli --version 1.26.0 --locked && typos --config _typos.toml --format brief ."])
       .sync
     null
   }
