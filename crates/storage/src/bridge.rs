@@ -2,7 +2,7 @@
 //! mutex, run migrations, or seed settings. Open them after the desktop has
 //! initialized its WAL databases.
 
-use crate::{content::ContentCache, videodb::VideoDb};
+use crate::{content::{ContentCache, Snapshot, SnapshotBlob}, videodb::VideoDb};
 use muninn_domain::error::{Error, Result};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
 use std::path::Path;
@@ -15,6 +15,8 @@ const READER_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 
 pub struct BridgeReads {
     stores: Mutex<(VideoDb, ContentCache)>,
+    #[cfg(feature = "test-support")]
+    snapshot_decode_probe: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A single deadline for acquiring the reader, querying, and finishing a page.
@@ -54,6 +56,8 @@ impl BridgeReads {
                 VideoDb::from_connection(video),
                 ContentCache::from_connection(content),
             )),
+            #[cfg(feature = "test-support")]
+            snapshot_decode_probe: None,
         }
     }
 
@@ -65,6 +69,14 @@ impl BridgeReads {
         content.busy_timeout(BUSY_TIMEOUT)?;
         content.pragma_update(None, "query_only", true)?;
         Ok(Self::from_connections(open_reader(&db_dir.join("video.sqlite"))?, content))
+    }
+
+    /// Observe streaming decode checkpoints for deterministic timeout tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_snapshot_decode_probe(mut self, probe: impl Fn() + Send + Sync + 'static) -> Self {
+        self.snapshot_decode_probe = Some(Box::new(probe));
+        self
     }
 
     pub fn page(&self) -> PageRead<'_> {
@@ -81,8 +93,29 @@ impl PageRead<'_> {
         check_deadline(self.deadline)
     }
 
+    pub fn snapshot_page(&self, id: i64, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
+        let blob = self.read(|db| db.content.snapshot_blob(id))?;
+        self.decode_snapshot_page(blob, limit, offset)
+    }
+
+    pub fn latest_snapshot_page(&self, kind: &str, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
+        let blob = self.read(|db| db.content.latest_snapshot_blob(kind))?;
+        self.decode_snapshot_page(blob, limit, offset)
+    }
+
+    fn decode_snapshot_page(&self, blob: Option<SnapshotBlob>, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
+        // The compressed bytes are owned and the SQL guard has been dropped.
+        blob.map(|blob| blob.decode_page(limit, offset, || {
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = &self.reader.snapshot_decode_probe {
+                probe();
+            }
+            self.check_budget()
+        })).transpose()
+    }
+
     /// Run database work on the bridge's blocking worker. Return owned data
-    /// before doing filesystem work so other pages can use the reader.
+    /// before doing filesystem work or decoding so other pages can use the reader.
     pub fn read<T>(&self, read_page: impl FnOnce(&PageDatabases<'_>) -> Result<T>) -> Result<T> {
         let mut stores = loop {
             self.check_budget()?;

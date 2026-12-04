@@ -538,9 +538,9 @@ async fn feed_latest(State(core): S, Query(q): Query<HashMap<String, String>>, r
     let kind = q.get("kind").map_or("home", String::as_str);
     let missing = || Error::not_found(format!("no {kind} snapshot captured yet"));
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(response) = read_bridge_page(&req, |page, db| {
-        let snap = db.content.latest_snapshot_page(kind, page.limit, page.offset)?.ok_or_else(missing)?;
-        bridge_feed(&core, page, db, snap)
+    if let Some(response) = with_bridge_page(&req, |page, read| {
+        let snap = read.latest_snapshot_page(kind, page.limit, page.offset)?.ok_or_else(missing)?;
+        read.read(|db| bridge_feed(&core, page, db, snap))
     }) {
         return Ok(response);
     }
@@ -552,9 +552,9 @@ async fn feed_latest(State(core): S, Query(q): Query<HashMap<String, String>>, r
 async fn feed(State(core): S, Path(id): Path<i64>, req: Request) -> Result<Response, ApiError> {
     let missing = || Error::not_found("no such snapshot");
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    if let Some(response) = read_bridge_page(&req, |page, db| {
-        let snap = db.content.snapshot_page(id, page.limit, page.offset)?.ok_or_else(missing)?;
-        bridge_feed(&core, page, db, snap)
+    if let Some(response) = with_bridge_page(&req, |page, read| {
+        let snap = read.snapshot_page(id, page.limit, page.offset)?.ok_or_else(missing)?;
+        read.read(|db| bridge_feed(&core, page, db, snap))
     }) {
         return Ok(response);
     }

@@ -8,7 +8,7 @@
 //! after the refresh interval.
 
 use crate::bridge::lookup_or_missing;
-use muninn_domain::error::Result;
+use muninn_domain::error::{Error, Result};
 use crate::migrations::{open_db, open_memory, CONTENT_MIGRATIONS};
 use muninn_domain::model::Item;
 use muninn_domain::settings::Settings;
@@ -19,7 +19,7 @@ use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor}, Deserializer, Serialize};
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -62,6 +62,12 @@ pub struct SnapshotMeta {
 pub struct Snapshot {
     pub meta: SnapshotMeta,
     pub items: Vec<Item>,
+}
+
+/// Owned data so bridge pages can decode without holding the reader guard.
+pub(crate) struct SnapshotBlob {
+    meta: SnapshotMeta,
+    data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -239,32 +245,19 @@ impl ContentCache {
         }
     }
 
-    pub fn snapshot_page(&self, id: i64, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
-        self.read_snapshot_page("WHERE id = ?1", [id], limit, offset)
+    pub(crate) fn snapshot_blob(&self, id: i64) -> Result<Option<SnapshotBlob>> {
+        self.read_snapshot_blob("WHERE id = ?1", [id])
     }
 
-    pub fn latest_snapshot_page(&self, kind: &str, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
-        self.read_snapshot_page("WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1", [kind], limit, offset)
+    pub(crate) fn latest_snapshot_blob(&self, kind: &str) -> Result<Option<SnapshotBlob>> {
+        self.read_snapshot_blob("WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1", [kind])
     }
 
-    fn read_snapshot_page(&self, clause: &str, args: impl rusqlite::Params, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
-        // Existing snapshots are compressed JSON arrays. Deserialize only the
-        // requested items and skip the rest, with a ceiling on decompression.
-        const MAX_DECOMPRESSED: u64 = 80 * 1024 * 1024;
+    fn read_snapshot_blob(&self, clause: &str, args: impl rusqlite::Params) -> Result<Option<SnapshotBlob>> {
         let sql = format!("SELECT id, kind, captured_at, count, source_url, query, data FROM feed_snapshots {clause}");
-        let row = self.lock().query_row(&sql, args, |r| Ok((snapshot_meta(r)?, r.get::<_, Vec<u8>>(6)?))).optional()?;
-        let Some((meta, data)) = row else { return Ok(None); };
-        let mut reader = ZlibDecoder::new(&data[..]).take(MAX_DECOMPRESSED + 1);
-        let items = {
-            let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(&mut reader));
-            let items = SnapshotWindow { offset, limit }.deserialize(&mut de)?;
-            de.end()?;
-            items
-        };
-        if reader.limit() == 0 {
-            return Err(muninn_domain::error::Error::other("feed snapshot too large"));
-        }
-        Ok(Some(Snapshot { meta, items }))
+        Ok(self.lock().query_row(&sql, args, |r| {
+            Ok(SnapshotBlob { meta: snapshot_meta(r)?, data: r.get(6)? })
+        }).optional()?)
     }
 
     /// The feed wants a refresh when its newest snapshot is older than the interval.
@@ -337,39 +330,82 @@ impl ContentCache {
     }
 }
 
+impl SnapshotBlob {
+    pub(crate) fn decode_page(self, limit: usize, offset: usize, check_budget: impl Fn() -> Result<()>) -> Result<Snapshot> {
+        const MAX_DECOMPRESSED: u64 = 80 * 1024 * 1024;
+        // Check both sides of the inflater: consuming compressed input need
+        // not produce output, and a single JSON item can span many chunks.
+        let input = SnapshotChunks { inner: self.data.as_slice(), check_budget: &check_budget };
+        let output = SnapshotChunks { inner: ZlibDecoder::new(input), check_budget: &check_budget };
+        let mut reader = output.take(MAX_DECOMPRESSED + 1);
+        let mut window = SnapshotWindow { offset, limit, items: Vec::new(), complete: false };
+        let parsed = {
+            let mut de = serde_json::Deserializer::from_reader(BufReader::new(&mut reader));
+            let result = (&mut window).deserialize(&mut de);
+            if window.complete { Ok(()) } else { result.and_then(|()| de.end()) }
+        };
+        // If a chunk read aborted, restore the typed SQLite interruption
+        // instead of returning the serde/IO wrapper as a permanent failure.
+        check_budget()?;
+        if reader.limit() == 0 {
+            return Err(Error::other("feed snapshot too large"));
+        }
+        parsed?;
+        Ok(Snapshot { meta: self.meta, items: window.items })
+    }
+}
+
+struct SnapshotChunks<'a, R, F> {
+    inner: R,
+    check_budget: &'a F,
+}
+
+impl<R: Read, F: Fn() -> Result<()>> Read for SnapshotChunks<'_, R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Do not return ErrorKind::Interrupted: readers may retry it.
+        (self.check_budget)().map_err(|_| io::Error::other("feed snapshot page deadline expired"))?;
+        let len = buf.len().min(8 * 1024);
+        self.inner.read(&mut buf[..len])
+    }
+}
+
 struct SnapshotWindow {
     offset: usize,
     limit: usize,
+    items: Vec<Item>,
+    complete: bool,
 }
 
-impl<'de> DeserializeSeed<'de> for SnapshotWindow {
-    type Value = Vec<Item>;
+impl<'de> DeserializeSeed<'de> for &mut SnapshotWindow {
+    type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
         deserializer.deserialize_seq(self)
     }
 }
 
-impl<'de> Visitor<'de> for SnapshotWindow {
-    type Value = Vec<Item>;
+impl<'de> Visitor<'de> for &mut SnapshotWindow {
+    type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a feed item array")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
-        let mut page = Vec::new();
         for _ in 0..self.offset {
             if seq.next_element::<IgnoredAny>()?.is_none() {
-                return Ok(page);
+                return Ok(());
             }
         }
-        while page.len() < self.limit {
-            let Some(item) = seq.next_element()? else { return Ok(page); };
-            page.push(item);
+        while self.items.len() < self.limit {
+            let Some(item) = seq.next_element()? else { return Ok(()); };
+            self.items.push(item);
         }
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(page)
+        // serde_json expects a closing bracket after a successful visitor.
+        // Signal intentional early termination separately from parse errors;
+        // the page is full and does not need the rest of the array.
+        self.complete = true;
+        Err(serde::de::Error::custom("feed snapshot window complete"))
     }
 }
 

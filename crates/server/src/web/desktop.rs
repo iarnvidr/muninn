@@ -1202,6 +1202,79 @@ mod tests {
         assert_eq!(remote_response(retry).status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn bridge_snapshot_decode_times_out_without_holding_reader() {
+        use muninn_core::model::Item;
+        use std::{io::Write, sync::{atomic::{AtomicUsize, Ordering}, mpsc}};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let id = core.content.add_snapshot("home", None, None, core.now(), &[
+            Item { video_id: "aaaaaaaaaaa".into(), title: "first".into(), ..Item::default() },
+            Item { video_id: "bbbbbbbbbbb".into(), title: "x".repeat(4 * 1024 * 1024), ..Item::default() },
+        ]).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let checkpoints = Arc::new(AtomicUsize::new(0));
+        let decode_checkpoints = checkpoints.clone();
+        let page_reads = BridgeReads::open(&core.paths.db_dir).unwrap().with_snapshot_decode_probe(move || {
+            // Pause after the first input/output checks, during the large
+            // item's decode. Don't depend on decompression speed on CI.
+            if decode_checkpoints.fetch_add(1, Ordering::Relaxed) == 2 {
+                entered_tx.lock().unwrap().take().unwrap().send(time::Instant::now()).unwrap();
+                release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+
+        let path = dir.path().join("private");
+        let secret = muninn_core::util::random_token();
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        writeln!(file, "{secret}").unwrap();
+        drop(file);
+        let credential = Arc::new(Credential::new(path));
+        assert!(credential.accepts(&secret).await.unwrap());
+        let state = Arc::new(DesktopState {
+            inner: crate::router(core.clone()), core, credential, page_reads: Arc::new(page_reads),
+            authority: "bridge.test".into(), deadlines: DEADLINES,
+            api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
+        });
+        let request = |uri: &str| axum::http::Request::builder().uri(uri)
+            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty()).unwrap();
+        let slow_request = request("/api/feeds/latest?limit=1&offset=1");
+        let slow = {
+            let state = state.clone();
+            tokio::spawn(async move { authorize_and_forward(&state, slow_request).await })
+        };
+        let entered = time::timeout(Duration::from_secs(3), entered_rx).await.unwrap().unwrap();
+        time::sleep_until(entered + Duration::from_millis(300)).await;
+        // The slow page's budget is exhausted, but its decoder is still
+        // paused. A fresh request for the small first item must succeed.
+        let fast_uri = format!("/api/feeds/{id}?limit=1");
+        let fast = time::timeout(Duration::from_secs(3), authorize_and_forward(&state, request(&fast_uri))).await;
+        let after_fast = checkpoints.load(Ordering::Relaxed);
+        release_tx.send(()).unwrap();
+
+        let slow = time::timeout(Duration::from_secs(3), slow).await.unwrap().unwrap();
+        assert_eq!(slow.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(slow.headers()[header::RETRY_AFTER], "2");
+        let fast = fast.unwrap();
+        assert_eq!(fast.status(), StatusCode::OK);
+        assert_eq!(fast.headers()["x-next-offset"], "1");
+        // Reading the 4 MiB tail would require hundreds of checkpoints.
+        assert!(after_fast < 16, "small first page decoded beyond its window");
+        assert!(checkpoints.load(Ordering::Relaxed) - after_fast < 16, "expired decode kept streaming");
+        let bytes = body::to_bytes(fast.into_body(), 4096).await.unwrap();
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["items"].as_array().unwrap().len(), 1);
+        assert_eq!(view["items"][0]["video_id"], "aaaaaaaaaaa");
+    }
+
     #[test]
     fn bridge_page_reader_contention_returns_503_while_reader_is_held() {
         use std::{sync::mpsc, thread};
