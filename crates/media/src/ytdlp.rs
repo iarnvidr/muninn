@@ -575,7 +575,8 @@ mod tests {
     fn installs_after_verifying_the_checksum() {
         let dir = tempfile::tempdir().unwrap();
         let binary = b"#!/bin/sh\necho 2099.01.01\n";
-        let digest = hex(&Sha256::digest(binary));
+        // Fixed SHA-256 known-answer vector.
+        let digest = "a65f5b61819a2df6dcd4093ad280719579554a9ff22552bb480b5e494dd9cd34";
         let base = "https://example.test/dl";
         let fetcher = FakeFetcher::new(&[
             (&format!("{base}/SHA2-256SUMS"), format!("{digest}  yt-dlp_macos\n").as_bytes()),
