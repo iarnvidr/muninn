@@ -1213,7 +1213,7 @@ mod tests {
         }).unwrap();
         let reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
         let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let holder = {
             let reads = reads.clone();
             thread::spawn(move || reads.read(|_| {
