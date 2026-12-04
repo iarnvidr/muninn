@@ -169,6 +169,10 @@ class OriginConfigurationTests(unittest.TestCase):
         for origin in ("https://muninn-preview.test", "https://muninn-preview.test/"):
             with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
                 self.assertEqual(config(), ("https://muninn-preview.test", "muninn-preview.test"))
+        with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": "https://h:8443"}, clear=True):
+            self.assertEqual(config(), ("https://h:8443", "h:8443"))
+        with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": "http://100.95.99.39:47871"}, clear=True):
+            self.assertEqual(config(), ("http://100.95.99.39:47871", "100.95.99.39:47871"))
 
     def test_http_hostname_and_malformed_origins_are_rejected(self):
         for origin in ("http://muninn-preview.test", "https://user@preview.test",

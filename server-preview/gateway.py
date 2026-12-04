@@ -32,7 +32,7 @@ def config():
     origin = os.environ["MUNINN_WEB_ORIGIN"]
     try:
         p = URL(origin.rstrip("/"))
-        host, port = p.host, p.port
+        host, port = p.host, p.explicit_port
     except (ValueError, TypeError):
         raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin") from None
     ip = origin_ip(host)
@@ -496,7 +496,7 @@ def create_app():
     if app["desktop_url"] and mode == "authelia":
         try:
             parsed = URL(app["desktop_url"])
-            _ = parsed.port
+            _ = parsed.explicit_port
             ip = origin_ip(parsed.host)
             if (parsed.scheme not in {"https", "http"} or not parsed.host or parsed.user is not None
                     or parsed.password is not None or parsed.path not in {"", "/"}
