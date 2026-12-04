@@ -726,6 +726,27 @@ mod tests {
     }
 
     #[test]
+    fn built_request_context_preserves_legacy_args_and_excludes_cookie_values() {
+        let spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(),
+            selector: "18/b".into(), merge: false, out_dir: PathBuf::from("/tmp/out"),
+            limit_rate_kbps: None, ffmpeg_dir: None, js_runtime: None,
+            cookie_file: None,
+        };
+        let legacy = build_args_with_context(&spec, false);
+        let args = build_args_with_context(&spec, true);
+
+        assert!(args.windows(2).any(|pair| pair == ["--user-agent", REQUEST_CONTEXT_USER_AGENT]));
+        assert!(args.windows(2).any(|pair| pair == ["--extractor-args", "youtube:player_client=web"]));
+        let mut legacy_index = 0;
+        for arg in &args {
+            if legacy_index < legacy.len() && arg == &legacy[legacy_index] { legacy_index += 1; }
+        }
+        assert_eq!(legacy_index, legacy.len());
+        assert!(!args.join(" ").contains("cookie"));
+    }
+
+    #[test]
     fn cookie_argument_is_optional_single_pair_before_separator() {
         let mut spec = JobSpec {
             entry_id: "dQw4w9WgXcQ.360".into(), video_id: "dQw4w9WgXcQ".into(),
