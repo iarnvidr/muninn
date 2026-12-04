@@ -233,6 +233,30 @@ test('switching watched videos reports progress only for the current video',asyn
   assert.equal(reports.length,1);
   assert.equal(JSON.parse(reports[0].options.body).video_id,'B_video-1234');
 });
+test('watch progress reports source coordinates for resumed HLS and preserves legacy behavior',async()=>{
+  const resumed=await app({watchResponses:[{playback:{ready:true,kind:'hls',url:'/watch.m3u8',offset_seconds:600,duration_seconds:3600}}]});
+  await resumed.find('Watch').emit('click');await resumed.flush();
+  resumed.get('#player').currentTime=12;await resumed.get('#player').emit('timeupdate');await resumed.flush();
+  let report=resumed.requests.find(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(JSON.parse(report.options.body),{video_id:'aBcD_efg-12',position_seconds:612,duration_seconds:3600});
+
+  const legacy=await app();await legacy.find('Watch').emit('click');await legacy.flush();
+  legacy.get('#player').currentTime=4;await legacy.get('#player').emit('timeupdate');await legacy.flush();
+  report=legacy.requests.find(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(JSON.parse(report.options.body),{video_id:'aBcD_efg-12',position_seconds:4,duration_seconds:12});
+});
+test('switching watched videos resets resumed playback offset',async()=>{
+  const h=await app({watchResponses:[
+    {playback:{ready:true,url:'/one.m3u8',offset_seconds:600,duration_seconds:3600}},
+    {playback:{ready:true,url:'/two.m3u8'}}
+  ]});
+  await h.find('Watch').emit('click');await h.flush();
+  h.get('#search-query').value='x';await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');await h.flush();
+  h.requests.length=0;h.get('#player').currentTime=8;await h.get('#player').emit('timeupdate');await h.flush();
+  const report=h.requests.find(r=>r.url==='/api/ingest/playback');
+  assert.equal(JSON.parse(report.options.body).position_seconds,8);
+});
 test('Library Watch uses shared watch playback, HLS fallback, and reports progress',async()=>{
   const h=await app();
   assert.ok(h.find('Play from server'));
