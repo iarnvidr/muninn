@@ -1634,7 +1634,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert_eq!(phase(&job), "done", "{}", r.log_text());
         assert_eq!(r.ytdlp_calls(), 2, "the refreshed format set is reused by both stream probes");
         assert_eq!(hits.load(Ordering::SeqCst), 2, "original video and audio streams must both receive 403");
-        assert_eq!(replacement_hits.load(Ordering::SeqCst), 4, "replacement streams must be probed and fetched by ffmpeg");
+        assert_eq!(replacement_hits.load(Ordering::SeqCst), 2, "replacement video and audio streams are each length-probed once; the fake ffmpeg does not fetch");
         let args = std::fs::read_to_string(r.bin.path().join("ffmpeg.args")).unwrap();
         assert_eq!(args.matches("http://127.0.0.1:").count(), 2, "ffmpeg inputs: {args}");
         assert!(!args.contains(&url) && !args.contains(&replacement), "source URLs must not appear directly in ffmpeg arguments: {args}");
