@@ -2,9 +2,11 @@
 //! mutex, run migrations, or seed settings. Open them after the desktop has
 //! initialized its WAL databases.
 
-use crate::{content::{ContentCache, Snapshot, SnapshotBlob}, videodb::VideoDb};
+use crate::{content::{ContentCache, PageItemBlob, Snapshot, SnapshotBlob}, videodb::VideoDb};
 use muninn_domain::error::{Error, Result};
 use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
+use serde_json::Value;
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -12,11 +14,16 @@ use std::time::{Duration, Instant};
 const QUERY_BUDGET: Duration = Duration::from_millis(250);
 const BUSY_TIMEOUT: Duration = Duration::from_millis(25);
 const READER_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+// Entries and library pages retain all selected compressed metadata until
+// the guard is released. Bound the total, in addition to the per-item cap.
+const PAGE_ITEM_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct BridgeReads {
     stores: Mutex<(VideoDb, ContentCache)>,
     #[cfg(feature = "test-support")]
     snapshot_decode_probe: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "test-support")]
+    item_decode_probe: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A single deadline for acquiring the reader, querying, and finishing a page.
@@ -31,9 +38,19 @@ pub struct PageDatabases<'a> {
     pub video: &'a VideoDb,
     pub content: &'a ContentCache,
     deadline: Instant,
+    item_bytes_left: Cell<usize>,
 }
 
 impl PageDatabases<'_> {
+    pub fn item_blob(&self, id: &str, now: i64) -> Result<Option<PageItemBlob>> {
+        let remaining = self.item_bytes_left.get();
+        let blob = lookup_or_missing(self.content.page_item_blob(id, now, remaining, || self.check_budget()), true)?;
+        if let Some(blob) = &blob {
+            self.item_bytes_left.set(remaining - blob.len());
+        }
+        Ok(blob)
+    }
+
     pub fn check_budget(&self) -> Result<()> {
         check_deadline(self.deadline)
     }
@@ -58,6 +75,8 @@ impl BridgeReads {
             )),
             #[cfg(feature = "test-support")]
             snapshot_decode_probe: None,
+            #[cfg(feature = "test-support")]
+            item_decode_probe: None,
         }
     }
 
@@ -79,6 +98,13 @@ impl BridgeReads {
         self
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_item_decode_probe(mut self, probe: impl Fn() + Send + Sync + 'static) -> Self {
+        self.item_decode_probe = Some(Box::new(probe));
+        self
+    }
+
     pub fn page(&self) -> PageRead<'_> {
         PageRead { reader: self, deadline: Instant::now() + QUERY_BUDGET }
     }
@@ -94,12 +120,12 @@ impl PageRead<'_> {
     }
 
     pub fn snapshot_page(&self, id: i64, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
-        let blob = self.read(|db| db.content.snapshot_blob(id))?;
+        let blob = self.read(|db| db.content.snapshot_blob(id, || db.check_budget()))?;
         self.decode_snapshot_page(blob, limit, offset)
     }
 
     pub fn latest_snapshot_page(&self, kind: &str, limit: usize, offset: usize) -> Result<Option<Snapshot>> {
-        let blob = self.read(|db| db.content.latest_snapshot_blob(kind))?;
+        let blob = self.read(|db| db.content.latest_snapshot_blob(kind, || db.check_budget()))?;
         self.decode_snapshot_page(blob, limit, offset)
     }
 
@@ -112,6 +138,19 @@ impl PageRead<'_> {
             }
             self.check_budget()
         })).transpose()
+    }
+
+    /// Decode owned captured metadata after the database guard is dropped.
+    pub fn decode_item_blob(&self, blob: Option<PageItemBlob>) -> Result<Option<Value>> {
+        self.check_budget()?;
+        let Some(blob) = blob else { return Ok(None); };
+        lookup_or_missing(blob.decode(|| {
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = &self.reader.item_decode_probe {
+                probe();
+            }
+            self.check_budget()
+        }).map(Some), true)
     }
 
     /// Run database work on the bridge's blocking worker. Return owned data
@@ -132,7 +171,9 @@ impl PageRead<'_> {
         let (video, content) = &mut *stores;
         set_deadline(video.connection_mut(), self.deadline);
         set_deadline(content.connection_mut(), self.deadline);
-        let page = PageDatabases { video, content, deadline: self.deadline };
+        let page = PageDatabases {
+            video, content, deadline: self.deadline, item_bytes_left: Cell::new(PAGE_ITEM_BYTES),
+        };
         let result = read_page(&page);
         // Cheap queries can finish before a progress callback. Hooks are
         // replaced on the next read, while holding the same guard.
@@ -143,7 +184,7 @@ impl PageRead<'_> {
 
 fn check_deadline(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
-        return Err(sqlite_failure(ffi::SQLITE_INTERRUPT));
+        return Err(page_interrupted());
     }
     Ok(())
 }
@@ -181,8 +222,10 @@ fn set_deadline(conn: &mut Connection, deadline: Instant) {
     conn.progress_handler(1_000, Some(move || Instant::now() >= deadline));
 }
 
-fn sqlite_failure(code: i32) -> Error {
-    rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into()
+// Treat bridge work ceilings like deadline interruptions so the caller can
+// retry the page (for collection-wide ceilings, with a smaller limit).
+pub(crate) fn page_interrupted() -> Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_INTERRUPT), None).into()
 }
 
 pub fn is_retryable(err: &Error) -> bool {

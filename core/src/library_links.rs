@@ -1,5 +1,6 @@
 //! Durable library references, independent of media files and browser tabs.
 use crate::bridge::{PageDatabases, PageRead};
+use crate::content::PageItemBlob;
 use crate::rules::VideoFacts;
 use crate::videodb::VideoDb;
 use crate::views::PageEntry;
@@ -28,6 +29,12 @@ pub struct LibraryLink {
     pub title: Option<String>,
     pub added_at: i64,
 }
+struct PageLibraryLink {
+    id: String,
+    link: LibraryLink,
+    item: Option<PageItemBlob>,
+}
+
 impl Core {
     fn library_links(&self) -> Result<BTreeMap<String, LibraryLink>> {
         Self::library_links_in(&self.video)
@@ -133,7 +140,10 @@ impl Core {
             view["saved_link"] = json!(saved);
             result.push(view);
         }
-        result.extend(links);
+        for PageLibraryLink { id, link, item } in links {
+            let facts = Self::page_facts(&id, item, page)?;
+            result.push(Self::library_link_view(&id, link, facts));
+        }
         Ok(result)
     }
 
@@ -142,15 +152,13 @@ impl Core {
         db: &PageDatabases<'_>,
         limit: usize,
         offset: usize,
-    ) -> Result<(Vec<(PageEntry, bool)>, Vec<Value>)> {
+    ) -> Result<(Vec<(PageEntry, bool)>, Vec<PageLibraryLink>)> {
         let links = Self::library_links_in(db.video)?;
         let rows = db.video.entries_page(limit as i64, offset as i64)?;
-        let completions = Self::completions_in(db.video, true)?;
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
-            let saved = links.contains_key(&row.video_id);
-            entries.push((self.page_entry(db, row, &completions)?, saved));
-        }
+        let entries: Vec<_> = self.page_entries(db, rows)?.into_iter().map(|entry| {
+            let saved = links.contains_key(entry.video_id());
+            (entry, saved)
+        }).collect();
         let mut saved_links = Vec::new();
         if entries.len() == limit { return Ok((entries, saved_links)); }
         let mut skip = if entries.is_empty() && offset > 0 {
@@ -165,8 +173,8 @@ impl Core {
                 skip -= 1;
                 continue;
             }
-            let facts = self.lookup_facts(db.content, &id, true)?;
-            saved_links.push(Self::library_link_view(&id, link, facts));
+            let item = db.item_blob(&id, self.now())?;
+            saved_links.push(PageLibraryLink { id, link, item });
             if entries.len() + saved_links.len() == limit { break; }
         }
         Ok((entries, saved_links))

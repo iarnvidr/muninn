@@ -7,7 +7,7 @@
 //! snapshot is kept (pruned only by age/count) and the feed is reported stale
 //! after the refresh interval.
 
-use crate::bridge::lookup_or_missing;
+use crate::bridge::{lookup_or_missing, page_interrupted};
 use muninn_domain::error::{Error, Result};
 use crate::migrations::{open_db, open_memory, CONTENT_MIGRATIONS};
 use muninn_domain::model::Item;
@@ -16,7 +16,7 @@ use muninn_domain::util::{DAY_MS, HOUR_MS, MINUTE_MS};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{blob::Blob, params, Connection, DatabaseName, OptionalExtension};
 use serde::{de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor}, Deserializer, Serialize};
 use serde_json::Value;
 use std::io::{self, BufReader, Read, Write};
@@ -43,6 +43,11 @@ pub fn ttl_ms(kind: &str, settings: &Settings) -> Option<i64> {
 
 const SNAPSHOT_MAX_AGE_MS: i64 = 30 * DAY_MS;
 const SNAPSHOT_MAX_PER_KIND: i64 = 500;
+// Bridge-only ceilings. Check the actual BLOB size without loading its payload.
+const PAGE_SNAPSHOT_MAX_COMPRESSED: usize = 8 * 1024 * 1024;
+const PAGE_ITEM_MAX_COMPRESSED: usize = 1024 * 1024;
+const PAGE_ITEM_MAX_DECOMPRESSED: u64 = 4 * 1024 * 1024;
+const PAGE_CHUNK: usize = 8 * 1024;
 
 pub struct ContentCache {
     conn: Mutex<Connection>,
@@ -68,6 +73,12 @@ pub struct Snapshot {
 pub(crate) struct SnapshotBlob {
     meta: SnapshotMeta,
     data: Vec<u8>,
+}
+
+/// Owned captured metadata; bridge callers decode it after releasing the reader.
+pub struct PageItemBlob {
+    data: Vec<u8>,
+    compressed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -154,6 +165,38 @@ impl ContentCache {
                 |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)?)),
             )
             .optional()?)
+    }
+
+    pub(crate) fn page_item_blob(&self, key: &str, now: i64, remaining: usize, check_budget: impl Fn() -> Result<()>) -> Result<Option<PageItemBlob>> {
+        check_budget()?;
+        let conn = self.lock();
+        // Keep the lookup and incremental open on the same WAL snapshot,
+        // even if the desktop updates or deletes this row in between.
+        let tx = conn.unchecked_transaction()?;
+        let id = tx.query_row(
+            "SELECT rowid FROM content WHERE kind = ?1 AND key = ?2",
+            params![KIND_ITEM, key], |r| r.get(0),
+        ).optional()?;
+        let Some(id) = id else { return Ok(None); };
+        // The expiry and compression fields follow the BLOB in the row.
+        // Bound its size before SQLite needs to seek to these fields.
+        check_budget()?;
+        let blob = tx.blob_open(DatabaseName::Main, "content", "data", id, true)?;
+        if blob.len() > PAGE_ITEM_MAX_COMPRESSED.min(remaining) {
+            // Preserve expiry semantics without seeking past an oversized BLOB.
+            let expired: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM content INDEXED BY content_expiry WHERE expires_at <= ?1 AND rowid = ?2)",
+                params![now, id], |r| r.get(0),
+            )?;
+            return if expired { Ok(None) } else { Err(page_interrupted()) };
+        }
+        let compressed = tx.query_row(
+            "SELECT compressed != 0 FROM content WHERE rowid = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+            params![id, now], |r| r.get(0),
+        ).optional()?;
+        let Some(compressed) = compressed else { return Ok(None); };
+        let data = read_page_blob(&blob, &check_budget)?;
+        Ok(Some(PageItemBlob { data, compressed }))
     }
 
     /// Fresh JSON only: an expired row reads as absent.
@@ -245,19 +288,29 @@ impl ContentCache {
         }
     }
 
-    pub(crate) fn snapshot_blob(&self, id: i64) -> Result<Option<SnapshotBlob>> {
-        self.read_snapshot_blob("WHERE id = ?1", [id])
+    pub(crate) fn snapshot_blob(&self, id: i64, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
+        self.read_snapshot_blob("WHERE id = ?1", [id], check_budget)
     }
 
-    pub(crate) fn latest_snapshot_blob(&self, kind: &str) -> Result<Option<SnapshotBlob>> {
-        self.read_snapshot_blob("WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1", [kind])
+    pub(crate) fn latest_snapshot_blob(&self, kind: &str, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
+        self.read_snapshot_blob("WHERE kind = ?1 ORDER BY captured_at DESC, id DESC LIMIT 1", [kind], check_budget)
     }
 
-    fn read_snapshot_blob(&self, clause: &str, args: impl rusqlite::Params) -> Result<Option<SnapshotBlob>> {
-        let sql = format!("SELECT id, kind, captured_at, count, source_url, query, data FROM feed_snapshots {clause}");
-        Ok(self.lock().query_row(&sql, args, |r| {
-            Ok(SnapshotBlob { meta: snapshot_meta(r)?, data: r.get(6)? })
-        }).optional()?)
+    fn read_snapshot_blob(&self, clause: &str, args: impl rusqlite::Params, check_budget: impl Fn() -> Result<()>) -> Result<Option<SnapshotBlob>> {
+        check_budget()?;
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        // The metadata query must not materialize the payload. Pin the row
+        // version until the incremental read is finished.
+        let sql = format!("SELECT id, kind, captured_at, count, source_url, query FROM feed_snapshots {clause}");
+        let Some(meta) = tx.query_row(&sql, args, snapshot_meta).optional()? else { return Ok(None); };
+        check_budget()?;
+        let blob = tx.blob_open(DatabaseName::Main, "feed_snapshots", "data", meta.id, true)?;
+        if blob.len() > PAGE_SNAPSHOT_MAX_COMPRESSED {
+            return Err(page_interrupted());
+        }
+        let data = read_page_blob(&blob, &check_budget)?;
+        Ok(Some(SnapshotBlob { meta, data }))
     }
 
     /// The feed wants a refresh when its newest snapshot is older than the interval.
@@ -330,13 +383,55 @@ impl ContentCache {
     }
 }
 
+fn read_page_blob(blob: &Blob<'_>, check_budget: &impl Fn() -> Result<()>) -> Result<Vec<u8>> {
+    let len = blob.len();
+    let mut data = Vec::with_capacity(len);
+    let mut chunk = [0; PAGE_CHUNK];
+    while data.len() < len {
+        check_budget()?;
+        let count = (len - data.len()).min(chunk.len());
+        blob.read_at_exact(&mut chunk[..count], data.len())?;
+        data.extend_from_slice(&chunk[..count]);
+    }
+    check_budget()?;
+    Ok(data)
+}
+
+impl PageItemBlob {
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub(crate) fn decode(self, check_budget: impl Fn() -> Result<()>) -> Result<Value> {
+        let input = BudgetedChunks { inner: self.data.as_slice(), check_budget: &check_budget };
+        if self.compressed {
+            let output = BudgetedChunks { inner: ZlibDecoder::new(input), check_budget: &check_budget };
+            decode_page_json(output, &check_budget)
+        } else {
+            decode_page_json(input, &check_budget)
+        }
+    }
+}
+
+fn decode_page_json(reader: impl Read, check_budget: &impl Fn() -> Result<()>) -> Result<Value> {
+    let mut reader = reader.take(PAGE_ITEM_MAX_DECOMPRESSED + 1);
+    let result = serde_json::from_reader(BufReader::new(&mut reader));
+    // Recover the typed retryable error if a read stopped on deadline, or
+    // if the decompressed bytes hit the ceiling (rather than a JSON EOF).
+    check_budget()?;
+    if reader.limit() == 0 {
+        return Err(page_interrupted());
+    }
+    Ok(result?)
+}
+
 impl SnapshotBlob {
     pub(crate) fn decode_page(self, limit: usize, offset: usize, check_budget: impl Fn() -> Result<()>) -> Result<Snapshot> {
         const MAX_DECOMPRESSED: u64 = 80 * 1024 * 1024;
         // Check both sides of the inflater: consuming compressed input need
         // not produce output, and a single JSON item can span many chunks.
-        let input = SnapshotChunks { inner: self.data.as_slice(), check_budget: &check_budget };
-        let output = SnapshotChunks { inner: ZlibDecoder::new(input), check_budget: &check_budget };
+        let input = BudgetedChunks { inner: self.data.as_slice(), check_budget: &check_budget };
+        let output = BudgetedChunks { inner: ZlibDecoder::new(input), check_budget: &check_budget };
         let mut reader = output.take(MAX_DECOMPRESSED + 1);
         let mut window = SnapshotWindow { offset, limit, items: Vec::new(), complete: false };
         let parsed = {
@@ -355,16 +450,16 @@ impl SnapshotBlob {
     }
 }
 
-struct SnapshotChunks<'a, R, F> {
+struct BudgetedChunks<'a, R, F> {
     inner: R,
     check_budget: &'a F,
 }
 
-impl<R: Read, F: Fn() -> Result<()>> Read for SnapshotChunks<'_, R, F> {
+impl<R: Read, F: Fn() -> Result<()>> Read for BudgetedChunks<'_, R, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Do not return ErrorKind::Interrupted: readers may retry it.
-        (self.check_budget)().map_err(|_| io::Error::other("feed snapshot page deadline expired"))?;
-        let len = buf.len().min(8 * 1024);
+        (self.check_budget)().map_err(|_| io::Error::other("bridge page deadline expired"))?;
+        let len = buf.len().min(PAGE_CHUNK);
         self.inner.read(&mut buf[..len])
     }
 }

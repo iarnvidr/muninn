@@ -1276,6 +1276,173 @@ mod tests {
     }
 
     #[test]
+    fn bridge_round9_rejects_oversized_compressed_snapshot_within_page_budget() {
+        use muninn_core::model::Item;
+        use std::{sync::mpsc, thread};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let first = Item { video_id: "aaaaaaaaaaa".into(), title: "first".into(), ..Item::default() };
+        let small_id = core.content.add_snapshot("subscriptions", None, None, core.now(), std::slice::from_ref(&first)).unwrap();
+        // Incompressible enough to exceed the compressed limit even though
+        // only the first (small) row of the large snapshot is requested.
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = 0x1234_5678u32;
+        let tail = (0..16 * 1024 * 1024).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            char::from(alphabet[(state & 63) as usize])
+        }).collect();
+        let large_id = core.content.add_snapshot("home", None, None, core.now(), &[
+            first,
+            Item { video_id: "bbbbbbbbbbb".into(), channel: Some(tail), ..Item::default() },
+        ]).unwrap();
+        let reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
+        let make_req = |reads| {
+            let mut req = Request::new(Body::empty());
+            req.extensions_mut().insert(BridgePage { limit: 1, offset: 0 });
+            req.extensions_mut().insert(reads);
+            req
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let slow_req = make_req(reads.clone());
+        let slow = thread::spawn(move || {
+            for latest in [false, true] {
+                let response = crate::with_bridge_page(&slow_req, |page, read| {
+                    if !latest { entered_tx.send(()).unwrap(); }
+                    let result = if latest {
+                        read.latest_snapshot_page("home", page.limit, page.offset)
+                    } else {
+                        read.snapshot_page(large_id, page.limit, page.offset)
+                    };
+                    // The cap must reject the BLOB before the page deadline,
+                    // not rely on an expired decode or post-fetch check.
+                    assert!(read.check_budget().is_ok());
+                    assert!(matches!(result, Err(ref err) if muninn_core::bridge::is_retryable(err)));
+                    Ok(page.view(json!(result?.is_some()), false))
+                }).unwrap();
+                let response = remote_response(response);
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+            }
+        });
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let response = crate::with_bridge_page(&make_req(reads), |page, read| {
+            let snapshot = read.snapshot_page(small_id, page.limit, page.offset)?.unwrap();
+            assert_eq!(snapshot.items[0].video_id, "aaaaaaaaaaa");
+            Ok(page.view(json!(true), false))
+        }).unwrap();
+        assert_eq!(remote_response(response).status(), StatusCode::OK);
+        slow.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_round9_entry_and_library_item_decode_leave_reader_available() {
+        use muninn_core::{content::KIND_ITEM, library_links::{LinkInput, LinksImport}, videodb::EntryRow};
+        use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let cached = "aaaaaaaaaaa";
+        let saved = "bbbbbbbbbbb";
+        core.video.insert_entry(&EntryRow::new(cached, "360", "360", "manual", 1)).unwrap();
+        core.import_links(LinksImport {
+            items: vec![LinkInput::Url(format!("https://www.youtube.com/watch?v={saved}"))],
+            collection: "Saved".into(), dry_run: false,
+        }).unwrap();
+        for id in [cached, saved] {
+            core.content.put_json(KIND_ITEM, id, &json!({"video_id": id, "title": "captured",
+                "channel": "x".repeat(1024 * 1024)}), None, core.now()).unwrap();
+        }
+        let router = crate::router(core.clone());
+        for (uri, offset) in [("/api/entries", 0), ("/api/library", 0), ("/api/library", 1)] {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let release_rx = Mutex::new(release_rx);
+            let checks = Arc::new(AtomicUsize::new(0));
+            let decode_checks = checks.clone();
+            let reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap().with_item_decode_probe(move || {
+                // Pause after the first input/output checks, during inflate.
+                if decode_checks.fetch_add(1, Ordering::Relaxed) == 2 {
+                    entered_tx.lock().unwrap().take().unwrap().send(time::Instant::now()).unwrap();
+                    release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }));
+            let request = |uri: &str, offset| {
+                let mut req = axum::http::Request::builder().uri(uri).header("x-muninn-token", core.token())
+                    .body(Body::empty()).unwrap();
+                req.extensions_mut().insert(BridgePage { limit: 1, offset });
+                req.extensions_mut().insert(reads.clone());
+                req
+            };
+            let slow_req = request(uri, offset);
+            let slow_router = router.clone();
+            let slow = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(slow_router.oneshot(slow_req)).unwrap()
+            });
+            let entered = time::timeout(Duration::from_secs(3), entered_rx).await.unwrap().unwrap();
+            time::sleep_until(entered + Duration::from_millis(300)).await;
+            let fast = remote_response(router.clone().oneshot(request("/api/jobs", 0)).await.unwrap());
+            release_tx.send(()).unwrap();
+            assert_eq!(fast.status(), StatusCode::OK, "reader still held by {uri} offset={offset}");
+            let slow = remote_response(time::timeout(Duration::from_secs(3), slow).await.unwrap().unwrap());
+            assert_eq!(slow.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(slow.headers()[header::RETRY_AFTER], "2");
+            assert!(checks.load(Ordering::Relaxed) < 16, "expired metadata decode kept streaming");
+        }
+    }
+
+    #[test]
+    fn bridge_round9_caps_inflated_item_without_changing_local_metadata() {
+        use muninn_core::{content::KIND_ITEM, videodb::EntryRow};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().into(), spawn_workers: false, tool_dirs: Some(vec![]),
+            ..Default::default()
+        }).unwrap();
+        let id = "aaaaaaaaaaa";
+        let entry = EntryRow::new(id, "360", "360", "manual", 1);
+        core.video.insert_entry(&entry).unwrap();
+        let now = core.now();
+        core.set_now_for_tests(Some(now));
+        let mut req = Request::new(Body::empty());
+        req.extensions_mut().insert(BridgePage { limit: 1, offset: 0 });
+        req.extensions_mut().insert(Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap()));
+        let read_entries = || crate::with_bridge_page(&req, |page, read| {
+            Ok(page.collection(core.entries_page_view(read, None, page.limit + 1, page.offset)?))
+        }).unwrap();
+
+        let large = 5 * 1024 * 1024;
+        core.content.put_json(KIND_ITEM, id, &json!({"title": "captured", "channel": "x".repeat(large)}), None, now).unwrap();
+        assert_eq!(core.entry_view(&entry)["channel"].as_str().unwrap().len(), large);
+        let response = remote_response(read_entries());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+
+        // Ordinary fresh metadata renders identically, and both paths keep
+        // the same fallback when that metadata expires.
+        core.content.put_json(KIND_ITEM, id, &json!({"title": "captured", "channel": "example"}), Some(1), now).unwrap();
+        assert_eq!(core.entry_view(&entry)["title"], "captured");
+        for at in [now, now + 1] {
+            core.set_now_for_tests(Some(at));
+            let response = read_entries();
+            assert_eq!(response.status(), StatusCode::OK);
+            let view = response.extensions().get::<BridgeView>().unwrap();
+            assert_eq!(view.value[0], core.entry_view(&entry));
+        }
+        assert_ne!(core.entry_view(&entry)["title"], "captured");
+    }
+
+    #[test]
     fn bridge_page_reader_contention_returns_503_while_reader_is_held() {
         use std::{sync::mpsc, thread};
 

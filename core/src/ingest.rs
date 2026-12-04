@@ -1,6 +1,7 @@
 //! What the extension (and the player) send in, and what the rules engine does
 //! with it: new uploads, opened tabs and first plays become cache jobs.
 
+use crate::bridge::PageRead;
 use crate::content::*;
 use crate::engine::{Core, OpenRequest};
 use crate::error::{Error, Result};
@@ -219,7 +220,17 @@ impl Core {
     pub(crate) fn lookup_facts(&self, content: &ContentCache, video_id: &str, strict: bool) -> Result<VideoFacts> {
         let item: Option<Item> = crate::bridge::lookup_or_missing(content.get_json(KIND_ITEM, video_id, self.now()), strict)?
             .and_then(|v| serde_json::from_value(v).ok());
-        Ok(match item {
+        Ok(Self::item_facts(video_id, item))
+    }
+
+    pub(crate) fn page_facts(video_id: &str, blob: Option<PageItemBlob>, page: &PageRead<'_>) -> Result<VideoFacts> {
+        let item = page.decode_item_blob(blob)?.and_then(|v| serde_json::from_value(v).ok());
+        page.check_budget()?;
+        Ok(Self::item_facts(video_id, item))
+    }
+
+    fn item_facts(video_id: &str, item: Option<Item>) -> VideoFacts {
+        match item {
             Some(i) => VideoFacts {
                 video_id: video_id.into(),
                 title: Some(i.title).filter(|t| !t.is_empty()),
@@ -228,7 +239,7 @@ impl Core {
                 duration_seconds: i.duration_seconds,
             },
             None => VideoFacts { video_id: video_id.into(), ..VideoFacts::default() },
-        })
+        }
     }
 
     /// Runs the rules for an encounter and queues what they decide.

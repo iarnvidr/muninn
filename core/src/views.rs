@@ -1,6 +1,6 @@
 //! JSON views for the UI and extension, built from the stores.
 
-use crate::automation::CompletionAction;
+use crate::automation::{Automation, CompletionAction};
 use crate::bridge::{lookup_or_missing, PageDatabases, PageRead};
 use crate::content::*;
 use crate::engine::Core;
@@ -12,6 +12,7 @@ use crate::util::valid_video_id;
 use crate::videodb::{EntryRow, VideoDb};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// The state shown in the UI: protected, partial (incomplete), speculative
 /// (prefetched, never played) or complete.
@@ -34,19 +35,30 @@ struct EntryMetadata {
     cleanup_due: Option<i64>,
 }
 
-/// The owned rows and metadata leave the bridge reader together, ready for
-/// rendering and filesystem probes without the database guard.
+/// The row and compressed metadata leave the bridge reader together.
 pub(crate) struct PageEntry {
     row: EntryRow,
-    metadata: EntryMetadata,
+    item: Option<PageItemBlob>,
+    progress: Option<Progress>,
+    completed_at: Option<i64>,
+    automation: Option<Arc<Automation>>,
 }
 
 impl PageEntry {
+    pub(crate) fn video_id(&self) -> &str {
+        &self.row.video_id
+    }
+
     pub(crate) fn render(self, core: &Core, page: &PageRead<'_>) -> Result<Value> {
+        let facts = Core::page_facts(&self.row.video_id, self.item, page)?;
+        let cleanup_due = self.completed_at.zip(self.automation)
+            .filter(|(_, config)| config.action(&facts) == Some(CompletionAction::Delete))
+            .map(|(at, config)| at + config.cleanup_delay_seconds as i64 * 1000);
         page.check_budget()?;
         let streamable = core.streamable(&self.row);
         page.check_budget()?;
-        Ok(self.metadata.render(&self.row, || streamable))
+        let metadata = EntryMetadata { facts, progress: self.progress, completed_at: self.completed_at, cleanup_due };
+        Ok(metadata.render(&self.row, || streamable))
     }
 }
 
@@ -100,10 +112,24 @@ impl Core {
         Ok(EntryMetadata { facts, progress, completed_at, cleanup_due })
     }
 
-    pub(crate) fn page_entry(&self, db: &PageDatabases<'_>, row: EntryRow, completions: &BTreeMap<String, i64>) -> Result<PageEntry> {
-        db.check_budget()?;
-        let metadata = self.entry_metadata(db.video, db.content, &row, completions, true)?;
-        Ok(PageEntry { row, metadata })
+    pub(crate) fn page_entries(&self, db: &PageDatabases<'_>, rows: Vec<EntryRow>) -> Result<Vec<PageEntry>> {
+        let completions = Self::completions_in(db.video, true)?;
+        let mut automation = None;
+        rows.into_iter().map(|row| {
+            db.check_budget()?;
+            let item = db.item_blob(&row.video_id, self.now())?;
+            let progress = lookup_or_missing(db.content.get_progress(&row.video_id), true)?;
+            let completed_at = completions.get(&row.video_id).copied();
+            let policy = if row.protected {
+                None
+            } else {
+                if automation.is_none() {
+                    automation = Some(Arc::new(Self::automation_in(db.video, true)?));
+                }
+                automation.clone()
+            };
+            Ok(PageEntry { row, item, progress, completed_at, automation: policy })
+        }).collect()
     }
 
     pub fn entries_view(&self, state: Option<&str>) -> Result<Vec<Value>> {
@@ -152,8 +178,7 @@ impl Core {
                 selected
             }
         };
-        let completions = Self::completions_in(db.video, true)?;
-        selected.into_iter().map(|row| self.page_entry(db, row, &completions)).collect()
+        self.page_entries(db, selected)
     }
 
     fn item_view(&self, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {

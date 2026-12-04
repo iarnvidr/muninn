@@ -14,7 +14,7 @@ test-support = []
 muninn-domain = { path = "../domain", features = ["sqlite"] }
 muninn-policy = { path = "../policy" }
 flate2 = "1"
-rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.32", features = ["blob", "bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
