@@ -963,9 +963,20 @@
   }
 
   function playbackStallSample(video, fields) {
-    const ready = video.readyState >= 1;
+    const read = (key, fallback = null) => { try { return video[key]; } catch (_) { return fallback; } };
+    const readyState = read('readyState');
+    const ready = Number(readyState) >= 1;
     const finite = value => Number.isFinite(value) ? value : null;
-    const ranges = name => ready ? mediaRanges(video, name).slice(0, 8).map(([start, end]) => [finite(start), finite(end)]) : [];
+    const ranges = name => {
+      if (!ready) return [];
+      try {
+        const nativeRanges = read(name);
+        const length = nativeRanges && nativeRanges.length;
+        const result = [];
+        for (let i = 0; i < Math.min(length, 8); i++) result.push([finite(nativeRanges.start(i)), finite(nativeRanges.end(i))]);
+        return result;
+      } catch (_) { return []; }
+    };
     const allowed = ['video_id', 'entry_id', 'container', 'kind', 'source_instance', 'window_offset', 'original_time', 'local_compatibility', 'reason', 'version', 'resume_target', 'resume_pending', 'resume_done'];
     const numeric = new Set(['window_offset', 'original_time', 'resume_target']);
     const boolean = new Set(['resume_pending', 'resume_done']);
@@ -977,8 +988,8 @@
       return [key, typeof value === 'string' ? value.slice(0, 64) : null];
     }));
     Object.assign(sample, {
-      sampled_at: Date.now(), time: ready ? finite(video.currentTime) : null, duration: ready ? finite(video.duration) : null,
-      ready_state: video.readyState, network_state: video.networkState, paused: video.paused, seeking: video.seeking,
+      sampled_at: Date.now(), time: ready ? finite(read('currentTime')) : null, duration: ready ? finite(read('duration')) : null,
+      ready_state: finite(readyState), network_state: finite(read('networkState')), paused: read('paused'), seeking: read('seeking'),
       decoded_frames: ready ? (() => { try { return finite(video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount); } catch (_) { return finite(video.webkitDecodedFrameCount); } })() : null,
       buffered: ranges('buffered'), seekable: ranges('seekable'),
     });

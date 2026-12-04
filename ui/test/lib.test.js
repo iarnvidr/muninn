@@ -46,6 +46,24 @@ test('playback stall samples are bounded and source scoped', () => {
   assert.equal('url_path' in unsafe, false);
 });
 
+test('playback stall samples survive throwing native media getters and range methods', () => {
+  const makeVideo = () => ({ readyState: 2, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
+    buffered: { length: 1, start: () => 0, end: () => 5 }, seekable: { length: 1, start: () => 0, end: () => 90 } });
+  for (const [name, value] of [
+    ['readyState', undefined], ['buffered', undefined], ['seekable', undefined],
+    ['buffered', { get length() { return 1; }, start() { throw Error('range start'); }, end: () => 5 }],
+    ['seekable', { get length() { return 1; }, start: () => 0, end() { throw Error('range end'); } }],
+  ]) {
+    const video = makeVideo();
+    Object.defineProperty(video, name, { configurable: true, get() { if (value !== undefined) return value; throw Error(name); } });
+    const sample = L.playbackStallSample(video, {});
+    assert.equal(sample.time, name === 'readyState' ? null : 42);
+    assert.equal(sample.duration, name === 'readyState' ? null : 90);
+    assert.equal(sample.network_state, 2);
+    assert.ok(JSON.stringify(sample).length < 4000);
+  }
+});
+
 test('playback stall samples cap hostile values and recover from a throwing quality getter', () => {
   const video = { readyState: 1, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
     buffered: { length: 10000, start: i => i, end: i => i + 1 }, seekable: { length: 10000, start: i => i, end: i => i + 1 },
