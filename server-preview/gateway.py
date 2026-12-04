@@ -13,7 +13,7 @@ import shutil
 import socket
 import stat
 from pathlib import Path
-from urllib.parse import unquote_to_bytes
+from urllib.parse import quote, unquote_to_bytes, urlsplit
 from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError, DummyCookieJar
 from yarl import URL
 from browser import Browser
@@ -23,17 +23,27 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 ROOT = Path(__file__).resolve().parent
 
 
-ORIGIN = re.compile(
+def config():
+    origin = os.environ["MUNINN_WEB_ORIGIN"].rstrip("/")
+    p = urlsplit(origin)
+    if p.scheme not in {"https", "http"} or not p.netloc or p.path or p.query or p.fragment or p.username or p.password:
+        raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact origin")
+    if p.scheme != "https" and p.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError("Remote access requires HTTPS")
+    return origin, p.netloc.lower()
+
+
+DESKTOP_ORIGIN = re.compile(
     r"(?P<scheme>https?)://(?P<host>\[[0-9a-f:.]+\]|[^\s\x00-\x1f\x7f:/?#@\[\]\x5c%]+)"
     r"(?::(?P<port>[0-9]{1,5}))?/?", re.IGNORECASE,
 )
 HTTP_NETWORKS = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "127.0.0.0/8", "::1/128")))
 
 
-def parse_origin(value):
-    # Check the literal syntax before yarl can normalize a path or erase an
-    # empty query, fragment, or port delimiter.
-    match = ORIGIN.fullmatch(value)
+def parse_desktop_origin(value):
+    # Check literal syntax before yarl can normalize a path or erase an empty
+    # query, fragment, or port delimiter. Do not use this for the public origin.
+    match = DESKTOP_ORIGIN.fullmatch(value)
     if match is None:
         raise ValueError("Not an exact origin")
     scheme = match["scheme"].lower()
@@ -57,17 +67,13 @@ def parse_origin(value):
         host = f"[{ip.compressed}]"
     else:
         host = hostname.encode("idna").decode("ascii").lower()
-        if not re.fullmatch(r"[a-z0-9._-]+", host):
+        dns_name = host.removesuffix(".")
+        if len(dns_name) > 253 or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in dns_name.split(".")
+        ):
             raise ValueError("Invalid origin host")
     authority = host + (f":{port}" if port is not None else "")
     return f"{scheme}://{authority}", authority
-
-
-def config():
-    try:
-        return parse_origin(os.environ["MUNINN_WEB_ORIGIN"])
-    except ValueError:
-        raise RuntimeError("MUNINN_WEB_ORIGIN must be an exact HTTPS or permitted HTTP origin") from None
 
 
 def validate_request(request, origin: str, authority: str):
@@ -118,11 +124,11 @@ def is_desktop_path(path):
     return path == "/desktop" or path.startswith("/desktop/")
 
 
-def desktop_security_headers(headers, *, cacheable=False):
+def desktop_security_headers(headers, *, thumbnail=False):
     headers["X-Content-Type-Options"] = "nosniff"
     headers["Cross-Origin-Resource-Policy"] = "same-origin"
-    if not cacheable:
-        headers["Cache-Control"] = "no-store"
+    headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    headers["Cache-Control"] = "private, no-store" if thumbnail else "no-store"
 
 
 @web.middleware
@@ -130,6 +136,7 @@ async def boundary(request, handler):
     desktop = request.app.get("desktop_enabled") and (
         is_desktop_path(request.path) or request.path == "/api/sources"
     )
+    thumbnail = request.path.startswith("/desktop/thumb/")
     try:
         validate_request(request, request.app["origin"], request.app["authority"])
         if (request.app["auth_mode"] == "authelia" and request.path != "/health"
@@ -148,12 +155,12 @@ async def boundary(request, handler):
             response = web.json_response({"error": "Server browser operation failed. Reload the tab or reset the browser session."}, status=502)
     except web.HTTPException as error:
         if desktop:
-            desktop_security_headers(error.headers)
+            desktop_security_headers(error.headers, thumbnail=thumbnail)
         raise
     if not response.prepared:
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
         if desktop:
-            desktop_security_headers(response.headers)
+            desktop_security_headers(response.headers, thumbnail=thumbnail)
     return response
 
 
@@ -274,22 +281,21 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
     return text.replace("muninn-pwa-shell-v2", cache).replace("const SHELL = [", shell)
 
 
-# Match the narrow adapter's video IDs, entry IDs and HLS segment names.
+# Desktop is for metadata and thumbnails only. Playback stays on local Core.
 VIDEO_ID = r"(?:[A-Za-z0-9_-]{11}|tt_[0-9]{15,22})"
-ENTRY_ID = r"(?!\.$)(?![^/]*\.\.)[A-Za-z0-9_:.-]{1,160}"
-SEGMENT = r"(?:init\.mp4|seg_[0-9]{1,10}\.m4s)"
 DESKTOP_ROUTES = re.compile(
-    rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?|video/{VIDEO_ID}"
-    rf"|watch/{VIDEO_ID}(?:/playlist\.m3u8|/seg/{SEGMENT})?)|thumb/{VIDEO_ID})"
-    rf"|POST /api/(?:search|watch/{VIDEO_ID}|ingest/playback)"
-    rf"|(?:GET|HEAD) /media/{ENTRY_ID}"
+    rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?|video/{VIDEO_ID})|thumb/{VIDEO_ID})"
+    r"|POST /api/search"
 )
-DESKTOP_RESPONSE_HEADERS = {
-    "content-type", "content-length", "content-range", "accept-ranges",
-    "etag", "last-modified", "cache-control",
-}
+DESKTOP_JSON_MIME = re.compile(
+    r'application/json(?:[ \t]*;[ \t]*charset=(?:[a-z0-9._-]+|"[a-z0-9._-]+"))?', re.IGNORECASE | re.ASCII,
+)
+DESKTOP_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 DESKTOP_BODY_LIMIT = 1024 * 1024
+DESKTOP_JSON_DEADLINE = 30
+DESKTOP_THUMBNAIL_DEADLINE = 60
 DESKTOP_UNSAFE_RESPONSE = "Desktop source returned an unsafe response"
+DESKTOP_UNAVAILABLE = "Desktop source unavailable"
 DESKTOP_TOKEN_SHAPE = re.compile(rb"/(?:h|s)/[0-9a-f]+/|[?&]token=|\bbearer\b", re.IGNORECASE)
 JSON_ASCII_ESCAPE = re.compile(rb"\x5c(?:/|u00([0-7][0-9a-fA-F]))")
 
@@ -308,16 +314,18 @@ def connection_fields(headers):
             for field in value.split(",") if field.strip()}
 
 
-def token_shaped(body):
+def unsafe_desktop_body(body, bearer):
     # Also inspect ASCII URL characters escaped in JSON or percent-encoded.
     candidate = body.replace(b"\x00", b"")  # UTF-16/32 ASCII characters
     unescaped = JSON_ASCII_ESCAPE.sub(
         lambda match: bytes([int(match[1], 16)]) if match[1] else b"/", candidate
     )
-    return any(DESKTOP_TOKEN_SHAPE.search(value) for value in (candidate, unquote_to_bytes(unescaped)))
+    exact, encoded = bearer.encode("ascii"), quote(bearer, safe="").encode("ascii")
+    return any(exact in value or encoded in value or DESKTOP_TOKEN_SHAPE.search(value)
+               for value in (candidate, unescaped, unquote_to_bytes(unescaped)))
 
 
-async def checked_desktop_body(upstream):
+async def checked_desktop_body(upstream, bearer):
     body = bytearray()
     # read(n) is allowed to return short before EOF. Inspect the complete body,
     # including markers split across chunks, before preparing a downstream reply.
@@ -326,12 +334,13 @@ async def checked_desktop_body(upstream):
             raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
         body.extend(chunk)
     body = bytes(body)
-    if token_shaped(body):
+    if unsafe_desktop_body(body, bearer):
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     return body
 
 
 async def desktop_status(request):
+    # This endpoint reports connectivity only, not desktop playback capabilities.
     if not request.app.get("desktop_url"):
         return web.json_response({"source": "desktop", "status": "not-configured"})
     try:
@@ -371,56 +380,73 @@ async def proxy(request):
 
 async def proxy_desktop(request, path):
     nominated = connection_fields(request.headers)
+    # Always fetch full, unconditional representations. Partial JSON cannot
+    # be safely scanned, and thumbnails do not need ranges or validators.
     headers = {key: value for key, value in request.headers.items()
-               if key.lower() in {"content-type", "range", "if-range", "accept", "x-muninn-client"}
+               if key.lower() in {"content-type", "accept", "x-muninn-client"}
                and key.lower() not in nominated}
-    body = await request.read()
     url = URL(request.app["desktop_url"]).with_path(path).with_query(request.query)
-    headers.update({"Authorization": "Bearer " + request.app["desktop_token"], "Accept-Encoding": "identity"})
+    bearer = request.app["desktop_token"]
+    headers.update({"Authorization": "Bearer " + bearer, "Accept-Encoding": "identity"})
+    thumbnail = path.startswith("/thumb/")
+    deadline = DESKTOP_THUMBNAIL_DEADLINE if thumbnail else DESKTOP_JSON_DEADLINE
+    response = None
+    headers_sent = False
     try:
-        async with request.app["desktop_http"].request(request.method, url, headers=headers,
-                                                        data=body or None, allow_redirects=False) as upstream:
-            if upstream.status in {301, 302, 303, 307, 308}:
-                raise web.HTTPBadGateway(text="Desktop source unavailable")
-            if upstream.status >= 500:
-                raise web.HTTPServiceUnavailable(text="Desktop source unavailable")
-            return await desktop_response(request, upstream, path)
-    except (OSError, ClientError, asyncio.TimeoutError):
-        raise web.HTTPServiceUnavailable(text="Desktop source unavailable") from None
+        # A client-session timeout alone cannot bound backpressure on writes.
+        async with asyncio.timeout(deadline):
+            body = await request.read()
+            async with request.app["desktop_http"].request(request.method, url, headers=headers,
+                                                            data=body or None, allow_redirects=False) as upstream:
+                if upstream.status in {206, 416}:
+                    raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+                if 300 <= upstream.status < 400:
+                    raise web.HTTPBadGateway(text=DESKTOP_UNAVAILABLE)
+                response_headers = desktop_response_headers(upstream, thumbnail=thumbnail)
+                if upstream.status >= 500:
+                    raise web.HTTPServiceUnavailable(text=DESKTOP_UNAVAILABLE)
+                if not thumbnail:
+                    body = await checked_desktop_body(upstream, bearer)
+                    response_headers["Content-Length"] = str(len(body))
+                response = web.StreamResponse(status=upstream.status, headers=response_headers)
+                await response.prepare(request)
+                headers_sent = True
+                if thumbnail:
+                    async for chunk in upstream.content.iter_chunked(256 * 1024):
+                        await response.write(chunk)
+                elif body:
+                    await response.write(body)
+                await response.write_eof()
+    except (OSError, ClientError, TimeoutError) as error:
+        if headers_sent:
+            if request.transport is not None:
+                request.transport.abort()
+        elif isinstance(error, TimeoutError):
+            raise web.HTTPGatewayTimeout(text="Desktop source timed out") from None
+        else:
+            raise web.HTTPServiceUnavailable(text=DESKTOP_UNAVAILABLE) from None
+    return response
 
 
-async def desktop_response(request, upstream, path):
+def desktop_response_headers(upstream, *, thumbnail):
     # Desktop doesn't forward Content-Encoding, so encoded bytes are neither
     # safe to scan nor safe to send. Ask for identity and fail closed otherwise.
     if any(value.strip().lower() != "identity" for value in upstream.headers.getall("Content-Encoding", [])):
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     nominated = connection_fields(upstream.headers)
-    copied = [(key, value) for key, value in upstream.headers.items()
-              if key.lower() in DESKTOP_RESPONSE_HEADERS and key.lower() not in nominated]
-    mime_types = [value.split(";", 1)[0].strip().lower() for value in upstream.headers.getall("Content-Type", [])]
-    textual = any(mime.startswith("text/") or mime == "application/json" or mime.endswith(("+json", "mpegurl"))
-                  for mime in mime_types)
-    media = path.startswith("/media/")
-    binary = (media or path.startswith("/thumb/")) and not textual
-    if not binary:
-        body = await checked_desktop_body(upstream)
-        copied = [(key, value) for key, value in copied if key.lower() != "content-length"]
-        response = web.Response(status=upstream.status, body=body, headers=copied)
-        desktop_security_headers(response.headers)
-        return response
-
-    response = web.StreamResponse(status=upstream.status, headers=copied)
-    desktop_security_headers(response.headers, cacheable=media and 200 <= upstream.status < 400)
-    await response.prepare(request)
-    try:
-        if request.method != "HEAD":
-            async for chunk in upstream.content.iter_chunked(256 * 1024):
-                await response.write(chunk)
-        await response.write_eof()
-    except (ClientError, OSError, asyncio.TimeoutError):
-        if request.transport is not None:
-            request.transport.abort()
-    return response
+    types = upstream.headers.getall("Content-Type", [])
+    if len(types) != 1 or "content-type" in nominated:
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+    mime = types[0].strip()
+    valid_mime = (mime.lower() in DESKTOP_IMAGE_MIMES if thumbnail
+                  else DESKTOP_JSON_MIME.fullmatch(mime) is not None)
+    if not valid_mime:
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+    headers = {"Content-Type": mime, "Referrer-Policy": "no-referrer"}
+    if thumbnail and "content-length" not in nominated and "Content-Length" in upstream.headers:
+        headers["Content-Length"] = upstream.headers["Content-Length"]
+    desktop_security_headers(headers, thumbnail=thumbnail)
+    return headers
 
 
 async def proxy_response(request, upstream):
@@ -458,8 +484,11 @@ async def proxy_response(request, upstream):
                 await response.write(chunk)
         await response.write_eof()
         return response
-    # Only HTML and worker responses were rewritten.
-    copied = [(key, value) for key, value in copied if key.lower() != "content-encoding"]
+    # HOP already excludes Content-Length as on main. The local session does
+    # not auto-decompress; retain Content-Encoding as on main unless the
+    # rewriting client actually decoded the upstream representation.
+    if getattr(request.app.get("http"), "auto_decompress", False):
+        copied = [(key, value) for key, value in copied if key.lower() != "content-encoding"]
     return web.Response(body=body, status=upstream.status, headers=copied)
 
 
@@ -590,7 +619,7 @@ def create_app():
     desktop_origin = os.environ.get("MUNINN_DESKTOP_URL")
     if mode == "authelia" and desktop_origin:
         with contextlib.suppress(ValueError):
-            app["desktop_url"], _ = parse_origin(desktop_origin)
+            app["desktop_url"], _ = parse_desktop_origin(desktop_origin)
         token_file = os.environ.get("MUNINN_DESKTOP_TOKEN_FILE")
         if app["desktop_url"] and token_file:
             app["desktop_token"] = read_desktop_token(token_file)
@@ -603,7 +632,7 @@ def create_app():
     app.router.add_get("/capture/status", client_capture_status)
     if app["desktop_enabled"]:
         async def desktop_context(app):
-            app["desktop_http"] = ClientSession(cookie_jar=DummyCookieJar(), timeout=ClientTimeout(total=30, connect=3, sock_read=60), trust_env=False, auto_decompress=False)
+            app["desktop_http"] = ClientSession(cookie_jar=DummyCookieJar(), timeout=ClientTimeout(total=None, connect=3, sock_read=60), trust_env=False, auto_decompress=False)
             try:
                 yield
             finally:

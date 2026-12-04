@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import quote, urlsplit
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from yarl import URL
@@ -21,8 +22,8 @@ import socket
 from unittest.mock import patch
 from gateway import (
     DESKTOP_BODY_LIMIT, DESKTOP_UNSAFE_RESPONSE, authenticated, boundary, browser_worker,
-    child_environment, config, create_app, desktop_path, internal_identity_headers, proxy,
-    proxy_response, trusted_owner, upstream_headers, validate_request,
+    child_environment, config, create_app, desktop_path, desktop_status, internal_identity_headers,
+    parse_desktop_origin, proxy, proxy_response, trusted_owner, upstream_headers, validate_request,
 )
 from policy import *
 
@@ -177,13 +178,15 @@ class OriginConfigurationTests(unittest.TestCase):
                 self.assertEqual(config(), ("https://muninn-preview.test", "muninn-preview.test"))
         with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": "https://h:8443"}, clear=True):
             self.assertEqual(config(), ("https://h:8443", "h:8443"))
-        with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": "http://100.95.99.39:47871"}, clear=True):
-            self.assertEqual(config(), ("http://100.95.99.39:47871", "100.95.99.39:47871"))
+        for authority in ("localhost", "localhost:47871", "127.0.0.1:47871", "[::1]:47871"):
+            origin = f"http://{authority}"
+            with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
+                self.assertEqual(config(), (origin, authority))
 
     def test_http_hostname_and_malformed_origins_are_rejected(self):
         for origin in ("http://muninn-preview.test", "https://user@preview.test",
-                       "https://preview.test/path", "https://preview.test?x=1",
-                       "https://preview.test:bad"):
+                       "https://preview.test/path", "https://preview.test?x=1", "https://preview.test#fragment",
+                       "http://100.95.99.39:47871", "http://127.9.8.7/", "ftp://preview.test"):
             with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
                 with self.assertRaises(RuntimeError):
                     config()
@@ -204,34 +207,79 @@ class OriginConfigurationTests(unittest.TestCase):
                     self.assertEqual(bool(app["desktop_url"]), expected)
 
 
-    def test_literal_origin_syntax_is_validated_for_both_settings(self):
+    def test_literal_desktop_origin_syntax_is_validated(self):
         for origin in ("https://h/?", "https://h/#", "https://h/./", "https://h/a/../",
                        "https://h/%2e/", "https://h//", "https://h:0", "https://h:",
-                       "https://h:+80", "https://h:8x", "https://h:65536", "https://h:８０", "https://h／other"):
-            with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
+                       "https://h:+80", "https://h:8x", "https://h:65536", "https://h:８０", "https://h／other",
+                       "https://h:bad", "https://h..test", "https://-h.test", "https://h_test",
+                       "https://[::1]junk:443", "https://[::gg]", "https://::1", "https://[fe80::1%25eth0]"):
+            with self.subTest(origin=origin), patch.dict(os.environ, {
+                "MUNINN_WEB_ORIGIN": "https://preview.test", "MUNINN_WEB_AUTH": "authelia",
+                "MUNINN_DESKTOP_URL": origin,
+            }, clear=True):
+                with self.assertRaises(ValueError):
+                    parse_desktop_origin(origin)
+                self.assertEqual(create_app()["desktop_url"], "")
+
+    def test_public_validation_retains_main_slash_and_port_behavior(self):
+        # Main strips all trailing slashes and uses netloc (does not parse its port).
+        for value, expected in (
+            ("https://h//", ("https://h", "h")),
+            ("https://h:bad", ("https://h:bad", "h:bad")),
+            ("https://H:00443/", ("https://H:00443", "h:00443")),
+        ):
+            with self.subTest(value=value), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": value}, clear=True):
+                self.assertEqual(config(), expected)
+        for value in ("https://h/?", "https://h/#", "https://h/./", "https://h/a/../", "https://h/%2e/"):
+            with self.subTest(value=value), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": value}, clear=True):
                 with self.assertRaises(RuntimeError):
                     config()
-                os.environ.update(MUNINN_WEB_ORIGIN="https://preview.test", MUNINN_WEB_AUTH="authelia",
-                                  MUNINN_DESKTOP_URL=origin)
-                self.assertEqual(create_app()["desktop_url"], "")
+        for value in ("https://h:", "https://h:0", "https://h:+80", "https://h:8x", "https://h:65536", "https://h:８０"):
+            with self.subTest(value=value), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": value}, clear=True):
+                self.assertEqual(config(), (value, urlsplit(value).netloc))
+        value = "https://h／other"
+        with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": value}, clear=True):
+            with self.assertRaises(ValueError):
+                config()
+
+    def test_public_ipv6_authority_matches_child_environment_and_health(self):
+        value = "https://[2001:0DB8:0000:0000::0001]:443/"
+        with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": value}, clear=True):
+            origin, authority = config()
+            self.assertEqual(origin, value.rstrip("/"))
+            self.assertEqual(authority, "[2001:0db8:0000:0000::0001]:443")
+            # health.py takes netloc directly; the gateway compares Host case-insensitively.
+            host = urlsplit(value).netloc
+            self.assertEqual(authority, host.lower())
+            validate_request(SimpleNamespace(host=host, method="GET", headers={}), origin, authority)
+            inherited = child_environment(True, os.environ, Path("/unused"))
+            self.assertEqual(inherited["MUNINN_WEB_ORIGIN"], value)
 
     def test_ipv6_authority_and_http_scope(self):
         for origin, expected in (
             ("http://[::1]:47871/", ("http://[::1]:47871", "[::1]:47871")),
             ("https://[2001:db8::1]:8443/", ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443")),
+            ("https://[2001:db8:0::1]:8443/", ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443")),
             ("https://[2001:db8::1]:443/", ("https://[2001:db8::1]:443", "[2001:db8::1]:443")),
             ("http://127.9.8.7/", ("http://127.9.8.7", "127.9.8.7")),
+            ("http://100.64.0.0:47871", ("http://100.64.0.0:47871", "100.64.0.0:47871")),
+            ("http://100.127.255.255", ("http://100.127.255.255", "100.127.255.255")),
         ):
-            with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
-                self.assertEqual(config(), expected)
-                os.environ.update(MUNINN_WEB_ORIGIN="https://preview.test", MUNINN_WEB_AUTH="authelia",
-                                  MUNINN_DESKTOP_URL=origin)
+            with self.subTest(origin=origin), patch.dict(os.environ, {
+                "MUNINN_WEB_ORIGIN": "https://preview.test", "MUNINN_WEB_AUTH": "authelia",
+                "MUNINN_DESKTOP_URL": origin,
+            }, clear=True):
+                self.assertEqual(parse_desktop_origin(origin), expected)
                 self.assertEqual(create_app()["desktop_url"], expected[0])
         for origin in ("http://[::2]", "http://[::ffff:127.0.0.1]", "http://100.128.0.1",
                        "http://100.63.255.255", "http://localhost"):
-            with self.subTest(origin=origin), patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
-                with self.assertRaises(RuntimeError):
-                    config()
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValueError):
+                    parse_desktop_origin(origin)
+                if origin != "http://localhost":
+                    with patch.dict(os.environ, {"MUNINN_WEB_ORIGIN": origin}, clear=True):
+                        with self.assertRaises(RuntimeError):
+                            config()
 
 
 class GatewayAutheliaTests(unittest.TestCase):
@@ -253,8 +301,7 @@ class GatewayAutheliaTests(unittest.TestCase):
 
     def test_desktop_gateway_routes_only_owner_requests_to_fixed_upstream(self):
         self.assertIsNone(desktop_path("GET", '/desktop/api/session'))
-        self.assertEqual(desktop_path("GET", '/desktop/media/tt_7668090902816017671'),
-                         '/media/tt_7668090902816017671')
+        self.assertIsNone(desktop_path("GET", '/desktop/media/tt_7668090902816017671'))
         self.assertEqual(desktop_path("GET", '/desktop/api/entries'), '/api/entries')
         self.assertIsNone(desktop_path("GET", '/desktop/api/session'))
         self.assertIsNone(desktop_path("GET", '/desktop/api//entries'))
@@ -386,6 +433,7 @@ class DesktopTokenFileTests(unittest.TestCase):
 class DesktopBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_early_auth_errors_are_no_store_only_on_enabled_desktop_routes(self):
         for enabled, path in ((True, "/desktop/api/library"), (True, "/api/sources"),
+                              (True, "/desktop/thumb/abcdefghijk"),
                               (False, "/desktop/api/library"), (True, "/api/library")):
             for failure in ("host", "origin", "owner"):
                 with self.subTest(enabled=enabled, path=path, failure=failure):
@@ -408,26 +456,35 @@ class DesktopBoundaryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(error.text, {"host": "Unexpected host", "origin": "Unexpected origin",
                                                   "owner": "Untrusted proxy or owner identity"}[failure])
                     expected = "no-store" if enabled and path != "/api/library" else None
+                    if path.startswith("/desktop/thumb/"):
+                        expected = "private, no-store"
                     self.assertEqual(error.headers.get("Cache-Control"), expected)
+                    self.assertEqual(error.headers.get("Content-Security-Policy"),
+                                     "default-src 'none'; sandbox" if expected else None)
+                    self.assertEqual(error.headers.get("X-Content-Type-Options"), "nosniff" if expected else None)
+                    self.assertEqual(error.headers.get("Cross-Origin-Resource-Policy"), "same-origin" if expected else None)
 
 
 class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.calls = []
         self.status = 200
-        self.headers = {}
+        self.headers = {"Content-Type": "application/json"}
         self.chunks = [b'{"ok":true}']
-        fixture = "offline-fixture"
+        self.read_gate = None
+        self.fixture = "offline-fixture" + "/+="
 
         @contextlib.asynccontextmanager
         async def upstream_request(method, url, *, headers, allow_redirects, **kwargs):
             self.assertFalse(allow_redirects)
-            self.assertTrue(headers.get("Authorization") == "Bearer " + fixture)
+            self.assertTrue(headers.get("Authorization") == "Bearer " + self.fixture)
             self.assertEqual(headers.get("Accept-Encoding"), "identity")
             self.assertNotIn("Cookie", headers)
-            self.calls.append((method, url, headers.get("Range")))
+            self.calls.append((method, url, {name: value for name, value in headers.items() if name != "Authorization"}))
 
             async def iter_chunked(size):
+                if self.read_gate is not None:
+                    await self.read_gate.wait()
                 for chunk in self.chunks:
                     yield chunk
 
@@ -437,8 +494,10 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application(middlewares=[boundary])
         app.update(desktop_enabled=True, origin="https://preview.test", authority="preview.test",
                    auth_mode="authelia", proxy_ips={ipaddress.ip_address("127.0.0.1")},
-                   desktop_url="https://desktop.test", desktop_token=fixture,
+                   desktop_url="https://desktop.test", desktop_token=self.fixture, gateway_secret="local-fixture",
                    desktop_http=SimpleNamespace(request=upstream_request), http=Mock())
+        self.app = app
+        app.router.add_get("/api/sources", desktop_status)
         app.router.add_route("*", "/{tail:.*}", proxy)
         self.client = TestClient(TestServer(app), headers={
             "Host": "preview.test", "Origin": "https://preview.test", "Remote-User": "esben",
@@ -450,18 +509,15 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_method_path_allowlist_before_bearer_is_attached(self):
         allowed = [("GET", "/api/library"), ("GET", "/api/entries"), ("GET", "/api/feeds"),
-                   ("GET", "/api/feeds/latest"), ("GET", "/api/feeds/12"), ("POST", "/api/search"),
-                   ("GET", "/api/video/abcdefghijk"), ("GET", "/api/watch/abcdefghijk"),
-                   ("POST", "/api/watch/tt_7668090902816017671"),
-                   ("GET", "/api/watch/abcdefghijk/playlist.m3u8?job=s31.1"),
-                   ("GET", "/api/watch/abcdefghijk/seg/init.mp4?job=s31.1"),
-                   ("GET", "/api/watch/abcdefghijk/seg/seg_00000.m4s?job=s31.1"),
-                   ("GET", "/media/abcdefghijk.720"), ("HEAD", "/media/abcdefghijk.720"),
-                   ("GET", "/thumb/tt_7668090902816017671"), ("POST", "/api/ingest/playback")]
+                   ("GET", "/api/feeds/latest"), ("GET", "/api/feeds/12?limit=2"), ("POST", "/api/search"),
+                   ("GET", "/api/video/abcdefghijk"), ("GET", "/api/video/tt_7668090902816017671"),
+                   ("GET", "/thumb/tt_7668090902816017671")]
         for method, path in allowed:
             with self.subTest(method=method, path=path):
+                self.headers = {"Content-Type": "image/jpeg" if path.startswith("/thumb/") else "application/json"}
                 async with self.client.request(method, "/desktop" + path) as response:
                     self.assertEqual(response.status, 200)
+                    await response.read()
         self.assertEqual([(method, url) for method, url, _ in self.calls],
                          [(method, URL("https://desktop.test" + path)) for method, path in allowed])
         self.calls.clear()
@@ -476,36 +532,84 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                   ("GET", "/api/watch/abcdefghijk/seg/index.m3u8"),
                   ("GET", "/api/watch/abcdefghijk/seg/seg_.m4s"), ("GET", "/api/watch/tt_123"),
                   ("GET", "/media/foo..bar"), ("POST", "/media/abcdefghijk.720"),
-                  ("HEAD", "/thumb/abcdefghijk"), ("GET", "/discover/thumb/abcdefghijk")]
+                  ("HEAD", "/thumb/abcdefghijk"), ("GET", "/discover/thumb/abcdefghijk"),
+                  ("GET", "/api/watch/abcdefghijk"), ("POST", "/api/watch/tt_7668090902816017671"),
+                  ("GET", "/api/watch/abcdefghijk/playlist.m3u8?job=s31.1"),
+                  ("GET", "/api/watch/abcdefghijk/seg/init.mp4?job=s31.1"),
+                  ("GET", "/api/watch/abcdefghijk/seg/seg_00000.m4s?job=s31.1"),
+                  ("GET", "/media/abcdefghijk.720"), ("HEAD", "/media/abcdefghijk.720"),
+                  ("POST", "/api/ingest/playback"), ("GET", "/api%2Flibrary"),
+                  ("POST", "/api/entries"), ("GET", "/thumb/abcdefghijk/extra")]
         for method, path in denied:
             with self.subTest(method=method, path=path):
                 async with self.client.request(method, URL("/desktop" + path, encoded=True)) as response:
                     self.assertEqual(response.status, 404)
-                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assert_security_headers(response, thumbnail=path.startswith("/thumb/"))
         self.assertEqual(self.calls, [])
 
-    async def test_watch_and_other_text_reject_native_markers_before_sending_bytes(self):
-        watch = "/desktop/api/watch/abcdefghijk"
-        for path, mime, chunks in (
-            (watch, "application/octet-stream", [b'{"url":"/h/ab', b'12/index.m3u8"}']),
-            (watch + "/seg/init.mp4", "video/mp4", [b"/s/AB12/seg.ts"]),
-            (watch + "/playlist.m3u8", "application/vnd.apple.mpegurl", [b"#EXTM3U\n/s/AB12/seg.ts\n"]),
-            ("/desktop/api/entries", "application/json", [b'{"url":"https://h/play?token=fixture"}']),
-            ("/desktop/thumb/abcdefghijk", "text/plain", [b"Bea", b"rer fixture"]),
-            ("/desktop/media/abcdefghijk.720", "audio/x-mpegurl", [b"#EXTM3U\n/h/ab12/init.mp4\n"]),
-            (watch, "application/json", [rb'{"url":"\/s\/ab12\u002Findex.m3u8"}']),
-            (watch, "application/json", [b'{"url":"%2Fh%2FAB12%2Findex.m3u8"}']),
+    def assert_security_headers(self, response, *, thumbnail=False):
+        self.assertEqual(response.headers["Cache-Control"], "private, no-store" if thumbnail else "no-store")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["Cross-Origin-Resource-Policy"], "same-origin")
+        self.assertEqual(response.headers["Content-Security-Policy"], "default-src 'none'; sandbox")
+
+    async def assert_unsafe_response(self, path, *, thumbnail=False):
+        async with self.client.get(path) as response:
+            self.assertEqual(response.status, 502)
+            self.assertEqual(await response.text(), DESKTOP_UNSAFE_RESPONSE)
+            self.assert_security_headers(response, thumbnail=thumbnail)
+
+    async def test_json_rejects_native_markers_before_sending_bytes(self):
+        for chunks in (
+            [b'{"url":"/h/ab', b'12/index.m3u8"}'],
+            [b'{"url":"/s/AB12/seg.ts"}'],
+            [b'{"url":"https://h/play?token=fixture"}'],
+            [b'{"text":"Bea', b'rer fixture"}'],
+            [rb'{"url":"\/s\/ab12\u002Findex.m3u8"}'],
+            [b'{"url":"%2Fh%2FAB12%2Findex.m3u8"}'],
         ):
-            with self.subTest(path=path, mime=mime):
-                self.headers = {"Content-Type": mime}
-                self.chunks = chunks
-                async with self.client.get(path) as response:
-                    self.assertEqual(response.status, 502)
-                    self.assertEqual(await response.text(), DESKTOP_UNSAFE_RESPONSE)
-                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.chunks = chunks
+            await self.assert_unsafe_response("/desktop/api/entries")
+
+    async def test_json_rejects_the_configured_bearer_without_a_url_marker(self):
+        for representation in (self.fixture, quote(self.fixture, safe=""), quote(self.fixture, safe="").lower(),
+                               self.fixture.replace("/", r"\/")):
+            body = ('{"description":"' + representation + '"}').encode("ascii")
+            self.chunks = [body[:22], body[22:]]
+            await self.assert_unsafe_response("/desktop/api/video/abcdefghijk")
+        self.status = 404
+        await self.assert_unsafe_response("/desktop/api/video/abcdefghijk")
+
+    async def test_json_strips_range_and_validators_and_rejects_partial_responses(self):
+        headers = {"Range": "bytes=0-4", "If-Range": '"edition"', "If-None-Match": '"edition"',
+                   "If-Modified-Since": "Wed, 01 Jan 2025 00:00:00 GMT", "Accept": "application/json"}
+        async with self.client.get("/desktop/api/library", headers=headers) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"ok": True})
+        forwarded = CIMultiDict(self.calls[-1][2])
+        for name in headers.keys() - {"Accept"}:
+            self.assertNotIn(name, forwarded)
+        self.assertEqual(forwarded["Accept"], headers["Accept"])
+        for self.status in (206, 416):
+            self.headers["Content-Range"] = "bytes 0-4/10" if self.status == 206 else "bytes */10"
+            await self.assert_unsafe_response("/desktop/api/library")
+
+    async def test_response_mime_must_match_the_route(self):
+        for thumbnail, path in ((False, "/desktop/api/library"), (True, "/desktop/thumb/abcdefghijk")):
+            other_route_mime = "application/json" if thumbnail else "image/jpeg"
+            for mime in ("text/html", "text/plain", "image/svg+xml", "application/octet-stream",
+                         "application/vnd.apple.mpegurl", "audio/x-mpegurl", "video/mp4", other_route_mime,
+                         "application/json; bogus=foo", "application/json; charset=utf-8, text/html", None):
+                with self.subTest(path=path, mime=mime):
+                    self.headers = {} if mime is None else {"Content-Type": mime}
+                    await self.assert_unsafe_response(path, thumbnail=thumbnail)
+        self.headers = CIMultiDict([("Content-Type", "application/json"), ("Content-Type", "text/html")])
+        await self.assert_unsafe_response("/desktop/api/library")
+        self.headers = {"Content-Type": "application/json", "Connection": "Content-Type"}
+        await self.assert_unsafe_response("/desktop/api/library")
 
     async def test_text_body_size_and_encoding_fail_closed(self):
-        path = "/desktop/api/watch/abcdefghijk"
+        path = "/desktop/api/video/abcdefghijk"
         self.chunks = [b"x" * (DESKTOP_BODY_LIMIT // 2)] * 2
         async with self.client.get(path) as response:
             self.assertEqual(response.status, 200)
@@ -514,24 +618,23 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.get(path) as response:
             self.assertEqual(response.status, 502)
             self.assertEqual(await response.text(), DESKTOP_UNSAFE_RESPONSE)
-        self.headers = {"Content-Encoding": "gzip"}
+        self.headers["Content-Encoding"] = "gzip"
         self.chunks = [gzip.compress(b'{"url":"/h/ab12/playlist.m3u8"}')]
         async with self.client.get(path) as response:
             self.assertEqual(response.status, 502)
             self.assertEqual(await response.text(), DESKTOP_UNSAFE_RESPONSE)
 
-    async def test_token_free_watch_response_and_playlist_are_forwarded_unchanged(self):
-        path = "/desktop/api/watch/abcdefghijk"
-        for suffix, mime, body in (
-            ("", "application/json", b'{"hls_url":"/api/watch/abcdefghijk/playlist.m3u8?job=s31.1"}'),
-            ("/playlist.m3u8", "application/vnd.apple.mpegurl", b"#EXTM3U\nseg/seg_00000.m4s?job=s31.1\n"),
+    async def test_token_free_metadata_is_forwarded_unchanged_with_correct_framing(self):
+        for path, mime, body in (
+            ("/api/video/abcdefghijk", "application/json", b'{"id":"abcdefghijk"}'),
+            ("/api/feeds/12", "application/json; charset=utf-8", b'{"entries":[]}'),
         ):
             self.headers = {"Content-Type": mime, "Content-Length": "999", "Cache-Control": "public"}
             self.chunks = [body]
-            async with self.client.get(path + suffix) as response:
+            async with self.client.get("/desktop" + path) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.headers["Content-Type"], mime)
-                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assert_security_headers(response)
                 self.assertEqual(response.headers["Content-Length"], str(len(body)))
                 self.assertEqual(await response.read(), body)
 
@@ -539,45 +642,129 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         blocked = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Credentials": "true",
                    "Clear-Site-Data": '"*"', "Refresh": "0;url=https://other.test", "Set-Cookie": "x=y",
                    "Location": "https://other.test", "WWW-Authenticate": "Basic", "Link": "<https://other.test>",
-                   "Content-Disposition": "attachment", "Server": "upstream-server", "X-Custom": "drop"}
-        self.headers = {**blocked, "Content-Type": "application/json", "Connection": "ETag", "ETag": '"drop"',
+                   "Content-Disposition": "attachment", "Server": "upstream-server", "X-Custom": "drop",
+                   "Expires": "Thu, 01 Jan 2037 00:00:00 GMT", "Pragma": "cache", "ETag": '"drop"',
+                   "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT", "Accept-Ranges": "bytes"}
+        self.headers = {**blocked, "Content-Type": "application/json", "Connection": "ETag",
+                        "Cache-Control": "public, max-age=3600", "Content-Security-Policy": "default-src *",
                         "X-Content-Type-Options": "upstream", "Cross-Origin-Resource-Policy": "cross-origin"}
         async with self.client.get("/desktop/api/library") as response:
             self.assertEqual(response.status, 200)
             for header in (blocked.keys() - {"Server"}) | {"ETag", "Connection"}:
                 self.assertNotIn(header, response.headers)
             self.assertNotEqual(response.headers.get("Server"), "upstream-server")
-            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
-            self.assertEqual(response.headers["Cross-Origin-Resource-Policy"], "same-origin")
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assert_security_headers(response)
 
-    async def test_media_and_thumbnails_keep_binary_bytes_and_range_headers(self):
+    async def test_thumbnails_keep_binary_bytes_but_not_upstream_cache_headers(self):
         body = b"\x00/h/ab12/\xff" + b"\x00" * DESKTOP_BODY_LIMIT
         self.chunks = [body]
-        self.status = 206
-        end = len(body) - 1
-        self.headers = {"Content-Type": "video/mp4", "Content-Length": str(len(body)),
-                        "Content-Range": f"bytes 0-{end}/{len(body) + 1}", "Accept-Ranges": "bytes",
-                        "ETag": '"edition"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT",
-                        "Cache-Control": "private, max-age=60", "Refresh": "0"}
-        for method in ("GET", "HEAD"):
-            async with self.client.request(method, "/desktop/media/abcdefghijk.720",
-                                           headers={"Range": f"bytes=0-{end}"}) as response:
-                self.assertEqual(response.status, 206)
-                for key in self.headers.keys() - {"Refresh"}:
-                    self.assertEqual(response.headers[key], self.headers[key])
-                self.assertNotIn("Refresh", response.headers)
-                self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
-                self.assertEqual(response.headers["Cross-Origin-Resource-Policy"], "same-origin")
-                self.assertEqual(await response.read(), body if method == "GET" else b"")
-                self.assertEqual(self.calls[-1][2], f"bytes=0-{end}")
-        self.status = 200
-        self.headers = {"Content-Type": "image/jpeg", "Content-Length": str(len(body))}
-        async with self.client.get("/desktop/thumb/abcdefghijk") as response:
-            self.assertEqual(response.status, 200)
-            self.assertEqual(await response.read(), body)
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
-            self.assertEqual(self.calls[-1][1].path, "/thumb/abcdefghijk")
+        for mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+            self.headers = {"Content-Type": mime, "Content-Length": str(len(body)),
+                            "ETag": '"edition"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT",
+                            "Expires": "Thu, 01 Jan 2037 00:00:00 GMT", "Pragma": "cache",
+                            "Cache-Control": "public, max-age=60", "Refresh": "0"}
+            async with self.client.get("/desktop/thumb/abcdefghijk") as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["Content-Type"], mime)
+                self.assertEqual(response.headers["Content-Length"], str(len(body)))
+                self.assertEqual(await response.read(), body)
+                self.assert_security_headers(response, thumbnail=True)
+                for key in self.headers.keys() - {"Content-Type", "Content-Length", "Cache-Control"}:
+                    self.assertNotIn(key, response.headers)
+                self.assertEqual(self.calls[-1][1].path, "/thumb/abcdefghijk")
+
+    async def test_sources_reports_connectivity_without_playback_capabilities(self):
+        @contextlib.asynccontextmanager
+        async def upstream_get(url, *, headers, allow_redirects, timeout):
+            self.assertEqual(url, URL("https://desktop.test/api/library"))
+            self.assertTrue(headers.get("Authorization") == "Bearer " + self.fixture)
+            self.assertFalse(allow_redirects)
+            yield SimpleNamespace(status=self.status, content=SimpleNamespace(read=AsyncMock(return_value=b"{}")))
+
+        self.app["desktop_http"].get = upstream_get
+        for self.status, state in ((200, "available"), (401, "auth-failure"), (503, "unreachable")):
+            async with self.client.get("/api/sources") as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(await response.json(), {"source": "desktop", "status": state})
+                self.assert_security_headers(response)
+
+    async def test_unprefixed_playback_still_uses_local_core_without_a_browser_session(self):
+        calls = []
+
+        @contextlib.asynccontextmanager
+        async def local_request(method, url, *, headers, allow_redirects, **kwargs):
+            calls.append((method, url))
+            self.assertFalse(allow_redirects)
+            self.assertNotIn("Authorization", headers)
+            self.assertNotIn("Cookie", headers)
+            self.assertIn("X-Muninn-Gateway-Auth", headers)
+
+            async def iter_chunked(size):
+                yield b"local"
+
+            yield SimpleNamespace(status=200, headers=CIMultiDict(),
+                                  content=SimpleNamespace(iter_chunked=iter_chunked))
+
+        self.app["http"].request = local_request
+        # Only the loopback Core receives internal gateway auth, even when
+        # the video ID came from a desktop metadata response.
+        paths = (("GET", "/api/watch/abcdefghijk"), ("POST", "/api/watch/abcdefghijk"),
+                 ("GET", "/api/watch/abcdefghijk/playlist.m3u8"), ("GET", "/media/abcdefghijk.720"),
+                 ("POST", "/api/ingest/playback"))
+        with patch("gateway.authenticated", new_callable=AsyncMock) as session_check:
+            for method, path in paths:
+                async with self.client.request(method, path) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await response.read(), b"local")
+            session_check.assert_not_awaited()
+        self.assertEqual(calls, [(method, "http://127.0.0.1:47872" + path) for method, path in paths])
+        self.assertEqual(self.calls, [])
+
+    async def test_deadline_before_headers_returns_504(self):
+        self.read_gate = asyncio.Event()
+        with patch("gateway.DESKTOP_JSON_DEADLINE", 0.05):
+            async with asyncio.timeout(2), self.client.get("/desktop/api/library") as response:
+                self.assertEqual(response.status, 504)
+                self.assertEqual(await response.text(), "Desktop source timed out")
+                self.assert_security_headers(response)
+
+    async def test_thumbnail_deadline_aborts_transport_on_stalled_upstream_read(self):
+        self.headers = {"Content-Type": "image/jpeg"}
+        self.read_gate = asyncio.Event()
+        transport = Mock()
+        request = make_mocked_request("GET", "/desktop/thumb/abcdefghijk", app=self.app, transport=transport)
+        request.read = AsyncMock(return_value=b"")
+        response = Mock(prepared=True, prepare=AsyncMock(), write=AsyncMock(), write_eof=AsyncMock())
+        with (patch("gateway.web.StreamResponse", return_value=response),
+              patch("gateway.DESKTOP_THUMBNAIL_DEADLINE", 0.05)):
+            self.assertIs(await asyncio.wait_for(proxy(request), 2), response)
+        response.prepare.assert_awaited_once_with(request)
+        response.write.assert_not_awaited()
+        response.write_eof.assert_not_awaited()
+        transport.abort.assert_called_once_with()
+
+    async def test_deadline_aborts_transport_on_stalled_downstream_writes(self):
+        for thumbnail in (False, True):
+            path = "/desktop/thumb/abcdefghijk" if thumbnail else "/desktop/api/library"
+            self.headers = {"Content-Type": "image/jpeg" if thumbnail else "application/json"}
+            transport = Mock()
+            request = make_mocked_request("GET", path, app=self.app, transport=transport)
+
+            async def stall(_chunk):
+                await asyncio.Event().wait()
+
+            response = Mock(prepared=False, prepare=AsyncMock(), write=AsyncMock(side_effect=stall),
+                            write_eof=AsyncMock())
+            request.read = AsyncMock(return_value=b"")
+            with (patch("gateway.web.StreamResponse", return_value=response),
+                  patch("gateway.DESKTOP_JSON_DEADLINE", 0.05),
+                  patch("gateway.DESKTOP_THUMBNAIL_DEADLINE", 0.05)):
+                result = await asyncio.wait_for(proxy(request), 2)
+            self.assertIs(result, response)
+            response.prepare.assert_awaited_once_with(request)
+            response.write.assert_awaited_once_with(self.chunks[0])
+            response.write_eof.assert_not_awaited()
+            transport.abort.assert_called_once_with()
 
 
 class DesktopDisabledAppTests(unittest.IsolatedAsyncioTestCase):
@@ -632,6 +819,8 @@ class RewrittenProxyHeadersTests(unittest.IsolatedAsyncioTestCase):
             async def text(self): return "abc"
             async def read(self): return b"abc"
         class Http:
+            auto_decompress = True
+
             def request(self, *args, **kwargs):
                 class Context:
                     async def __aenter__(self): return Upstream()
@@ -656,33 +845,10 @@ class RewrittenProxyHeadersTests(unittest.IsolatedAsyncioTestCase):
         # Content-Length is computed when aiohttp prepares the response for the
         # wire, not when proxy_response() constructs its unprepared response.
 
-        class Upstream:
-            status = 200
-            headers = CIMultiDict({"Content-Length": "3", "Content-Encoding": "gzip",
-                                   "Content-Type": "text/plain"})
-
-            class Content:
-                async def iter_chunked(self, size):
-                    yield b"abc"
-
-            content = Content()
-            async def text(self): return "abc"
-            async def read(self): return b"abc"
-
-        class Http:
-            def request(self, *args, **kwargs):
-                class Context:
-                    async def __aenter__(self): return Upstream()
-                    async def __aexit__(self, *args): return False
-                return Context()
-
-        async def handler(request):
-            request.app.update(http=Http(), auth_mode="token", authority="preview.test",
-                               client_proxy=True, core_revision=b"test", covers=OrderedDict())
-            return await proxy(request)
-
         app = web.Application()
-        app.router.add_get("/{tail:.*}", handler)
+        app.update(http=Http(), auth_mode="token", authority="preview.test",
+                   client_proxy=True, core_revision=b"test", covers=OrderedDict())
+        app.router.add_get("/{tail:.*}", proxy)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -722,6 +888,38 @@ class DisabledGatewayCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         transport.abort.assert_not_called()
         response.write.assert_awaited_once_with(b"data")
         response.write_eof.assert_not_awaited()
+
+    async def test_local_html_and_worker_keep_main_headers_without_auto_decompression(self):
+        upstream_text = {
+            "/app/": "<html><head></head><body>Library</body></html>",
+            "/app/index.html": "<html><head></head><body>Library</body></html>",
+            "/app/sw.js": 'const CACHE = "muninn-pwa-shell-v2"; const SHELL = [];',
+        }
+
+        async def handler(request):
+            text = upstream_text[request.path]
+            upstream = SimpleNamespace(status=200, text=AsyncMock(return_value=text), headers=CIMultiDict({
+                "Content-Length": str(len(text)), "Content-Encoding": "gzip",
+                "Content-Type": "text/javascript" if request.path.endswith(".js") else "text/html",
+                "X-Core-Test": "preserved",
+            }))
+            return await proxy_response(request, upstream)
+
+        app = web.Application()
+        app.update(http=SimpleNamespace(auto_decompress=False), core_revision=b"test", client_proxy=True)
+        app.router.add_get("/app/{tail:.*}", handler)
+        # The fake advertises encoding without compressing its text so this test
+        # can compare the main-compatible headers independently of decoding.
+        async with TestClient(TestServer(app), auto_decompress=False) as client:
+            for path, text in upstream_text.items():
+                async with client.get(path) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers["Content-Encoding"], "gzip")
+                    self.assertEqual(response.headers["X-Core-Test"], "preserved")
+                    body = await response.read()
+                    self.assertNotEqual(body, text.encode())
+                    self.assertIn(b"/app/discovery.js", body)
+                    self.assertEqual(response.headers["Content-Length"], str(len(body)))
 
     async def test_compressed_local_feed_preserves_original_encoding_bytes_and_length(self):
         body = gzip.compress(b'{"items":[]}')
