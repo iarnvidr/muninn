@@ -110,7 +110,12 @@ pub struct Streams {
     /// Why a running entry was asked to stop (`preempted`, `source_switch`, ...); absent means the user.
     pub cancel_causes: Mutex<HashMap<String, &'static str>>,
     pub tuning: Mutex<StreamTuning>,
+    #[cfg(test)]
+    before_web_claim: Mutex<Option<BeforeWebClaim>>,
 }
+
+#[cfg(test)]
+type BeforeWebClaim = Box<dyn FnOnce() + Send>;
 
 /// What went wrong in one attempt.
 #[derive(Debug, Clone)]
@@ -582,10 +587,10 @@ impl Core {
 
     /// Explicit playback outranks speculative background downloads: when the concurrency budget is
     /// spent, stop the newest speculative ones (they are queued again and resume later).
-    fn preempt_speculative(&self) -> usize {
+    fn preempt_speculative(&self, unregistered: usize) -> usize {
         let concurrency = self.video.settings().download_concurrency as usize;
         let running: Vec<(String, Arc<RunningJob>)> = self.running.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let over = (running.len() + 1).saturating_sub(concurrency);
+        let over = (running.len() + unregistered).saturating_sub(concurrency);
         if over == 0 {
             return 0;
         }
@@ -677,16 +682,15 @@ impl Core {
                 return Ok(job);
             }
         }
-        let preempted = if allow_preemption { self.preempt_speculative() } else { 0 };
+        let preempted = if allow_preemption && !web { self.preempt_speculative(1) } else { 0 };
         let _ = std::fs::remove_dir_all(&hls_dir);
         std::fs::create_dir_all(&hls_dir)?;
-        let running_jobs = self.running_count();
-        let publish = || {
+        let publish = |running_jobs: usize, preempted: usize| {
             self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(video_id.to_string(), job.clone());
             self.clear_web_start_error(video_id);
             self.stream_event("info", "stream.start", &job, json!({"origin":"explicit","variant":variant,"audio_only":audio_only,"active_streams":active,"queue_position":active,"running_jobs":running_jobs,"concurrency":settings.download_concurrency,"preempted_background":preempted}));
         };
-        if !web { publish(); }
+        if !web { publish(self.running_count(), preempted); }
         // Make the entry visible right away (status downloading) so the UI, the disk caps and the rules see it.
         let decision = retention_for_request(&self.video.rules(), &facts);
         let origin = if old.as_ref().is_some_and(|entry| entry.origin == "background-tab") { "background-tab" } else { "play" };
@@ -698,9 +702,18 @@ impl Core {
         row.rule = decision.rule.clone();
         row.expires_at = self.retention_expiry(self.now(), decision.retention_days);
         row.status = STATUS_DOWNLOADING.into();
-        if web {
-            self.video.insert_or_replace_entry(&row, old.is_some())?;
-            publish();
+        let claim = if web {
+            #[cfg(test)]
+            if let Some(before_claim) = self.streams.before_web_claim.lock().unwrap().take() {
+                before_claim();
+            }
+            // Hold the scheduler's ownership lock from the check through commit and registration.
+            let claim = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if claim.contains_key(&id) {
+                return Err(Error::Conflict("Muninn is already caching this download; try again in a moment".into()));
+            }
+            self.video.insert_or_replace_entry(&row, old.as_ref())?;
+            Some(claim)
         } else {
             if let Some(old) = old {
                 // A failed or canceled earlier try (or an index row whose file is gone): start over on the
@@ -709,9 +722,18 @@ impl Core {
                 self.video.delete_entry(&old.id)?;
             }
             self.video.insert_entry(&row)?;
-        }
+            None
+        };
         let running = Arc::new(RunningJob { cancel: false.into(), started_at: self.now() });
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), running.clone());
+        let mut claim = claim.unwrap_or_else(|| self.running.lock().unwrap_or_else(|e| e.into_inner()));
+        let running_jobs = claim.len();
+        claim.insert(id.clone(), running.clone());
+        drop(claim);
+        if web {
+            // The directory is ready and the row is committed. This job is already counted.
+            let preempted = if allow_preemption { self.preempt_speculative(0) } else { 0 };
+            publish(running_jobs, preempted);
+        }
         self.stream_event("info", "stream.admitted", &job, json!({"origin":"explicit","queue_position":0}));
         if self.is_offline() {
             self.offline_paused.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone());
@@ -1910,6 +1932,109 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             }
             Err("canceled".into())
         }
+    }
+
+    #[test]
+    fn web_watch_does_not_replace_a_download_that_completes_during_admission() {
+        use std::sync::mpsc;
+
+        struct FinishingDownload(Mutex<mpsc::Receiver<()>>);
+        impl Runner for FinishingDownload {
+            fn run(&self, spec: &JobSpec, events: &mut dyn FnMut(Event), _: &AtomicBool) -> std::result::Result<(), String> {
+                // Publish the final path before completion so eligibility hinges on status, not a path change.
+                events(Event::Info { format_id: "single".into(), height: Some(360), ext: "mp4".into(), expected_bytes: Some(8) });
+                self.0.lock().unwrap().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+                let path = spec.out_dir.join(format!("{}.mp4", spec.entry_id));
+                std::fs::write(&path, b"complete").map_err(|e| e.to_string())?;
+                events(Event::Done { height: Some(360), ext: "mp4".into(), path: path.display().to_string() });
+                Ok(())
+            }
+        }
+
+        // TikTok watch metadata is supplied by capture; do not launch a metadata worker.
+        let id = "tt_123456789012345";
+        let (finish, gate) = mpsc::channel();
+        let r = rig("exit 1", FFMPEG_OK, Some(Arc::new(FinishingDownload(Mutex::new(gate)))));
+        let core = &r.core;
+        let mut settings = core.video.settings();
+        settings.watch_height = 360;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        let mut row = EntryRow::new(id, "360", "360", "manual", core.now());
+        row.protected = true;
+        core.video.insert_entry(&row).unwrap();
+        core.start_queued();
+        let path = core.paths.library_dir.join(format!("{}.mp4", row.id));
+        wait_for("regular worker to publish its output path", || {
+            let incumbent = core.video.get_entry(&row.id).unwrap().unwrap();
+            incumbent.status == STATUS_DOWNLOADING && incumbent.file_path.as_deref() == path.to_str()
+        });
+
+        // Let the regular worker complete and release its claim after Watch has
+        // checked the incumbent but before Watch tries to replace the row.
+        let weak = Arc::downgrade(core);
+        let entry = row.id.clone();
+        *core.streams.before_web_claim.lock().unwrap() = Some(Box::new(move || {
+            let core = weak.upgrade().unwrap();
+            assert!(core.is_running(&entry));
+            finish.send(()).unwrap();
+            wait_for("regular worker to release its claim", || !core.is_running(&entry));
+            assert!(core.video.get_entry(&entry).unwrap().unwrap().is_complete());
+        }));
+        let opened = core.watch_open_for_web(id, false).unwrap();
+        let playback = &opened["playback"];
+        assert_eq!(playback["state"], "cached");
+        assert_eq!(playback["kind"], "file");
+        assert_eq!(playback["entry_id"].as_str(), Some(row.id.as_str()));
+        assert_eq!(playback["ready"], true);
+        let saved = core.video.get_entry(&row.id).unwrap().unwrap();
+        assert!(saved.is_complete() && saved.protected);
+        assert_eq!(saved.file_path.as_deref(), path.to_str());
+        assert_eq!(std::fs::read(path).unwrap().as_slice(), b"complete");
+        assert!(core.stream_job(id).is_none());
+        assert_eq!(core.running_count(), 0);
+        assert_eq!(r.ytdlp_calls(), 0);
+    }
+
+    #[test]
+    fn web_watch_write_failure_does_not_preempt_a_speculative_download() {
+        let runner = Arc::new(Endless(AtomicUsize::new(0)));
+        let r = rig("exit 1", FFMPEG_OK, Some(runner.clone()));
+        let core = &r.core;
+        let mut settings = core.video.settings();
+        settings.download_concurrency = 1;
+        settings.auto_prefetch = true;
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+        let speculative = EntryRow::new("bbbbbbbbbbb", "360", "360", "prefetch", core.now());
+        core.video.insert_entry(&speculative).unwrap();
+        core.start_queued();
+        wait_for("speculative download running", || runner.0.load(Ordering::SeqCst) == 1);
+        let worker = core.running.lock().unwrap().get(&speculative.id).unwrap().clone();
+        let partial = core.paths.video_dir.join(format!("{}.mp4.part", speculative.id));
+        std::fs::write(&partial, b"partial").unwrap();
+
+        let id = "tt_123456789012345";
+        let db = rusqlite::Connection::open(core.paths.db_dir.join("video.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_watch_entry BEFORE INSERT ON entries WHEN NEW.video_id = '{id}'
+             BEGIN SELECT RAISE(ABORT, 'entry write blocked'); END;"
+        )).unwrap();
+        let opened = core.watch_open_for_web(id, true).unwrap();
+        let canceled = worker.cancel.load(Ordering::SeqCst);
+        let running = core.is_running(&speculative.id);
+        let row = core.video.get_entry(&speculative.id).unwrap().unwrap();
+        let partial_exists = partial.exists();
+        core.shutdown();
+        wait_for("speculative download shutdown", || !core.is_running(&speculative.id));
+
+        assert_eq!(opened["playback"]["state"], "error");
+        assert!(opened["playback"]["error"].as_str().is_some_and(|s| s.contains("entry write blocked")));
+        assert!(core.stream_job(id).is_none());
+        assert!(!canceled && running, "a refused Watch must leave the speculative worker running");
+        assert_eq!(row.status, STATUS_DOWNLOADING, "the speculative entry must not be requeued");
+        assert!(partial_exists, "the worker's partial output must survive the refused Watch");
+        assert!(r.events("download.preempted").is_empty());
     }
 
     #[test]

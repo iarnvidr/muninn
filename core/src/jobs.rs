@@ -108,17 +108,22 @@ impl Core {
             }
             // Admission: make room under both disk caps or fail the job with a clear reason.
             let estimate = estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
-            match self.enforce_caps(estimate) {
-                Ok(0) => {}
-                Ok(short) => {
-                    let msg = format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1);
-                    let _ = self.video.set_status(&entry.id, STATUS_FAILED, Some(&msg), self.now());
-                    continue;
-                }
-                Err(_) => continue,
+            let Ok(short) = self.enforce_caps(estimate) else { continue };
+            // Watch commits its replacement and registers under the same lock.
+            // The queue snapshot may be stale even if the entry has no owner now.
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if running.contains_key(&entry.id) || !self.video.get_entry(&entry.id).ok().flatten()
+                .is_some_and(|row| row.status == STATUS_QUEUED && row.origin != "background-tab") {
+                continue;
+            }
+            if short > 0 {
+                let msg = format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1);
+                let _ = self.video.set_status(&entry.id, STATUS_FAILED, Some(&msg), self.now());
+                continue;
             }
             let job = Arc::new(RunningJob { cancel: false.into(), started_at: self.now() });
-            self.running.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.id.clone(), job.clone());
+            running.insert(entry.id.clone(), job.clone());
+            drop(running);
             if self.is_offline() {
                 self.offline_paused.lock().unwrap_or_else(|e|e.into_inner()).insert(entry.id.clone());
                 job.cancel.store(true, Ordering::SeqCst);
@@ -129,14 +134,17 @@ impl Core {
             let id = entry.id.clone();
             if std::thread::Builder::new().name(format!("muninn-job-{id}")).spawn(move || {
                 core.run_job(&id, runner.as_ref(), &job);
-                core.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                // After the registration is gone, so a late cancel cannot leave a stale cause behind.
-                core.streams.cancel_causes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                {
+                    let mut running = core.running.lock().unwrap_or_else(|e| e.into_inner());
+                    running.remove(&id);
+                    core.streams.cancel_causes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                }
                 core.wake_scheduler();
             }).is_err()
             {
-                self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.id);
+                let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = self.video.set_status(&entry.id, STATUS_QUEUED, None, self.now());
+                running.remove(&entry.id);
             }
         }
     }

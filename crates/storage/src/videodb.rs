@@ -215,16 +215,26 @@ impl VideoDb {
         Ok(())
     }
 
-    /// Insert an entry, optionally replacing the incumbent without losing it on failure.
-    pub fn insert_or_replace_entry(&self, e: &EntryRow, replace_incumbent: bool) -> Result<()> {
+    /// Insert an entry, replacing an observed incumbent only if its state still matches.
+    /// A complete incumbent is eligible only when its file is missing.
+    pub fn insert_or_replace_entry(&self, e: &EntryRow, incumbent: Option<&EntryRow>) -> Result<()> {
         let mut db = self.lock();
         let tx = db.transaction()?;
         let mut row = e.clone();
-        if replace_incumbent {
+        if let Some(old) = incumbent {
+            if old.is_complete() && old.file_path.as_deref().is_some_and(|p| Path::new(p).exists()) {
+                return Err(Error::Conflict("this video is already cached".into()));
+            }
+            // Compare against the observed state so a newly completed download is not replaced.
             let protected: Option<bool> = tx.query_row(
-                "DELETE FROM entries WHERE id = ?1 RETURNING protected", [e.id.as_str()], |r| r.get(0),
+                "DELETE FROM entries WHERE id = ?1 AND status = ?2 AND file_path IS ?3 RETURNING protected",
+                params![e.id, old.status, old.file_path], |r| r.get(0),
             ).optional()?;
-            row.protected = protected.unwrap_or(row.protected);
+            if let Some(protected) = protected {
+                row.protected = protected;
+            } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)", [e.id.as_str()], |r| r.get::<_, bool>(0))? {
+                return Err(Error::Conflict("the cache entry changed while starting playback; try again".into()));
+            }
         }
         if Self::insert_row(&tx, &row)? != 1 {
             return Err(Error::other("replacement entry was not inserted"));
@@ -478,9 +488,10 @@ mod tests {
         let mut row = EntryRow::new("dQw4w9WgXcQ", "audio", "audio", "play", 1);
         row.protected = true;
         db.insert_entry(&row).unwrap();
+        let incumbent = row.clone();
         row.protected = false;
         row.status = STATUS_DOWNLOADING.into();
-        db.insert_or_replace_entry(&row, true).unwrap();
+        db.insert_or_replace_entry(&row, Some(&incumbent)).unwrap();
         row.protected = true;
         assert_eq!(db.get_entry(&row.id).unwrap(), Some(row));
     }
