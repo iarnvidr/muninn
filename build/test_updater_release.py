@@ -1,4 +1,4 @@
-import json, unittest, sys, tempfile
+import json, unittest, sys, tempfile, os
 from pathlib import Path
 import subprocess
 sys.path.insert(0, str(Path(__file__).parent))
@@ -30,10 +30,19 @@ class UpdaterReleaseTests(unittest.TestCase):
             command = [sys.executable, str(Path(__file__).parent / "updater_release.py"),
                        "generate", "1.2.3", "https://github.com/o/r/releases/download/v1.2.3/Muninn.app.tar.gz",
                        "signed", str(output), "--notes-dir", str(notes)]
-            subprocess.run(command, check=True)
+            unset_env = os.environ.copy()
+            unset_env.pop("SOURCE_DATE", None)
+            subprocess.run(command, env=unset_env, check=True)
             feed = json.loads(output.read_text())
             self.assertEqual(feed["notes"], note)
             self.assertIsNone(feed["pub_date"])
+            empty_cli = subprocess.run(command + ["--source-date", ""], capture_output=True, text=True)
+            self.assertNotEqual(empty_cli.returncode, 0)
+            self.assertIn("pub_date", empty_cli.stderr)
+            empty_env = dict(os.environ, SOURCE_DATE="")
+            env_result = subprocess.run(command, env=empty_env, capture_output=True, text=True)
+            self.assertNotEqual(env_result.returncode, 0)
+            self.assertIn("pub_date", env_result.stderr)
             subprocess.run(command + ["--source-date", "2025-03-04T05:06:07Z"], check=True)
             feed = json.loads(output.read_text())
             self.assertEqual(feed["pub_date"], "2025-03-04T05:06:07Z")
@@ -53,9 +62,9 @@ class UpdaterReleaseTests(unittest.TestCase):
             read_text.assert_not_called()
 
     def test_empty_and_invalid_source_dates_are_rejected(self):
-        for pub_date in ("", "not-a-date"):
+        for pub_date in ("", "not-a-date", "2025-03-04", "2025-03-04T05:06:07"):
             with self.subTest(pub_date=pub_date):
-                with self.assertRaisesRegex(ValueError, "pub_date must be RFC 3339 text"):
+                with self.assertRaisesRegex(ValueError, "pub_date must be an RFC 3339 UTC timestamp"):
                     make_feed("1.2.3", "https://example/Muninn.app.tar.gz", "signed", pub_date)
 
     def test_path_and_signature_requirements(self):

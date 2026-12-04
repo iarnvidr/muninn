@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 MAX_NOTES_SIZE = 16 * 1024
 RELEASE_URL = "https://github.com/iarnvidr/muninn/releases/tag/v{}"
+RFC3339_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00)$")
 
 def stable(version):
     return bool(SEMVER.fullmatch(version))
@@ -63,11 +64,12 @@ def make_feed(version, url, signature, pub_date=None, notes_dir=None):
     if not stable(version): raise ValueError("release version must be stable SemVer without preview/prerelease/build metadata")
     if not isinstance(url, str) or not isinstance(signature, str): raise ValueError("HTTPS URL and signature required")
     if pub_date is not None:
+        if not isinstance(pub_date, str) or not RFC3339_UTC.fullmatch(pub_date):
+            raise ValueError("pub_date must be an RFC 3339 UTC timestamp")
         try:
             parsed = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
-        except (ValueError, AttributeError) as exc:
-            raise ValueError("pub_date must be RFC 3339 text") from exc
-        if parsed.tzinfo is None: parsed = parsed.replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise ValueError("pub_date must be an RFC 3339 UTC timestamp") from exc
         pub_date = parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     feed={"version":version,"notes":release_notes(version, notes_dir),"pub_date":pub_date,"platforms":{"darwin-aarch64":{"url":url,"signature":signature}}}
     validate_feed(feed); return feed
