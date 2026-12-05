@@ -29,12 +29,14 @@ internet.
 2. Set the desktop app's launch environment in Terminal. Substitute the
 current Tailscale IPv4 address for `<desktop-tailnet-IP>`; the listener requires
 a nonzero port and a Tailscale bind address. Port 47875 is an example fixed
-port. Quote the token path, replacing `<you>` with your macOS username:
+port. Quote the token path, replacing `<you>` with your macOS username.
+Replace each whole quoted address placeholder, including quotes, with your real
+address (for example `launchctl setenv NAME '100.64.0.1:47875'`):
 
    ```sh
    launchctl setenv MUNINN_DESKTOP_REMOTE bridge
-   launchctl setenv MUNINN_DESKTOP_REMOTE_BIND <desktop-tailnet-IP>:47875
-   launchctl setenv MUNINN_DESKTOP_REMOTE_HOST <desktop-tailnet-IP>:47875
+   launchctl setenv MUNINN_DESKTOP_REMOTE_BIND '<desktop-tailnet-IP>:47875'
+   launchctl setenv MUNINN_DESKTOP_REMOTE_HOST '<desktop-tailnet-IP>:47875'
    launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE "/Users/<you>/Library/Application Support/Muninn/desktop-remote-token"
    ```
 
@@ -85,9 +87,23 @@ A snapshot request can return `503` in either of two distinct index states:
   environment. Wait for maintenance to finish, then unset the variable for
   normal launches.
 
-Authenticated `/api/session` also reports `snapshot_indexes: maintenance_required`
-when maintenance is needed. Check authenticated `GET /api/session` for
-`snapshot_indexes` status; there is no separate public status endpoint.
+Authenticated `GET /api/session` reports `snapshot_indexes` as `pending`
+(indexes are still building), `ready` (indexes are available), or
+`maintenance_required` (index building was interrupted; run maintenance).
+There is no separate public status endpoint.
+
+For a one-time maintenance launch, set the desktop user's launch environment,
+fully quit and reopen Muninn, and wait for maintenance to finish:
+
+```sh
+launchctl setenv MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE 1
+```
+
+Then remove the setting, fully quit Muninn, and reopen it for normal operation:
+
+```sh
+launchctl unsetenv MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE
+```
 
 ## What you see
 
