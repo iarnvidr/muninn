@@ -23,9 +23,7 @@ internet.
    service:
 
    ```sh
-   mkdir -p -m 700 "$HOME/.config/muninn"
-   umask 077; openssl rand -hex 32 > "$HOME/.config/muninn/desktop-remote-token"
-   chmod 600 "$HOME/.config/muninn/desktop-remote-token"
+   mkdir -p "$HOME/Library/Application Support/Muninn" && umask 077 && openssl rand -hex 32 > "$HOME/Library/Application Support/Muninn/desktop-remote-token"
    ```
 
 2. Configure the desktop app's persistent launch agent environment (not just
@@ -37,8 +35,37 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
    MUNINN_DESKTOP_REMOTE=bridge
    MUNINN_DESKTOP_REMOTE_BIND=<desktop-tailnet-IP>:47875
    MUNINN_DESKTOP_REMOTE_HOST=<desktop-tailnet-IP>:47875
-   MUNINN_DESKTOP_REMOTE_TOKEN_FILE=$HOME/.config/muninn/desktop-remote-token
+   MUNINN_DESKTOP_REMOTE_TOKEN_FILE=/Users/<you>/Library/Application Support/Muninn/desktop-remote-token
    ```
+
+   The token-file setting must be the absolute path shown above, with `<you>`
+   replaced by your macOS username.
+
+   Save the following as `~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
+   Replace the address and username placeholders with your values; these settings
+   contain no secrets.
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key><string>io.muninn.desktop-remote-env</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string>/bin/sh</string>
+       <string>-c</string>
+       <string>launchctl setenv MUNINN_DESKTOP_REMOTE bridge; launchctl setenv MUNINN_DESKTOP_REMOTE_BIND &lt;desktop-tailnet-IP&gt;:47875; launchctl setenv MUNINN_DESKTOP_REMOTE_HOST &lt;desktop-tailnet-IP&gt;:47875; launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE /Users/&lt;you&gt;/Library/Application Support/Muninn/desktop-remote-token</string>
+     </array>
+     <key>RunAtLoad</key><true/>
+   </dict>
+   </plist>
+   ```
+
+   Load the agent with `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
+   Verify each setting with `launchctl getenv NAME`, substituting the variable
+   name (for example, `launchctl getenv MUNINN_DESKTOP_REMOTE`). Quit Muninn
+   completely and relaunch it afterwards so it inherits the launch-agent environment.
 
 3. Configure the gateway deployment with:
 
@@ -61,7 +88,7 @@ there is no separate public status endpoint.
 ## What you see
 
 - The PWA reports when no Home or Subscriptions capture exists, or when a
-  capture contains no items. The latter is distinct from a missing snapshot.
+  capture contains no items: “No items in this capture. Open Muninn on your Mac to refresh <Home|Subscriptions>.” The latter is distinct from a missing snapshot.
 - If the PWA cannot reach Muninn while offline, it reports that Muninn is
   unreachable and asks you to connect to Muninn on your Mac to check the
   relevant capture. Wake the desktop, check its network connection and listener,
