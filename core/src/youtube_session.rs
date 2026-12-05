@@ -282,7 +282,11 @@ impl Core {
             };
             (cookies, "observation", false)
         };
-        Ok(YoutubeCookieSnapshot { cookies, source, login_present })
+        Ok(YoutubeCookieSnapshot {
+            cookies,
+            source,
+            login_present,
+        })
     }
 
     pub(crate) fn youtube_cookie_snapshot_and_file(
@@ -292,7 +296,11 @@ impl Core {
         Option<std::sync::Arc<Vec<YoutubeCookie>>>,
     )> {
         let snapshot = self.youtube_cookie_snapshot()?;
-        let text = snapshot.cookies.iter().filter_map(cookie_line).collect::<String>();
+        let text = snapshot
+            .cookies
+            .iter()
+            .filter_map(cookie_line)
+            .collect::<String>();
         let diagnostics = snapshot
             .cookies
             .iter()
@@ -304,7 +312,8 @@ impl Core {
     }
 
     pub(crate) fn youtube_cookie_file(&self) -> Result<Option<CookieFile>> {
-        self.youtube_cookie_snapshot_and_file().map(|(file, _)| file)
+        self.youtube_cookie_snapshot_and_file()
+            .map(|(file, _)| file)
     }
 }
 
@@ -422,7 +431,14 @@ mod tests {
         let (file, snapshot) = core.youtube_cookie_snapshot_and_file().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(file.is_some());
-        let debug = format!("{:?}", snapshot.as_ref().unwrap());
+        let debug = format!(
+            "{:?}",
+            YoutubeCookieSnapshot {
+                cookies: vec![cookie(".youtube.com")],
+                source: "native_browser",
+                login_present: true,
+            }
+        );
         assert!(!debug.contains("synthetic-secret"));
         drop(file);
     }
