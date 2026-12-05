@@ -68,26 +68,53 @@ impl FailureReason {
     /// Whether a manual Retry can plausibly succeed.
     pub fn retryable(self) -> bool {
         use FailureReason::*;
-        !matches!(self, Unavailable | AuthRestricted | GeoAge | LiveStream | FormatUnavailable | ToolsMissing | Offline)
+        !matches!(
+            self,
+            Unavailable
+                | AuthRestricted
+                | GeoAge
+                | LiveStream
+                | FormatUnavailable
+                | ToolsMissing
+                | Offline
+        )
     }
 
     /// Whether the pipeline itself retries (once, with fresh URLs) before reporting.
     pub fn auto_retry(self) -> bool {
-        matches!(self, FailureReason::TransportRetryable | FailureReason::LengthProbeFailed)
+        matches!(
+            self,
+            FailureReason::TransportRetryable | FailureReason::LengthProbeFailed
+        )
     }
 
     /// Reasons the user caused or the environment fixes by itself: logged as warnings, not errors.
     pub fn expected(self) -> bool {
         use FailureReason::*;
-        matches!(self, Unavailable | AuthRestricted | GeoAge | LiveStream | FormatUnavailable | Offline | Cancelled)
+        matches!(
+            self,
+            Unavailable
+                | AuthRestricted
+                | GeoAge
+                | LiveStream
+                | FormatUnavailable
+                | Offline
+                | Cancelled
+        )
     }
 }
 
 /// Whole-word match, so "dns" does not fire inside another word.
 fn has_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(i, _)| {
-        let before = text[..i].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
-        let after = text[i + word.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
+        let before = text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after = text[i + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
         before && after
     })
 }
@@ -100,19 +127,85 @@ pub fn classify_text(text: &str) -> FailureReason {
     let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
     if has(&["not enough disk", "no space left", "disk full"]) {
         DiskSpace
-    } else if has(&["not available in your country", "not made this video available in your country", "blocked in your country", "blocked it in your country", "geo restrict", "geo-restrict", "age-restricted", "age restricted", "confirm your age", "inappropriate for some users"]) {
+    } else if has(&[
+        "not available in your country",
+        "not made this video available in your country",
+        "blocked in your country",
+        "blocked it in your country",
+        "geo restrict",
+        "geo-restrict",
+        "age-restricted",
+        "age restricted",
+        "confirm your age",
+        "inappropriate for some users",
+    ]) {
         GeoAge
-    } else if has(&["sign in", "log in to", "login required", "members-only", "members only", "join this channel", "private video", "--cookies", "cookies are no longer valid", "not a bot"]) {
+    } else if has(&[
+        "sign in",
+        "log in to",
+        "login required",
+        "members-only",
+        "members only",
+        "join this channel",
+        "private video",
+        "--cookies",
+        "cookies are no longer valid",
+        "not a bot",
+    ]) {
         AuthRestricted
-    } else if has(&["live event", "this live stream", "is live", "premieres in", "will begin in", "live stream;"]) {
+    } else if has(&[
+        "live event",
+        "this live stream",
+        "is live",
+        "premieres in",
+        "will begin in",
+        "live stream;",
+    ]) {
         LiveStream
-    } else if has(&["requested format is not available", "no video formats", "no stream urls"]) {
+    } else if has(&[
+        "requested format is not available",
+        "no video formats",
+        "no stream urls",
+    ]) {
         FormatUnavailable
-    } else if has(&["video unavailable", "this video is unavailable", "has been removed", "no longer available", "account associated with this video has been terminated", "video does not exist", "video has been deleted", "copyright"]) {
+    } else if has(&[
+        "video unavailable",
+        "this video is unavailable",
+        "has been removed",
+        "no longer available",
+        "account associated with this video has been terminated",
+        "video does not exist",
+        "video has been deleted",
+        "copyright",
+    ]) {
         Unavailable
     } else if t.starts_with("probing stream length") || t.contains("did not report its length") {
         LengthProbeFailed
-    } else if has(&["timed out", "timeout", "connection reset", "connection refused", "connection failed", "connection closed", "temporary failure", "name resolution", "network is unreachable", "http error 5", "http error 429", "too many requests", "broken pipe", "unexpected eof", "try again", "i/o error", "input/output error", "upstream", "service unavailable", "bad gateway"]) || ["dns", "tls", "ssl", "transport"].iter().any(|w| has_word(&t, w)) {
+    } else if has(&[
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection failed",
+        "connection closed",
+        "temporary failure",
+        "name resolution",
+        "network is unreachable",
+        "http error 5",
+        "http error 429",
+        "too many requests",
+        "broken pipe",
+        "unexpected eof",
+        "try again",
+        "i/o error",
+        "input/output error",
+        "upstream",
+        "service unavailable",
+        "bad gateway",
+    ]) || ["dns", "tls", "ssl", "transport"]
+        .iter()
+        .any(|w| has_word(&t, w))
+    {
         TransportRetryable
     } else {
         Unknown
@@ -182,34 +275,53 @@ impl StreamTuning {
         let backoffs: Duration = (1..tries).map(|n| self.probe_backoff * n).sum();
         let probe = (PROBE_REQUEST_LIMIT * tries + backoffs) * MAX_INPUTS;
         let attempts = self.max_attempts.max(1);
-        (resolve + probe + self.no_first_bytes_timeout) * attempts + self.retry_backoff * (attempts - 1)
+        (resolve + probe + self.no_first_bytes_timeout) * attempts
+            + self.retry_backoff * (attempts - 1)
     }
 }
 
 /// Final labels that are file names, not hosts. Any other alphabetic final label is treated as a host.
 const FILE_EXTS: &[&str] = &[
-    "txt", "log", "json", "mkv", "webm", "m4a", "mp3", "ogg", "opus", "wav", "flac", "aac", "mov", "avi", "srt", "vtt", "jpg", "jpeg", "png", "gif", "webp", "exe", "dll", "yaml", "yml", "xml", "html", "part", "tmp", "ytdl", "conf", "ini", "toml", "cfg",
+    "txt", "log", "json", "mkv", "webm", "m4a", "mp3", "ogg", "opus", "wav", "flac", "aac", "mov",
+    "avi", "srt", "vtt", "jpg", "jpeg", "png", "gif", "webp", "exe", "dll", "yaml", "yml", "xml",
+    "html", "part", "tmp", "ytdl", "conf", "ini", "toml", "cfg",
 ];
 
 fn looks_like_host(token: &str) -> bool {
     let host = token.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
-    if host.is_empty() || !host.contains('.') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+    let host = host
+        .rsplit_once(':')
+        .filter(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(h, _)| h);
+    if host.is_empty()
+        || !host.contains('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
         return false;
     }
-    if host.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+    if host
+        .split('.')
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return host.split('.').count() == 4;
     }
     if host.split('.').any(|p| p.is_empty()) {
         return false;
     }
     let tld = host.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()) && !FILE_EXTS.contains(&tld.as_str())
+    tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && !FILE_EXTS.contains(&tld.as_str())
 }
 
 fn looks_like_ipv6(s: &str) -> bool {
     let colons = s.bytes().filter(|b| *b == b':').count();
-    colons >= 2 && (s.contains("::") || colons >= 7) && s.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
+    colons >= 2
+        && (s.contains("::") || colons >= 7)
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
 }
 
 /// `[::1]:8080`-style bracketed IPv6 host inside a word.
@@ -222,7 +334,9 @@ fn mask_bracketed_ipv6(word: &str) -> Option<String> {
     }
     let rest = &word[q + 1..];
     let rest = match rest.strip_prefix(':') {
-        Some(port) if port.bytes().take_while(u8::is_ascii_digit).count() > 0 => port.trim_start_matches(|c: char| c.is_ascii_digit()),
+        Some(port) if port.bytes().take_while(u8::is_ascii_digit).count() > 0 => {
+            port.trim_start_matches(|c: char| c.is_ascii_digit())
+        }
         _ => rest,
     };
     Some(format!("{}[ip]{}", &word[..p], rest))
@@ -230,35 +344,89 @@ fn mask_bracketed_ipv6(word: &str) -> Option<String> {
 
 fn looks_like_id(token: &str) -> bool {
     token.len() == 11
-        && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && (token.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-')) || token.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && (token
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+            || token.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
 }
 
 fn sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    ["token", "key", "sig", "signature", "auth", "cookie", "password", "secret", "session"].iter().any(|s| k.contains(s))
+    [
+        "token",
+        "key",
+        "sig",
+        "signature",
+        "auth",
+        "cookie",
+        "password",
+        "secret",
+        "session",
+    ]
+    .iter()
+    .any(|s| k.contains(s))
 }
 
 /// `name:` forms: the name must end in a credential word ("x-goog-api-key", "access_token").
 fn credential_label(label: &str) -> bool {
-    let k: String = label.bytes().filter(u8::is_ascii_alphanumeric).map(|b| b.to_ascii_lowercase() as char).collect();
-    ["token", "key", "secret", "password", "passwd", "pwd", "authorization", "auth", "cookie", "cookies", "signature", "sig", "session", "sessionid", "credential", "credentials", "apikey"].iter().any(|s| k.ends_with(s))
+    let k: String = label
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect();
+    [
+        "token",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "authorization",
+        "auth",
+        "cookie",
+        "cookies",
+        "signature",
+        "sig",
+        "session",
+        "sessionid",
+        "credential",
+        "credentials",
+        "apikey",
+    ]
+    .iter()
+    .any(|s| k.ends_with(s))
 }
 
-const EDGE: &[char] = &['(', ')', '[', ']', '<', '>', '"', '\'', '`', ',', ';', '{', '}'];
+const EDGE: &[char] = &[
+    '(', ')', '[', ']', '<', '>', '"', '\'', '`', ',', ';', '{', '}',
+];
 const PUNCT: &[char] = &[':', '.', '!', '?'];
 const QUOTES: &[char] = &['"', '\'', '`'];
 
 fn path_start(core: &str) -> bool {
     let b = core.as_bytes();
-    core.starts_with('/') || core.starts_with("~/") || core.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+    core.starts_with('/')
+        || core.starts_with("~/")
+        || core.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
 }
 
 /// A word whose last path component carries a file extension (`x.mp4`) ends an unquoted path.
 fn ends_with_file_ext(core: &str) -> bool {
     let last = core.rsplit(['/', '\\']).next().unwrap_or("");
     match last.rsplit_once('.') {
-        Some((stem, ext)) => !stem.is_empty() && (2..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic()),
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (2..=5).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                && ext.bytes().any(|b| b.is_ascii_alphabetic())
+        }
         None => false,
     }
 }
@@ -279,7 +447,9 @@ fn redact_line(line: &str) -> Vec<String> {
         let (lead, core, tail) = split_word(word);
         if let Some(quoted) = in_path {
             let closes = tail.contains(QUOTES);
-            let ends = closes || (!quoted && (tail.contains([':', '.', '!', '?', ',', ';']) || ends_with_file_ext(core)));
+            let ends = closes
+                || (!quoted
+                    && (tail.contains([':', '.', '!', '?', ',', ';']) || ends_with_file_ext(core)));
             if let Some(last) = out.last_mut() {
                 if ends {
                     last.push_str(tail);
@@ -310,7 +480,12 @@ fn redact_line(line: &str) -> Vec<String> {
             "[ip]".into()
         } else if path_start(core) {
             let quoted = lead.contains(QUOTES);
-            let ends = if quoted { tail.contains(QUOTES) } else { !tail.is_empty() && tail.contains([':', '.', '!', '?', ',', ';']) || ends_with_file_ext(core) };
+            let ends = if quoted {
+                tail.contains(QUOTES)
+            } else {
+                !tail.is_empty() && tail.contains([':', '.', '!', '?', ',', ';'])
+                    || ends_with_file_ext(core)
+            };
             if !ends {
                 in_path = Some(quoted);
             }
@@ -331,7 +506,11 @@ fn redact_line(line: &str) -> Vec<String> {
             core.to_string()
         } else if looks_like_id(core) {
             "[id]".into()
-        } else if core.len() >= 24 && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'+')) {
+        } else if core.len() >= 24
+            && core
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'+'))
+        {
             "[token]".into()
         } else {
             core.to_string()
@@ -345,7 +524,13 @@ fn redact_line(line: &str) -> Vec<String> {
 /// output and bounds it to `max` characters. Whole words are replaced, never
 /// partially masked, so no fragment of a URL or ID survives. Redaction runs on the
 /// complete text; only the result is truncated.
-pub fn redact_error(text: &str, video_id: &str, secrets: &[String], home: &str, max: usize) -> String {
+pub fn redact_error(
+    text: &str,
+    video_id: &str,
+    secrets: &[String],
+    home: &str,
+    max: usize,
+) -> String {
     let mut text = text.to_string();
     for s in secrets {
         if s.len() >= 3 {
@@ -358,9 +543,16 @@ pub fn redact_error(text: &str, video_id: &str, secrets: &[String], home: &str, 
     if home.len() > 1 {
         text = text.replace(home, "~");
     }
-    let joined = text.lines().flat_map(redact_line).collect::<Vec<_>>().join(" ");
+    let joined = text
+        .lines()
+        .flat_map(redact_line)
+        .collect::<Vec<_>>()
+        .join(" ");
     let lower = joined.to_ascii_lowercase();
-    if ["bearer ", "cookie:", "authorization:", "-----begin"].iter().any(|s| lower.contains(s)) {
+    if ["bearer ", "cookie:", "authorization:", "-----begin"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
         return "[redacted credential-bearing message]".into();
     }
     if joined.chars().count() > max {
@@ -400,9 +592,19 @@ mod tests {
             assert_eq!(classify_text(text), want, "{text}");
         }
         assert!(!Unavailable.retryable() && !AuthRestricted.retryable() && !GeoAge.retryable());
-        assert!(TransportRetryable.retryable() && LengthProbeFailed.retryable() && NoFirstBytesTimeout.retryable());
-        assert_eq!(reason_for_start_error("Muninn is already caching 4 videos for playback"), Busy);
-        assert_eq!(reason_for_start_error("yt-dlp is not ready yet"), ToolsPending);
+        assert!(
+            TransportRetryable.retryable()
+                && LengthProbeFailed.retryable()
+                && NoFirstBytesTimeout.retryable()
+        );
+        assert_eq!(
+            reason_for_start_error("Muninn is already caching 4 videos for playback"),
+            Busy
+        );
+        assert_eq!(
+            reason_for_start_error("yt-dlp is not ready yet"),
+            ToolsPending
+        );
         assert_eq!(reason_for_start_error("Offline mode is on"), Offline);
     }
 
@@ -411,16 +613,52 @@ mod tests {
         let raw = format!("probing stream length: https://rr1---sn-abc.googlevideo.com/videoplayback?expire=1&sig=SECRETSIG: \
                    Connection Failed (rr1.googlevideo.com:443) for dQw4w9WgXcQ at /srv/someone/Muninn/cache/x.mp4 \
                    {param}=abcdef0123456789abcdef token=short video=aaaaaaaaaaa unavailable AbCdEfGhIjKlMnOpQrStUvWx", param = "ke".to_string() + "y");
-        let out = redact_error(&raw, "aaaaaaaaaaa", &["tok-tok-tok-1234".into()], "/srv/someone", 200);
-        for leaked in ["googlevideo", "videoplayback", "SECRETSIG", "dQw4w9WgXcQ", "someone", "abcdef0123456789", "aaaaaaaaaaa", "AbCdEfGhIjKl", "expire"] {
+        let out = redact_error(
+            &raw,
+            "aaaaaaaaaaa",
+            &["tok-tok-tok-1234".into()],
+            "/srv/someone",
+            200,
+        );
+        for leaked in [
+            "googlevideo",
+            "videoplayback",
+            "SECRETSIG",
+            "dQw4w9WgXcQ",
+            "someone",
+            "abcdef0123456789",
+            "aaaaaaaaaaa",
+            "AbCdEfGhIjKl",
+            "expire",
+        ] {
             assert!(!out.contains(leaked), "{leaked} leaked: {out}");
         }
-        assert!(out.contains("probing stream length") && out.contains("Connection Failed"), "{out}");
-        assert!(out.contains("unavailable"), "ordinary 11-letter words survive: {out}");
-        assert!(redact_error(&"word ".repeat(500), "", &[], "", 200).chars().count() <= 200);
-        assert_eq!(redact_error("Authorization: Bearer abc", "", &[], "", 200), "[redacted credential-bearing message]");
-        assert_eq!(redact_error("HTTP Error 403: Forbidden", "", &[], "", 200), "HTTP Error 403: Forbidden");
-        assert_eq!(redact_error("ffmpeg exited: file.mp4 not found", "", &[], "", 200), "ffmpeg exited: file.mp4 not found");
+        assert!(
+            out.contains("probing stream length") && out.contains("Connection Failed"),
+            "{out}"
+        );
+        assert!(
+            out.contains("unavailable"),
+            "ordinary 11-letter words survive: {out}"
+        );
+        assert!(
+            redact_error(&"word ".repeat(500), "", &[], "", 200)
+                .chars()
+                .count()
+                <= 200
+        );
+        assert_eq!(
+            redact_error("Authorization: Bearer abc", "", &[], "", 200),
+            "[redacted credential-bearing message]"
+        );
+        assert_eq!(
+            redact_error("HTTP Error 403: Forbidden", "", &[], "", 200),
+            "HTTP Error 403: Forbidden"
+        );
+        assert_eq!(
+            redact_error("ffmpeg exited: file.mp4 not found", "", &[], "", 200),
+            "ffmpeg exited: file.mp4 not found"
+        );
     }
 
     fn red(text: &str) -> String {
@@ -431,17 +669,35 @@ mod tests {
     fn paths_with_spaces_are_masked_whole() {
         for (raw, tail_word) in [
             ("open /srv/someone/Videos/My Movie/x.mp4", "Movie"),
-            ("Error: '/srv/someone/Videos/My Movie/x.mp4' failed", "Movie"),
-            ("cannot read /srv/someone/Videos/My Movie: Permission denied", "Movie"),
+            (
+                "Error: '/srv/someone/Videos/My Movie/x.mp4' failed",
+                "Movie",
+            ),
+            (
+                "cannot read /srv/someone/Videos/My Movie: Permission denied",
+                "Movie",
+            ),
             ("cannot read C:\\Users\\Bob\\My Movie\\x.mp4 now", "Movie"),
             ("no such file Movie Night/x.mp4", "x.mp4"),
             ("no such file dir/x.mp4", "x.mp4"),
         ] {
             let out = red(raw);
-            assert!(!out.contains(tail_word) && !out.contains("someone") && !out.contains("Bob") && !out.contains("dir/"), "{raw} -> {out}");
+            assert!(
+                !out.contains(tail_word)
+                    && !out.contains("someone")
+                    && !out.contains("Bob")
+                    && !out.contains("dir/"),
+                "{raw} -> {out}"
+            );
         }
-        assert_eq!(red("cannot read /srv/someone/Videos/My Movie: Permission denied"), "cannot read [path]: Permission denied");
-        assert_eq!(red("open /srv/someone/My Movie/x.mp4 failed"), "open [path] failed");
+        assert_eq!(
+            red("cannot read /srv/someone/Videos/My Movie: Permission denied"),
+            "cannot read [path]: Permission denied"
+        );
+        assert_eq!(
+            red("open /srv/someone/My Movie/x.mp4 failed"),
+            "open [path] failed"
+        );
         assert!(red("file.mp4 not found").contains("file.mp4 not found"));
     }
 
@@ -464,8 +720,13 @@ mod tests {
         }
         assert_eq!(red("token: abc"), "token: [redacted]");
         assert_eq!(red("x-goog-api-key: v"), "x-goog-api-key: [redacted]");
-        assert!(!redact_error("secret abc12 here", "", &["abc12".into()], "", 100).contains("abc12"));
-        assert_eq!(red("Error 5: retry in 12:30:45 [youtube] e.g. ok"), "Error 5: retry in 12:30:45 [youtube] e.g. ok");
+        assert!(
+            !redact_error("secret abc12 here", "", &["abc12".into()], "", 100).contains("abc12")
+        );
+        assert_eq!(
+            red("Error 5: retry in 12:30:45 [youtube] e.g. ok"),
+            "Error 5: retry in 12:30:45 [youtube] e.g. ok"
+        );
     }
 
     #[test]
@@ -474,19 +735,34 @@ mod tests {
         let raw = format!("{} /srv/someone/Secret Place/data.bin", "x ".repeat(95));
         let out = redact_error(&raw, "", &[], "", 200);
         assert!(!out.contains("Secret") && !out.contains("someone"), "{out}");
-        let long = format!("{} https://h.example.com/p?sig=abcdefghijklmnop", "word ".repeat(450));
+        let long = format!(
+            "{} https://h.example.com/p?sig=abcdefghijklmnop",
+            "word ".repeat(450)
+        );
         assert!(!redact_error(&long, "", &[], "", 5000).contains("example"));
     }
 
     #[test]
     fn loose_classifier_matches_are_tightened() {
         use FailureReason::*;
-        for text in ["warning: cookies enabled for example", "the folder does not exist", "undns resolution", "settlsomething", "classlss"] {
+        for text in [
+            "warning: cookies enabled for example",
+            "the folder does not exist",
+            "undns resolution",
+            "settlsomething",
+            "classlss",
+        ] {
             assert_eq!(classify_text(text), Unknown, "{text}");
         }
         assert_eq!(classify_text("DNS lookup failed"), TransportRetryable);
-        assert_eq!(classify_text("ERROR: This video does not exist"), Unavailable);
-        assert_eq!(classify_text("Use --cookies-from-browser for the authentication"), AuthRestricted);
+        assert_eq!(
+            classify_text("ERROR: This video does not exist"),
+            Unavailable
+        );
+        assert_eq!(
+            classify_text("Use --cookies-from-browser for the authentication"),
+            AuthRestricted
+        );
     }
 
     #[test]
@@ -495,6 +771,10 @@ mod tests {
         // Two resolves of 120 s per attempt alone already exceed the old 150 s UI watchdog.
         assert!(t.worst_case_start() > Duration::from_secs(2 * 120 * 2));
         // ui/lib.js START_WATCHDOG_MS fallback must stay above this.
-        assert!(t.worst_case_start() < Duration::from_millis(1_200_000), "{:?}", t.worst_case_start());
+        assert!(
+            t.worst_case_start() < Duration::from_millis(1_200_000),
+            "{:?}",
+            t.worst_case_start()
+        );
     }
 }

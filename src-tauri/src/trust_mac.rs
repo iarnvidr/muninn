@@ -37,7 +37,10 @@ type Completion = block2::Block<dyn Fn(isize, *mut AnyObject)>;
 
 fn host_is_provider(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "youtube.com" || h.ends_with(".youtube.com") || h == "tiktok.com" || h.ends_with(".tiktok.com")
+    h == "youtube.com"
+        || h.ends_with(".youtube.com")
+        || h == "tiktok.com"
+        || h.ends_with(".tiktok.com")
 }
 
 unsafe fn nsstring(obj: *mut AnyObject) -> Option<String> {
@@ -54,7 +57,11 @@ unsafe fn chain_ends_in_muninn_ca(trust_ptr: *mut c_void, host: &str) -> bool {
     let Some(ders) = CA_DERS.get() else {
         return false;
     };
-    let der = if host == "tiktok.com" || host.ends_with(".tiktok.com") { &ders.1 } else { &ders.0 };
+    let der = if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+        &ders.1
+    } else {
+        &ders.0
+    };
     let Some(ca) = SecCertificate::from_der(der).ok() else {
         return false;
     };

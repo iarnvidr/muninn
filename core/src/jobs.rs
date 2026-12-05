@@ -2,10 +2,10 @@
 //! promotion, thumbnails). The queue is the set of `queued` rows, so it survives
 //! restarts; concurrency is bounded by the settings.
 
-use crate::content::{KIND_THUMB, ttl_ms};
+use crate::content::{ttl_ms, KIND_THUMB};
 use crate::engine::{Core, RunningJob};
-use crate::eviction::{self, Candidate, Caps};
 use crate::error::{Error, Result};
+use crate::eviction::{self, Candidate, Caps};
 use crate::quality::Quality;
 use crate::range::{content_type_for, MediaFile};
 use crate::util::free_space;
@@ -52,7 +52,9 @@ impl Core {
         }
         self.poll_subscriptions();
         let now = self.now();
-        if !self.is_offline() { let _ = self.content.purge_expired(now); }
+        if !self.is_offline() {
+            let _ = self.content.purge_expired(now);
+        }
         if let Err(e) = self.enforce_caps(0) {
             eprintln!("muninn: eviction pass failed: {e}");
         }
@@ -60,7 +62,9 @@ impl Core {
     }
 
     fn runner(&self) -> Option<Arc<dyn Runner>> {
-        if self.is_offline() { return None; }
+        if self.is_offline() {
+            return None;
+        }
         if let Some(r) = &self.runner {
             return Some(r.clone());
         }
@@ -73,7 +77,10 @@ impl Core {
     }
 
     pub fn is_running(&self, id: &str) -> bool {
-        self.running.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id)
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
     }
 
     /// Starts as many queued jobs as the concurrency limit and disk caps allow.
@@ -85,11 +92,27 @@ impl Core {
             Err(_) => return,
         };
         for entry in queued {
-            if self.is_offline() { break; }
-            if matches!(entry.origin.as_str(),"rule"|"prefetch"|"subscription") && !settings.auto_prefetch { continue; }
+            if self.is_offline() {
+                break;
+            }
+            if matches!(entry.origin.as_str(), "rule" | "prefetch" | "subscription")
+                && !settings.auto_prefetch
+            {
+                continue;
+            }
             if entry.origin == "subscription" {
-                if let Some(channel)=entry.rule.as_deref().and_then(|r|r.strip_prefix("channel:")) {
-                    if !self.effective_subscriptions().iter().any(|c|c.enabled && c.channel_id==channel) { continue; }
+                if let Some(channel) = entry
+                    .rule
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("channel:"))
+                {
+                    if !self
+                        .effective_subscriptions()
+                        .iter()
+                        .any(|c| c.enabled && c.channel_id == channel)
+                    {
+                        continue;
+                    }
                 }
             }
             if self.running_count() >= settings.download_concurrency as usize {
@@ -103,73 +126,134 @@ impl Core {
                 // pipeline as a watch, but only inside normal scheduler slots.
                 if let Err(error) = self.start_background_stream(&entry) {
                     let message = self.redact_stream_text(&error.to_string(), &entry.video_id);
-                    let _ = self.video.set_status(&entry.id, STATUS_FAILED, Some(&message), self.now());
+                    let _ =
+                        self.video
+                            .set_status(&entry.id, STATUS_FAILED, Some(&message), self.now());
                 }
                 continue;
             }
             // Admission: make room under both disk caps or fail the job with a clear reason.
-            let estimate = estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
-            let Ok(short) = self.enforce_caps(estimate) else { continue };
+            let estimate =
+                estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
+            let Ok(short) = self.enforce_caps(estimate) else {
+                continue;
+            };
             // Watch commits its replacement and registers under the same lock.
             // The queue snapshot may be stale even if the entry has no owner now.
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            if running.contains_key(&entry.id) || !self.video.get_entry(&entry.id).ok().flatten()
-                .is_some_and(|row| row.status == STATUS_QUEUED && row.origin != "background-tab") {
+            if running.contains_key(&entry.id)
+                || !self
+                    .video
+                    .get_entry(&entry.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| {
+                        row.status == STATUS_QUEUED && row.origin != "background-tab"
+                    })
+            {
                 continue;
             }
             if short > 0 {
-                let msg = format!("not enough disk: {} MB short under the cache cap or minimum free space", short / 1_000_000 + 1);
-                let _ = self.video.set_status(&entry.id, STATUS_FAILED, Some(&msg), self.now());
+                let msg = format!(
+                    "not enough disk: {} MB short under the cache cap or minimum free space",
+                    short / 1_000_000 + 1
+                );
+                let _ = self
+                    .video
+                    .set_status(&entry.id, STATUS_FAILED, Some(&msg), self.now());
                 continue;
             }
-            let job = Arc::new(RunningJob { cancel: false.into(), started_at: self.now() });
+            let job = Arc::new(RunningJob {
+                cancel: false.into(),
+                started_at: self.now(),
+            });
             running.insert(entry.id.clone(), job.clone());
             drop(running);
             if self.is_offline() {
-                self.offline_paused.lock().unwrap_or_else(|e|e.into_inner()).insert(entry.id.clone());
+                self.offline_paused
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(entry.id.clone());
                 job.cancel.store(true, Ordering::SeqCst);
             }
-            let _ = self.video.set_status(&entry.id, STATUS_DOWNLOADING, None, self.now());
+            let _ = self
+                .video
+                .set_status(&entry.id, STATUS_DOWNLOADING, None, self.now());
             let core = self.clone();
             let runner = runner.clone();
             let id = entry.id.clone();
-            if std::thread::Builder::new().name(format!("muninn-job-{id}")).spawn(move || {
-                core.run_job(&id, runner.as_ref(), &job);
-                {
-                    let mut running = core.running.lock().unwrap_or_else(|e| e.into_inner());
-                    running.remove(&id);
-                    core.streams.cancel_causes.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                }
-                core.wake_scheduler();
-            }).is_err()
+            if std::thread::Builder::new()
+                .name(format!("muninn-job-{id}"))
+                .spawn(move || {
+                    core.run_job(&id, runner.as_ref(), &job);
+                    {
+                        let mut running = core.running.lock().unwrap_or_else(|e| e.into_inner());
+                        running.remove(&id);
+                        core.streams
+                            .cancel_causes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id);
+                    }
+                    core.wake_scheduler();
+                })
+                .is_err()
             {
                 let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = self.video.set_status(&entry.id, STATUS_QUEUED, None, self.now());
+                let _ = self
+                    .video
+                    .set_status(&entry.id, STATUS_QUEUED, None, self.now());
                 running.remove(&entry.id);
             }
         }
     }
 
     fn run_job(&self, id: &str, runner: &dyn Runner, job: &RunningJob) {
-        self.log_event("info", "download.started", serde_json::json!({"entry_id":id}));
-        let Ok(Some(entry)) = self.video.get_entry(id) else { return };
+        self.log_event(
+            "info",
+            "download.started",
+            serde_json::json!({"entry_id":id}),
+        );
+        let Ok(Some(entry)) = self.video.get_entry(id) else {
+            return;
+        };
         let settings = self.video.settings();
         let tools = self.tools();
         let Some(quality) = Quality::parse(&entry.variant) else {
-            let _ = self.video.set_status(id, STATUS_FAILED, Some("unknown variant"), self.now());
+            let _ = self
+                .video
+                .set_status(id, STATUS_FAILED, Some("unknown variant"), self.now());
             return;
         };
-        let Some(plan) = crate::ytdlp::plan_format_source(quality, tools.ffmpeg.found, &entry.video_id) else {
-            let _ = self.video.set_status(id, STATUS_FAILED, Some("nothing to download"), self.now());
+        let Some(plan) =
+            crate::ytdlp::plan_format_source(quality, tools.ffmpeg.found, &entry.video_id)
+        else {
+            let _ =
+                self.video
+                    .set_status(id, STATUS_FAILED, Some("nothing to download"), self.now());
             return;
         };
-        let out_dir = if entry.protected { self.paths.library_dir.clone() } else { self.paths.video_dir.clone() };
+        let out_dir = if entry.protected {
+            self.paths.library_dir.clone()
+        } else {
+            self.paths.video_dir.clone()
+        };
         let parallel = self.running_count().max(1) as u32;
-        let limit = (entry.origin != "manual" && settings.prefetch_bandwidth_kbps > 0).then(|| (settings.prefetch_bandwidth_kbps / parallel).max(1));
-        let cookies = match if entry.video_id.starts_with("tt_") { self.tiktok_cookie_file() } else { self.youtube_cookie_file() } {
+        let limit = (entry.origin != "manual" && settings.prefetch_bandwidth_kbps > 0)
+            .then(|| (settings.prefetch_bandwidth_kbps / parallel).max(1));
+        let cookies = match if entry.video_id.starts_with("tt_") {
+            self.tiktok_cookie_file()
+        } else {
+            self.youtube_cookie_file()
+        } {
             Ok(cookies) => cookies,
             Err(_) => {
-                let _ = self.video.set_status(id, STATUS_FAILED, Some("Could not prepare the provider session. Retry the download."), self.now());
+                let _ = self.video.set_status(
+                    id,
+                    STATUS_FAILED,
+                    Some("Could not prepare the provider session. Retry the download."),
+                    self.now(),
+                );
                 return;
             }
         };
@@ -181,7 +265,11 @@ impl Core {
             out_dir: out_dir.clone(),
             limit_rate_kbps: limit,
             ffmpeg_dir: tools.ffmpeg_dir(),
-            js_runtime: tools.js_runtime.name.clone().zip(tools.js_runtime.path.clone()),
+            js_runtime: tools
+                .js_runtime
+                .name
+                .clone()
+                .zip(tools.js_runtime.path.clone()),
             cookie_file: cookies.as_ref().map(|jar| jar.path().to_owned()),
         };
         let mut done: Option<(Option<u32>, String)> = None;
@@ -190,43 +278,96 @@ impl Core {
         let result = runner.run(
             &spec,
             &mut |event| match event {
-                Event::Info { format_id, height, ext, expected_bytes } => {
+                Event::Info {
+                    format_id,
+                    height,
+                    ext,
+                    expected_bytes,
+                } => {
                     let path = out_dir.join(format!("{}.{ext}", entry.id));
                     expected_known = expected_bytes.or(expected_known);
                     // A single format (no "a+b") is written front to back and can be played while it grows.
                     let progressive = !format_id.contains('+');
-                    let _ = self.video.set_file(&entry.id, &path.display().to_string(), &ext, expected_bytes, height, progressive);
+                    let _ = self.video.set_file(
+                        &entry.id,
+                        &path.display().to_string(),
+                        &ext,
+                        expected_bytes,
+                        height,
+                        progressive,
+                    );
                 }
-                Event::Progress { downloaded, total, estimate, speed } => {
+                Event::Progress {
+                    downloaded,
+                    total,
+                    estimate,
+                    speed,
+                } => {
                     if last_write.elapsed() < Duration::from_millis(400) {
                         return;
                     }
                     last_write = Instant::now();
                     let denominator = total.or(estimate).or(expected_known);
-                    let fraction = denominator.filter(|d| *d > 0).map_or(0.0, |d| (downloaded as f64 / d as f64).min(0.999));
-                    let _ = self.video.set_progress(&entry.id, downloaded, total, fraction, speed);
+                    let fraction = denominator
+                        .filter(|d| *d > 0)
+                        .map_or(0.0, |d| (downloaded as f64 / d as f64).min(0.999));
+                    let _ = self
+                        .video
+                        .set_progress(&entry.id, downloaded, total, fraction, speed);
                 }
-                Event::Done { height, ext: _, path } => done = Some((height, path)),
+                Event::Done {
+                    height,
+                    ext: _,
+                    path,
+                } => done = Some((height, path)),
             },
             &job.cancel,
         );
         let now = self.now();
         match result {
             Ok(()) => {
-                let path = done.as_ref().map(|(_, p)| PathBuf::from(p)).or_else(|| self.find_output(&out_dir, &entry.id));
+                let path = done
+                    .as_ref()
+                    .map(|(_, p)| PathBuf::from(p))
+                    .or_else(|| self.find_output(&out_dir, &entry.id));
                 match path.filter(|p| p.exists()) {
                     Some(path) => {
                         let height = done.and_then(|(h, _)| h);
-                        let current = self.video.get_entry(id).ok().flatten().unwrap_or(entry.clone());
+                        let current = self
+                            .video
+                            .get_entry(id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(entry.clone());
                         // Promoted while downloading: finish in the library.
-                        let final_path = if current.protected { self.move_to(&path, &self.paths.library_dir).unwrap_or(path) } else { path };
+                        let final_path = if current.protected {
+                            self.move_to(&path, &self.paths.library_dir).unwrap_or(path)
+                        } else {
+                            path
+                        };
                         let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-                        let ext = final_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_string();
-                        let _ = self.video.set_file(id, &final_path.display().to_string(), &ext, Some(size), height, true);
+                        let ext = final_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("mp4")
+                            .to_string();
+                        let _ = self.video.set_file(
+                            id,
+                            &final_path.display().to_string(),
+                            &ext,
+                            Some(size),
+                            height,
+                            true,
+                        );
                         let _ = self.video.complete_entry(id, size, height);
                     }
                     None => {
-                        let _ = self.video.set_status(id, STATUS_FAILED, Some("yt-dlp finished but no output file was found"), now);
+                        let _ = self.video.set_status(
+                            id,
+                            STATUS_FAILED,
+                            Some("yt-dlp finished but no output file was found"),
+                            now,
+                        );
                     }
                 }
             }
@@ -235,27 +376,62 @@ impl Core {
                 let _ = self.video.set_progress(id, 0, None, 0.0, None);
                 if message == "canceled" {
                     // Stopped to make room for explicit playback: back in the queue, not canceled.
-                    let preempted = self.streams.cancel_causes.lock().unwrap_or_else(|e| e.into_inner()).remove(id) == Some("preempted");
-                    let _ = self.video.set_status(id, if preempted { STATUS_QUEUED } else { STATUS_CANCELED }, None, now);
+                    let preempted = self
+                        .streams
+                        .cancel_causes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(id)
+                        == Some("preempted");
+                    let _ = self.video.set_status(
+                        id,
+                        if preempted {
+                            STATUS_QUEUED
+                        } else {
+                            STATUS_CANCELED
+                        },
+                        None,
+                        now,
+                    );
                 } else {
                     let mut message = message.chars().take(400).collect::<String>();
-                    if message.contains("Requested format is not available") && !tools.ffmpeg.found {
+                    if message.contains("Requested format is not available") && !tools.ffmpeg.found
+                    {
                         message.push_str(" - YouTube offers no single-file stream at this quality for this video and ffmpeg is not available to merge streams (it ships inside Muninn; this build is missing it)");
                     }
-                    let _ = self.video.set_status(id, STATUS_FAILED, Some(&message), now);
+                    let _ = self
+                        .video
+                        .set_status(id, STATUS_FAILED, Some(&message), now);
                 }
             }
         }
         if let Ok(Some(row)) = self.video.get_entry(id) {
-            self.log_event(if row.status == STATUS_FAILED { "error" } else { "info" }, "download.finished", serde_json::json!({"entry_id":id,"status":row.status,"bytes":row.size_bytes}));
+            self.log_event(
+                if row.status == STATUS_FAILED {
+                    "error"
+                } else {
+                    "info"
+                },
+                "download.finished",
+                serde_json::json!({"entry_id":id,"status":row.status,"bytes":row.size_bytes}),
+            );
         }
     }
 
     fn find_output(&self, dir: &Path, entry_id: &str) -> Option<PathBuf> {
         let prefix = format!("{entry_id}.");
-        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix) && !n.ends_with(".part") && !n.ends_with(".ytdl") && !n.contains(".f"))
-        })
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(&prefix)
+                        && !n.ends_with(".part")
+                        && !n.ends_with(".ytdl")
+                        && !n.contains(".f")
+                })
+            })
     }
 
     /// Removes everything a download of this entry may have left behind.
@@ -263,7 +439,10 @@ impl Core {
         let prefix = format!("{entry_id}.");
         if let Ok(read) = std::fs::read_dir(dir) {
             for e in read.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                if e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -272,7 +451,10 @@ impl Core {
 
     fn move_to(&self, file: &Path, dir: &Path) -> Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
-        let target = dir.join(file.file_name().ok_or_else(|| Error::other("no file name"))?);
+        let target = dir.join(
+            file.file_name()
+                .ok_or_else(|| Error::other("no file name"))?,
+        );
         if target == file {
             return Ok(target);
         }
@@ -286,56 +468,117 @@ impl Core {
     // --- entry operations ----------------------------------------------------------------
 
     pub fn promote(&self, id: &str) -> Result<EntryRow> {
-        let _guard = self.entry_lock.lock().unwrap_or_else(|e|e.into_inner());
+        let _guard = self.entry_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.log_event("info", "entry.keep", serde_json::json!({"entry_id":id}));
-        let entry = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
-        if entry.protected && entry.file_path.as_deref().is_some_and(|p| Path::new(p).starts_with(&self.paths.library_dir)) {
+        let entry = self
+            .video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))?;
+        if entry.protected
+            && entry
+                .file_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).starts_with(&self.paths.library_dir))
+        {
             return Ok(entry);
         }
         if entry.is_complete() {
-            let path = entry.file_path.clone().ok_or_else(|| Error::other("entry has no file"))?;
+            let path = entry
+                .file_path
+                .clone()
+                .ok_or_else(|| Error::other("entry has no file"))?;
             let moved = self.move_to(Path::new(&path), &self.paths.library_dir)?;
-            self.video.set_protected(id, Some(&moved.display().to_string()))?;
+            self.video
+                .set_protected(id, Some(&moved.display().to_string()))?;
         } else {
             // Still downloading: the finished file is moved into the library when the job completes.
             self.video.set_protected(id, None)?;
         }
-        self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))
+        self.video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))
     }
 
     pub fn cancel(&self, id: &str) -> Result<()> {
-        self.offline_paused.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        let entry = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
-        if let Some(job) = self.running.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        self.offline_paused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        let entry = self
+            .video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))?;
+        if let Some(job) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
             job.cancel.store(true, Ordering::SeqCst);
         } else if entry.status == STATUS_QUEUED {
-            self.video.set_status(id, STATUS_CANCELED, None, self.now())?;
+            self.video
+                .set_status(id, STATUS_CANCELED, None, self.now())?;
         }
         Ok(())
     }
 
     pub fn release(&self, id: &str, retention_days: u32) -> Result<EntryRow> {
-        if retention_days > 3650 { return Err(Error::bad("retention must be <=3650 days")); }
-        let _guard = self.entry_lock.lock().unwrap_or_else(|e|e.into_inner());
-        let row = self.video.get_entry(id)?.ok_or_else(||Error::not_found("no such entry"))?;
-        if self.is_running(id) { return Err(Error::Conflict("wait for this download to finish before releasing it".into())); }
+        if retention_days > 3650 {
+            return Err(Error::bad("retention must be <=3650 days"));
+        }
+        let _guard = self.entry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let row = self
+            .video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))?;
+        if self.is_running(id) {
+            return Err(Error::Conflict(
+                "wait for this download to finish before releasing it".into(),
+            ));
+        }
         let path = if row.is_complete() {
-            row.file_path.as_deref().map(|p|self.move_to(Path::new(p), &self.paths.video_dir)).transpose()?
-        } else {None};
-        self.video.set_unprotected(id, path.as_ref().map(|p|p.to_str().unwrap_or_default()), self.retention_expiry(self.now(),retention_days))?;
-        self.video.set_expiry(id, self.retention_expiry(self.now(),retention_days), Some(retention_days), None)?;
-        self.log_event("info","entry.released",serde_json::json!({"entry_id":id,"retention_days":retention_days}));
-        self.video.get_entry(id)?.ok_or_else(||Error::not_found("no such entry"))
+            row.file_path
+                .as_deref()
+                .map(|p| self.move_to(Path::new(p), &self.paths.video_dir))
+                .transpose()?
+        } else {
+            None
+        };
+        self.video.set_unprotected(
+            id,
+            path.as_ref().map(|p| p.to_str().unwrap_or_default()),
+            self.retention_expiry(self.now(), retention_days),
+        )?;
+        self.video.set_expiry(
+            id,
+            self.retention_expiry(self.now(), retention_days),
+            Some(retention_days),
+            None,
+        )?;
+        self.log_event(
+            "info",
+            "entry.released",
+            serde_json::json!({"entry_id":id,"retention_days":retention_days}),
+        );
+        self.video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))
     }
 
     pub fn retry(&self, id: &str) -> Result<()> {
-        let entry = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
+        let entry = self
+            .video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))?;
         if matches!(entry.status.as_str(), STATUS_FAILED | STATUS_CANCELED) {
             self.video.set_status(id, STATUS_QUEUED, None, self.now())?;
             self.wake_scheduler();
             Ok(())
         } else {
-            Err(Error::Conflict(format!("entry is {}, not failed or canceled", entry.status)))
+            Err(Error::Conflict(format!(
+                "entry is {}, not failed or canceled",
+                entry.status
+            )))
         }
     }
 
@@ -349,50 +592,94 @@ impl Core {
         self.evict_entry(id, force, cause, None)
     }
 
-    fn evict_entry(&self, id: &str, force: bool, cause: &str, selected: Option<&EntryRow>) -> Result<()> {
-        let _guard = self.entry_lock.lock().unwrap_or_else(|e|e.into_inner());
-        let entry = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
+    fn evict_entry(
+        &self,
+        id: &str,
+        force: bool,
+        cause: &str,
+        selected: Option<&EntryRow>,
+    ) -> Result<()> {
+        let _guard = self.entry_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = self
+            .video
+            .get_entry(id)?
+            .ok_or_else(|| Error::not_found("no such entry"))?;
         if entry.protected && !force {
-            return Err(Error::Conflict("entry is in the library; evict with force to delete it".into()));
+            return Err(Error::Conflict(
+                "entry is in the library; evict with force to delete it".into(),
+            ));
         }
         if selected.is_none() {
-            if let Some(job) = self.running.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            if let Some(job) = self
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+            {
                 job.cancel.store(true, Ordering::SeqCst);
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.is_running(id) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            if self.is_running(id) { return Err(Error::Conflict("download is still stopping; retry deletion in a moment".into())); }
+            if self.is_running(id) {
+                return Err(Error::Conflict(
+                    "download is still stopping; retry deletion in a moment".into(),
+                ));
+            }
         }
         let mut jobs = self.streams.jobs.lock().unwrap_or_else(|e| e.into_inner());
         // Inspect stream state before taking ownership: background admission can lock state then running.
-        let remove_stream = jobs.get(&entry.video_id).is_some_and(|job|
-            job.state.lock().unwrap_or_else(|e| e.into_inner()).entry_id == entry.id);
+        let remove_stream = jobs.get(&entry.video_id).is_some_and(|job| {
+            job.state.lock().unwrap_or_else(|e| e.into_inner()).entry_id == entry.id
+        });
         let claim = selected.map(|_| self.running.lock().unwrap_or_else(|e| e.into_inner()));
         let entry = if let (Some(running), Some(selected)) = (&claim, selected) {
             // A cap pass may only delete idle entries. Exclude new claims and hold
             // the scheduler's lock until the files and row have been removed.
-            let row = self.video.get_entry(id)?.ok_or_else(|| Error::not_found("no such entry"))?;
+            let row = self
+                .video
+                .get_entry(id)?
+                .ok_or_else(|| Error::not_found("no such entry"))?;
             // Skip stale rankings even if the worker has already released its claim.
-            if running.contains_key(id) || &row != selected || row.protected
-                || row.status == STATUS_QUEUED || self.playback_active(&row.video_id)
+            if running.contains_key(id)
+                || &row != selected
+                || row.protected
+                || row.status == STATUS_QUEUED
+                || self.playback_active(&row.video_id)
             {
-                return Err(Error::Conflict("entry is no longer eligible for cap eviction".into()));
+                return Err(Error::Conflict(
+                    "entry is no longer eligible for cap eviction".into(),
+                ));
             }
             row
-        } else { entry };
+        } else {
+            entry
+        };
         for dir in [&self.paths.video_dir, &self.paths.library_dir] {
             self.remove_partial(dir, &entry.id);
         }
         if let Some(path) = &entry.file_path {
             let _ = std::fs::remove_file(path);
         }
-        let hls=crate::stream::hls_dir_for(&self.paths.cache_dir,&entry.video_id,&entry.variant);
-        match std::fs::remove_dir_all(&hls) { Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into()) }
-        if remove_stream { jobs.remove(&entry.video_id); }
+        let hls =
+            crate::stream::hls_dir_for(&self.paths.cache_dir, &entry.video_id, &entry.variant);
+        match std::fs::remove_dir_all(&hls) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if remove_stream {
+            jobs.remove(&entry.video_id);
+        }
         drop(jobs);
-        if remove_stream {self.streams.sources.lock().unwrap_or_else(|e|e.into_inner()).retain(|key,_|!key.starts_with(&format!("{}/",entry.video_id)));}
+        if remove_stream {
+            self.streams
+                .sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|key, _| !key.starts_with(&format!("{}/", entry.video_id)));
+        }
         self.video.delete_entry(id)?;
         drop(claim);
         self.log_event("info", "entry.deleted", serde_json::json!({"entry_id":id,"cause":cause,"status":entry.status,"complete":entry.is_complete()}));
@@ -421,7 +708,11 @@ impl Core {
         let candidates = rows
             .iter()
             .map(|e| {
-                let watched = self.content.eviction_watch_fraction(&e.video_id).ok().flatten();
+                let watched = self
+                    .content
+                    .eviction_watch_fraction(&e.video_id)
+                    .ok()
+                    .flatten();
                 Candidate {
                     active: self.is_running(&e.id) || self.playback_active(&e.video_id),
                     queued: e.status == STATUS_QUEUED,
@@ -443,14 +734,32 @@ impl Core {
     /// Returns the bytes still missing afterwards (0 = it fits).
     pub fn enforce_caps(&self, incoming: u64) -> Result<u64> {
         let settings = self.video.settings();
-        let caps = Caps { max_disk_bytes: settings.max_disk_bytes, min_free_bytes: settings.min_free_bytes };
+        let caps = Caps {
+            max_disk_bytes: settings.max_disk_bytes,
+            min_free_bytes: settings.min_free_bytes,
+        };
         let (rows, candidates) = self.eviction_snapshot();
-        let plan = eviction::plan(&candidates, self.now(), self.video.cache_bytes(), free_space(&self.paths.data_dir), incoming, caps);
+        let plan = eviction::plan(
+            &candidates,
+            self.now(),
+            self.video.cache_bytes(),
+            free_space(&self.paths.data_dir),
+            incoming,
+            caps,
+        );
         Ok(self.apply_cap_evictions(plan, &rows, incoming, caps))
     }
 
-    fn apply_cap_evictions(&self, plan: eviction::Plan, rows: &[EntryRow], incoming: u64, caps: Caps) -> u64 {
-        if plan.evict.is_empty() { return plan.shortfall; }
+    fn apply_cap_evictions(
+        &self,
+        plan: eviction::Plan,
+        rows: &[EntryRow],
+        incoming: u64,
+        caps: Caps,
+    ) -> u64 {
+        if plan.evict.is_empty() {
+            return plan.shortfall;
+        }
         let selected: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
         for id in &plan.evict {
             if let Some(&row) = selected.get(id.as_str()) {
@@ -459,7 +768,12 @@ impl Core {
         }
         // A plan's projected savings include skipped or failed deletions. Use
         // the actual cache and free space after applying the plan instead.
-        eviction::bytes_needed(self.video.cache_bytes(), free_space(&self.paths.data_dir), incoming, caps)
+        eviction::bytes_needed(
+            self.video.cache_bytes(),
+            free_space(&self.paths.data_dir),
+            incoming,
+            caps,
+        )
     }
 
     // --- serving -----------------------------------------------------------------------------
@@ -467,24 +781,48 @@ impl Core {
     /// Picks the entry for `/media/<id>`: an exact entry id, or the best streamable
     /// variant of a video id.
     pub fn resolve_media_entry(&self, id: &str) -> Result<EntryRow> {
-        let (video, variant) = crate::videodb::split_entry_id(id).ok_or_else(|| Error::bad("invalid media id"))?;
+        let (video, variant) =
+            crate::videodb::split_entry_id(id).ok_or_else(|| Error::bad("invalid media id"))?;
         let candidates: Vec<EntryRow> = self
             .video
             .entries_for_video(video)?
             .into_iter()
             .filter(|e| variant.map_or(true, |v| e.variant == v) && self.streamable(e))
             .collect();
-        let choices: Vec<(usize, Quality, Option<u32>)> =
-            candidates.iter().enumerate().map(|(i, e)| (i, Quality::parse(&e.variant).unwrap_or(Quality::None), e.actual_height)).collect();
+        let choices: Vec<(usize, Quality, Option<u32>)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                (
+                    i,
+                    Quality::parse(&e.variant).unwrap_or(Quality::None),
+                    e.actual_height,
+                )
+            })
+            .collect();
         // Prefer a finished copy over one still downloading, then the sharpest.
-        let complete: Vec<_> = choices.iter().filter(|(i, _, _)| candidates[*i].is_complete()).cloned().collect();
-        let pick = crate::quality::best_variant(if complete.is_empty() { &choices } else { &complete });
-        pick.and_then(|i| candidates.get(i).cloned()).ok_or_else(|| Error::not_found("nothing streamable cached for that id"))
+        let complete: Vec<_> = choices
+            .iter()
+            .filter(|(i, _, _)| candidates[*i].is_complete())
+            .cloned()
+            .collect();
+        let pick = crate::quality::best_variant(if complete.is_empty() {
+            &choices
+        } else {
+            &complete
+        });
+        pick.and_then(|i| candidates.get(i).cloned())
+            .ok_or_else(|| Error::not_found("nothing streamable cached for that id"))
     }
 
     pub fn streamable(&self, e: &EntryRow) -> bool {
-        let has_file = e.file_path.as_deref().is_some_and(|p| Path::new(p).exists());
-        has_file && (e.is_complete() || (e.status == STATUS_DOWNLOADING && e.progressive && self.is_running(&e.id)))
+        let has_file = e
+            .file_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).exists());
+        has_file
+            && (e.is_complete()
+                || (e.status == STATUS_DOWNLOADING && e.progressive && self.is_running(&e.id)))
     }
 
     pub fn media_file(self: &Arc<Self>, id: &str) -> Result<MediaFile> {
@@ -507,8 +845,12 @@ impl Core {
     pub fn queue_thumb(&self, video_id: &str) {
         // TikTok's signed CDN cover URLs are not ytimg IDs. Do not fabricate
         // a YouTube thumbnail request or follow untrusted cover redirects.
-        if video_id.starts_with("tt_") { return; }
-        if self.is_offline() {return;}
+        if video_id.starts_with("tt_") {
+            return;
+        }
+        if self.is_offline() {
+            return;
+        }
         if self.content.has(KIND_THUMB, video_id, self.now()) {
             return;
         }
@@ -521,7 +863,15 @@ impl Core {
     }
 
     pub fn thumb_bytes(&self, video_id: &str) -> Option<Vec<u8>> {
-        let hit = self.content.get_raw(KIND_THUMB, video_id, if self.is_offline(){0}else{self.now()}).ok().flatten();
+        let hit = self
+            .content
+            .get_raw(
+                KIND_THUMB,
+                video_id,
+                if self.is_offline() { 0 } else { self.now() },
+            )
+            .ok()
+            .flatten();
         if hit.is_none() {
             self.queue_thumb(video_id);
         }
@@ -543,7 +893,9 @@ impl Core {
         match self.fetcher.get(&url, 2 * 1024 * 1024) {
             Ok(bytes) if !bytes.is_empty() => {
                 let ttl = ttl_ms(KIND_THUMB, &self.video.settings());
-                let _ = self.content.put_raw(KIND_THUMB, &id, &bytes, ttl, self.now());
+                let _ = self
+                    .content
+                    .put_raw(KIND_THUMB, &id, &bytes, ttl, self.now());
             }
             Ok(_) | Err(_) => {}
         }
@@ -555,7 +907,9 @@ impl Core {
             if !self.fetch_one_thumb() {
                 let (lock, cv) = &self.thumbs;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = cv.wait_timeout_while(guard, Duration::from_secs(10), |q| q.0.is_empty() && !self.shutdown.load(Ordering::SeqCst));
+                let _ = cv.wait_timeout_while(guard, Duration::from_secs(10), |q| {
+                    q.0.is_empty() && !self.shutdown.load(Ordering::SeqCst)
+                });
             } else {
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -584,12 +938,23 @@ mod tests {
 
     impl FakeRunner {
         fn new(size: usize, delay_ms: u64) -> Arc<FakeRunner> {
-            Arc::new(FakeRunner { size, delay_ms, concurrent: AtomicUsize::new(0), max_concurrent: AtomicUsize::new(0), fail_for: None })
+            Arc::new(FakeRunner {
+                size,
+                delay_ms,
+                concurrent: AtomicUsize::new(0),
+                max_concurrent: AtomicUsize::new(0),
+                fail_for: None,
+            })
         }
     }
 
     impl Runner for FakeRunner {
-        fn run(&self, spec: &JobSpec, events: &mut dyn FnMut(Event), cancel: &AtomicBool) -> std::result::Result<(), String> {
+        fn run(
+            &self,
+            spec: &JobSpec,
+            events: &mut dyn FnMut(Event),
+            cancel: &AtomicBool,
+        ) -> std::result::Result<(), String> {
             let now = self.concurrent.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_concurrent.fetch_max(now, Ordering::SeqCst);
             let result = (|| {
@@ -597,18 +962,33 @@ mod tests {
                     return Err("ERROR: Video unavailable".to_string());
                 }
                 let path = spec.out_dir.join(format!("{}.mp4", spec.entry_id));
-                events(Event::Info { format_id: "18".into(), height: Some(360), ext: "mp4".into(), expected_bytes: Some(self.size as u64) });
+                events(Event::Info {
+                    format_id: "18".into(),
+                    height: Some(360),
+                    ext: "mp4".into(),
+                    expected_bytes: Some(self.size as u64),
+                });
                 let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
                 let steps = 4;
                 for i in 1..=steps {
                     if cancel.load(Ordering::SeqCst) {
                         return Err("canceled".into());
                     }
-                    f.write_all(&vec![7u8; self.size / steps]).map_err(|e| e.to_string())?;
-                    events(Event::Progress { downloaded: (self.size / steps * i) as u64, total: Some(self.size as u64), estimate: None, speed: Some(1000) });
+                    f.write_all(&vec![7u8; self.size / steps])
+                        .map_err(|e| e.to_string())?;
+                    events(Event::Progress {
+                        downloaded: (self.size / steps * i) as u64,
+                        total: Some(self.size as u64),
+                        estimate: None,
+                        speed: Some(1000),
+                    });
                     std::thread::sleep(Duration::from_millis(self.delay_ms));
                 }
-                events(Event::Done { height: Some(360), ext: "mp4".into(), path: path.display().to_string() });
+                events(Event::Done {
+                    height: Some(360),
+                    ext: "mp4".into(),
+                    path: path.display().to_string(),
+                });
                 Ok(())
             })();
             self.concurrent.fetch_sub(1, Ordering::SeqCst);
@@ -626,18 +1006,34 @@ mod tests {
     }
 
     fn queue(core: &Arc<Core>, id: &str, q: &str) {
-        core.request_cache(CacheRequest { video_id: id.into(), quality: Some(q.into()), ..CacheRequest::default() }).unwrap();
+        core.request_cache(CacheRequest {
+            video_id: id.into(),
+            quality: Some(q.into()),
+            ..CacheRequest::default()
+        })
+        .unwrap();
     }
 
     #[test]
     fn queued_download_receives_native_session_and_removes_jar_on_failure() {
         struct AuthRunner(std::sync::Mutex<Option<PathBuf>>);
         impl Runner for AuthRunner {
-            fn run(&self, spec: &JobSpec, _: &mut dyn FnMut(Event), _: &AtomicBool) -> std::result::Result<(), String> {
-                let path = spec.cookie_file.as_ref().expect("signed-in queue must receive cookies");
+            fn run(
+                &self,
+                spec: &JobSpec,
+                _: &mut dyn FnMut(Event),
+                _: &AtomicBool,
+            ) -> std::result::Result<(), String> {
+                let path = spec
+                    .cookie_file
+                    .as_ref()
+                    .expect("signed-in queue must receive cookies");
                 let contents = std::fs::read_to_string(path).unwrap();
-                assert!(contents.contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-only"));
-                assert!(!crate::ytdlp::build_args(spec).join(" ").contains("fixture-only"));
+                assert!(contents
+                    .contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-only"));
+                assert!(!crate::ytdlp::build_args(spec)
+                    .join(" ")
+                    .contains("fixture-only"));
                 *self.0.lock().unwrap() = Some(path.clone());
                 Err("fixture helper failure".into())
             }
@@ -647,12 +1043,29 @@ mod tests {
         let key = "a".repeat(64);
         let now = core.now();
         core.observe_youtube_account(true, Some(&key), now).unwrap();
-        core.observe_youtube_cookies(&key, now, vec![crate::youtube_session::YoutubeCookie {
-            domain: ".youtube.com".into(), path: "/".into(), name: "SID".into(), value: "fixture-only".into(),
-            secure: true, http_only: true, expires: None,
-        }]);
+        core.observe_youtube_cookies(
+            &key,
+            now,
+            vec![crate::youtube_session::YoutubeCookie {
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                name: "SID".into(),
+                value: "fixture-only".into(),
+                secure: true,
+                http_only: true,
+                expires: None,
+            }],
+        );
         queue(&core, "aaaaaaaaaaa", "360");
-        wait_until(&core, "authenticated helper completion", || core.video.get_entry("aaaaaaaaaaa.360").unwrap().unwrap().status == STATUS_FAILED && core.running_count() == 0);
+        wait_until(&core, "authenticated helper completion", || {
+            core.video
+                .get_entry("aaaaaaaaaaa.360")
+                .unwrap()
+                .unwrap()
+                .status
+                == STATUS_FAILED
+                && core.running_count() == 0
+        });
         assert!(!runner.0.lock().unwrap().as_ref().unwrap().exists());
     }
 
@@ -663,25 +1076,53 @@ mod tests {
         let mut s = core.video.settings();
         s.download_concurrency = 2;
         core.video.put_settings(&s).unwrap();
-        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd", "eeeeeeeeeee"];
+        let ids = [
+            "aaaaaaaaaaa",
+            "bbbbbbbbbbb",
+            "ccccccccccc",
+            "ddddddddddd",
+            "eeeeeeeeeee",
+        ];
         for id in ids {
             queue(&core, id, "360");
         }
         core.start_queued();
         assert_eq!(core.running_count(), 2, "only two jobs may start at once");
-        wait_until(&core, "all downloads", || core.video.entries_with_status(STATUS_COMPLETE).unwrap().len() == 5);
+        wait_until(&core, "all downloads", || {
+            core.video
+                .entries_with_status(STATUS_COMPLETE)
+                .unwrap()
+                .len()
+                == 5
+        });
         assert_eq!(runner.max_concurrent.load(Ordering::SeqCst), 2);
         let e = core.video.get_entry("aaaaaaaaaaa.360").unwrap().unwrap();
-        assert_eq!((e.size_bytes, e.actual_height, e.progress), (4000, Some(360), 1.0));
+        assert_eq!(
+            (e.size_bytes, e.actual_height, e.progress),
+            (4000, Some(360), 1.0)
+        );
         assert!(Path::new(e.file_path.as_deref().unwrap()).starts_with(&core.paths.video_dir));
     }
 
     #[test]
     fn failed_jobs_are_reported_and_can_be_retried() {
-        let runner = Arc::new(FakeRunner { size: 400, delay_ms: 1, concurrent: AtomicUsize::new(0), max_concurrent: AtomicUsize::new(0), fail_for: Some("aaaaaaaaaaa") });
+        let runner = Arc::new(FakeRunner {
+            size: 400,
+            delay_ms: 1,
+            concurrent: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            fail_for: Some("aaaaaaaaaaa"),
+        });
         let (_d, core) = test_core(Some(runner), None);
         queue(&core, "aaaaaaaaaaa", "audio");
-        wait_until(&core, "failure", || core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap().status == STATUS_FAILED);
+        wait_until(&core, "failure", || {
+            core.video
+                .get_entry("aaaaaaaaaaa.audio")
+                .unwrap()
+                .unwrap()
+                .status
+                == STATUS_FAILED
+        });
         let e = core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap();
         assert!(e.error.unwrap().contains("Video unavailable"));
         core.retry("aaaaaaaaaaa.audio").unwrap();
@@ -692,7 +1133,13 @@ mod tests {
     fn promote_moves_the_file_to_the_library_and_protects_it() {
         let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
         queue(&core, "aaaaaaaaaaa", "360");
-        wait_until(&core, "download", || core.video.get_entry("aaaaaaaaaaa.360").unwrap().unwrap().is_complete());
+        wait_until(&core, "download", || {
+            core.video
+                .get_entry("aaaaaaaaaaa.360")
+                .unwrap()
+                .unwrap()
+                .is_complete()
+        });
         let e = core.promote("aaaaaaaaaaa.360").unwrap();
         assert!(e.protected && e.expires_at.is_none());
         let p = PathBuf::from(e.file_path.unwrap());
@@ -702,7 +1149,10 @@ mod tests {
         core.set_now_for_tests(Some(core.now() + 3650 * crate::util::DAY_MS));
         core.enforce_caps(u64::MAX / 4).unwrap();
         assert!(core.video.get_entry("aaaaaaaaaaa.360").unwrap().is_some());
-        assert!(matches!(core.evict("aaaaaaaaaaa.360", false), Err(Error::Conflict(_))));
+        assert!(matches!(
+            core.evict("aaaaaaaaaaa.360", false),
+            Err(Error::Conflict(_))
+        ));
         core.evict("aaaaaaaaaaa.360", true).unwrap();
         assert!(!p.exists());
     }
@@ -713,7 +1163,13 @@ mod tests {
         queue(&core, "aaaaaaaaaaa", "360");
         core.start_queued();
         core.promote("aaaaaaaaaaa.360").unwrap();
-        wait_until(&core, "download", || core.video.get_entry("aaaaaaaaaaa.360").unwrap().unwrap().is_complete());
+        wait_until(&core, "download", || {
+            core.video
+                .get_entry("aaaaaaaaaaa.360")
+                .unwrap()
+                .unwrap()
+                .is_complete()
+        });
         let e = core.video.get_entry("aaaaaaaaaaa.360").unwrap().unwrap();
         assert!(e.protected);
         assert!(Path::new(e.file_path.as_deref().unwrap()).starts_with(&core.paths.library_dir));
@@ -723,11 +1179,33 @@ mod tests {
     fn expired_entries_are_evicted_by_the_tick() {
         let (_d, core) = test_core(Some(FakeRunner::new(400, 1)), None);
         queue(&core, "aaaaaaaaaaa", "audio");
-        wait_until(&core, "download", || core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap().is_complete());
-        let path = core.video.get_entry("aaaaaaaaaaa.audio").unwrap().unwrap().file_path.unwrap();
-        core.video.set_expiry("aaaaaaaaaaa.audio",Some(core.now()+3*crate::util::DAY_MS),Some(3),None).unwrap();
+        wait_until(&core, "download", || {
+            core.video
+                .get_entry("aaaaaaaaaaa.audio")
+                .unwrap()
+                .unwrap()
+                .is_complete()
+        });
+        let path = core
+            .video
+            .get_entry("aaaaaaaaaaa.audio")
+            .unwrap()
+            .unwrap()
+            .file_path
+            .unwrap();
+        core.video
+            .set_expiry(
+                "aaaaaaaaaaa.audio",
+                Some(core.now() + 3 * crate::util::DAY_MS),
+                Some(3),
+                None,
+            )
+            .unwrap();
         core.tick();
-        assert!(core.video.get_entry("aaaaaaaaaaa.audio").unwrap().is_some(), "not expired yet");
+        assert!(
+            core.video.get_entry("aaaaaaaaaaa.audio").unwrap().is_some(),
+            "not expired yet"
+        );
         core.set_now_for_tests(Some(core.now() + 4 * crate::util::DAY_MS));
         core.tick();
         assert!(core.video.get_entry("aaaaaaaaaaa.audio").unwrap().is_none());
@@ -740,7 +1218,11 @@ mod tests {
         let mut s = core.video.settings();
         s.max_disk_bytes = 3000; // sanitized floor is 256 MiB, so write the row directly below
         core.video.put_settings(&s).unwrap();
-        for (id, origin) in [("aaaaaaaaaaa", "rule"), ("bbbbbbbbbbb", "rule"), ("ccccccccccc", "rule")] {
+        for (id, origin) in [
+            ("aaaaaaaaaaa", "rule"),
+            ("bbbbbbbbbbb", "rule"),
+            ("ccccccccccc", "rule"),
+        ] {
             let mut e = EntryRow::new(id, "audio", "audio", origin, 10);
             let path = core.paths.video_dir.join(format!("{id}.audio.m4a"));
             std::fs::write(&path, vec![0u8; 1000]).unwrap();
@@ -752,27 +1234,55 @@ mod tests {
             core.video.insert_entry(&e).unwrap();
         }
         // The oldest entry has been partially watched.
-        core.ingest_playback(PlaybackIngest { video_id: "aaaaaaaaaaa".into(), position_seconds: 50.0, duration_seconds: Some(100.0), ..PlaybackIngest::default() }).unwrap();
+        core.ingest_playback(PlaybackIngest {
+            video_id: "aaaaaaaaaaa".into(),
+            position_seconds: 50.0,
+            duration_seconds: Some(100.0),
+            ..PlaybackIngest::default()
+        })
+        .unwrap();
         // touch() in ingest_playback refreshes last_access; make "a" the oldest again.
         core.video.touch("aaaaaaaaaaa.audio", 1).unwrap();
         // Force a tiny cap by planning directly (settings floor prevents < 256MiB through the API).
-        let caps = Caps { max_disk_bytes: 2000, min_free_bytes: 0 };
-        let plan = eviction::plan(&core.eviction_candidates(), core.now(), core.video.cache_bytes(), None, 0, caps);
-        assert_eq!(plan.evict, vec!["bbbbbbbbbbb.audio"], "speculative unplayed goes first, though the partially watched one is older");
+        let caps = Caps {
+            max_disk_bytes: 2000,
+            min_free_bytes: 0,
+        };
+        let plan = eviction::plan(
+            &core.eviction_candidates(),
+            core.now(),
+            core.video.cache_bytes(),
+            None,
+            0,
+            caps,
+        );
+        assert_eq!(
+            plan.evict,
+            vec!["bbbbbbbbbbb.audio"],
+            "speculative unplayed goes first, though the partially watched one is older"
+        );
     }
 
     #[test]
     fn cap_eviction_skips_an_entry_claimed_after_selection() {
         struct HeldRunner(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
         impl Runner for HeldRunner {
-            fn run(&self, _: &JobSpec, _: &mut dyn FnMut(Event), _: &AtomicBool) -> std::result::Result<(), String> {
+            fn run(
+                &self,
+                _: &JobSpec,
+                _: &mut dyn FnMut(Event),
+                _: &AtomicBool,
+            ) -> std::result::Result<(), String> {
                 let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(10));
                 Err("fixture finished".into())
             }
         }
 
         let (release, hold) = std::sync::mpsc::channel();
-        let (_d, core) = test_core(Some(Arc::new(HeldRunner(std::sync::Mutex::new(hold)))), None);
+        let (_d, core) = test_core(
+            Some(Arc::new(HeldRunner(std::sync::Mutex::new(hold)))),
+            None,
+        );
         let mut settings = core.video.settings();
         settings.min_free_bytes = 0;
         core.video.put_settings(&settings).unwrap();
@@ -782,7 +1292,10 @@ mod tests {
         core.video.insert_entry(&entry).unwrap();
         let path = core.paths.video_dir.join(format!("{}.mp4.part", entry.id));
         std::fs::write(&path, b"unfinished").unwrap();
-        let caps = Caps { max_disk_bytes: 10, min_free_bytes: 0 };
+        let caps = Caps {
+            max_disk_bytes: 10,
+            min_free_bytes: 0,
+        };
         let (rows, candidates) = core.eviction_snapshot();
         let plan = eviction::plan(&candidates, core.now(), 10, None, 10, caps);
         assert_eq!(plan.evict, vec![entry.id.clone()]);
@@ -790,7 +1303,13 @@ mod tests {
 
         core.retry(&entry.id).unwrap();
         core.start_queued();
-        let worker = core.running.lock().unwrap().get(&entry.id).cloned().expect("scheduler claimed the retry");
+        let worker = core
+            .running
+            .lock()
+            .unwrap()
+            .get(&entry.id)
+            .cloned()
+            .expect("scheduler claimed the retry");
         let shortfall = core.apply_cap_evictions(plan, &rows, 10, caps);
         // A matching row must still be rejected while the scheduler owns it.
         let current = core.video.get_entry(&entry.id).unwrap().unwrap();
@@ -800,9 +1319,14 @@ mod tests {
         let row = core.video.get_entry(&entry.id).unwrap();
         let partial = std::fs::read(path);
         release.send(()).unwrap();
-        wait_until(&core, "fixture worker to stop", || !core.is_running(&entry.id));
+        wait_until(&core, "fixture worker to stop", || {
+            !core.is_running(&entry.id)
+        });
 
-        assert_eq!(shortfall, 10, "skipped deletion did not free cache capacity");
+        assert_eq!(
+            shortfall, 10,
+            "skipped deletion did not free cache capacity"
+        );
         assert!(matches!(while_owned, Err(Error::Conflict(_))));
         assert!(running && !canceled);
         assert_eq!(row.unwrap().status, STATUS_DOWNLOADING);
@@ -820,20 +1344,40 @@ mod tests {
         core.video.insert_entry(&entry).unwrap();
         std::fs::write(&path, b"unfinished").unwrap();
 
-        let caps = Caps { max_disk_bytes: 10, min_free_bytes: 0 };
+        let caps = Caps {
+            max_disk_bytes: 10,
+            min_free_bytes: 0,
+        };
         let (rows, candidates) = core.eviction_snapshot();
-        let plan = eviction::plan(&candidates, core.now(), core.video.cache_bytes(), None, 10, caps);
+        let plan = eviction::plan(
+            &candidates,
+            core.now(),
+            core.video.cache_bytes(),
+            None,
+            10,
+            caps,
+        );
         assert_eq!(plan.evict, vec![entry.id.clone()]);
         assert_eq!(plan.shortfall, 0);
 
         // The row can become complete without increasing its recorded size.
         std::fs::write(&path, b"whole file").unwrap();
-        core.video.complete_entry(&entry.id, entry.size_bytes, None).unwrap();
+        core.video
+            .complete_entry(&entry.id, entry.size_bytes, None)
+            .unwrap();
         assert!(!core.is_running(&entry.id));
         let shortfall = core.apply_cap_evictions(plan, &rows, 10, caps);
 
-        assert_eq!(shortfall, 10, "skipped deletion did not free cache capacity");
-        assert!(core.video.get_entry(&entry.id).unwrap().unwrap().is_complete());
+        assert_eq!(
+            shortfall, 10,
+            "skipped deletion did not free cache capacity"
+        );
+        assert!(core
+            .video
+            .get_entry(&entry.id)
+            .unwrap()
+            .unwrap()
+            .is_complete());
         assert_eq!(std::fs::read(path).unwrap().as_slice(), b"whole file");
     }
 
@@ -858,9 +1402,20 @@ mod tests {
 
         queue(&core, "bbbbbbbbbbb", "audio");
         core.start_queued();
-        wait_until(&core, "incoming download", || core.video.get_entry("bbbbbbbbbbb.audio").unwrap().unwrap().is_complete());
+        wait_until(&core, "incoming download", || {
+            core.video
+                .get_entry("bbbbbbbbbbb.audio")
+                .unwrap()
+                .unwrap()
+                .is_complete()
+        });
         assert!(core.video.get_entry("completed.audio").unwrap().is_none());
-        assert!(core.video.get_entry("bbbbbbbbbbb.audio").unwrap().unwrap().is_complete());
+        assert!(core
+            .video
+            .get_entry("bbbbbbbbbbb.audio")
+            .unwrap()
+            .unwrap()
+            .is_complete());
     }
 
     #[test]
@@ -869,7 +1424,14 @@ mod tests {
         queue(&core, "aaaaaaaaaaa", "360");
         core.start_queued();
         assert_eq!(core.running_count(), 0);
-        assert_eq!(core.video.get_entry("aaaaaaaaaaa.360").unwrap().unwrap().status, STATUS_QUEUED);
+        assert_eq!(
+            core.video
+                .get_entry("aaaaaaaaaaa.360")
+                .unwrap()
+                .unwrap()
+                .status,
+            STATUS_QUEUED
+        );
     }
 
     #[test]
@@ -877,7 +1439,10 @@ mod tests {
         let (_d, core) = test_core(None, None);
         let mk = |variant: &str, status: &str, height: Option<u32>| {
             let mut e = EntryRow::new("aaaaaaaaaaa", variant, variant, "manual", 1);
-            let path = core.paths.video_dir.join(format!("aaaaaaaaaaa.{variant}.mp4"));
+            let path = core
+                .paths
+                .video_dir
+                .join(format!("aaaaaaaaaaa.{variant}.mp4"));
             std::fs::write(&path, b"data").unwrap();
             e.file_path = Some(path.display().to_string());
             e.status = status.into();
@@ -888,8 +1453,16 @@ mod tests {
         mk("audio", STATUS_COMPLETE, None);
         mk("360", STATUS_COMPLETE, Some(360));
         mk("720", STATUS_QUEUED, None); // not streamable: nothing running
-        assert_eq!(core.resolve_media_entry("aaaaaaaaaaa").unwrap().variant, "360");
-        assert_eq!(core.resolve_media_entry("aaaaaaaaaaa.audio").unwrap().variant, "audio");
+        assert_eq!(
+            core.resolve_media_entry("aaaaaaaaaaa").unwrap().variant,
+            "360"
+        );
+        assert_eq!(
+            core.resolve_media_entry("aaaaaaaaaaa.audio")
+                .unwrap()
+                .variant,
+            "audio"
+        );
         assert!(core.resolve_media_entry("aaaaaaaaaaa.720").is_err());
         assert!(core.resolve_media_entry("zzzzzzzzzzz").is_err());
         assert!(core.resolve_media_entry("../../etc/passwd").is_err());
@@ -906,10 +1479,16 @@ mod tests {
     #[test]
     fn thumbnails_are_fetched_once_and_cached() {
         let (_d, core) = test_core(None, Some(Arc::new(FakeThumbs)));
-        assert!(core.thumb_bytes("aaaaaaaaaaa").is_none(), "first request only queues the fetch");
+        assert!(
+            core.thumb_bytes("aaaaaaaaaaa").is_none(),
+            "first request only queues the fetch"
+        );
         assert!(core.fetch_one_thumb());
         assert!(!core.fetch_one_thumb());
-        assert_eq!(core.thumb_bytes("aaaaaaaaaaa").unwrap(), vec![0xff, 0xd8, 0xff, 0xe0]);
+        assert_eq!(
+            core.thumb_bytes("aaaaaaaaaaa").unwrap(),
+            vec![0xff, 0xd8, 0xff, 0xe0]
+        );
     }
 
     #[test]

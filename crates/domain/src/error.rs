@@ -42,7 +42,9 @@ mod tests {
     fn non_database_error_conversions_preserve_messages() {
         let io: Error = std::io::Error::new(std::io::ErrorKind::NotFound, "cache missing").into();
         assert_eq!(io.to_string(), "io: cache missing");
-        let json: Error = serde_json::from_str::<serde_json::Value>("{").unwrap_err().into();
+        let json: Error = serde_json::from_str::<serde_json::Value>("{")
+            .unwrap_err()
+            .into();
         assert!(matches!(json, Error::Json(_)));
     }
 
@@ -50,7 +52,10 @@ mod tests {
     #[test]
     fn sqlite_feature_preserves_database_conversion() {
         let error: Error = rusqlite::Error::QueryReturnedNoRows.into();
-        assert!(matches!(error, Error::Db(rusqlite::Error::QueryReturnedNoRows)));
+        assert!(matches!(
+            error,
+            Error::Db(rusqlite::Error::QueryReturnedNoRows)
+        ));
         assert!(error.to_string().starts_with("database: "));
     }
 }

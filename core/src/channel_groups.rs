@@ -84,7 +84,8 @@ impl Core {
                         quality: group.quality,
                         retention_days: group.retention_days,
                         keep: group.keep,
-                        enabled: group.enabled && (!group.favourite || self.video.settings().favourite_downloads),
+                        enabled: group.enabled
+                            && (!group.favourite || self.video.settings().favourite_downloads),
                         poll_minutes: group.poll_minutes,
                         max_per_poll: group.max_per_poll,
                     },

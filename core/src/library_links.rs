@@ -123,7 +123,9 @@ impl Core {
         let links = self.library_links()?;
         // A saved reference remains saved when a disposable media copy appears.
         for entry in &mut entries {
-            let saved = entry["video_id"].as_str().is_some_and(|id| links.contains_key(id));
+            let saved = entry["video_id"]
+                .as_str()
+                .is_some_and(|id| links.contains_key(id));
             entry["saved_link"] = json!(saved);
         }
         let cached: HashSet<String> = entries
