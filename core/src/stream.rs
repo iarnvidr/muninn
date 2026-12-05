@@ -1597,7 +1597,10 @@ impl Core {
         selector: &str,
         cancel: &AtomicBool,
         tuning: &StreamTuning,
-        refreshed: &mut Option<Vec<ResolvedStream>>,
+        refreshed: &mut Option<(
+            Vec<ResolvedStream>,
+            Option<Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
+        )>,
         cookie_snapshot: Option<&Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
     ) -> std::result::Result<u64, Failure> {
         let mut current = st.clone();
@@ -1630,11 +1633,11 @@ impl Core {
                                     failure
                                 }
                             })?;
-                        *refreshed = Some(fresh.streams);
+                        *refreshed = Some((fresh.streams, fresh.cookie_snapshot));
                     }
                     current = refreshed
                         .as_ref()
-                        .and_then(|streams| {
+                        .and_then(|(streams, _)| {
                             streams.iter().find(|candidate| {
                                 candidate.format_id.is_some() && candidate.format_id == st.format_id
                             })
@@ -1649,7 +1652,11 @@ impl Core {
                     match probe_len_detail_with_cookies(
                         &current.url,
                         &current.headers,
-                        cookie_snapshot.map(|v| v.as_slice()),
+                        refreshed
+                            .as_ref()
+                            .and_then(|(_, cookies)| cookies.as_deref())
+                            .or_else(|| cookie_snapshot.map(|v| v.as_ref()))
+                            .map(|cookies| cookies.as_slice()),
                         self.now().div_euclid(1000),
                     ) {
                         Ok(len) => return Ok(len),
@@ -1856,7 +1863,7 @@ impl Core {
             };
             let source = refreshed_streams
                 .as_ref()
-                .and_then(|streams| {
+                .and_then(|(streams, _)| {
                     streams.iter().find(|candidate| {
                         candidate.format_id.is_some() && candidate.format_id == st.format_id
                     })
@@ -1873,7 +1880,10 @@ impl Core {
                         url: source.url.clone(),
                         headers: source.headers.clone(),
                         len,
-                        cookies: resolved.cookie_snapshot.clone(),
+                        cookies: refreshed_streams
+                            .as_ref()
+                            .and_then(|(_, cookies)| cookies.clone())
+                            .or_else(|| resolved.cookie_snapshot.clone()),
                         first_byte: Some(seen_bytes.clone()),
                     },
                 );
