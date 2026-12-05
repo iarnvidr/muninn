@@ -2965,9 +2965,14 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn redirect_cookie_provider_sets_cookie_only_on_target_hop() {
         let (target, seen) = target_server("", "", true);
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-        let target_host = url::Url::parse(&target).unwrap().host_str().unwrap().to_owned();
+        let target_host = url::Url::parse(&target)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
         let provider = |url: &str| {
-            (url::Url::parse(url).ok()?.host_str()? == target_host).then(|| "SID=fixture".to_owned())
+            (url::Url::parse(url).ok()?.host_str()? == target_host)
+                .then(|| "SID=fixture".to_owned())
         };
         let (response, _) = get_following_redirects(
             &format!("{base}/start"),
@@ -2980,7 +2985,10 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(request.contains("cookie: sid=fixture"), "{request}");
-        assert!(!request.contains("cookie:"), "first-hop request unexpectedly contained a cookie: {request}");
+        assert!(
+            !request.contains("cookie:"),
+            "first-hop request unexpectedly contained a cookie: {request}"
+        );
     }
 
     #[test]
@@ -3031,7 +3039,9 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let base = redirect_server(
             "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
         );
-        assert!(get_following_redirects(&format!("{base}/start"), &[], "bytes=0-0", 5, None).is_err());
+        assert!(
+            get_following_redirects(&format!("{base}/start"), &[], "bytes=0-0", 5, None).is_err()
+        );
     }
     #[test]
     fn hop_limit_is_enforced() {
@@ -3050,8 +3060,9 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        let error = get_following_redirects(&format!("http://{addr}/hop/1"), &[], "bytes=0-0", 5, None)
-            .unwrap_err();
+        let error =
+            get_following_redirects(&format!("http://{addr}/hop/1"), &[], "bytes=0-0", 5, None)
+                .unwrap_err();
         assert!(format!("{error}").contains("maximum redirect hops"));
         assert_eq!(hits.load(Ordering::SeqCst), 6);
     }
@@ -3072,7 +3083,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             ("Cookie2".into(), "fixture-cookie2=value".into()),
         ];
         let (response, _) =
-            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5, None).unwrap();
+            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5, None)
+                .unwrap();
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(request.contains("user-agent: fixture-agent"), "{request}");
@@ -3099,8 +3111,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             ("Cookie2".into(), "b=c".into()),
             ("User-Agent".into(), "fixture-agent".into()),
         ];
-        let _ =
-            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5, None).unwrap();
+        let _ = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5, None)
+            .unwrap();
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(!request.contains("authorization:"), "{request}");
         assert!(!request.contains("proxy-authorization:"), "{request}");
@@ -3148,9 +3160,14 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             ("Cookie".into(), "fixture-cookie=value".into()),
             ("Cookie2".into(), "fixture-cookie2=value".into()),
         ];
-        let (response, _) =
-            get_following_redirects(&format!("http://{a_addr}/start"), &headers, "bytes=0-0", 5, None)
-                .unwrap();
+        let (response, _) = get_following_redirects(
+            &format!("http://{a_addr}/start"),
+            &headers,
+            "bytes=0-0",
+            5,
+            None,
+        )
+        .unwrap();
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n");
         assert!(!request.contains("authorization:"), "{request}");
@@ -3185,8 +3202,9 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        let error = get_following_redirects(&format!("http://{addr}/start"), &[], "bytes=0-0", 5, None)
-            .unwrap_err();
+        let error =
+            get_following_redirects(&format!("http://{addr}/start"), &[], "bytes=0-0", 5, None)
+                .unwrap_err();
         assert!(format!("{error}").contains("redirect loop"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
