@@ -316,13 +316,25 @@ pub fn ffmpeg_args(
 }
 
 /// Resolved stream URLs from `yt-dlp -J`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Resolved {
     pub cookie_snapshot: Option<Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
     pub is_live: bool,
     pub duration: Option<f64>,
     pub height: Option<u32>,
     pub streams: Vec<ResolvedStream>,
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolved")
+            .field("cookie_count", &self.cookie_snapshot.as_ref().map_or(0, |c| c.len()))
+            .field("is_live", &self.is_live)
+            .field("duration", &self.duration)
+            .field("height", &self.height)
+            .field("streams", &self.streams)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1416,15 +1428,14 @@ impl Core {
         let (cookies, cookie_snapshot) = if video_id.starts_with("tt_") {
             (self.tiktok_cookie_file(), None)
         } else {
-            let (file, snapshot) = self.youtube_cookie_snapshot_and_file();
-            (file, snapshot)
-        }
-        .map_err(|_| {
-            Failure::new(
-                FailureReason::HelperExit,
-                "Could not prepare the provider session",
-            )
-        })?;
+            self.youtube_cookie_snapshot_and_file()
+                .map_err(|_| {
+                    Failure::new(
+                        FailureReason::HelperExit,
+                        "Could not prepare the provider session",
+                    )
+                })?
+        };
         let request_context = self.video.settings().ytdlp_request_context
             || std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1");
         args.extend(crate::ytdlp::request_context_args_if(
@@ -1575,6 +1586,7 @@ impl Core {
         cancel: &AtomicBool,
         tuning: &StreamTuning,
         refreshed: &mut Option<Vec<ResolvedStream>>,
+        cookie_snapshot: Option<&Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
     ) -> std::result::Result<u64, Failure> {
         let mut current = st.clone();
         let mut last = None;
@@ -1582,12 +1594,18 @@ impl Core {
             match probe_len_detail_with_cookies(
                 &current.url,
                 &current.headers,
-                current.cookies.as_deref(),
+                cookie_snapshot.map(AsRef::as_ref),
                 self.now().div_euclid(1000),
             ) {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) => {
-                    self.record_probe_403(job, n, false, &current, current.cookies.as_deref());
+                    self.record_probe_403(
+                        job,
+                        n,
+                        false,
+                        &current,
+                        cookie_snapshot.map(AsRef::as_ref),
+                    );
                     if refreshed.is_none() {
                         let fresh = self
                             .resolve_streams(job, selector, cancel, tuning)
@@ -1619,13 +1637,19 @@ impl Core {
                     match probe_len_detail_with_cookies(
                         &current.url,
                         &current.headers,
-                        current.cookies.as_deref(),
+                        cookie_snapshot.map(AsRef::as_ref),
                         self.now().div_euclid(1000),
                     ) {
                         Ok(len) => return Ok(len),
                         Err(e) => {
                             if is_stale_probe_url(&e) {
-                                self.record_probe_403(job, n, true, &current, current.cookies.as_deref());
+                                self.record_probe_403(
+                                    job,
+                                    n,
+                                    true,
+                                    &current,
+                                    cookie_snapshot.map(AsRef::as_ref),
+                                );
                             }
                             return Err(Failure::new(
                                 FailureReason::LengthProbeFailed,
@@ -1805,6 +1829,7 @@ impl Core {
                     &running.cancel,
                     tuning,
                     &mut refreshed_streams,
+                    resolved.cookie_snapshot.as_ref(),
                 ) {
                     Ok(l) => l,
                     Err(f) => {
