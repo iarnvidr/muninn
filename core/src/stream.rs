@@ -3098,8 +3098,13 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         }];
 
         assert_eq!(
-            probe_len_detail_with_cookies(&format!("{base}/start"), &headers, Some(&cookies), 1_000)
-                .unwrap(),
+            probe_len_detail_with_cookies(
+                &format!("{base}/start"),
+                &headers,
+                Some(&cookies),
+                1_000
+            )
+            .unwrap(),
             1000
         );
     }
