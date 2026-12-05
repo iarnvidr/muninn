@@ -68,7 +68,16 @@ jobs:
             --mount "type=bind,src=$RUNNER_TEMP/muninn-preview-secrets/token,dst=/run/secrets/muninn-token,readonly" \
             -e MUNINN_PREVIEW_LEGACY_BROWSER=1 -e MUNINN_WEB_ORIGIN=https://muninn-preview.test -e MUNINN_WEB_TOKEN_FILE=/run/secrets/muninn-token \
             --mount type=volume,dst=/var/lib/muninn "$image"
-          trap 'docker rm -fv muninn-preview-smoke; rm -rf "$RUNNER_TEMP/muninn-preview-secrets"' EXIT
+          trap 'status=$?; if [ "$status" -ne 0 ]; then
+            echo "::group::muninn-preview-smoke failure diagnostics"
+            docker ps -a || true
+            docker inspect -f '\''{{json .State.Health}}'\'' muninn-preview-smoke || true
+            docker logs --tail 200 muninn-preview-smoke 2>&1 || true
+            echo "::endgroup::"
+          fi
+          docker rm -fv muninn-preview-smoke || true
+          rm -rf "$RUNNER_TEMP/muninn-preview-secrets"
+          exit "$status"' EXIT
           for i in $(seq 1 60); do
             state=$(docker inspect -f '{{.State.Health.Status}}' muninn-preview-smoke)
             [ "$state" != healthy ] || break
