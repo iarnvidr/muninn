@@ -86,26 +86,47 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let _ = shell.app.run_on_main_thread(move || {
                 let result = (|| -> Result<Value, &'static str> {
-                    let view = app.get_webview(&label(tab)).ok_or("native focus view missing")?;
+                    let view = app
+                        .get_webview(&label(tab))
+                        .ok_or("native focus view missing")?;
                     view.set_focus().map_err(|_| "native focus failed")?;
                     // Inspect the actual Cocoa accelerator and invoke the real
                     // menu action with the YouTube webview holding focus.
                     use objc2::{class, msg_send, runtime::AnyObject};
                     unsafe {
-                        let native: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                        let native: *mut AnyObject =
+                            msg_send![class!(NSApplication), sharedApplication];
                         let menu: *mut AnyObject = msg_send![native, mainMenu];
                         let root_index = if search || address { 3isize } else { 0isize };
                         let root: *mut AnyObject = msg_send![menu, itemAtIndex: root_index];
                         let submenu: *mut AnyObject = msg_send![root, submenu];
-                        let item_title = if address { c"Search or Open Address…" } else if search { c"Search Muninn…" } else { c"Settings…" };
-                        let title: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: item_title.as_ptr()];
+                        let item_title = if address {
+                            c"Search or Open Address…"
+                        } else if search {
+                            c"Search Muninn…"
+                        } else {
+                            c"Settings…"
+                        };
+                        let title: *mut AnyObject =
+                            msg_send![class!(NSString), stringWithUTF8String: item_title.as_ptr()];
                         let item: *mut AnyObject = msg_send![submenu, itemWithTitle: title];
-                        if item.is_null() { return Err("Settings menu item missing"); }
+                        if item.is_null() {
+                            return Err("Settings menu item missing");
+                        }
                         let key: *mut AnyObject = msg_send![item, keyEquivalent];
                         let chars: *const std::ffi::c_char = msg_send![key, UTF8String];
-                        if chars.is_null() { return Err("Settings accelerator missing"); }
+                        if chars.is_null() {
+                            return Err("Settings accelerator missing");
+                        }
                         let comma = std::ffi::CStr::from_ptr(chars).to_bytes() == b",";
-                        let expected = std::ffi::CStr::from_ptr(chars).to_bytes() == if address { b"l" } else if search { b"k" } else { b"," };
+                        let expected = std::ffi::CStr::from_ptr(chars).to_bytes()
+                            == if address {
+                                b"l"
+                            } else if search {
+                                b"k"
+                            } else {
+                                b","
+                            };
                         let modifiers: usize = msg_send![item, keyEquivalentModifierMask];
                         let command = modifiers & (1 << 20) != 0;
                         let index: isize = msg_send![submenu, indexOfItem: item];
@@ -116,10 +137,14 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
                 let _ = sender.send(result);
             });
             let result = receiver.recv_timeout(Duration::from_secs(10));
-            respond(d, id, &match result {
-                Ok(Ok(value)) => value,
-                _ => json!({"ok":false,"error":"Settings menu fixture failed"}),
-            });
+            respond(
+                d,
+                id,
+                &match result {
+                    Ok(Ok(value)) => value,
+                    _ => json!({"ok":false,"error":"Settings menu fixture failed"}),
+                },
+            );
         }
         "youtube_cookie_fixture" => {
             // The real persistent YouTube WKWebView store, with synthetic
@@ -127,33 +152,72 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             let tab = shell.new_tab(Some("https://www.youtube.com/"));
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let webview = loop {
-                if let Some(view) = shell.app.get_webview(&label(tab)) { break Some(view); }
-                if std::time::Instant::now() > deadline { break None; }
+                if let Some(view) = shell.app.get_webview(&label(tab)) {
+                    break Some(view);
+                }
+                if std::time::Instant::now() > deadline {
+                    break None;
+                }
                 std::thread::sleep(Duration::from_millis(50));
             };
             let result = (|| -> Result<Value, &'static str> {
                 let view = webview.as_ref().ok_or("fixture webview missing")?;
-                let cookie = tauri::webview::Cookie::build(("MUNINN_NATIVE_SESSION_TEST", "synthetic-only"))
-                    .domain(".youtube.com").path("/").secure(true).http_only(true).build();
-                view.set_cookie(cookie.clone()).map_err(|_| "fixture cookie setup failed")?;
+                let cookie =
+                    tauri::webview::Cookie::build(("MUNINN_NATIVE_SESSION_TEST", "synthetic-only"))
+                        .domain(".youtube.com")
+                        .path("/")
+                        .secure(true)
+                        .http_only(true)
+                        .build();
+                view.set_cookie(cookie.clone())
+                    .map_err(|_| "fixture cookie setup failed")?;
                 shell.core.invalidate_youtube_account();
-                let reader = shell.core.youtube_cookie_reader.read().unwrap().clone().ok_or("native cookie reader missing")?;
+                let reader = shell
+                    .core
+                    .youtube_cookie_reader
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .ok_or("native cookie reader missing")?;
                 // No page_state, account ID or observed sign-in is supplied.
                 let cookies = reader().map_err(|_| "native reader failed")?;
-                let initial = cookies.iter().any(|cookie| cookie.name == "MUNINN_NATIVE_SESSION_TEST"
-                    && cookie.value == "synthetic-only" && cookie.secure && cookie.http_only
-                    && cookie.path == "/" && cookie.domain == ".youtube.com");
-                let mut rotated = cookie.clone(); rotated.set_value("synthetic-rotated");
-                view.set_cookie(rotated).map_err(|_| "fixture rotation failed")?;
-                let rotated = reader().map_err(|_| "native reread failed")?.iter().any(|cookie|
-                    cookie.name == "MUNINN_NATIVE_SESSION_TEST" && cookie.value == "synthetic-rotated");
+                let initial = cookies.iter().any(|cookie| {
+                    cookie.name == "MUNINN_NATIVE_SESSION_TEST"
+                        && cookie.value == "synthetic-only"
+                        && cookie.secure
+                        && cookie.http_only
+                        && cookie.path == "/"
+                        && cookie.domain == ".youtube.com"
+                });
+                let mut rotated = cookie.clone();
+                rotated.set_value("synthetic-rotated");
+                view.set_cookie(rotated)
+                    .map_err(|_| "fixture rotation failed")?;
+                let rotated = reader()
+                    .map_err(|_| "native reread failed")?
+                    .iter()
+                    .any(|cookie| {
+                        cookie.name == "MUNINN_NATIVE_SESSION_TEST"
+                            && cookie.value == "synthetic-rotated"
+                    });
                 let _ = view.delete_cookie(cookie);
-                let cleared = !reader().map_err(|_| "native sign-out reread failed")?.iter().any(|cookie|
-                    cookie.name == "MUNINN_NATIVE_SESSION_TEST");
-                Ok(json!({"ok":initial && rotated && cleared,"before_observation":initial,"after_rotation":rotated,"after_deletion":cleared}))
+                let cleared = !reader()
+                    .map_err(|_| "native sign-out reread failed")?
+                    .iter()
+                    .any(|cookie| cookie.name == "MUNINN_NATIVE_SESSION_TEST");
+                Ok(
+                    json!({"ok":initial && rotated && cleared,"before_observation":initial,"after_rotation":rotated,"after_deletion":cleared}),
+                )
             })();
             shell.close_tab(tab);
-            respond(d, id, &match result { Ok(result) => result, Err(error) => json!({"ok":false,"error":error}) });
+            respond(
+                d,
+                id,
+                &match result {
+                    Ok(result) => result,
+                    Err(error) => json!({"ok":false,"error":error}),
+                },
+            );
         }
         "state" => {
             let mut state = shell.tabs_state();

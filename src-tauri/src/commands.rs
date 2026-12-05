@@ -11,34 +11,55 @@ type Sh<'a> = State<'a, Arc<Shell>>;
 
 /// Read the shared native store off the UI thread; return only presence.
 #[tauri::command]
-pub async fn youtube_session_status(app: tauri::AppHandle, webview: Webview) -> Result<Value, String> {
-    if webview.label() != crate::shell::CHROME { return Err("restricted to the Muninn UI".into()); }
+pub async fn youtube_session_status(
+    app: tauri::AppHandle,
+    webview: Webview,
+) -> Result<Value, String> {
+    if webview.label() != crate::shell::CHROME {
+        return Err("restricted to the Muninn UI".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let reader = crate::shell::youtube_cookie_reader(app);
         let state = match reader() {
-            Ok(cookies) if muninn_core::youtube_session::youtube_login_present(&cookies) => "present",
+            Ok(cookies) if muninn_core::youtube_session::youtube_login_present(&cookies) => {
+                "present"
+            }
             Ok(_) => "absent",
             Err(_) => "unavailable",
         };
         json!({"state":state})
-    }).await.map_err(|_| "Could not check the saved session".into())
+    })
+    .await
+    .map_err(|_| "Could not check the saved session".into())
 }
 
 /// Call off the UI thread. Credentials never pass through a page command.
-pub(crate) fn read_youtube_cookies(webview: &Webview) -> Result<Vec<muninn_core::youtube_session::YoutubeCookie>, &'static str> {
-    let cookies = webview.cookies().map_err(|_| "Could not read the YouTube session")?;
-    Ok(cookies.into_iter().filter_map(|cookie| {
-        let domain = cookie.domain()?;
-        if !muninn_core::youtube_session::youtube_domain(domain) { return None; }
-        Some(muninn_core::youtube_session::YoutubeCookie {
-            // cookie::Cookie::domain() strips the leading dot. Restore domain
-            // matching so youtube.com session cookies reach www.youtube.com.
-            domain: format!(".{domain}"), path: cookie.path().unwrap_or("/").to_owned(),
-            name: cookie.name().to_owned(), value: cookie.value().to_owned(),
-            secure: cookie.secure().unwrap_or(false), http_only: cookie.http_only().unwrap_or(false),
-            expires: cookie.expires_datetime().map(|date| date.unix_timestamp()),
+pub(crate) fn read_youtube_cookies(
+    webview: &Webview,
+) -> Result<Vec<muninn_core::youtube_session::YoutubeCookie>, &'static str> {
+    let cookies = webview
+        .cookies()
+        .map_err(|_| "Could not read the YouTube session")?;
+    Ok(cookies
+        .into_iter()
+        .filter_map(|cookie| {
+            let domain = cookie.domain()?;
+            if !muninn_core::youtube_session::youtube_domain(domain) {
+                return None;
+            }
+            Some(muninn_core::youtube_session::YoutubeCookie {
+                // cookie::Cookie::domain() strips the leading dot. Restore domain
+                // matching so youtube.com session cookies reach www.youtube.com.
+                domain: format!(".{domain}"),
+                path: cookie.path().unwrap_or("/").to_owned(),
+                name: cookie.name().to_owned(),
+                value: cookie.value().to_owned(),
+                secure: cookie.secure().unwrap_or(false),
+                http_only: cookie.http_only().unwrap_or(false),
+                expires: cookie.expires_datetime().map(|date| date.unix_timestamp()),
+            })
         })
-    }).collect())
+        .collect())
 }
 
 /// Opens an http(s) URL in the default browser.
@@ -225,8 +246,12 @@ pub async fn export_diagnostics(shell: Sh<'_>) -> Result<Value, String> {
     let data_dir = shell.core.paths.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let destination = choose_export_path()?;
-        muninn_core::diagnostics::export_to_with_build(&data_dir, destination.as_deref(), Some(build_provenance()))
-            .map_err(|e| e.to_string())
+        muninn_core::diagnostics::export_to_with_build(
+            &data_dir,
+            destination.as_deref(),
+            Some(build_provenance()),
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

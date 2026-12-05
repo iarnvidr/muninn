@@ -45,7 +45,8 @@ fn direct_channel_discovery_reports_terminal_states_and_rejects_bad_ids() {
         channel_id: "UCabcdefghijklmnopqrstuv".into(),
         name: "Named channel".into(),
     }];
-    c.ingest_channel_candidates(&channels, "ready", None).unwrap();
+    c.ingest_channel_candidates(&channels, "ready", None)
+        .unwrap();
     assert_eq!(c.channel_discovery()["count"], 1);
     assert_eq!(c.known_channels()[0]["name"], "Named channel");
     assert!(c.subscriptions().is_empty());
@@ -55,7 +56,8 @@ fn direct_channel_discovery_reports_terminal_states_and_rejects_bad_ids() {
     }];
     assert!(c.ingest_channel_candidates(&bad, "ready", None).is_err());
     assert_eq!(c.known_channels().as_array().unwrap().len(), 1);
-    c.ingest_channel_candidates(&[], "needs_sign_in", None).unwrap();
+    c.ingest_channel_candidates(&[], "needs_sign_in", None)
+        .unwrap();
     assert_eq!(c.channel_discovery()["phase"], "needs_sign_in");
 }
 fn entry(c: &Core, id: &str, protected: bool) -> String {
@@ -410,39 +412,94 @@ fn cli_uses_running_api_for_config_imports_and_nonzero_errors() {
 
 #[test]
 fn theatre_player_state_and_hls_requests_are_in_the_diagnostic_logs() {
-    let (_d,c)=core();
-    let runtime=tokio::runtime::Runtime::new().unwrap();
-    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_d, c) = core();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let base=format!("http://{}",listener.local_addr().unwrap());
-    let app=muninn_server::router(c.clone());
-    runtime.spawn(async move{axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(),app).await.unwrap();});
-    for event in ["ui.player.theatre","ui.playback.state"] {
-        let response=ureq::post(&format!("{base}/api/logs")).set("Authorization",&format!("Bearer {}",c.token())).set("Content-Type","application/json").send_string(&json!({"event":event,"message":"regression"}).to_string()).unwrap();
-        assert_eq!(response.status(),200);
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = muninn_server::router(c.clone());
+    runtime.spawn(async move {
+        axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(), app)
+            .await
+            .unwrap();
+    });
+    for event in ["ui.player.theatre", "ui.playback.state"] {
+        let response = ureq::post(&format!("{base}/api/logs"))
+            .set("Authorization", &format!("Bearer {}", c.token()))
+            .set("Content-Type", "application/json")
+            .send_string(&json!({"event":event,"message":"regression"}).to_string())
+            .unwrap();
+        assert_eq!(response.status(), 200);
     }
-    let dir=c.paths.cache_dir.join("hls/dQw4w9WgXcQ.720.local");std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("index.m3u8"),"#EXTM3U\n#EXT-X-ENDLIST\n").unwrap();
-    let response=ureq::get(&format!("{base}/h/{}/dQw4w9WgXcQ.720.local/index.m3u8",c.token())).call().unwrap();
-    assert_eq!(response.status(),200);
-    let logs=c.logs(20);let events=logs["events"].as_array().unwrap();
-    for event in ["ui.player.theatre","ui.playback.state","hls.served"]{assert!(events.iter().any(|e|e["event"]==event),"missing {event}");}
+    let dir = c.paths.cache_dir.join("hls/dQw4w9WgXcQ.720.local");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.m3u8"), "#EXTM3U\n#EXT-X-ENDLIST\n").unwrap();
+    let response = ureq::get(&format!(
+        "{base}/h/{}/dQw4w9WgXcQ.720.local/index.m3u8",
+        c.token()
+    ))
+    .call()
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let logs = c.logs(20);
+    let events = logs["events"].as_array().unwrap();
+    for event in ["ui.player.theatre", "ui.playback.state", "hls.served"] {
+        assert!(
+            events.iter().any(|e| e["event"] == event),
+            "missing {event}"
+        );
+    }
     assert!(!logs.to_string().contains(&c.token()));
 }
 
 #[test]
 fn recorded_hls_http_start_hint_is_present_for_both_conversion_and_download_playlists() {
-    let (_d,c)=core();let runtime=tokio::runtime::Runtime::new().unwrap();let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();
-    let base=format!("http://{}",listener.local_addr().unwrap());let app=muninn_server::router(c.clone());
-    runtime.spawn(async move{axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(),app).await.unwrap();});
+    let (_d, c) = core();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = muninn_server::router(c.clone());
+    runtime.spawn(async move {
+        axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(), app)
+            .await
+            .unwrap();
+    });
     let raw="#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:3.0,\nseg_00000.m4s\n";
-    for name in ["dQw4w9WgXcQ.720","dQw4w9WgXcQ.720.local"] {
-        let dir=c.paths.cache_dir.join("hls").join(name);std::fs::create_dir_all(&dir).unwrap();std::fs::write(dir.join("index.m3u8"),raw).unwrap();
-        let url=format!("{base}/h/{}/{name}/index.m3u8",c.token());
-        let response=ureq::get(&url).call().unwrap();assert_eq!(response.header("Cache-Control"),Some("no-store"));assert_eq!(response.header("Content-Type"),Some("application/vnd.apple.mpegurl"));
-        let length=response.header("Content-Length").unwrap().parse::<usize>().unwrap();let body=response.into_string().unwrap();assert!(body.contains("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES"));assert!(body.contains("seg_00000.m4s"));assert_eq!(body.len(),length);
-        let head=ureq::head(&url).call().unwrap();assert_eq!(head.header("Content-Length").unwrap().parse::<usize>().unwrap(),length);assert_eq!(head.into_string().unwrap(),"");
-        assert_eq!(std::fs::read_to_string(dir.join("index.m3u8")).unwrap(),raw,"serving must not race ffmpeg by editing its playlist");
+    for name in ["dQw4w9WgXcQ.720", "dQw4w9WgXcQ.720.local"] {
+        let dir = c.paths.cache_dir.join("hls").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.m3u8"), raw).unwrap();
+        let url = format!("{base}/h/{}/{name}/index.m3u8", c.token());
+        let response = ureq::get(&url).call().unwrap();
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        assert_eq!(
+            response.header("Content-Type"),
+            Some("application/vnd.apple.mpegurl")
+        );
+        let length = response
+            .header("Content-Length")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let body = response.into_string().unwrap();
+        assert!(body.contains("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES"));
+        assert!(body.contains("seg_00000.m4s"));
+        assert_eq!(body.len(), length);
+        let head = ureq::head(&url).call().unwrap();
+        assert_eq!(
+            head.header("Content-Length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            length
+        );
+        assert_eq!(head.into_string().unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("index.m3u8")).unwrap(),
+            raw,
+            "serving must not race ffmpeg by editing its playlist"
+        );
     }
 }
 
