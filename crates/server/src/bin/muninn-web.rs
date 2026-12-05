@@ -5,7 +5,10 @@ mod browser_capture;
 mod web;
 use muninn_core::{Core, CoreConfig};
 use muninn_server::web;
-use std::{net::{SocketAddr, ToSocketAddrs}, path::PathBuf};
+use std::{
+    net::{SocketAddr, ToSocketAddrs},
+    path::PathBuf,
+};
 
 fn main() {
     if let Err(error) = run() {

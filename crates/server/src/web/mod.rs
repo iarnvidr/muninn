@@ -85,7 +85,12 @@ impl Config {
         if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("token file must contain a random 32–256 character ASCII secret".into());
         }
-        Ok(Self { origin, authority, secure, secret: Some(secret.to_owned()), authelia: None,
+        Ok(Self {
+            origin,
+            authority,
+            secure,
+            secret: Some(secret.to_owned()),
+            authelia: None,
         })
     }
     pub fn authelia(origin: &str, proxy_ips: Vec<IpAddr>) -> Result<Self, String> {
@@ -263,8 +268,13 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
         || state.config.authelia.is_none()
         || authelia_authorized(&req, &state.config);
     let response = if !valid || !authelia_ok {
-        error(StatusCode::FORBIDDEN, "request origin or trusted identity not allowed")
-    } else { next.run(req).await };
+        error(
+            StatusCode::FORBIDDEN,
+            "request origin or trusted identity not allowed",
+        )
+    } else {
+        next.run(req).await
+    };
     harden(response)
 }
 
@@ -290,9 +300,16 @@ fn harden(mut response: Response) -> Response {
 }
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
-    let state = Arc::new(WebState { inner: crate::router(core.clone()), core, config,
-        sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }),
-        cached_durations: Default::default() });
+    let state = Arc::new(WebState {
+        inner: crate::router(core.clone()),
+        core,
+        config,
+        sessions: Mutex::new(Sessions {
+            active: HashMap::new(),
+            attempts: Vec::new(),
+        }),
+        cached_durations: Default::default(),
+    });
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/app/") }))
         .route(
@@ -503,8 +520,12 @@ fn allowed(method: &Method, path: &str) -> bool {
         "/api/library" => matches!(*method, Method::GET | Method::HEAD),
         "/api/search" | "/api/ingest/playback" => *method == Method::POST,
         _ if path.starts_with("/api/watch/") => playback::route(method, path).is_some(),
-        _ if path.starts_with("/api/video/") => matches!(*method, Method::GET | Method::HEAD)
-            && path.strip_prefix("/api/video/").is_some_and(muninn_core::util::valid_video_id),
+        _ if path.starts_with("/api/video/") => {
+            matches!(*method, Method::GET | Method::HEAD)
+                && path
+                    .strip_prefix("/api/video/")
+                    .is_some_and(muninn_core::util::valid_video_id)
+        }
         _ => common_allowed(method, path),
     }
 }
@@ -605,9 +626,15 @@ fn incomplete_media(core: &Core, path: &str) -> Option<Response> {
     let id = path.strip_prefix("/media/")?;
     match core.video.get_entry(id) {
         Ok(Some(entry)) if entry.is_complete() => None,
-        Ok(Some(_)) => Some(error(StatusCode::CONFLICT, "wait for the server download to complete")),
+        Ok(Some(_)) => Some(error(
+            StatusCode::CONFLICT,
+            "wait for the server download to complete",
+        )),
         Ok(None) => Some(error(StatusCode::NOT_FOUND, "entry not found")),
-        Err(_) => Some(error(StatusCode::INTERNAL_SERVER_ERROR, "could not read entry")),
+        Err(_) => Some(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read entry",
+        )),
     }
 }
 

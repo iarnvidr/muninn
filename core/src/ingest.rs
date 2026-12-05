@@ -102,7 +102,12 @@ impl Core {
         self.remember_item_with_queue(item, now, Self::queue_thumb)
     }
 
-    fn remember_item_with_queue(&self, item: &Item, now: i64, queue_thumb: fn(&Self, &str)) -> Result<()> {
+    fn remember_item_with_queue(
+        &self,
+        item: &Item,
+        now: i64,
+        queue_thumb: fn(&Self, &str),
+    ) -> Result<()> {
         let ttl = ttl_ms(KIND_ITEM, &self.video.settings());
         // A feed card knows less than a watch page; never overwrite richer data with blanks.
         let merged = match self.content.get_json(KIND_ITEM, &item.video_id, now)? {
@@ -127,7 +132,13 @@ impl Core {
             }
             None => item.clone(),
         };
-        self.content.put_json(KIND_ITEM, &item.video_id, &serde_json::to_value(&merged)?, ttl, now)?;
+        self.content.put_json(
+            KIND_ITEM,
+            &item.video_id,
+            &serde_json::to_value(&merged)?,
+            ttl,
+            now,
+        )?;
         queue_thumb(self, &item.video_id);
         Ok(())
     }
@@ -316,14 +327,28 @@ impl Core {
             .expect("non-strict video facts use local fallbacks")
     }
 
-    pub(crate) fn lookup_facts(&self, content: &ContentCache, video_id: &str, strict: bool) -> Result<VideoFacts> {
-        let item: Option<Item> = crate::bridge::lookup_or_missing(content.get_json(KIND_ITEM, video_id, self.now()), strict)?
-            .and_then(|v| serde_json::from_value(v).ok());
+    pub(crate) fn lookup_facts(
+        &self,
+        content: &ContentCache,
+        video_id: &str,
+        strict: bool,
+    ) -> Result<VideoFacts> {
+        let item: Option<Item> = crate::bridge::lookup_or_missing(
+            content.get_json(KIND_ITEM, video_id, self.now()),
+            strict,
+        )?
+        .and_then(|v| serde_json::from_value(v).ok());
         Ok(Self::item_facts(video_id, item))
     }
 
-    pub(crate) fn page_facts(video_id: &str, blob: Option<PageItemBlob>, page: &PageRead<'_>) -> Result<VideoFacts> {
-        let item = page.decode_item_blob(blob)?.and_then(|v| serde_json::from_value(v).ok());
+    pub(crate) fn page_facts(
+        video_id: &str,
+        blob: Option<PageItemBlob>,
+        page: &PageRead<'_>,
+    ) -> Result<VideoFacts> {
+        let item = page
+            .decode_item_blob(blob)?
+            .and_then(|v| serde_json::from_value(v).ok());
         page.check_budget()?;
         Ok(Self::item_facts(video_id, item))
     }
@@ -373,7 +398,11 @@ impl Core {
         self.request_cache_with_queue(req, Self::queue_bridge_thumb)
     }
 
-    fn request_cache_with_queue(&self, req: CacheRequest, queue_thumb: fn(&Self, &str)) -> Result<(Option<EntryRow>, Decision)> {
+    fn request_cache_with_queue(
+        &self,
+        req: CacheRequest,
+        queue_thumb: fn(&Self, &str),
+    ) -> Result<(Option<EntryRow>, Decision)> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -418,17 +447,43 @@ impl Core {
         if decision.quality == Quality::None && !req.protect {
             return Ok((None, decision));
         }
-        let quality = if decision.quality == Quality::None { Quality::P360 } else { decision.quality };
-        let entry = self.create_entry_with_queue(&facts, quality, &decision, "manual", req.protect, queue_thumb)?;
+        let quality = if decision.quality == Quality::None {
+            Quality::P360
+        } else {
+            decision.quality
+        };
+        let entry = self.create_entry_with_queue(
+            &facts,
+            quality,
+            &decision,
+            "manual",
+            req.protect,
+            queue_thumb,
+        )?;
         Ok((Some(entry), decision))
     }
 
     /// Creates (or revives) the entry for a video at a quality and queues it.
-    pub fn create_entry(&self, facts: &VideoFacts, quality: Quality, decision: &Decision, origin: &str, protect: bool) -> Result<EntryRow> {
+    pub fn create_entry(
+        &self,
+        facts: &VideoFacts,
+        quality: Quality,
+        decision: &Decision,
+        origin: &str,
+        protect: bool,
+    ) -> Result<EntryRow> {
         self.create_entry_with_queue(facts, quality, decision, origin, protect, Self::queue_thumb)
     }
 
-    fn create_entry_with_queue(&self, facts: &VideoFacts, quality: Quality, decision: &Decision, origin: &str, protect: bool, queue_thumb: fn(&Self, &str)) -> Result<EntryRow> {
+    fn create_entry_with_queue(
+        &self,
+        facts: &VideoFacts,
+        quality: Quality,
+        decision: &Decision,
+        origin: &str,
+        protect: bool,
+        queue_thumb: fn(&Self, &str),
+    ) -> Result<EntryRow> {
         let now = self.now();
         let has_ffmpeg = self.tools().ffmpeg.found;
         let plan = plan_format_source(quality, has_ffmpeg, &facts.video_id)

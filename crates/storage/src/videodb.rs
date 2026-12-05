@@ -144,24 +144,44 @@ pub struct VideoDb {
     conn: Mutex<Connection>,
 }
 
-fn read_selected_entries(conn: &Connection, mut ids: Vec<String>, limit: usize) -> Result<(Vec<EntryRow>, bool)> {
+fn read_selected_entries(
+    conn: &Connection,
+    mut ids: Vec<String>,
+    limit: usize,
+) -> Result<(Vec<EntryRow>, bool)> {
     let has_more = ids.len() > limit;
     ids.truncate(limit);
     let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"))?;
-    let rows = ids.into_iter().map(|id| stmt.query_row([id], entry_from)).collect::<rusqlite::Result<_>>()?;
+    let rows = ids
+        .into_iter()
+        .map(|id| stmt.query_row([id], entry_from))
+        .collect::<rusqlite::Result<_>>()?;
     Ok((rows, has_more))
 }
 
-fn entry_candidates_after(conn: &Connection, after: Option<(i64, &str)>) -> Result<Vec<EntryCandidate>> {
+fn entry_candidates_after(
+    conn: &Connection,
+    after: Option<(i64, &str)>,
+) -> Result<Vec<EntryCandidate>> {
     let filter = if after.is_some() {
         "WHERE last_access_at <= ?1 AND (last_access_at < ?1 OR id > ?2)"
-    } else { "" };
-    let mut stmt = conn.prepare(&format!("SELECT id, last_access_at, video_id, status, protected, origin
-         FROM entries {filter} ORDER BY last_access_at DESC, id LIMIT 200"))?;
-    let candidate = |r: &Row<'_>| Ok(EntryCandidate {
-        id: r.get(0)?, last_access_at: r.get(1)?, video_id: r.get(2)?,
-        status: r.get(3)?, protected: r.get::<_, i64>(4)? != 0, origin: r.get(5)?,
-    });
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, last_access_at, video_id, status, protected, origin
+         FROM entries {filter} ORDER BY last_access_at DESC, id LIMIT 200"
+    ))?;
+    let candidate = |r: &Row<'_>| {
+        Ok(EntryCandidate {
+            id: r.get(0)?,
+            last_access_at: r.get(1)?,
+            video_id: r.get(2)?,
+            status: r.get(3)?,
+            protected: r.get::<_, i64>(4)? != 0,
+            origin: r.get(5)?,
+        })
+    };
     let rows = match after {
         Some((time, id)) => stmt.query_map(params![time, id], candidate)?,
         None => stmt.query_map([], candidate)?,
@@ -187,7 +207,9 @@ impl VideoDb {
     }
 
     pub(crate) fn from_connection(conn: Connection) -> Self {
-        Self { conn: Mutex::new(conn) }
+        Self {
+            conn: Mutex::new(conn),
+        }
     }
 
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
@@ -238,14 +260,17 @@ impl VideoDb {
     }
 
     pub fn settings(&self) -> Settings {
-        self.lookup_settings(false).unwrap_or_else(|_| Settings::default().sanitized())
+        self.lookup_settings(false)
+            .unwrap_or_else(|_| Settings::default().sanitized())
     }
 
     pub fn lookup_settings(&self, strict: bool) -> Result<Settings> {
-        Ok(crate::bridge::lookup_or_missing(self.kv_get("settings"), strict)?
-            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-            .unwrap_or_default()
-            .sanitized())
+        Ok(
+            crate::bridge::lookup_or_missing(self.kv_get("settings"), strict)?
+                .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+                .unwrap_or_default()
+                .sanitized(),
+        )
     }
 
     pub fn put_settings(&self, settings: &Settings) -> Result<()> {
@@ -351,11 +376,17 @@ impl VideoDb {
 
     /// Select bridge page IDs before reading any full rows, and keep both
     /// steps in one WAL snapshot so concurrent writes cannot change the page.
-    pub fn bridge_entries_page(&self, limit: usize, offset: usize) -> Result<(Vec<EntryRow>, bool)> {
+    pub fn bridge_entries_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<EntryRow>, bool)> {
         let conn = self.lock();
         let tx = conn.unchecked_transaction()?;
         let ids = {
-            let mut stmt = tx.prepare("SELECT id FROM entries ORDER BY last_access_at DESC, id LIMIT ?1 OFFSET ?2")?;
+            let mut stmt = tx.prepare(
+                "SELECT id FROM entries ORDER BY last_access_at DESC, id LIMIT ?1 OFFSET ?2",
+            )?;
             let rows = stmt.query_map(params![limit as i64 + 1, offset as i64], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<String>>>()?
         };
@@ -363,22 +394,36 @@ impl VideoDb {
     }
 
     /// The filter may consult the content DB but must not reenter this video DB.
-    pub fn bridge_entries_page_where(&self, limit: usize, mut offset: usize, mut matches: impl FnMut(&EntryCandidate) -> Result<bool>) -> Result<(Vec<EntryRow>, bool)> {
+    pub fn bridge_entries_page_where(
+        &self,
+        limit: usize,
+        mut offset: usize,
+        mut matches: impl FnMut(&EntryCandidate) -> Result<bool>,
+    ) -> Result<(Vec<EntryRow>, bool)> {
         let conn = self.lock();
         let tx = conn.unchecked_transaction()?;
         let mut ids = Vec::new();
         let mut cursor: Option<(i64, String)> = None;
         while ids.len() <= limit {
-            let batch = entry_candidates_after(&tx, cursor.as_ref().map(|(time, id)| (*time, id.as_str())))?;
-            if batch.is_empty() { break; }
+            let batch = entry_candidates_after(
+                &tx,
+                cursor.as_ref().map(|(time, id)| (*time, id.as_str())),
+            )?;
+            if batch.is_empty() {
+                break;
+            }
             cursor = batch.last().map(|e| (e.last_access_at, e.id.clone()));
             for entry in batch {
-                if !matches(&entry)? { continue; }
+                if !matches(&entry)? {
+                    continue;
+                }
                 if offset > 0 {
                     offset -= 1;
                 } else {
                     ids.push(entry.id);
-                    if ids.len() > limit { break; }
+                    if ids.len() > limit {
+                        break;
+                    }
                 }
             }
         }
@@ -387,17 +432,25 @@ impl VideoDb {
 
     pub fn entries_page(&self, limit: i64, offset: i64) -> Result<Vec<EntryRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries ORDER BY last_access_at DESC, id LIMIT ?1 OFFSET ?2"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries ORDER BY last_access_at DESC, id LIMIT ?1 OFFSET ?2"
+        ))?;
         let rows = stmt.query_map(params![limit, offset], entry_from)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn entry_count(&self) -> Result<i64> {
-        Ok(self.lock().query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?)
+        Ok(self
+            .lock()
+            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?)
     }
 
     pub fn has_video_entry(&self, video_id: &str) -> Result<bool> {
-        Ok(self.lock().query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE video_id = ?1)", [video_id], |r| r.get(0))?)
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE video_id = ?1)",
+            [video_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn jobs_page(&self, limit: i64, offset: i64) -> Result<Vec<EntryRow>> {

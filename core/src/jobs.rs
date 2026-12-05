@@ -847,11 +847,15 @@ impl Core {
     fn should_queue_thumb(&self, video_id: &str) -> bool {
         // TikTok's signed CDN cover URLs are not ytimg IDs. Do not fabricate
         // a YouTube thumbnail request or follow untrusted cover redirects.
-        !video_id.starts_with("tt_") && !self.is_offline() && !self.content.has(KIND_THUMB, video_id, self.now())
+        !video_id.starts_with("tt_")
+            && !self.is_offline()
+            && !self.content.has(KIND_THUMB, video_id, self.now())
     }
 
     pub fn queue_thumb(&self, video_id: &str) {
-        if !self.should_queue_thumb(video_id) { return; }
+        if !self.should_queue_thumb(video_id) {
+            return;
+        }
         let (lock, cv) = &self.thumbs;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Keep the desktop's existing deduplication order at capacity.
@@ -862,7 +866,9 @@ impl Core {
     }
 
     pub(crate) fn queue_bridge_thumb(&self, video_id: &str) {
-        if !self.should_queue_thumb(video_id) { return; }
+        if !self.should_queue_thumb(video_id) {
+            return;
+        }
         let (lock, cv) = &self.thumbs;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Don't retain IDs from remote requests unless they can be queued.
@@ -880,8 +886,20 @@ impl Core {
         self.thumb_bytes_with_queue(video_id, Self::queue_bridge_thumb)
     }
 
-    fn thumb_bytes_with_queue(&self, video_id: &str, queue_thumb: fn(&Self, &str)) -> Option<Vec<u8>> {
-        let hit = self.content.get_raw(KIND_THUMB, video_id, if self.is_offline(){0}else{self.now()}).ok().flatten();
+    fn thumb_bytes_with_queue(
+        &self,
+        video_id: &str,
+        queue_thumb: fn(&Self, &str),
+    ) -> Option<Vec<u8>> {
+        let hit = self
+            .content
+            .get_raw(
+                KIND_THUMB,
+                video_id,
+                if self.is_offline() { 0 } else { self.now() },
+            )
+            .ok()
+            .flatten();
         if hit.is_none() {
             queue_thumb(self, video_id);
         }
@@ -1527,7 +1545,11 @@ mod tests {
         let q = core.thumbs.0.lock().unwrap();
         assert_eq!(q.0.len(), THUMB_QUEUE_CAPACITY);
         assert_eq!(q.1.len(), THUMB_QUEUE_CAPACITY);
-        assert!(q.0.iter().skip(THUMB_QUEUE_CAPACITY - rejected.len()).eq(&rejected));
+        assert!(q
+            .0
+            .iter()
+            .skip(THUMB_QUEUE_CAPACITY - rejected.len())
+            .eq(&rejected));
         assert!(rejected.iter().all(|id| q.1.contains(id)));
     }
 

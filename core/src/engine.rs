@@ -143,7 +143,9 @@ impl Core {
 
     /// Run opt-in startup work after opening the stores, but before any workers start.
     pub fn open_before_workers(
-        config: CoreConfig, feeder_port: u16, before_workers: impl FnOnce(&Core),
+        config: CoreConfig,
+        feeder_port: u16,
+        before_workers: impl FnOnce(&Core),
     ) -> Result<Arc<Core>> {
         let paths = Paths::new(&config.data_dir);
         paths.create_all()?;
@@ -212,7 +214,11 @@ impl Core {
         core.migrate_watch_retention()?;
         core.video.requeue_interrupted()?;
         core.reconcile()?;
-        core.log_event("info", "app.started", serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}));
+        core.log_event(
+            "info",
+            "app.started",
+            serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}),
+        );
         before_workers(&core);
         if config.spawn_workers {
             core.clone().spawn_workers();

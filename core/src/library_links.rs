@@ -47,7 +47,8 @@ impl Core {
     }
 
     fn library_links_in(video: &VideoDb) -> Result<BTreeMap<String, LibraryLink>> {
-        video.kv_get("library-links")?
+        video
+            .kv_get("library-links")?
             .map(|s| serde_json::from_str(&s).map_err(Error::from))
             .unwrap_or_else(|| Ok(BTreeMap::new()))
     }
@@ -138,8 +139,17 @@ impl Core {
         Ok(json!({"ok":true,"video_id":id}))
     }
 
-    pub fn library_page_view(&self, page: &PageRead<'_>, limit: usize, offset: usize) -> Result<(Vec<Value>, bool)> {
-        let LibraryPageData { entries, links, has_more } = page.read(|db| self.library_page_data(db, limit, offset))?;
+    pub fn library_page_view(
+        &self,
+        page: &PageRead<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool)> {
+        let LibraryPageData {
+            entries,
+            links,
+            has_more,
+        } = page.read(|db| self.library_page_data(db, limit, offset))?;
         let mut result = Vec::with_capacity(entries.len() + links.len());
         for (entry, saved) in entries {
             let mut view = entry.render(self, page)?;
@@ -161,20 +171,28 @@ impl Core {
     ) -> Result<LibraryPageData> {
         let links = Self::library_links_in(db.video)?;
         let (rows, mut has_more) = db.video.bridge_entries_page(limit, offset)?;
-        let entries: Vec<_> = self.page_entries(db, rows)?.into_iter().map(|entry| {
-            let saved = links.contains_key(entry.video_id());
-            (entry, saved)
-        }).collect();
+        let entries: Vec<_> = self
+            .page_entries(db, rows)?
+            .into_iter()
+            .map(|entry| {
+                let saved = links.contains_key(entry.video_id());
+                (entry, saved)
+            })
+            .collect();
         let mut saved_links = Vec::new();
         if !has_more && !links.is_empty() {
             let mut skip = if entries.is_empty() && offset > 0 {
                 offset.saturating_sub(db.video.entry_count()? as usize)
-            } else { 0 };
+            } else {
+                0
+            };
             // Saved-only links follow cached entries. The first eligible link
             // past the page establishes has_more without any item lookup.
             for (id, link) in links {
                 db.check_budget()?;
-                if db.video.has_video_entry(&id)? { continue; }
+                if db.video.has_video_entry(&id)? {
+                    continue;
+                }
                 if skip > 0 {
                     skip -= 1;
                     continue;
@@ -187,7 +205,11 @@ impl Core {
                 saved_links.push(PageLibraryLink { id, link, item });
             }
         }
-        Ok(LibraryPageData { entries, links: saved_links, has_more })
+        Ok(LibraryPageData {
+            entries,
+            links: saved_links,
+            has_more,
+        })
     }
 
     fn library_link_view(id: &str, link: LibraryLink, facts: VideoFacts) -> Value {

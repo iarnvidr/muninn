@@ -59,20 +59,32 @@ impl PageEntry {
 
     pub(crate) fn render(self, core: &Core, page: &PageRead<'_>) -> Result<Value> {
         let facts = Core::page_facts(&self.row.video_id, self.item, page)?;
-        let cleanup_due = self.completed_at.zip(self.automation)
+        let cleanup_due = self
+            .completed_at
+            .zip(self.automation)
             .filter(|(_, config)| config.action(&facts) == Some(CompletionAction::Delete))
             .map(|(at, config)| at + config.cleanup_delay_seconds as i64 * 1000);
         page.check_budget()?;
         let streamable = core.streamable(&self.row);
         page.check_budget()?;
-        let metadata = EntryMetadata { facts, progress: self.progress, completed_at: self.completed_at, cleanup_due };
+        let metadata = EntryMetadata {
+            facts,
+            progress: self.progress,
+            completed_at: self.completed_at,
+            cleanup_due,
+        };
         Ok(metadata.render(&self.row, || streamable))
     }
 }
 
 impl EntryMetadata {
     fn render(self, e: &EntryRow, streamable: impl Fn() -> bool) -> Value {
-        let Self { facts, progress, completed_at, cleanup_due } = self;
+        let Self {
+            facts,
+            progress,
+            completed_at,
+            cleanup_due,
+        } = self;
         let watch_height = progress.as_ref().and_then(|p| p.watch_height);
         let cache_quality = Quality::parse(&e.variant).unwrap_or(Quality::None);
         let serve = if e.is_complete() || streamable() {
@@ -100,44 +112,73 @@ impl EntryMetadata {
 impl Core {
     pub fn entry_view(&self, e: &EntryRow) -> Value {
         let completions = self.completions();
-        let metadata = self.entry_metadata(&self.video, &self.content, e, &completions, false)
+        let metadata = self
+            .entry_metadata(&self.video, &self.content, e, &completions, false)
             .expect("non-strict entry metadata uses local fallbacks");
         metadata.render(e, || self.streamable(e))
     }
 
-    fn entry_metadata(&self, video: &VideoDb, content: &ContentCache, e: &EntryRow, completions: &BTreeMap<String, i64>, strict: bool) -> Result<EntryMetadata> {
+    fn entry_metadata(
+        &self,
+        video: &VideoDb,
+        content: &ContentCache,
+        e: &EntryRow,
+        completions: &BTreeMap<String, i64>,
+        strict: bool,
+    ) -> Result<EntryMetadata> {
         let facts = self.lookup_facts(content, &e.video_id, strict)?;
         let progress = lookup_or_missing(content.get_progress(&e.video_id), strict)?;
         let completed_at = completions.get(&e.video_id).copied();
-        let cleanup_due = if !e.protected && Self::automation_in(video, strict)?.action(&facts) == Some(CompletionAction::Delete) {
+        let cleanup_due = if !e.protected
+            && Self::automation_in(video, strict)?.action(&facts) == Some(CompletionAction::Delete)
+        {
             match completed_at {
-                Some(at) => Some(at + Self::automation_in(video, strict)?.cleanup_delay_seconds as i64 * 1000),
+                Some(at) => Some(
+                    at + Self::automation_in(video, strict)?.cleanup_delay_seconds as i64 * 1000,
+                ),
                 None => None,
             }
         } else {
             None
         };
-        Ok(EntryMetadata { facts, progress, completed_at, cleanup_due })
+        Ok(EntryMetadata {
+            facts,
+            progress,
+            completed_at,
+            cleanup_due,
+        })
     }
 
-    pub(crate) fn page_entries(&self, db: &PageDatabases<'_>, rows: Vec<EntryRow>) -> Result<Vec<PageEntry>> {
+    pub(crate) fn page_entries(
+        &self,
+        db: &PageDatabases<'_>,
+        rows: Vec<EntryRow>,
+    ) -> Result<Vec<PageEntry>> {
         let completions = Self::completions_in(db.video, true)?;
         let mut automation = None;
-        rows.into_iter().map(|row| {
-            db.check_budget()?;
-            let item = db.item_blob(&row.video_id, self.now())?;
-            let progress = lookup_or_missing(db.content.get_progress(&row.video_id), true)?;
-            let completed_at = completions.get(&row.video_id).copied();
-            let policy = if row.protected {
-                None
-            } else {
-                if automation.is_none() {
-                    automation = Some(Arc::new(Self::automation_in(db.video, true)?));
-                }
-                automation.clone()
-            };
-            Ok(PageEntry { row, item, progress, completed_at, automation: policy })
-        }).collect()
+        rows.into_iter()
+            .map(|row| {
+                db.check_budget()?;
+                let item = db.item_blob(&row.video_id, self.now())?;
+                let progress = lookup_or_missing(db.content.get_progress(&row.video_id), true)?;
+                let completed_at = completions.get(&row.video_id).copied();
+                let policy = if row.protected {
+                    None
+                } else {
+                    if automation.is_none() {
+                        automation = Some(Arc::new(Self::automation_in(db.video, true)?));
+                    }
+                    automation.clone()
+                };
+                Ok(PageEntry {
+                    row,
+                    item,
+                    progress,
+                    completed_at,
+                    automation: policy,
+                })
+            })
+            .collect()
     }
 
     pub fn entries_view(&self, state: Option<&str>) -> Result<Vec<Value>> {
@@ -150,7 +191,13 @@ impl Core {
             .collect())
     }
 
-    pub fn entries_page_view(&self, page: &PageRead<'_>, state: Option<&str>, limit: usize, offset: usize) -> Result<(Vec<Value>, bool)> {
+    pub fn entries_page_view(
+        &self,
+        page: &PageRead<'_>,
+        state: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool)> {
         let (entries, has_more) = page.read(|db| {
             let (rows, has_more) = match state.filter(|s| !s.is_empty()) {
                 None => db.video.bridge_entries_page(limit, offset)?,
@@ -159,14 +206,19 @@ impl Core {
                 Some(state) => db.video.bridge_entries_page_where(limit, offset, |entry| {
                     db.check_budget()?;
                     let complete = entry.status == STATUS_COMPLETE;
-                    let played = complete && !entry.protected && speculative_origin(&entry.origin)
+                    let played = complete
+                        && !entry.protected
+                        && speculative_origin(&entry.origin)
                         && db.content.has_progress(&entry.video_id)?;
                     Ok(entry_state(entry.protected, complete, &entry.origin, played) == state)
                 })?,
             };
             Ok((self.page_entries(db, rows)?, has_more))
         })?;
-        let rows = entries.into_iter().map(|entry| entry.render(self, page)).collect::<Result<_>>()?;
+        let rows = entries
+            .into_iter()
+            .map(|entry| entry.render(self, page))
+            .collect::<Result<_>>()?;
         Ok((rows, has_more))
     }
 
@@ -175,7 +227,12 @@ impl Core {
             .expect("non-strict feed metadata uses local fallbacks")
     }
 
-    fn item_view_in(content: &ContentCache, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>, strict: bool) -> Result<Value> {
+    fn item_view_in(
+        content: &ContentCache,
+        item: &Item,
+        by_video: &HashMap<String, Vec<EntryRow>>,
+        strict: bool,
+    ) -> Result<Value> {
         let best = by_video.get(&item.video_id).and_then(|entries| {
             entries
                 .iter()
@@ -207,28 +264,48 @@ impl Core {
     pub fn feed_view(&self, snapshot: Snapshot) -> Value {
         let by_video = self.entries_by_video();
         let stale = self.feed_stale_in(&self.video, &self.content, &snapshot);
-        let items: Vec<_> = snapshot.items.iter().map(|i| self.item_view(i, &by_video)).collect();
+        let items: Vec<_> = snapshot
+            .items
+            .iter()
+            .map(|i| self.item_view(i, &by_video))
+            .collect();
         feed_json(snapshot.meta, stale, items)
     }
 
     pub fn feed_page_view(&self, db: &PageDatabases<'_>, snapshot: Snapshot) -> Result<Value> {
         db.check_budget()?;
-        let ids = snapshot.items.iter().map(|item| item.video_id.clone()).collect::<Vec<_>>();
+        let ids = snapshot
+            .items
+            .iter()
+            .map(|item| item.video_id.clone())
+            .collect::<Vec<_>>();
         let by_video = group_entries(db.video.entries_for_videos(&ids)?);
         let settings = db.video.lookup_settings(true)?;
         // "stale" describes the feed, not this particular (possibly old) snapshot.
-        let stale = db.content.bridge_feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes)?;
-        let items = snapshot.items.iter().map(|i| {
-            db.check_budget()?;
-            Self::item_view_in(db.content, i, &by_video, true)
-        }).collect::<Result<Vec<_>>>()?;
+        let stale = db.content.bridge_feed_is_stale(
+            &snapshot.meta.kind,
+            self.now(),
+            settings.feed_refresh_minutes,
+        )?;
+        let items = snapshot
+            .items
+            .iter()
+            .map(|i| {
+                db.check_budget()?;
+                Self::item_view_in(db.content, i, &by_video, true)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(feed_json(snapshot.meta, stale, items))
     }
 
     fn feed_stale_in(&self, video: &VideoDb, content: &ContentCache, snapshot: &Snapshot) -> bool {
         let settings = video.settings();
         // "stale" describes the feed, not this particular (possibly old) snapshot.
-        content.feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes)
+        content.feed_is_stale(
+            &snapshot.meta.kind,
+            self.now(),
+            settings.feed_refresh_minutes,
+        )
     }
 
     pub fn video_detail(&self, video_id: &str) -> Result<Value> {
@@ -284,8 +361,18 @@ impl Core {
         })
     }
 
-    pub fn jobs_page_view(&self, db: &PageDatabases<'_>, limit: usize, offset: usize) -> Result<Vec<Value>> {
-        Ok(db.video.jobs_page(limit as i64, offset as i64)?.iter().map(job_view).collect())
+    pub fn jobs_page_view(
+        &self,
+        db: &PageDatabases<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>> {
+        Ok(db
+            .video
+            .jobs_page(limit as i64, offset as i64)?
+            .iter()
+            .map(job_view)
+            .collect())
     }
 
     pub fn jobs_view(&self) -> Result<Vec<Value>> {

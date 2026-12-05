@@ -11,15 +11,6 @@ pub mod web;
 pub use backend::EmbeddedBackend;
 use muninn_protocol::{WatchBackend, WatchRequest};
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
-use muninn_core::bridge::{self, BridgeReads, PageDatabases, PageRead};
-use muninn_core::engine::{Core, CoreConfig, DEFAULT_PORT};
-use muninn_core::error::Error;
-use muninn_core::range;
-use muninn_core::rules::{normalize, Rule};
-use muninn_core::settings::Settings;
-use muninn_ui_assets as ui_assets;
-use muninn_core::ytdlp;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -27,6 +18,15 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use muninn_core::bridge::{self, BridgeReads, PageDatabases, PageRead};
+use muninn_core::engine::{Core, CoreConfig, DEFAULT_PORT};
+use muninn_core::error::Error;
+use muninn_core::range;
+use muninn_core::rules::{normalize, Rule};
+use muninn_core::settings::Settings;
+use muninn_core::ytdlp;
+use muninn_ui_assets as ui_assets;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
@@ -67,7 +67,9 @@ impl BridgePage {
         // The bridge projects and serializes this view directly; don't first
         // serialize an unredacted copy with Axum's Json responder.
         let mut response = Response::new(Body::empty());
-        response.extensions_mut().insert(BridgeView { value, has_more });
+        response
+            .extensions_mut()
+            .insert(BridgeView { value, has_more });
         response
     }
 }
@@ -92,14 +94,20 @@ fn with_bridge_page(
     let page = *req.extensions().get::<BridgePage>()?;
     // Never fall back to a desktop connection for a remote page.
     let Some(db) = req.extensions().get::<Arc<BridgeReads>>() else {
-        return Some(json_error(StatusCode::INTERNAL_SERVER_ERROR, "missing bridge page reader"));
+        return Some(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "missing bridge page reader",
+        ));
     };
     let read_page = db.page();
     let result = read(page, &read_page);
     Some(match read_page.check_budget().and(result) {
         Ok(response) => response,
         Err(err) if bridge::is_retryable(&err) => {
-            let mut response = json_error(StatusCode::SERVICE_UNAVAILABLE, "bridge page temporarily unavailable");
+            let mut response = json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bridge page temporarily unavailable",
+            );
             response.extensions_mut().insert(BridgeReadRetry);
             response
         }
@@ -567,8 +575,12 @@ async fn import_media(State(core): S, body: Bytes) -> ApiResult {
         .map_err(|e| ApiError(Error::other(e.to_string())))??;
     Ok(Json(value))
 }
-async fn import_tabs(State(core): S, body:Bytes) -> ApiResult {Ok(Json(core.import_tabs(parse(&body)?)?))}
-async fn import_links(State(core):S,body:Bytes)->ApiResult {Ok(Json(core.import_links(parse(&body)?)?))}
+async fn import_tabs(State(core): S, body: Bytes) -> ApiResult {
+    Ok(Json(core.import_tabs(parse(&body)?)?))
+}
+async fn import_links(State(core): S, body: Bytes) -> ApiResult {
+    Ok(Json(core.import_links(parse(&body)?)?))
+}
 async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = with_bridge_page(&req, |page, read| {
@@ -580,7 +592,9 @@ async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
     let _ = req;
     Ok(Json(json!(core.library_view()?)).into_response())
 }
-async fn remove_library_link(State(core):S,Path(id):Path<String>)->ApiResult {Ok(Json(core.remove_library_link(&id)?))}
+async fn remove_library_link(State(core): S, Path(id): Path<String>) -> ApiResult {
+    Ok(Json(core.remove_library_link(&id)?))
+}
 
 fn ui_response(name: &str) -> Response {
     if name == "raven.png" {
@@ -647,14 +661,20 @@ async fn status(State(core): S) -> Json<Value> {
     Json(core.status_view())
 }
 
-async fn cache_request(State(core): S, bridge: Option<Extension<DesktopBridgeRequest>>, body: Bytes) -> ApiResult {
+async fn cache_request(
+    State(core): S,
+    bridge: Option<Extension<DesktopBridgeRequest>>,
+    body: Bytes,
+) -> ApiResult {
     let req = parse(&body)?;
     let (entry, decision) = if bridge.is_some() {
         core.bridge_request_cache(req)?
     } else {
         core.request_cache(req)?
     };
-    Ok(Json(json!({"ok": true, "entry": entry.map(|e| core.entry_view(&e)), "decision": decision})))
+    Ok(Json(
+        json!({"ok": true, "entry": entry.map(|e| core.entry_view(&e)), "decision": decision}),
+    ))
 }
 
 async fn open(State(core): S, body: Bytes) -> ApiResult {
@@ -679,7 +699,11 @@ async fn open_pending(State(core): S, Query(q): Query<HashMap<String, String>>) 
 
 // --- handlers: query / control ------------------------------------------------------------------------
 
-async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
+async fn entries(
+    State(core): S,
+    Query(q): Query<HashMap<String, String>>,
+    req: Request,
+) -> Result<Response, ApiError> {
     let state = q.get("state").map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = with_bridge_page(&req, |page, read| {
@@ -750,27 +774,52 @@ async fn cancel(State(core): S, Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({"ok": true})))
 }
 
-async fn feeds(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
+async fn feeds(
+    State(core): S,
+    Query(q): Query<HashMap<String, String>>,
+    req: Request,
+) -> Result<Response, ApiError> {
     let kind = q.get("kind").filter(|k| !k.is_empty()).map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = read_bridge_page(&req, |page, db| {
-        let rows = db.content.bridge_snapshots_page(kind, (page.limit + 1) as i64, page.offset as i64, || db.check_budget())?;
-        let rows = rows.into_iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?;
+        let rows = db.content.bridge_snapshots_page(
+            kind,
+            (page.limit + 1) as i64,
+            page.offset as i64,
+            || db.check_budget(),
+        )?;
+        let rows = rows
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(page.collection(rows))
     }) {
         return Ok(response);
     }
     let _ = req;
-    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 500);
-    Ok(Json(serde_json::to_value(core.content.list_snapshots(kind, limit)?).map_err(Error::from)?).into_response())
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
+    Ok(
+        Json(serde_json::to_value(core.content.list_snapshots(kind, limit)?).map_err(Error::from)?)
+            .into_response(),
+    )
 }
 
-async fn feed_latest(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
+async fn feed_latest(
+    State(core): S,
+    Query(q): Query<HashMap<String, String>>,
+    req: Request,
+) -> Result<Response, ApiError> {
     let kind = q.get("kind").map_or("home", String::as_str);
     let missing = || Error::not_found(format!("no {kind} snapshot captured yet"));
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = with_bridge_page(&req, |page, read| {
-        let snap = read.latest_snapshot_page(kind, page.limit, page.offset)?.ok_or_else(missing)?;
+        let snap = read
+            .latest_snapshot_page(kind, page.limit, page.offset)?
+            .ok_or_else(missing)?;
         read.read(|db| bridge_feed(&core, page, db, snap))
     }) {
         return Ok(response);
@@ -784,7 +833,9 @@ async fn feed(State(core): S, Path(id): Path<i64>, req: Request) -> Result<Respo
     let missing = || Error::not_found("no such snapshot");
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some(response) = with_bridge_page(&req, |page, read| {
-        let snap = read.snapshot_page(id, page.limit, page.offset)?.ok_or_else(missing)?;
+        let snap = read
+            .snapshot_page(id, page.limit, page.offset)?
+            .ok_or_else(missing)?;
         read.read(|db| bridge_feed(&core, page, db, snap))
     }) {
         return Ok(response);
@@ -795,7 +846,12 @@ async fn feed(State(core): S, Path(id): Path<i64>, req: Request) -> Result<Respo
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn bridge_feed(core: &Core, page: BridgePage, db: &PageDatabases<'_>, snap: muninn_core::content::Snapshot) -> muninn_core::Result<Response> {
+fn bridge_feed(
+    core: &Core,
+    page: BridgePage,
+    db: &PageDatabases<'_>,
+    snap: muninn_core::content::Snapshot,
+) -> muninn_core::Result<Response> {
     let has_more = snap.meta.count > (page.offset + page.limit) as i64;
     Ok(page.view(core.feed_page_view(db, snap)?, has_more))
 }
@@ -1141,15 +1197,25 @@ async fn hls_file(
 
 // Do not log request header text, even when malformed. Only record typed range metadata.
 fn range_metadata(headers: &HeaderMap) -> Value {
-    match headers.get(header::RANGE).and_then(|h| h.to_str().ok()).and_then(range::parse_range) {
+    match headers
+        .get(header::RANGE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(range::parse_range)
+    {
         Some(range::ByteRange::From { start, end }) => json!({"start": start, "end": end}),
         Some(range::ByteRange::Suffix(n)) => json!({"suffix": n}),
         None => Value::Null,
     }
 }
 
-async fn media(State(core): S, Path(id): Path<String>, method: Method, headers: HeaderMap, bridge: Option<Extension<DesktopBridgeRequest>>) -> Response {
-    let response=match core.media_file(&id) {
+async fn media(
+    State(core): S,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    bridge: Option<Extension<DesktopBridgeRequest>>,
+) -> Response {
+    let response = match core.media_file(&id) {
         Ok(file) => range::serve(&method, &headers, file).await,
         Err(e) => ApiError(e).into_response(),
     };
@@ -1162,11 +1228,19 @@ async fn media(State(core): S, Path(id): Path<String>, method: Method, headers: 
     response
 }
 
-async fn thumb(State(core): S, Path(id): Path<String>, bridge: Option<Extension<DesktopBridgeRequest>>) -> Response {
+async fn thumb(
+    State(core): S,
+    Path(id): Path<String>,
+    bridge: Option<Extension<DesktopBridgeRequest>>,
+) -> Response {
     if !muninn_core::util::valid_video_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid video id");
     }
-    let bytes = if bridge.is_some() { core.bridge_thumb_bytes(&id) } else { core.thumb_bytes(&id) };
+    let bytes = if bridge.is_some() {
+        core.bridge_thumb_bytes(&id)
+    } else {
+        core.thumb_bytes(&id)
+    };
     match bytes {
         Some(bytes) => Response::builder()
             .header(header::CONTENT_TYPE, "image/jpeg")
@@ -1228,10 +1302,15 @@ impl Service {
     pub fn start_desktop(config: CoreConfig, port: u16) -> muninn_core::error::Result<Service> {
         Self::start_before_workers(config, port, |_core| {
             #[cfg(target_os = "macos")]
-            if std::env::var_os("MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE").is_some_and(|v| v == "1") {
+            if std::env::var_os("MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE").is_some_and(|v| v == "1")
+            {
                 if !matches!(web::DesktopRemote::from_env(), Ok(Some(_))) {
-                    eprintln!("muninn: snapshot index maintenance requires a configured desktop bridge");
-                } else if BridgeReads::maintain_snapshot_indexes_at_startup(&_core.paths.db_dir).is_ok() {
+                    eprintln!(
+                        "muninn: snapshot index maintenance requires a configured desktop bridge"
+                    );
+                } else if BridgeReads::maintain_snapshot_indexes_at_startup(&_core.paths.db_dir)
+                    .is_ok()
+                {
                     eprintln!("muninn: desktop bridge snapshot index maintenance complete");
                 } else {
                     eprintln!("muninn: desktop bridge snapshot index maintenance did not complete");
@@ -1241,7 +1320,9 @@ impl Service {
     }
 
     fn start_before_workers(
-        mut config: CoreConfig, port: u16, before_workers: impl FnOnce(&Core),
+        mut config: CoreConfig,
+        port: u16,
+        before_workers: impl FnOnce(&Core),
     ) -> muninn_core::error::Result<Service> {
         config.spawn_workers = true;
         let core = Core::open_before_workers(config, 0, before_workers)?;
