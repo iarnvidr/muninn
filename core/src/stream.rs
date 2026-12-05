@@ -280,6 +280,7 @@ pub struct ResolvedStream {
     pub protocol: Option<String>,
     pub has_video: bool,
     pub has_audio: bool,
+    pub has_clen: bool,
 }
 
 pub fn parse_resolved(json: &Value) -> Result<Resolved> {
@@ -287,11 +288,12 @@ pub fn parse_resolved(json: &Value) -> Result<Resolved> {
         let url = f["url"].as_str()?.to_string();
         let format_id = f["format_id"].as_str().map(str::to_owned);
         let headers = f["http_headers"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
+        let has_clen = clen_from_url(&url).is_some();
         let len = f["filesize"].as_u64().or_else(|| clen_from_url(&url));
         let protocol = f["protocol"].as_str().map(str::to_owned);
         let has_video = f["vcodec"].as_str().is_some_and(|v| v != "none");
         let has_audio = f["acodec"].as_str().is_some_and(|v| v != "none");
-        Some(ResolvedStream { format_id, url, headers, len, protocol, has_video, has_audio })
+        Some(ResolvedStream { format_id, url, headers, len, protocol, has_video, has_audio, has_clen })
     };
     let formats: Vec<&Value> = match json["requested_formats"].as_array() {
         Some(a) if !a.is_empty() => a.iter().collect(),
@@ -986,6 +988,7 @@ impl Core {
             match probe_len_detail(&current.url, &current.headers) {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) => {
+                    self.record_probe_403(job, n, false, &current);
                     if refreshed.is_none() {
                         let fresh = self.resolve_streams(job, selector, cancel, tuning).map_err(|failure| {
                             if failure.reason == FailureReason::Cancelled || cancel.load(Ordering::SeqCst) {
@@ -999,7 +1002,10 @@ impl Core {
                     current = refreshed.as_ref().and_then(|streams| streams.iter().find(|candidate| candidate.format_id.is_some() && candidate.format_id == st.format_id)).cloned().ok_or_else(|| Failure::new(FailureReason::LengthProbeFailed, "stream URL refresh returned no matching stream after HTTP 403"))?;
                     match probe_len_detail(&current.url, &current.headers) {
                         Ok(len) => return Ok(len),
-                        Err(e) => return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message))),
+                        Err(e) => {
+                            if is_stale_probe_url(&e) { self.record_probe_403(job, n, true, &current); }
+                            return Err(Failure::new(FailureReason::LengthProbeFailed, format!("refreshed stream length probe failed: {}", e.message)));
+                        }
                     }
                 }
                 Err(e) => {
@@ -1016,6 +1022,19 @@ impl Core {
         }
         let e = last.unwrap_or(ProbeError { message: "the stream did not report its length".into(), transient: false, status: None });
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
+    }
+
+    fn record_probe_403(&self, job: &StreamJob, probe_index: u32, refreshed: bool, stream: &ResolvedStream) {
+        let host = stream.url.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+        let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host);
+        let headers: Vec<String> = stream.headers.iter().map(|(name, _)| name.clone()).collect();
+        self.stream_event("warn", "source.probe_403", job, json!({
+            "probe_index":probe_index, "refreshed":refreshed, "header_names":headers,
+            "range_present":true, "sent_jar_header":stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
+            "request_host":host, "protocol":stream.protocol, "ext":null,
+            "format_id":stream.format_id, "has_clen":stream.has_clen
+        }));
     }
 
     /// Runs the pipeline; transient failures before any media arrived get one more attempt with
@@ -1905,6 +1924,73 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert!(!is_stale_probe_url(&error));
         let error = ProbeError { message: "transport failed with 403 in diagnostic".into(), transient: true, status: None };
         assert!(!is_stale_probe_url(&error));
+    }
+
+    #[test]
+    fn probe_403_event_records_request_shape_without_values() {
+        let (url, _) = probe_server(2, 403);
+        let (replacement, _) = probe_server(2, 403);
+        let json = |url: &str| format!(r#"cat <<'EOF'
+{{"duration":10.0,"height":360,"requested_formats":[{{"format_id":"135","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"avc1","acodec":"none","http_headers":{{"User-Agent":"fixture-agent-xyz","Cookie":"private-cookie-value"}}}},{{"format_id":"140","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"none","acodec":"mp4a","http_headers":{{"User-Agent":"fixture-agent-xyz"}}}}]}}
+EOF"#);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{}\nelse\n: > \"$0.resolve\"\n{}\nfi", json(&replacement), json(&url));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        let events = r.events("source.probe_403");
+        let original = events.iter().find(|e| e["refreshed"] == false).unwrap();
+        let refreshed = events.iter().find(|e| e["refreshed"] == true).unwrap();
+        for (event, is_refreshed) in [(original, false), (refreshed, true)] {
+            assert_eq!(event["attempt"], 1);
+            assert!(event["probe_index"].is_number());
+            assert_eq!(event["refreshed"], is_refreshed);
+            assert!(event["header_names"].as_array().unwrap().iter().any(|name| name == "User-Agent"));
+            assert_eq!(event["range_present"], true);
+            assert_eq!(event["sent_jar_header"], true);
+            assert_eq!(event["request_host"], "127.0.0.1");
+            assert!(event.get("redirect_host").is_none());
+            assert!(event["format_id"].is_string());
+            assert_eq!(event["protocol"], "http");
+            assert_eq!(event["has_clen"], false);
+        }
+        let log = r.log_text();
+        for forbidden in ["fixture-agent-xyz", "private-cookie-value", &url, "secret-path", "/v"] {
+            assert!(!log.contains(forbidden), "sensitive request detail leaked: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn probe_403_event_reports_no_cookie_header_when_format_has_none() {
+        let (url, _) = probe_server(2, 403);
+        let (replacement, _) = probe_server(2, 403);
+        let json = |url: &str| format!(r#"cat <<'EOF'
+{{"duration":10.0,"height":360,"requested_formats":[{{"format_id":"135","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"avc1","acodec":"none","http_headers":{{"User-Agent":"fixture-agent-xyz"}}}},{{"format_id":"140","url":"{url}?secret-path=opaque","protocol":"http","vcodec":"none","acodec":"mp4a","http_headers":{{"User-Agent":"fixture-agent-xyz"}}}}]}}
+EOF"#);
+        let body = format!("if [ -f \"$0.resolve\" ]; then\n{}\nelse\n: > \"$0.resolve\"\n{}\nfi", json(&replacement), json(&url));
+        let r = rig(&body, FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        let events = r.events("source.probe_403");
+        assert!(events.len() >= 2);
+        assert!(events.iter().any(|event| event["refreshed"] == false));
+        assert!(events.iter().any(|event| event["refreshed"] == true));
+        for event in events {
+            assert_eq!(event["sent_jar_header"], false);
+        }
+    }
+
+    #[test]
+    fn probe_403_event_survives_log_scrub() {
+        let (url, _) = probe_server(1, 403);
+        let r = rig(&ytdlp_json(&url, false), FFMPEG_OK, None);
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        let event = r.events("source.probe_403").remove(0);
+        assert_eq!(event["range_present"], true);
+        assert_eq!(event["sent_jar_header"], false);
+        let exported = r.core.logs(1000).to_string();
+        assert!(exported.contains("range_present"));
+        assert!(exported.contains("sent_jar_header"));
     }
 
     #[test]
