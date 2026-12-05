@@ -8,6 +8,13 @@ updates:
     # Security update PRs are managed separately by GitHub.
     open-pull-requests-limit: 1
     rebase-strategy: disabled
+    ignore:
+      # Keep rcgen out of the grouped bump; the pem-4 migration is a separate unit.
+      - dependency-name: "rcgen"
+        versions: [">0.14.7"]
+      # Keep pem major updates out of the grouped bump; the pem-4 migration is a separate unit.
+      - dependency-name: "pem"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-minor-and-patch:
         patterns: ["*"]
