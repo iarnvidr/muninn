@@ -371,4 +371,39 @@ type MuninnCi {
       .withExec(["sh", "-ec", "mkdir -p /snapshot/cargo /snapshot/target; for part in registry git; do if test -d /cache/cargo/$part; then cp -a /cache/cargo/$part /snapshot/cargo/; fi; done; if test -d /cache/target; then cp -a /cache/target/. /snapshot/target/; fi; if test -d /cache/worktree; then cp -a /cache/worktree /snapshot/; fi; if test -d /cache/check-logs; then cp -a /cache/check-logs /snapshot/; fi"])
       .directory("/snapshot")
   }
+
+  pub clippyPackage(source: Directory!, package: String!): String! {
+    rustBase.withMountedDirectory("/input", source)
+      .withExec(["bash", "/run-rust.sh", "/input", "/cache", "bash", "-c", "out=$(mktemp); cargo clippy --locked -p \"$1\" --all-targets >\"$out\" 2>&1; status=$?; warnings=$(grep -c '^warning:' \"$out\" || true); errors=$(grep -c '^error' \"$out\" || true); printf '%s\t%s\t%s\t%s\n' \"$1\" \"$status\" \"$warnings\" \"$errors\"; head -n 40 \"$out\"; rm -f \"$out\"; exit 0", "sh", package]).stdout
+  }
+  pub clippyDomain: String! { clippyPackage(domainSource, "muninn-domain") }
+  pub clippyPolicy: String! { clippyPackage(policySource, "muninn-policy") }
+  pub clippyCapture: String! { clippyPackage(captureSource, "muninn-capture") }
+  pub clippyStorage: String! { clippyPackage(storageSource, "muninn-storage") }
+  pub clippyMedia: String! { clippyPackage(mediaSource, "muninn-media") }
+  pub clippyNavigation: String! { clippyPackage(navigationSource, "muninn-navigation") }
+  pub clippyProtocol: String! { clippyPackage(protocolSource, "muninn-protocol") }
+  pub clippyClient: String! { clippyPackage(clientSource, "muninn-client") }
+  pub clippyCore: String! { clippyPackage(coreSource, "muninn-core") }
+  pub clippyUiAssets: String! { clippyPackage(uiAssetsSource, "muninn-ui-assets") }
+  pub clippyServer: String! { clippyPackage(serverSource, "muninn-server") }
+  pub clippyCli: String! { clippyPackage(cliSource, "muninn-cli") }
+  pub clippyDesktop: String! { clippyPackage(desktopSource, "muninn") }
+  pub clippyReport: String! {
+    "Run individual clippy targets: clippyDomain, clippyPolicy, clippyCapture, clippyStorage, clippyMedia, clippyNavigation, clippyProtocol, clippyClient, clippyCore, clippyUiAssets, clippyServer, clippyCli, clippyDesktop.\n" +
+    clippyDomain +
+    clippyPolicy +
+    clippyCapture +
+    clippyStorage +
+    clippyMedia +
+    clippyNavigation +
+    clippyProtocol +
+    clippyClient +
+    clippyCore +
+    clippyUiAssets +
+    clippyServer +
+    clippyCli +
+    clippyDesktop
+  }
+
 }

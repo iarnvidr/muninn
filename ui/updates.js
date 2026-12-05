@@ -3,8 +3,9 @@
   'use strict';
   function normalize(status) {
     if (!status) return { state: 'unavailable', reason: 'Update status is not available yet.' };
+    const notes = String(status.release_notes || status.notes || '').slice(0, 16384);
     const state = ['idle','checking','current','available','pr_candidate','downloading','ready_to_install','installed','installing','unavailable','failed'].includes(status.state) ? status.state : 'failed';
-    const out = { state, currentVersion: String(status.current_version || (state === 'current' ? status.version : '')), availableVersion: String(status.available_version || (state === 'available' ? status.version : '')), progress: null, notes: String(status.release_notes || status.notes || ''), error: String(status.error || status.message || status.reason || '') };
+    const out = { state, currentVersion: String(status.current_version || (state === 'current' ? status.version : '')), availableVersion: String(status.available_version || (state === 'available' ? status.version : '')), progress: null, notes, error: String(status.error || status.message || status.reason || '') };
     const p = Number(status.progress != null ? status.progress : (status.content_length > 0 ? 100 * status.downloaded / status.content_length : NaN));
     out.downloaded = Number(status.downloaded) || 0;
     out.contentLength = Number(status.content_length) || null;
