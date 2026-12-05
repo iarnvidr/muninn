@@ -7,6 +7,8 @@ import json
 import os
 import re
 import tempfile
+import traceback
+import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from aiohttp import ClientSession, web
@@ -493,4 +495,8 @@ async def main():
         async with http.get(base+'/browser/state',headers=headers) as r:assert r.status==401
     print('Image smoke passed: pairing, browser authorization, sandboxed Chromium, native feed capture, frame, tabs, private storage, reset and session revocation.')
 
-asyncio.run(main())
+try:
+    asyncio.run(main())
+except Exception:
+    traceback.print_exc(file=sys.stdout)
+    raise SystemExit(1)
