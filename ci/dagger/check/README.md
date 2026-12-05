@@ -20,7 +20,7 @@ dagger check --check=server-tests
 dagger check dag://muninn-ci/javascript
 ```
 
-Fifteen first-class checks are independent nodes, not one shell script hidden
+Seventeen first-class checks are independent nodes, not one shell script hidden
 behind `dagger call`: **one per Rust workspace crate**, plus JavaScript and
 packaging. Each Rust check invokes `cargo test --locked -p` for one package;
 `muninn-domain` also runs with SQLite disabled.
@@ -33,6 +33,9 @@ packaging. Each Rust check invokes `cargo test --locked -p` for one package;
 | `desktop-tests` | Tauri composition crate with the client/server/UI/native shell closure, including `shell/` referenced by `tauri.conf.json`'s `frontendDist` and the root license. Mac-specific validation still runs on Apple Silicon. |
 | `javascript` | The existing injected-page, UI and native-player JavaScript tests. Rust-only edits do not invalidate this container. |
 | `packaging` | Python packaging, architecture and release/provenance tests, plus updater protocol tests. Workflow and build-script inputs are intentional; those tests inspect them. |
+| `taplo` | Lints repo-owned TOML and checks formatting only for the selected TOML baseline; `Cargo.lock` and generated/cache inputs are excluded. |
+| `typos` | Checks selected repository text/config/source inputs with the tracked `_typos.toml`; generated, vendored, cache and lock inputs are excluded. |
+| `lint` | Runs blocking `cargo fmt --all --check` over the full desktop Rust source closure. |
 
 The Cargo commands use `--locked`, stable `/cache/worktree` and `/cache/target`
 paths, a pinned Rust toolchain/container base, and the shared compiled-artifact
@@ -43,7 +46,8 @@ crates remain reusable across that change. All thirteen Cargo
 checks lock that volume for the entire source synchronization and Cargo invocation;
 each uses at most two compiler jobs. JavaScript and
 packaging checks can run alongside them. Checks fail normally on nonzero exit;
-there is no changed-path script that can silently omit a required check. The
+the formatting check fails on any formatting difference. There is no changed-path
+script that can silently omit a required check. The
 selected packages cover every workspace package and must be updated when adding
 a crate. Each source scope includes real workspace metadata/entrypoints and the
 crate's transitive path dependencies; changing `capture` doesn't invalidate

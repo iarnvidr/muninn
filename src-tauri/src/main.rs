@@ -72,7 +72,11 @@ fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     let view = SubmenuBuilder::new(app, "View")
         .item(&item("search", "Search Muninn…", "CmdOrCtrl+K")?)
         .item(&item("reload", "Reload", "CmdOrCtrl+R")?)
-        .item(&item("focus_address", "Search or Open Address…", "CmdOrCtrl+L")?)
+        .item(&item(
+            "focus_address",
+            "Search or Open Address…",
+            "CmdOrCtrl+L",
+        )?)
         .build()?;
     let history = SubmenuBuilder::new(app, "History")
         .item(&item("back", "Back", "CmdOrCtrl+[")?)
@@ -224,7 +228,7 @@ fn main() {
         .setup(|app| {
             // ~/Library/Application Support/io.github.iarnvidr.muninn (follows the bundle id)
             let data_dir = app.path().app_data_dir()?;
-            let service = Arc::new(Service::start(
+            let service = Arc::new(Service::start_desktop(
                 CoreConfig {
                     data_dir,
                     bundled_bin: bundled_bin(app),
@@ -264,7 +268,10 @@ fn main() {
             trust::start_monitor(&shell);
             e2e::start(&shell);
             #[cfg(target_os = "macos")]
-            install_menu(app.handle())?;
+            {
+                install_menu(app.handle())?;
+                shell.service.start_desktop_remote_from_env();
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

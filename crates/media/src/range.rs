@@ -59,7 +59,12 @@ pub enum ByteRange {
 /// Parses a single-range `Range` header. Anything unparseable or multi-range
 /// returns `None`, which means "ignore the header and send the whole file".
 pub fn parse_range(header: &str) -> Option<ByteRange> {
-    let spec = header.trim().strip_prefix("bytes")?.trim_start().strip_prefix('=')?.trim();
+    let spec = header
+        .trim()
+        .strip_prefix("bytes")?
+        .trim_start()
+        .strip_prefix('=')?
+        .trim();
     if spec.contains(',') {
         return None;
     }
@@ -68,13 +73,19 @@ pub fn parse_range(header: &str) -> Option<ByteRange> {
     match (a.is_empty(), b.is_empty()) {
         (true, true) => None,
         (true, false) => Some(ByteRange::Suffix(b.parse().ok()?)),
-        (false, true) => Some(ByteRange::From { start: a.parse().ok()?, end: None }),
+        (false, true) => Some(ByteRange::From {
+            start: a.parse().ok()?,
+            end: None,
+        }),
         (false, false) => {
             let (start, end): (u64, u64) = (a.parse().ok()?, b.parse().ok()?);
             if end < start {
                 return None;
             }
-            Some(ByteRange::From { start, end: Some(end) })
+            Some(ByteRange::From {
+                start,
+                end: Some(end),
+            })
         }
     }
 }
@@ -105,11 +116,22 @@ fn base(status: StatusCode, media: &MediaFile, growing: bool) -> axum::http::res
         .status(status)
         .header(header::CONTENT_TYPE, media.content_type.as_str())
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, if growing { "no-store" } else { "private, no-cache" })
+        .header(
+            header::CACHE_CONTROL,
+            if growing {
+                "no-store"
+            } else {
+                "private, no-cache"
+            },
+        )
 }
 
 fn plain(status: StatusCode, text: &'static str) -> Response {
-    Response::builder().status(status).header(header::CONTENT_TYPE, "text/plain").body(Body::from(text)).unwrap()
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(text))
+        .unwrap()
 }
 
 fn unsatisfiable(total: Option<u64>, media: &MediaFile) -> Response {
@@ -133,14 +155,20 @@ pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Re
     let growing = (media.growing)();
     // A complete file ignores `final_size`; a growing one advertises it when known.
     let total: Option<u64> = if growing { media.final_size } else { Some(cur) };
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(parse_range);
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_range);
     let head = method == Method::HEAD;
 
     // Decide (start, end_inclusive, content_range_total, advertised_length, tail)
     let (start, end, range_total, status) = match (range, total) {
         (None, Some(t)) => {
             if t == 0 {
-                return base(StatusCode::OK, &media, growing).header(header::CONTENT_LENGTH, "0").body(Body::empty()).unwrap();
+                return base(StatusCode::OK, &media, growing)
+                    .header(header::CONTENT_LENGTH, "0")
+                    .body(Body::empty())
+                    .unwrap();
             }
             (0, t - 1, Some(t), StatusCode::OK)
         }
@@ -160,15 +188,34 @@ pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Re
                 cur = len_now(&media.path).unwrap_or(cur);
             }
             if cur <= wanted_start && (r.is_some() || cur == 0) {
-                return if r.is_some() { unsatisfiable(None, &media) } else { plain(StatusCode::SERVICE_UNAVAILABLE, "no data yet") };
+                return if r.is_some() {
+                    unsatisfiable(None, &media)
+                } else {
+                    plain(StatusCode::SERVICE_UNAVAILABLE, "no data yet")
+                };
             }
             let resolved = match r {
                 Some(ByteRange::Suffix(n)) => resolve(ByteRange::Suffix(n), cur),
                 Some(range) => resolve(range, cur),
-                None => resolve(ByteRange::From { start: 0, end: None }, cur),
+                None => resolve(
+                    ByteRange::From {
+                        start: 0,
+                        end: None,
+                    },
+                    cur,
+                ),
             };
             match resolved {
-                Ok((s, e)) => (s, e, None, if r.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK }),
+                Ok((s, e)) => (
+                    s,
+                    e,
+                    None,
+                    if r.is_some() {
+                        StatusCode::PARTIAL_CONTENT
+                    } else {
+                        StatusCode::OK
+                    },
+                ),
                 Err(()) => return unsatisfiable(None, &media),
             }
         }
@@ -178,7 +225,10 @@ pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Re
     let mut builder = base(status, &media, growing);
     if status == StatusCode::PARTIAL_CONTENT {
         let total_text = range_total.map_or("*".to_string(), |t| t.to_string());
-        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_text}"));
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total_text}"),
+        );
     }
     builder = builder.header(header::CONTENT_LENGTH, length.to_string());
     if head {
@@ -188,12 +238,15 @@ pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Re
         Ok(f) => f,
         Err(_) => return plain(StatusCode::NOT_FOUND, "media file missing"),
     };
-    builder.body(Body::from_stream(body_stream(file, start, end, media))).unwrap_or_else(|_| {
-        let mut r = Response::new(Body::empty());
-        *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-        r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        r
-    })
+    builder
+        .body(Body::from_stream(body_stream(file, start, end, media)))
+        .unwrap_or_else(|_| {
+            let mut r = Response::new(Body::empty());
+            *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            r.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+            r
+        })
 }
 
 struct StreamState {
@@ -211,13 +264,22 @@ fn body_stream(
     end: u64,
     media: MediaFile,
 ) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> {
-    let state = StreamState { file, pos: start, end, media, last_growth: Instant::now(), seeked: false };
+    let state = StreamState {
+        file,
+        pos: start,
+        end,
+        media,
+        last_growth: Instant::now(),
+        seeked: false,
+    };
     futures_util::stream::unfold(state, |mut st| async move {
         loop {
             if st.pos > st.end {
                 return None;
             }
-            let available = std::fs::metadata(&st.media.path).map(|m| m.len()).unwrap_or(0);
+            let available = std::fs::metadata(&st.media.path)
+                .map(|m| m.len())
+                .unwrap_or(0);
             if st.pos < available {
                 if !st.seeked {
                     if let Err(e) = st.file.seek(SeekFrom::Start(st.pos)).await {
@@ -225,7 +287,8 @@ fn body_stream(
                     }
                     st.seeked = true;
                 }
-                let want = ((available - st.pos).min(st.end - st.pos + 1)).min(CHUNK as u64) as usize;
+                let want =
+                    ((available - st.pos).min(st.end - st.pos + 1)).min(CHUNK as u64) as usize;
                 let mut buf = vec![0u8; want];
                 match st.file.read_exact(&mut buf).await {
                     Ok(_) => {
@@ -239,11 +302,16 @@ fn body_stream(
             // Need bytes the writer has not produced yet.
             if !(st.media.growing)() {
                 // The writer finished; re-check once to close the race with its last write.
-                let available = std::fs::metadata(&st.media.path).map(|m| m.len()).unwrap_or(0);
+                let available = std::fs::metadata(&st.media.path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 if st.pos < available {
                     continue;
                 }
-                let e = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "download ended before the advertised size");
+                let e = std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "download ended before the advertised size",
+                );
                 st.pos = st.end + 1;
                 return Some((Err(e), st));
             }
@@ -292,11 +360,46 @@ mod tests {
     }
 
     async fn body(resp: Response) -> Result<Vec<u8>, String> {
-        resp.into_body().collect().await.map(|c| c.to_bytes().to_vec()).map_err(|e| e.to_string())
+        resp.into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes().to_vec())
+            .map_err(|e| e.to_string())
     }
 
     fn header_str(resp: &Response, name: header::HeaderName) -> String {
-        resp.headers().get(name).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default()
+        resp.headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    }
+
+    fn mp4_file(moov_first: bool) -> (tempfile::TempDir, MediaFile) {
+        fn atom(kind: &[u8; 4], payload_len: usize) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(payload_len + 8);
+            bytes.extend_from_slice(&((payload_len + 8) as u32).to_be_bytes());
+            bytes.extend_from_slice(kind);
+            bytes.resize(payload_len + 8, 0);
+            bytes
+        }
+        let ftyp = atom(b"ftyp", 8);
+        let mdat = atom(b"mdat", 968);
+        let moov = atom(b"moov", 0);
+        let mut bytes = Vec::with_capacity(1000);
+        if moov_first {
+            bytes.extend(moov);
+            bytes.extend(ftyp);
+            bytes.extend(mdat);
+        } else {
+            bytes.extend(ftyp);
+            bytes.extend(mdat);
+            bytes.extend(moov);
+        }
+        assert_eq!(bytes.len(), 1000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.mp4");
+        std::fs::write(&path, bytes).unwrap();
+        (dir, MediaFile::complete(path, "video/mp4"))
     }
 
     fn complete_file(len: usize) -> (tempfile::TempDir, MediaFile) {
@@ -308,10 +411,28 @@ mod tests {
 
     #[test]
     fn parses_range_headers() {
-        assert_eq!(parse_range("bytes=0-99"), Some(ByteRange::From { start: 0, end: Some(99) }));
-        assert_eq!(parse_range("bytes=100-"), Some(ByteRange::From { start: 100, end: None }));
+        assert_eq!(
+            parse_range("bytes=0-99"),
+            Some(ByteRange::From {
+                start: 0,
+                end: Some(99)
+            })
+        );
+        assert_eq!(
+            parse_range("bytes=100-"),
+            Some(ByteRange::From {
+                start: 100,
+                end: None
+            })
+        );
         assert_eq!(parse_range("bytes=-500"), Some(ByteRange::Suffix(500)));
-        assert_eq!(parse_range(" bytes = 5-6 "), Some(ByteRange::From { start: 5, end: Some(6) }));
+        assert_eq!(
+            parse_range(" bytes = 5-6 "),
+            Some(ByteRange::From {
+                start: 5,
+                end: Some(6)
+            })
+        );
         assert_eq!(parse_range("bytes=0-1,5-6"), None, "multi-range is ignored");
         assert_eq!(parse_range("bytes=9-3"), None);
         assert_eq!(parse_range("bytes=-"), None);
@@ -322,12 +443,39 @@ mod tests {
 
     #[test]
     fn resolves_against_total() {
-        assert_eq!(resolve(ByteRange::From { start: 0, end: Some(9999) }, 100), Ok((0, 99)));
-        assert_eq!(resolve(ByteRange::From { start: 100, end: None }, 100), Err(()));
+        assert_eq!(
+            resolve(
+                ByteRange::From {
+                    start: 0,
+                    end: Some(9999)
+                },
+                100
+            ),
+            Ok((0, 99))
+        );
+        assert_eq!(
+            resolve(
+                ByteRange::From {
+                    start: 100,
+                    end: None
+                },
+                100
+            ),
+            Err(())
+        );
         assert_eq!(resolve(ByteRange::Suffix(30), 100), Ok((70, 99)));
         assert_eq!(resolve(ByteRange::Suffix(300), 100), Ok((0, 99)));
         assert_eq!(resolve(ByteRange::Suffix(0), 100), Err(()));
-        assert_eq!(resolve(ByteRange::From { start: 0, end: None }, 0), Err(()));
+        assert_eq!(
+            resolve(
+                ByteRange::From {
+                    start: 0,
+                    end: None
+                },
+                0
+            ),
+            Err(())
+        );
     }
 
     #[tokio::test]
@@ -354,8 +502,82 @@ mod tests {
         assert_eq!(body(r).await.unwrap(), pattern(990, 1000));
 
         // End beyond the file is clamped.
-        let r = serve(&Method::GET, &headers(Some("bytes=990-5000")), media.clone()).await;
+        let r = serve(
+            &Method::GET,
+            &headers(Some("bytes=990-5000")),
+            media.clone(),
+        )
+        .await;
         assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 990-999/1000");
+    }
+
+    #[tokio::test]
+    async fn complete_file_ranges_use_disk_length_not_stale_final_size() {
+        let (_d, mut media) = complete_file(1000);
+        media.final_size = Some(1500);
+
+        let r = serve(&Method::GET, &headers(Some("bytes=900-")), media.clone()).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 900-999/1000");
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "100");
+        assert_eq!(body(r).await.unwrap(), pattern(900, 1000));
+
+        let r = serve(&Method::GET, &headers(Some("bytes=-10")), media.clone()).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes 990-999/1000");
+        assert_eq!(header_str(&r, header::CONTENT_LENGTH), "10");
+        assert_eq!(body(r).await.unwrap(), pattern(990, 1000));
+
+        let r = serve(&Method::GET, &headers(Some("bytes=1000-")), media).await;
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(header_str(&r, header::CONTENT_RANGE), "bytes */1000");
+    }
+
+    #[tokio::test]
+    async fn cached_mp4_tail_ranges_and_partially_grown_file_headers() {
+        // Exercise real atom layouts with moov at the tail and at the front.
+        for moov_first in [false, true] {
+            let (_dir, media) = mp4_file(moov_first);
+            for range in ["bytes=990-", "bytes=-10"] {
+                let response = serve(&Method::GET, &headers(Some(range)), media.clone()).await;
+                assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(
+                    header_str(&response, header::CONTENT_RANGE),
+                    "bytes 990-999/1000"
+                );
+                assert_eq!(header_str(&response, header::CONTENT_LENGTH), "10");
+                assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+            }
+            let response = serve(&Method::GET, &headers(Some("bytes=0-31")), media).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                header_str(&response, header::CONTENT_RANGE),
+                "bytes 0-31/1000"
+            );
+            assert_eq!(header_str(&response, header::CONTENT_LENGTH), "32");
+            assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        }
+
+        let (_dir, path_media) = complete_file(1000);
+        let mut growing = path_media;
+        growing.final_size = Some(1200);
+        growing.growing = Arc::new(|| true);
+        let response = serve(&Method::GET, &headers(Some("bytes=1100-")), growing).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_str(&response, header::CONTENT_RANGE),
+            "bytes 1100-1199/1200"
+        );
+        assert_eq!(header_str(&response, header::CONTENT_LENGTH), "100");
+        assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        // The advertised range is beyond current disk length. Verify its body
+        // remains pending while the requested bytes are absent.
+        let mut body = response.into_body();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), body.frame())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -375,13 +597,25 @@ mod tests {
         assert!(body(r).await.unwrap().is_empty());
         // Missing file.
         let missing = MediaFile::complete("/nonexistent/x.mp4".into(), "video/mp4");
-        assert_eq!(serve(&Method::GET, &headers(None), missing).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            serve(&Method::GET, &headers(None), missing).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     /// Spawns a writer that appends the pattern in steps until `total` bytes exist.
-    fn spawn_writer(path: PathBuf, from: usize, total: usize, flag: Arc<AtomicBool>, delay_ms: u64) -> std::thread::JoinHandle<()> {
+    fn spawn_writer(
+        path: PathBuf,
+        from: usize,
+        total: usize,
+        flag: Arc<AtomicBool>,
+        delay_ms: u64,
+    ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             let mut at = from;
             while at < total {
                 let next = (at + 700).min(total);
@@ -416,7 +650,12 @@ mod tests {
         writer.join().unwrap();
 
         // A seek past the written part waits for it rather than failing.
-        let r = serve(&Method::GET, &headers(Some("bytes=4990-4999")), media.clone()).await;
+        let r = serve(
+            &Method::GET,
+            &headers(Some("bytes=4990-4999")),
+            media.clone(),
+        )
+        .await;
         assert_eq!(body(r).await.unwrap(), pattern(4990, 5000));
     }
 
@@ -437,7 +676,10 @@ mod tests {
         });
         let result = body(r).await;
         killer.join().unwrap();
-        assert!(result.is_err(), "a truncated download must not look like a complete body");
+        assert!(
+            result.is_err(),
+            "a truncated download must not look like a complete body"
+        );
     }
 
     #[tokio::test]

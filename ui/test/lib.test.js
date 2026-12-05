@@ -24,6 +24,123 @@ test('Settings readiness separates tools, trust, and observed playback health', 
   });
 });
 
+test('playback stall sample safely evaluates lazy diagnostic fields', () => {
+  const video = { readyState: 0 };
+  const sample = L.playbackStallSample(video, { original_time: () => { throw Error('hostile currentTime getter'); } });
+  assert.equal(sample.original_time, null);
+  assert.equal(sample.time, null);
+});
+
+test('playback stall sample falls back when fields accessors and clock throw', () => {
+  const fields = { reason: 'waiting', source_instance: 'source' };
+  Object.defineProperty(fields, 'video_id', { enumerable: true, get() { throw Error('hostile field'); } });
+  const now = Date.now;
+  Date.now = () => { throw Error('clock'); };
+  try {
+    assert.deepEqual(L.playbackStallSample({ readyState: 0 }, fields), {
+      reason: 'waiting', source_instance: 'source', sampled_at: null,
+    });
+  } finally { Date.now = now; }
+});
+
+test('playback stall samples are bounded and source scoped', () => {
+  const video = { readyState: 0 };
+  for (const name of ['currentTime', 'duration', 'buffered', 'seekable', 'getVideoPlaybackQuality']) Object.defineProperty(video, name, { configurable: true, get() { throw Error('early getter'); } });
+  const before = L.playbackStallSample(video, { source_instance: 'one', reason: 'waiting' });
+  assert.equal(before.time, null);
+  video.readyState = 2;
+  for (const name of ['currentTime', 'duration', 'getVideoPlaybackQuality']) Object.defineProperty(video, name, { configurable: true, value: name === 'currentTime' ? 42 : name === 'duration' ? 90 : () => ({ totalVideoFrames: 7 }) });
+  for (const name of ['buffered', 'seekable']) Object.defineProperty(video, name, { configurable: true, value: { length: 12, start: i => i, end: i => i + 1 } });
+  Object.assign(video, { networkState: 2, paused: false, seeking: false, webkitDecodedFrameCount: 7 });
+  const one = L.playbackStallSample(video, { source_instance: 'one', reason: 'stalled', url: 'https://fixture/path?credential=marker' });
+  const two = L.playbackStallSample(video, { source_instance: 'two', reason: 'waiting' });
+  assert.equal(one.time, 42);
+  assert.equal(one.buffered.length, 8);
+  assert.notEqual(one.source_instance, two.source_instance);
+  assert.ok(JSON.stringify(one).length < 4000);
+  assert.doesNotMatch(JSON.stringify(one), /fixture|credential|marker/);
+  const unsafe = L.playbackStallSample(video, { reason: 'waiting', path: '/private/movie', credential: 'secret', url_path: '/media/token' });
+  assert.equal('path' in unsafe, false);
+  assert.equal('credential' in unsafe, false);
+  assert.equal('url_path' in unsafe, false);
+});
+
+test('playback stall samples coerce hostile paused and seeking getters to primitive booleans or null', () => {
+  const video = { readyState: 2, currentTime: 1, duration: 2 };
+  Object.defineProperty(video, 'paused', { get() { return { unsafe: true }; } });
+  Object.defineProperty(video, 'seeking', { get() { throw Error('hostile getter'); } });
+  const sample = L.playbackStallSample(video, {});
+  assert.equal(sample.paused, null);
+  assert.equal(sample.seeking, null);
+  assert.equal(JSON.stringify(sample).includes('unsafe'), false);
+});
+
+test('playback stall samples safely reject hostile native values in every sampled field', () => {
+  const throwing = { valueOf() { throw Error('valueOf'); }, toString() { throw Error('toString'); } };
+  const hostile = [Symbol('hostile'), throwing, 1n, function hostile() {}];
+  for (const value of hostile) {
+    const video = { readyState: 2, currentTime: 1, duration: 2, networkState: 2, paused: false, seeking: false,
+      webkitDecodedFrameCount: 3, getVideoPlaybackQuality() { return { totalVideoFrames: value }; },
+      buffered: { length: 1, start: () => value, end: () => 1 }, seekable: { length: 1, start: () => 0, end: () => value } };
+    for (const name of ['readyState', 'currentTime', 'duration', 'networkState', 'paused', 'seeking', 'webkitDecodedFrameCount']) {
+      Object.defineProperty(video, name, { configurable: true, get: () => value });
+    }
+    let sample;
+    assert.doesNotThrow(() => { sample = L.playbackStallSample(video, {}); });
+    assert.ok(JSON.stringify(sample).length < 4000);
+    assert.equal(sample.ready_state, null);
+    assert.equal(sample.time, null);
+    assert.equal(sample.duration, null);
+    assert.equal(sample.network_state, null);
+    assert.equal(sample.paused, null);
+    assert.equal(sample.seeking, null);
+  }
+  const video = { readyState: 2, currentTime: 1, duration: 2,
+    buffered: { get length() { return Symbol('length'); } }, seekable: { length: 1, start: () => 0, end: () => 1 } };
+  assert.doesNotThrow(() => L.playbackStallSample(video, {}));
+});
+
+test('playback stall samples survive throwing native media getters and range methods', () => {
+  const makeVideo = () => ({ readyState: 2, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
+    buffered: { length: 1, start: () => 0, end: () => 5 }, seekable: { length: 1, start: () => 0, end: () => 90 } });
+  for (const [name, value] of [
+    ['readyState', undefined], ['buffered', undefined], ['seekable', undefined],
+    ['buffered', { get length() { return 1; }, start() { throw Error('range start'); }, end: () => 5 }],
+    ['seekable', { get length() { return 1; }, start: () => 0, end() { throw Error('range end'); } }],
+  ]) {
+    const video = makeVideo();
+    Object.defineProperty(video, name, { configurable: true, get() { if (value !== undefined) return value; throw Error(name); } });
+    const sample = L.playbackStallSample(video, {});
+    assert.equal(sample.time, name === 'readyState' ? null : 42);
+    assert.equal(sample.duration, name === 'readyState' ? null : 90);
+    assert.equal(sample.network_state, 2);
+    assert.ok(JSON.stringify(sample).length < 4000);
+  }
+});
+
+test('playback stall samples cap hostile values and recover from a throwing quality getter', () => {
+  const video = { readyState: 1, currentTime: 42, duration: 90, networkState: 2, paused: false, seeking: false,
+    buffered: { length: 10000, start: i => i, end: i => i + 1 }, seekable: { length: 10000, start: i => i, end: i => i + 1 },
+    webkitDecodedFrameCount: 17, getVideoPlaybackQuality() { throw Error('unsupported'); } };
+  const sample = L.playbackStallSample(video, {
+    video_id: 'v'.repeat(10000), source_instance: { nested: 'private' }, reason: 'r'.repeat(10000),
+    version: NaN, window_offset: Infinity, resume_target: 7, resume_pending: 'yes', resume_done: true,
+  });
+  assert.ok(JSON.stringify(sample).length <= 3900);
+  assert.equal(sample.time, 42);
+  assert.equal(sample.duration, 90);
+  assert.equal(sample.ready_state, 1);
+  assert.equal(sample.decoded_frames, 17);
+  for (const value of Object.values(sample)) {
+    if (Array.isArray(value)) for (const pair of value) assert.ok(pair.every(item => item === null || typeof item === 'number'));
+    else assert.ok(value === null || ['string', 'number', 'boolean'].includes(typeof value));
+  }
+  assert.ok(sample.video_id.length <= 64);
+  assert.equal(sample.source_instance, null);
+  assert.equal(sample.version, null);
+  assert.equal(sample.resume_pending, null);
+});
+
 test('playback diagnostics do not query native ranges before metadata', () => {
   const video = { readyState: 0 };
   for (const name of ['buffered', 'seekable']) {

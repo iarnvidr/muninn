@@ -5,21 +5,45 @@ use serde::{Deserialize, Serialize};
 pub const GB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum PipMode { #[default] Manual, Automatic, Disabled }
+#[serde(rename_all = "snake_case")]
+pub enum PipMode {
+    #[default]
+    Manual,
+    Automatic,
+    Disabled,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum Theme { #[default] System, Classified, ClassifiedLight }
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Classified,
+    ClassifiedLight,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum Accent { #[default] Blue, Red, Amber, Teal }
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    #[default]
+    Blue,
+    Red,
+    Amber,
+    Teal,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum TabLayout { #[default] Horizontal, Vertical }
+#[serde(rename_all = "snake_case")]
+pub enum TabLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum BrowseMode { #[default] Native, Muninn }
+#[serde(rename_all = "snake_case")]
+pub enum BrowseMode {
+    #[default]
+    Native,
+    Muninn,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -68,6 +92,8 @@ pub struct Settings {
     /// Shows technical panels (Diagnostics, raw status, logs) and the manual
     /// diagnostics export. Presentation only: breadcrumbs are recorded either way.
     pub developer_mode: bool,
+    /// Enables browser-like YouTube request headers for yt-dlp.
+    pub ytdlp_request_context: bool,
 }
 
 impl Default for Settings {
@@ -83,7 +109,12 @@ impl Default for Settings {
             accent: Accent::Blue,
             tab_layout: TabLayout::Horizontal,
             browse_mode: BrowseMode::Native,
-            browse_sections: vec!["home".into(), "subscriptions".into(), "favourites".into(), "related".into()],
+            browse_sections: vec![
+                "home".into(),
+                "subscriptions".into(),
+                "favourites".into(),
+                "related".into(),
+            ],
             pip_mode: PipMode::Manual,
             background_playback: false,
             pip_return_to_inline: true,
@@ -102,6 +133,7 @@ impl Default for Settings {
             warm_tabs: 3,
             hibernate_after_secs: 120,
             developer_mode: false,
+            ytdlp_request_context: false,
         }
     }
 }
@@ -120,12 +152,17 @@ impl Settings {
         self.watch_height = self.watch_height.clamp(144, 2160);
         let mut sections = Vec::new();
         for name in std::mem::take(&mut self.browse_sections) {
-            if matches!(name.as_str(), "home" | "subscriptions" | "favourites" | "related")
-                && !sections.contains(&name) {
+            if matches!(
+                name.as_str(),
+                "home" | "subscriptions" | "favourites" | "related"
+            ) && !sections.contains(&name)
+            {
                 sections.push(name);
             }
         }
-        if sections.is_empty() { sections.push("home".into()); }
+        if sections.is_empty() {
+            sections.push("home".into());
+        }
         self.browse_sections = sections;
         self.warm_tabs = self.warm_tabs.clamp(1, 12);
         self.hibernate_after_secs = self.hibernate_after_secs.clamp(5, 7 * 86400);
@@ -146,12 +183,13 @@ mod tests {
         assert!(s.metadata_ttl_days >= 14);
         assert_eq!((s.warm_tabs, s.watch_height), (3, 720));
         assert!(s.auto_hibernate_tabs);
-        assert_eq!(s.pip_mode,PipMode::Manual);
-        assert_eq!(s.browse_mode,BrowseMode::Native);
-        assert_eq!(s.browse_sections.len(),4);
+        assert_eq!(s.pip_mode, PipMode::Manual);
+        assert_eq!(s.browse_mode, BrowseMode::Native);
+        assert_eq!(s.browse_sections.len(), 4);
         assert!(!s.background_playback);
         assert!(s.pip_return_to_inline && s.pause_when_pip_closes);
         assert!(!s.developer_mode);
+        assert!(!s.ytdlp_request_context);
     }
 
     #[test]
@@ -167,12 +205,32 @@ mod tests {
         let text = serde_json::to_string(&on.clone().sanitized()).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back, on);
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap()["developer_mode"], false);
+        assert_eq!(
+            serde_json::to_value(Settings::default()).unwrap()["developer_mode"],
+            false
+        );
+    }
+
+    #[test]
+    fn ytdlp_request_context_defaults_migrates_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"developer_mode":true}"#).unwrap();
+        assert!(!old.ytdlp_request_context);
+        let configured: Settings =
+            serde_json::from_str(r#"{"ytdlp_request_context":true}"#).unwrap();
+        assert!(configured.ytdlp_request_context);
+        let text = serde_json::to_string(&configured).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), configured);
     }
 
     #[test]
     fn sanitizing_clamps() {
-        let s = Settings { download_concurrency: 0, max_disk_bytes: 1, metadata_ttl_days: 0, ..Settings::default() }.sanitized();
+        let s = Settings {
+            download_concurrency: 0,
+            max_disk_bytes: 1,
+            metadata_ttl_days: 0,
+            ..Settings::default()
+        }
+        .sanitized();
         assert_eq!(s.download_concurrency, 1);
         assert!(s.max_disk_bytes >= GB / 4);
         assert_eq!(s.metadata_ttl_days, 1);
@@ -180,14 +238,20 @@ mod tests {
 
     #[test]
     fn browse_mode_and_source_order_round_trip_from_older_settings() {
-        let existing: Settings=serde_json::from_str(r#"{"watch_height":720}"#).unwrap();
-        assert_eq!(existing.browse_mode,BrowseMode::Native);
-        assert_eq!(existing.browse_sections.len(),4);
+        let existing: Settings = serde_json::from_str(r#"{"watch_height":720}"#).unwrap();
+        assert_eq!(existing.browse_mode, BrowseMode::Native);
+        assert_eq!(existing.browse_sections.len(), 4);
         let custom:Settings=serde_json::from_str(r#"{"browse_mode":"muninn","browse_sections":["related","home","related","unknown","subscriptions"]}"#).unwrap();
-        let sanitized=custom.sanitized();
-        assert_eq!(sanitized.browse_mode,BrowseMode::Muninn);
-        assert_eq!(sanitized.browse_sections,vec!["related","home","subscriptions"]);
-        assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&sanitized).unwrap()).unwrap(),sanitized);
+        let sanitized = custom.sanitized();
+        assert_eq!(sanitized.browse_mode, BrowseMode::Muninn);
+        assert_eq!(
+            sanitized.browse_sections,
+            vec!["related", "home", "subscriptions"]
+        );
+        assert_eq!(
+            serde_json::from_str::<Settings>(&serde_json::to_string(&sanitized).unwrap()).unwrap(),
+            sanitized
+        );
         assert!(serde_json::from_str::<Settings>(r#"{"browse_mode":"unrecognized"}"#).is_err());
     }
 
@@ -196,20 +260,39 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"download_concurrency":4}"#).unwrap();
         assert_eq!(s.download_concurrency, 4);
         assert_eq!(s.search_ttl_hours, 2);
-        assert!(s.auto_hibernate_tabs, "old settings must retain existing defaults");
-        assert_eq!(s.pip_mode,PipMode::Manual);
+        assert!(
+            s.auto_hibernate_tabs,
+            "old settings must retain existing defaults"
+        );
+        assert_eq!(s.pip_mode, PipMode::Manual);
         assert_eq!(s.tab_layout, TabLayout::Horizontal);
-        assert_eq!(s.browse_mode,BrowseMode::Native);
+        assert_eq!(s.browse_mode, BrowseMode::Native);
         let vertical: Settings = serde_json::from_str(r#"{"tab_layout":"vertical"}"#).unwrap();
         assert_eq!(vertical.tab_layout, TabLayout::Vertical);
-        assert_eq!(serde_json::from_value::<Settings>(serde_json::to_value(vertical.clone()).unwrap()).unwrap(), vertical);
-        let configured:Settings=serde_json::from_value(serde_json::json!({"pip_mode":"automatic","background_playback":true})).unwrap();
-        assert_eq!(configured.pip_mode,PipMode::Automatic);
+        assert_eq!(
+            serde_json::from_value::<Settings>(serde_json::to_value(vertical.clone()).unwrap())
+                .unwrap(),
+            vertical
+        );
+        let configured: Settings = serde_json::from_value(
+            serde_json::json!({"pip_mode":"automatic","background_playback":true}),
+        )
+        .unwrap();
+        assert_eq!(configured.pip_mode, PipMode::Automatic);
         assert!(configured.background_playback);
         let disabled: Settings = serde_json::from_str(r#"{"auto_hibernate_tabs":false}"#).unwrap();
         assert!(!disabled.auto_hibernate_tabs);
-        assert_eq!(serde_json::to_value(disabled.clone()).unwrap()["auto_hibernate_tabs"], false);
-        assert_eq!(serde_json::from_value::<Settings>(serde_json::to_value(disabled.clone()).unwrap()).unwrap(), disabled);
-        assert!(serde_json::from_value::<Settings>(serde_json::json!({"pip_mode":"invalid"})).is_err());
+        assert_eq!(
+            serde_json::to_value(disabled.clone()).unwrap()["auto_hibernate_tabs"],
+            false
+        );
+        assert_eq!(
+            serde_json::from_value::<Settings>(serde_json::to_value(disabled.clone()).unwrap())
+                .unwrap(),
+            disabled
+        );
+        assert!(
+            serde_json::from_value::<Settings>(serde_json::json!({"pip_mode":"invalid"})).is_err()
+        );
     }
 }

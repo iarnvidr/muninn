@@ -136,6 +136,18 @@
     }
   }
 
+  function tabTooltip(title, tab, media, sleeping) {
+    const attention = [];
+    if (sleeping) attention.push('Browser view unloaded; page state cached');
+    else if (tab && tab.state === 'restoring') attention.push('Waking');
+    if (media && ['downloading', 'queued', 'failed', 'missing', 'audio'].includes(media.state)) {
+      attention.push(media.state === 'downloading'
+        ? 'Downloading video' + (/\d+%$/.test(media.label) ? ' ' + media.label : '')
+        : media.description);
+    }
+    return title + (attention.length ? '\n' + attention.join('\n') : '');
+  }
+
   /** A cache-state change can happen without any tab change or native revision. */
   function tabMediaFingerprint(tabs) {
     return (tabs || []).filter(tab => tab.face === 'watch').map(tab => {
@@ -791,6 +803,7 @@
     { group: 'Freshness', key: 'comments_ttl_hours', label: 'Comments kept', unit: 'hours', kind: 'int', min: 1 },
     { group: 'Freshness', key: 'search_ttl_hours', label: 'Searches kept', unit: 'hours', kind: 'int', min: 1 },
     { group: 'Freshness', key: 'metadata_ttl_days', label: 'Video info kept', unit: 'days', kind: 'int', min: 1 },
+    { group: 'Updates and diagnostics', key: 'ytdlp_request_context', label: 'Use browser-like YouTube request context (experimental)', kind: 'bool', hint: 'May improve YouTube compatibility by making yt-dlp requests resemble a browser.' },
     { group: 'Developer', key: 'developer_mode', label: 'Developer mode', kind: 'bool', hint: 'Shows detailed diagnostics, raw technical status and logs, and lets you export a support package. Muninn keeps its short, redacted activity log either way.' },
   ];
 
@@ -950,10 +963,70 @@
     };
   }
 
+  function playbackStallSample(video, fields) {
+    try {
+    const safeNumber = read => { try { const value = read(); return typeof value === 'number' && Number.isFinite(value) ? value : null; } catch (_) { return null; } };
+    const safeBool = read => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch (_) { return null; } };
+    const readyState = safeNumber(() => video.readyState);
+    const ready = readyState !== null && readyState >= 1;
+    const ranges = name => {
+      if (!ready) return [];
+      const nativeRanges = (() => { try { return video[name]; } catch (_) { return null; } })();
+      const length = safeNumber(() => nativeRanges && nativeRanges.length);
+      if (length === null) return [];
+      const result = [];
+      for (let i = 0; i < Math.min(length, 8); i++) result.push([
+        safeNumber(() => nativeRanges.start(i)), safeNumber(() => nativeRanges.end(i)),
+      ]);
+      return result;
+    };
+    const allowed = ['video_id', 'entry_id', 'container', 'kind', 'source_instance', 'window_offset', 'original_time', 'local_compatibility', 'reason', 'version', 'resume_target', 'resume_pending', 'resume_done'];
+    const numeric = new Set(['window_offset', 'original_time', 'resume_target']);
+    const boolean = new Set(['resume_pending', 'resume_done']);
+    const sample = Object.fromEntries(allowed.map(key => {
+      let value;
+      try { if (!fields || !Object.hasOwn(fields, key)) return null; value = fields[key]; } catch (_) { return [key, null]; }
+      if (typeof value === 'function') { try { value = value(); } catch (_) { value = null; } }
+      if (numeric.has(key)) return [key, typeof value === 'number' && Number.isFinite(value) ? value : null];
+      if (boolean.has(key)) return [key, typeof value === 'boolean' ? value : null];
+      if (key === 'local_compatibility') return [key, typeof value === 'boolean' ? value : null];
+      return [key, typeof value === 'string' ? value.slice(0, 64) : null];
+    }).filter(Boolean));
+    Object.assign(sample, {
+      sampled_at: Date.now(), time: ready ? safeNumber(() => video.currentTime) : null, duration: ready ? safeNumber(() => video.duration) : null,
+      ready_state: readyState, network_state: safeNumber(() => video.networkState),
+      paused: safeBool(() => video.paused), seeking: safeBool(() => video.seeking),
+      decoded_frames: ready ? (() => {
+        const quality = (() => { try { return video.getVideoPlaybackQuality?.(); } catch (_) { return null; } })();
+        const frames = safeNumber(() => quality && quality.totalVideoFrames);
+        return frames === null ? safeNumber(() => video.webkitDecodedFrameCount) : frames;
+      })() : null,
+      buffered: ranges('buffered'), seekable: ranges('seekable'),
+    });
+    let json = JSON.stringify(sample);
+    for (const key of ['buffered', 'seekable', 'entry_id', 'source_instance', 'reason', 'version', 'video_id', 'container', 'kind', 'window_offset', 'original_time', 'local_compatibility', 'resume_target', 'resume_pending', 'resume_done']) {
+      while (json.length > 3900 && Array.isArray(sample[key]) && sample[key].length) {
+        sample[key].pop(); json = JSON.stringify(sample);
+      }
+      if (json.length > 3900 && Object.hasOwn(sample, key)) { delete sample[key]; json = JSON.stringify(sample); }
+    }
+    if (json.length > 3900) return { sampled_at: Date.now(), time: null, duration: null, ready_state: null, network_state: null, paused: null, seeking: null, decoded_frames: null, buffered: [], seekable: [] };
+    return JSON.parse(json);
+    } catch (_) {
+      let reason = null;
+      let source_instance = null;
+      try { if (fields && Object.hasOwn(fields, 'reason')) { const value = fields.reason; reason = typeof value === 'string' ? value.slice(0, 64) : null; } } catch (_) {}
+      try { if (fields && Object.hasOwn(fields, 'source_instance')) { const value = fields.source_instance; source_instance = typeof value === 'string' ? value.slice(0, 64) : null; } } catch (_) {}
+      let sampled_at = null;
+      try { const now = Date.now(); sampled_at = typeof now === 'number' && Number.isFinite(now) ? now : null; } catch (_) {}
+      return { reason, source_instance, sampled_at };
+    }
+  }
   return {
+    playbackStallSample,
     observedAccountState, youtubeSessionLabel, settingsReadiness,
     fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
-    chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, canHibernate, tabLeadKind, tabMediaIndicator, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
+    chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
     SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,
     cacheBadge, itemView, commentView, viewsLine, entryView, promotableEntry, inLibrary, cleanupPoint, pickSnapshot,

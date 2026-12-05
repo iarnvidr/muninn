@@ -434,12 +434,12 @@
         setText(t.media, media.label);
         setAttr(t.media, 'title', media.description);
       }
-      const stateWord = sleeping ? ' (browser view unloaded; page state cached)' : (tab.state === 'restoring' ? ' (waking)' : '');
-      const mediaWord = media ? ' (' + media.description + ')' : '';
-      setAttr(t.el, 'title', title + stateWord + mediaWord);
+      const stateWord = sleeping ? 'Browser view unloaded; page state cached' : (tab.state === 'restoring' ? 'Waking' : '');
+      const mediaWord = media ? media.description : '';
+      setAttr(t.el, 'title', L.tabTooltip(title, tab, media, sleeping));
       setAttr(t.main, 'aria-selected', active ? 'true' : 'false');
       setAttr(t.main, 'tabindex', active ? '0' : '-1');
-      setAttr(t.main, 'aria-label', title + stateWord + mediaWord);
+      setAttr(t.main, 'aria-label', [title, stateWord, mediaWord].filter(Boolean).join(', '));
       const lk = L.tabLeadKind(tab);
       if (lk !== t.leadKind) {
         t.leadKind = lk;

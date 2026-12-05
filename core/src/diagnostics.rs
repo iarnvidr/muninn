@@ -98,14 +98,22 @@ pub(crate) fn scrub(value: Value, secrets: &[String], home: &str) -> Value {
     }
 }
 
-fn probe_media(data_dir:&Path, candidates:Vec<(String,std::path::PathBuf)>)->Value {
-    use std::process::{Command,Stdio};
-    use std::time::{Duration,Instant};
-    let mut dirs=vec![data_dir.join("bin")];
-    if let Ok(exe)=std::env::current_exe(){if let Some(contents)=exe.parent().and_then(|p|p.parent()){dirs.push(contents.join("Resources/bin"));}}
+fn probe_media(data_dir: &Path, candidates: Vec<(String, std::path::PathBuf)>) -> Value {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut dirs = vec![data_dir.join("bin")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+            dirs.push(contents.join("Resources/bin"));
+        }
+    }
     dirs.extend(crate::ytdlp::search_dirs());
-    let Some(ffmpeg)=crate::ytdlp::find_in(&dirs,"ffmpeg") else{return json!({"unavailable":"ffmpeg not found"});};
-    let managed=data_dir.canonicalize().unwrap_or_else(|_|data_dir.to_path_buf());
+    let Some(ffmpeg) = crate::ytdlp::find_in(&dirs, "ffmpeg") else {
+        return json!({"unavailable":"ffmpeg not found"});
+    };
+    let managed = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
     json!(candidates.into_iter().map(|(id,path)|{
         if !path.canonicalize().is_ok_and(|p|p.starts_with(&managed)&&p.is_file()){return json!({"entry_id":id,"error":"file missing or outside managed storage"});}
         let result=(||->std::io::Result<Value>{
@@ -166,7 +174,7 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
         }
     }
     let mut database = json!({});
-    let mut probe_candidates=Vec::new();
+    let mut probe_candidates = Vec::new();
     let db_path = data_dir.join("db/video.sqlite");
     match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(db) => {
@@ -187,7 +195,7 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
                     }
                     Ok(json!({"entry_id":id,"container":r.get::<_,Option<String>>(1)?,"status":r.get::<_,String>(2)?,"indexed_bytes":r.get::<_,i64>(3)?,"file_exists":actual.is_some(),"actual_bytes":actual.map(|m|m.len()),"height":r.get::<_,Option<i64>>(5)?,"duration_seconds":r.get::<_,Option<i64>>(6)?,"rule":r.get::<_,Option<String>>(7)?}))
                 })?.collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut statement=db.prepare("SELECT ext,COUNT(*) FROM entries GROUP BY ext")?;
+                let mut statement = db.prepare("SELECT ext,COUNT(*) FROM entries GROUP BY ext")?;
                 let formats=statement.query_map([],|r|Ok(json!({"container":r.get::<_,Option<String>>(0)?,"count":r.get::<_,i64>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let settings = db
                     .query_row("SELECT value FROM kv WHERE key='settings'", [], |r| {
@@ -195,9 +203,19 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
                     })
                     .ok()
                     .and_then(|s| serde_json::from_str::<crate::settings::Settings>(&s).ok());
-                let kv=|key:&str|db.query_row("SELECT value FROM kv WHERE key=?1",[key],|r|r.get::<_,String>(0)).ok().and_then(|s|serde_json::from_str::<Value>(&s).ok());
-                let known_channels=kv("known-channels").and_then(|v|v.as_object().map(|m|m.len())).unwrap_or(0);
-                Ok(json!({"entries":counts,"recent_failures":failures,"recent_media":media,"media_formats":formats,"settings":settings,"channel_discovery":kv("channel-discovery"),"known_channel_count":known_channels}))
+                let kv = |key: &str| {
+                    db.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                };
+                let known_channels = kv("known-channels")
+                    .and_then(|v| v.as_object().map(|m| m.len()))
+                    .unwrap_or(0);
+                Ok(
+                    json!({"entries":counts,"recent_failures":failures,"recent_media":media,"media_formats":formats,"settings":settings,"channel_discovery":kv("channel-discovery"),"known_channel_count":known_channels}),
+                )
             })();
             match snapshot {
                 Ok(v) => database = scrub(v, &secrets, &home),
@@ -208,8 +226,32 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
         }
         Err(_) => warnings.push("Video database unavailable; logs still included".into()),
     }
-    database["media_probes"]=scrub(probe_media(data_dir,probe_candidates),&secrets,&home);
-    let report = json!({"schema_version":2,"app_version":crate::VERSION,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
+    database["media_probes"] = scrub(probe_media(data_dir, probe_candidates), &secrets, &home);
+    let tool_dirs = crate::ytdlp::search_dirs();
+    let tools = crate::ytdlp::ToolsStatus::detect(&data_dir.join("bin"), &tool_dirs);
+    let mut helper = serde_json::to_value(crate::ytdlp::helper_diagnostics(&tools, None, None))?;
+    let request_context = std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1")
+        || Connection::open_with_flags(
+            &data_dir.join("db/video.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()
+        .and_then(|db| {
+            db.query_row("SELECT value FROM kv WHERE key='settings'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+        })
+        .and_then(|s| serde_json::from_str::<crate::settings::Settings>(&s).ok())
+        .is_some_and(|settings| settings.ytdlp_request_context);
+    helper["request_context"] = json!(request_context);
+    helper["request_context_player_client"] = if request_context {
+        json!("web")
+    } else {
+        Value::Null
+    };
+    let helper = scrub(helper, &secrets, &home);
+    let report = json!({"schema_version":2,"app_version":crate::VERSION,"helper":helper,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -245,7 +287,12 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
 
 /// Default file name offered by the save dialog, e.g. `muninn-diagnostics-2026-10-23.zip`.
 pub fn default_export_name(date: time::Date) -> String {
-    format!("muninn-diagnostics-{:04}-{:02}-{:02}.zip", date.year(), date.month() as u8, date.day())
+    format!(
+        "muninn-diagnostics-{:04}-{:02}-{:02}.zip",
+        date.year(),
+        date.month() as u8,
+        date.day()
+    )
 }
 
 /// `default_export_name` for today (UTC).
@@ -255,7 +302,11 @@ pub fn default_export_name_today() -> String {
 
 /// Interprets the result of a native save dialog: `Ok(None)` means the user cancelled,
 /// which is not an error. A `.zip` extension is added when the user left it off.
-pub fn parse_save_dialog(success: bool, stdout: &str, stderr: &str) -> std::result::Result<Option<std::path::PathBuf>, String> {
+pub fn parse_save_dialog(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> std::result::Result<Option<std::path::PathBuf>, String> {
     if !success {
         return if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
             Ok(None)
@@ -268,7 +319,11 @@ pub fn parse_save_dialog(success: bool, stdout: &str, stderr: &str) -> std::resu
         return Ok(None);
     }
     let mut path = std::path::PathBuf::from(chosen);
-    if path.extension().map(|e| !e.eq_ignore_ascii_case("zip")).unwrap_or(true) {
+    if path
+        .extension()
+        .map(|e| !e.eq_ignore_ascii_case("zip"))
+        .unwrap_or(true)
+    {
         let mut name = path.into_os_string();
         name.push(".zip");
         path = name.into();
@@ -283,7 +338,11 @@ pub fn export_to(data_dir: &Path, destination: Option<&Path>) -> Result<Value> {
     export_to_with_build(data_dir, destination, None)
 }
 
-pub fn export_to_with_build(data_dir: &Path, destination: Option<&Path>, build: Option<Value>) -> Result<Value> {
+pub fn export_to_with_build(
+    data_dir: &Path,
+    destination: Option<&Path>,
+    build: Option<Value>,
+) -> Result<Value> {
     let Some(destination) = destination else {
         return Ok(json!({"status":"cancelled"}));
     };
@@ -299,21 +358,82 @@ pub fn export_to_with_build(data_dir: &Path, destination: Option<&Path>, build: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn export_includes_helper_diagnostics_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let helper_path = bin.join("yt-dlp");
+        let hit_count = bin.join("hits");
+        std::fs::write(&helper_path, format!("#!/bin/sh\necho hit >> '{}'\nif [ \"$1\" = --version ]; then\n    echo '2025.01.01'
+echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = dir.path().join("helper.zip");
+        export(dir.path(), &output).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+        let mut report = String::new();
+        archive
+            .by_name("report.json")
+            .unwrap()
+            .read_to_string(&mut report)
+            .unwrap();
+        let value: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["helper"]["version"], "2025.01.01");
+        assert_eq!(value["helper"]["binary"], "yt-dlp");
+        assert_eq!(value["helper"]["request_context"], false);
+        assert_eq!(
+            value["helper"]["request_context_player_client"],
+            Value::Null
+        );
+        assert!(!report.contains(&dir.path().to_string_lossy().to_string()));
+        assert!(!report.contains("SECRET-PRIVATE-PATH"));
+        assert_eq!(
+            std::fs::read_to_string(hit_count).unwrap().lines().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn helper_request_context_fields_survive_scrubbing() {
+        let record = json!({
+            "request_context": true,
+            "request_context_player_client": "web",
+        });
+        let scrubbed = scrub(record, &[], "");
+        assert_eq!(scrubbed["request_context"], true);
+        assert_eq!(scrubbed["request_context_player_client"], "web");
+    }
+
     #[test]
     fn build_provenance_is_optional_and_exported_without_rebuilding_core_for_each_sha() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("provenance.zip");
-        export_with_build(dir.path(), &out, Some(json!({
-            "channel": "pr-preview", "pr_number": 43,
-            "source_sha": "9f2cfdd79c070888028dac68b89f0335bb3d7f70",
-        }))).unwrap();
+        export_with_build(
+            dir.path(),
+            &out,
+            Some(json!({
+                "channel": "pr-preview", "pr_number": 43,
+                "source_sha": "9f2cfdd79c070888028dac68b89f0335bb3d7f70",
+            })),
+        )
+        .unwrap();
         let mut archive = zip::ZipArchive::new(std::fs::File::open(out).unwrap()).unwrap();
         let mut report = String::new();
-        archive.by_name("report.json").unwrap().read_to_string(&mut report).unwrap();
+        archive
+            .by_name("report.json")
+            .unwrap()
+            .read_to_string(&mut report)
+            .unwrap();
         let value: Value = serde_json::from_str(&report).unwrap();
         assert_eq!(value["build"]["channel"], "pr-preview");
         assert_eq!(value["build"]["pr_number"], 43);
-        assert_eq!(value["build"]["source_sha"], "9f2cfdd79c070888028dac68b89f0335bb3d7f70");
+        assert_eq!(
+            value["build"]["source_sha"],
+            "9f2cfdd79c070888028dac68b89f0335bb3d7f70"
+        );
     }
     #[test]
     fn export_is_offline_bounded_redacted_and_does_not_overwrite() {
@@ -359,11 +479,21 @@ mod tests {
         std::fs::write(dir.path().join("token"), "synthetic-token-value").unwrap();
         let db = Connection::open(dir.path().join("db/video.sqlite")).unwrap();
         db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);CREATE TABLE entries(id TEXT,status TEXT,size_bytes INTEGER,error TEXT,created_at INTEGER,ext TEXT,file_path TEXT,actual_height INTEGER,duration_seconds INTEGER,rule TEXT,last_access_at INTEGER);").unwrap();
-        let settings = serde_json::to_string(&crate::settings::Settings { developer_mode: true, ..Default::default() }).unwrap();
-        db.execute("INSERT INTO kv VALUES('settings',?1)", [settings]).unwrap();
+        let settings = serde_json::to_string(&crate::settings::Settings {
+            developer_mode: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.execute("INSERT INTO kv VALUES('settings',?1)", [settings])
+            .unwrap();
         drop(db);
-        let line = json!({"message": format!("failed at {} synthetic-token-value", dir.path().display())});
-        std::fs::write(dir.path().join("logs/muninn.jsonl"), line.to_string() + "\n").unwrap();
+        let line =
+            json!({"message": format!("failed at {} synthetic-token-value", dir.path().display())});
+        std::fs::write(
+            dir.path().join("logs/muninn.jsonl"),
+            line.to_string() + "\n",
+        )
+        .unwrap();
         let out = tempfile::tempdir().unwrap();
         let output = out.path().join("d.zip");
         let result = export_to(dir.path(), Some(&output)).unwrap();
@@ -373,13 +503,25 @@ mod tests {
         let mut all = String::new();
         for name in ["report.json", "logs.json"] {
             let mut text = String::new();
-            archive.by_name(name).unwrap().read_to_string(&mut text).unwrap();
-            if name == "report.json" { report = text.clone(); }
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            if name == "report.json" {
+                report = text.clone();
+            }
             all += &text;
         }
-        assert!(report.contains("\"developer_mode\": true"), "settings snapshot should include the new field");
+        assert!(
+            report.contains("\"developer_mode\": true"),
+            "settings snapshot should include the new field"
+        );
         assert!(!all.contains("synthetic-token-value"));
-        assert!(!all.contains(&dir.path().display().to_string()), "data dir path leaked");
+        assert!(
+            !all.contains(&dir.path().display().to_string()),
+            "data dir path leaked"
+        );
     }
 
     #[test]
@@ -389,7 +531,10 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let existing = out.path().join("old.zip");
         std::fs::write(&existing, "stale").unwrap();
-        assert_eq!(export_to(dir.path(), Some(&existing)).unwrap()["status"], "saved");
+        assert_eq!(
+            export_to(dir.path(), Some(&existing)).unwrap()["status"],
+            "saved"
+        );
         assert!(std::fs::metadata(&existing).unwrap().len() > 5);
         // A directory (or unwritable location) is reported as an error, never deleted.
         assert!(export_to(dir.path(), Some(out.path())).is_err());
@@ -401,11 +546,25 @@ mod tests {
     #[test]
     fn default_name_and_dialog_parsing() {
         let date = time::Date::from_calendar_date(2026, time::Month::March, 7).unwrap();
-        assert_eq!(default_export_name(date), "muninn-diagnostics-2026-03-07.zip");
-        assert_eq!(parse_save_dialog(false, "", "execution error: User canceled. (-128)").unwrap(), None);
+        assert_eq!(
+            default_export_name(date),
+            "muninn-diagnostics-2026-03-07.zip"
+        );
+        assert_eq!(
+            parse_save_dialog(false, "", "execution error: User canceled. (-128)").unwrap(),
+            None
+        );
         assert!(parse_save_dialog(false, "", "boom").is_err());
         assert_eq!(parse_save_dialog(true, "\n", "").unwrap(), None);
-        assert_eq!(parse_save_dialog(true, "/tmp/a b/x.zip\n", "").unwrap().unwrap(), std::path::PathBuf::from("/tmp/a b/x.zip"));
-        assert_eq!(parse_save_dialog(true, "/tmp/x\n", "").unwrap().unwrap(), std::path::PathBuf::from("/tmp/x.zip"));
+        assert_eq!(
+            parse_save_dialog(true, "/tmp/a b/x.zip\n", "")
+                .unwrap()
+                .unwrap(),
+            std::path::PathBuf::from("/tmp/a b/x.zip")
+        );
+        assert_eq!(
+            parse_save_dialog(true, "/tmp/x\n", "").unwrap().unwrap(),
+            std::path::PathBuf::from("/tmp/x.zip")
+        );
     }
 }

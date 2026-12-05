@@ -123,7 +123,9 @@ fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
     })
 }
 
-fn opt_string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+fn opt_string_or_number<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(match v {
         serde_json::Value::String(s) => Some(s),
@@ -138,11 +140,18 @@ mod tests {
 
     #[test]
     fn tolerates_missing_and_numeric_fields() {
-        let t: TabIngest = serde_json::from_str(r#"{"tab_id": 12, "url": "https://www.youtube.com/", "state":"open"}"#).unwrap();
+        let t: TabIngest = serde_json::from_str(
+            r#"{"tab_id": 12, "url": "https://www.youtube.com/", "state":"open"}"#,
+        )
+        .unwrap();
         assert_eq!(t.tab_id, "12");
-        let p: PlaybackIngest = serde_json::from_str(r#"{"video_id":"dQw4w9WgXcQ","position_seconds":3.5,"tab_id":7}"#).unwrap();
+        let p: PlaybackIngest =
+            serde_json::from_str(r#"{"video_id":"dQw4w9WgXcQ","position_seconds":3.5,"tab_id":7}"#)
+                .unwrap();
         assert_eq!(p.tab_id.as_deref(), Some("7"));
-        let i: Item = serde_json::from_str(r#"{"video_id":"dQw4w9WgXcQ","title":"x","channel":null}"#).unwrap();
+        let i: Item =
+            serde_json::from_str(r#"{"video_id":"dQw4w9WgXcQ","title":"x","channel":null}"#)
+                .unwrap();
         assert!(i.channel.is_none());
     }
 }

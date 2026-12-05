@@ -21,11 +21,21 @@ muninn-protocol = { path = "../protocol" }
 muninn-ui-assets = { path = "../ui-assets" }
 axum = "0.8"
 futures-util = "0.3"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "time", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "time", "macros", "sync"] }
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+tokio = { version = "1", features = ["io-util"] }
+percent-encoding = "2"
 
 [dev-dependencies]
 http-body-util = "0.1"
+muninn-storage = { path = "../storage", features = ["test-support"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"

@@ -101,8 +101,18 @@ fn install_platform(shell: &Arc<Shell>) -> Result<(), String> {
     // User-scope (no -d), SSL policy only, root of trust. macOS asks the user to confirm.
     for path in [&info.ca_pem_path, &info.tiktok_ca_pem_path] {
         let out = std::process::Command::new("/usr/bin/security")
-            .args(["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", &keychain])
-            .arg(path).output().map_err(|e| e.to_string())?;
+            .args([
+                "add-trusted-cert",
+                "-r",
+                "trustRoot",
+                "-p",
+                "ssl",
+                "-k",
+                &keychain,
+            ])
+            .arg(path)
+            .output()
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
@@ -171,11 +181,17 @@ mod linux {
     ];
 
     pub fn prepare(shell: &Arc<Shell>, wv: &Webview) {
-        let (Some(youtube), Some(tiktok)) = (shell.core.ca(), shell.core.tiktok_ca()) else { return };
+        let (Some(youtube), Some(tiktok)) = (shell.core.ca(), shell.core.tiktok_ca()) else {
+            return;
+        };
         let pems: Vec<(String, String)> = HOSTS
             .iter()
             .filter_map(|h| {
-                let ca = if h.ends_with("tiktok.com") { &tiktok } else { &youtube };
+                let ca = if h.ends_with("tiktok.com") {
+                    &tiktok
+                } else {
+                    &youtube
+                };
                 ca.leaf_pem(h).map(|p| (h.to_string(), p))
             })
             .collect();
@@ -197,8 +213,11 @@ mod linux {
                     .nth(1)
                     .and_then(|r| r.split(['/', ':', '?']).next())
                     .unwrap_or("");
-                if host == "youtube.com" || host.ends_with(".youtube.com")
-                    || host == "tiktok.com" || host.ends_with(".tiktok.com") {
+                if host == "youtube.com"
+                    || host.ends_with(".youtube.com")
+                    || host == "tiktok.com"
+                    || host.ends_with(".tiktok.com")
+                {
                     if let Some(ctx) = view.context() {
                         #[allow(deprecated)]
                         ctx.allow_tls_certificate_for_host(cert, host);

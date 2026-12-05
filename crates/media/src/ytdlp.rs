@@ -42,7 +42,14 @@ pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>>;
 
     /// A general request (the page fetcher and the innertube client use this).
-    fn request(&self, _method: &str, url: &str, _headers: &[(&str, String)], _body: Option<&[u8]>, _max_bytes: u64) -> Result<HttpResponse> {
+    fn request(
+        &self,
+        _method: &str,
+        url: &str,
+        _headers: &[(&str, String)],
+        _body: Option<&[u8]>,
+        _max_bytes: u64,
+    ) -> Result<HttpResponse> {
         Err(Error::other(format!("this fetcher cannot request {url}")))
     }
 }
@@ -56,17 +63,34 @@ impl Fetcher for UreqFetcher {
             .timeout_read(Duration::from_secs(60))
             .user_agent("Muninn/0.1 (+local cache)")
             .build();
-        let resp = agent.get(url).call().map_err(|e| Error::other(format!("GET {url}: {e}")))?;
+        let resp = agent
+            .get(url)
+            .call()
+            .map_err(|e| Error::other(format!("GET {url}: {e}")))?;
         let mut out = Vec::new();
-        resp.into_reader().take(max_bytes + 1).read_to_end(&mut out)?;
+        resp.into_reader()
+            .take(max_bytes + 1)
+            .read_to_end(&mut out)?;
         if out.len() as u64 > max_bytes {
-            return Err(Error::other(format!("GET {url}: response larger than {max_bytes} bytes")));
+            return Err(Error::other(format!(
+                "GET {url}: response larger than {max_bytes} bytes"
+            )));
         }
         Ok(out)
     }
 
-    fn request(&self, method: &str, url: &str, headers: &[(&str, String)], body: Option<&[u8]>, max_bytes: u64) -> Result<HttpResponse> {
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build();
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+        max_bytes: u64,
+    ) -> Result<HttpResponse> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(30))
+            .build();
         let mut req = agent.request(method, url);
         for (k, v) in headers {
             req = req.set(k, v);
@@ -83,11 +107,19 @@ impl Fetcher for UreqFetcher {
         let status = resp.status();
         let content_encoding = resp.header("content-encoding").map(str::to_string);
         let mut out = Vec::new();
-        resp.into_reader().take(max_bytes + 1).read_to_end(&mut out)?;
+        resp.into_reader()
+            .take(max_bytes + 1)
+            .read_to_end(&mut out)?;
         if out.len() as u64 > max_bytes {
-            return Err(Error::other(format!("{method} {url}: response larger than {max_bytes} bytes")));
+            return Err(Error::other(format!(
+                "{method} {url}: response larger than {max_bytes} bytes"
+            )));
         }
-        Ok(HttpResponse { status, content_encoding, body: out })
+        Ok(HttpResponse {
+            status,
+            content_encoding,
+            body: out,
+        })
     }
 }
 
@@ -98,13 +130,51 @@ pub fn parse_sha_sums(text: &str, asset: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
         let (digest, name) = (parts.next()?, parts.next()?);
-        (name.trim_start_matches('*') == asset && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| digest.to_ascii_lowercase())
+        (name.trim_start_matches('*') == asset
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| digest.to_ascii_lowercase())
     })
 }
 
 pub fn ytdlp_path(bin_dir: &Path) -> PathBuf {
     bin_dir.join("yt-dlp")
+}
+
+/// Redacted helper details suitable for diagnostics: no args or cookie values.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct HelperDiagnostics {
+    pub binary: Option<String>,
+    pub version: Option<String>,
+    pub js_runtime_available: bool,
+    pub player_client: Option<String>,
+    pub extractor_args: Option<String>,
+    pub request_context: bool,
+    pub request_context_player_client: Option<String>,
+}
+
+pub fn helper_diagnostics(
+    status: &ToolsStatus,
+    player_client: Option<String>,
+    extractor_args: Option<String>,
+) -> HelperDiagnostics {
+    HelperDiagnostics {
+        binary: status.ytdlp.path.as_deref().map(|path| {
+            Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("unknown")
+                .to_string()
+        }),
+        version: status.ytdlp.version.clone(),
+        js_runtime_available: status.js_runtime.found,
+        player_client,
+        extractor_args,
+        request_context: std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1"),
+        request_context_player_client: (std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref()
+            == Ok("1"))
+        .then(|| "web".into()),
+    }
 }
 
 /// Directory with the tools shipped inside the app (`Contents/Resources/bin`).
@@ -131,7 +201,12 @@ pub fn find_ytdlp(bin_dir: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 /// Downloads the standalone yt-dlp, verifies it against the release's
 /// SHA2-256SUMS and installs it atomically. Returns a log of what happened.
-pub fn install_ytdlp(fetcher: &dyn Fetcher, bin_dir: &Path, asset: &str, base_url: &str) -> Result<String> {
+pub fn install_ytdlp(
+    fetcher: &dyn Fetcher,
+    bin_dir: &Path,
+    asset: &str,
+    base_url: &str,
+) -> Result<String> {
     std::fs::create_dir_all(bin_dir)?;
     let mut log = String::new();
     let sums_url = format!("{base_url}/SHA2-256SUMS");
@@ -166,7 +241,11 @@ pub fn update_ytdlp(bin_dir: &Path) -> Result<String> {
     if !bin.exists() {
         return Err(Error::other("yt-dlp is not installed yet"));
     }
-    let out = Command::new(&bin).arg("-U").env("PATH", search_path()).stdin(Stdio::null()).output()?;
+    let out = Command::new(&bin)
+        .arg("-U")
+        .env("PATH", search_path())
+        .stdin(Stdio::null())
+        .output()?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if out.status.success() {
@@ -182,7 +261,11 @@ pub fn update_ytdlp(bin_dir: &Path) -> Result<String> {
 /// so system prefixes are listed explicitly (useful for development builds).
 pub fn search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = bundled_dir().into_iter().collect();
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].iter().map(PathBuf::from));
+    dirs.extend(
+        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+            .iter()
+            .map(PathBuf::from),
+    );
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(&home).join(".deno/bin"));
         dirs.push(PathBuf::from(&home).join(".local/bin"));
@@ -209,7 +292,9 @@ fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
@@ -218,8 +303,17 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn first_line_of(cmd: &Path, arg: &str) -> Option<String> {
-    let out = Command::new(cmd).arg(arg).env("PATH", search_path()).stdin(Stdio::null()).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+    let out = Command::new(cmd)
+        .arg(arg)
+        .env("PATH", search_path())
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -258,7 +352,12 @@ impl ToolsStatus {
         let found = find_ytdlp(bin_dir, dirs);
         let ytdlp = if let Some(bin) = found {
             match first_line_of(&bin, "--version") {
-                Some(v) => YtDlpStatus { installed: true, path: Some(bin.display().to_string()), version: Some(v), error: None },
+                Some(v) => YtDlpStatus {
+                    installed: true,
+                    path: Some(bin.display().to_string()),
+                    version: Some(v),
+                    error: None,
+                },
                 None => YtDlpStatus {
                     installed: true,
                     path: Some(bin.display().to_string()),
@@ -270,13 +369,21 @@ impl ToolsStatus {
             YtDlpStatus::default()
         };
         let ffmpeg = match find_in(dirs, "ffmpeg") {
-            Some(p) => FfmpegStatus { found: true, version: first_line_of(&p, "-version"), path: Some(p.display().to_string()) },
+            Some(p) => FfmpegStatus {
+                found: true,
+                version: first_line_of(&p, "-version"),
+                path: Some(p.display().to_string()),
+            },
             None => FfmpegStatus::default(),
         };
         let js_runtime = ["deno", "node", "bun", "qjs"]
             .iter()
             .find_map(|name| find_in(dirs, name).map(|p| (name.to_string(), p)))
-            .map(|(name, p)| JsRuntimeStatus { found: true, name: Some(name), path: Some(p.display().to_string()) })
+            .map(|(name, p)| JsRuntimeStatus {
+                found: true,
+                name: Some(name),
+                path: Some(p.display().to_string()),
+            })
             .unwrap_or_default();
         let mut notes = Vec::new();
         if !ytdlp.installed {
@@ -288,11 +395,20 @@ impl ToolsStatus {
         if !js_runtime.found {
             notes.push("No JavaScript runtime (deno) is available; current yt-dlp needs one for most YouTube videos.".into());
         }
-        ToolsStatus { can_merge: ffmpeg.found, ytdlp, ffmpeg, js_runtime, notes }
+        ToolsStatus {
+            can_merge: ffmpeg.found,
+            ytdlp,
+            ffmpeg,
+            js_runtime,
+            notes,
+        }
     }
 
     pub fn ffmpeg_dir(&self) -> Option<PathBuf> {
-        self.ffmpeg.path.as_ref().and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        self.ffmpeg
+            .path
+            .as_ref()
+            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
     }
 }
 
@@ -318,23 +434,46 @@ pub fn plan_format(requested: Quality, has_ffmpeg: bool) -> Option<FormatPlan> {
     let (selector, merge) = match variant {
         Quality::Audio => ("140/bestaudio[ext=m4a]/bestaudio".to_string(), false),
         Quality::P360 if !has_ffmpeg => ("18/b[height<=360][ext=mp4]".to_string(), false),
-        Quality::P360 => ("18/b[height<=360][ext=mp4]/bv*[height<=360][vcodec^=avc1]+ba[ext=m4a]".to_string(), true),
+        Quality::P360 => (
+            "18/b[height<=360][ext=mp4]/bv*[height<=360][vcodec^=avc1]+ba[ext=m4a]".to_string(),
+            true,
+        ),
         q => {
             let h = q.height();
-            (format!("bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/b[height<={h}][ext=mp4]/18"), true)
+            (
+                format!("bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/b[height<={h}][ext=mp4]/18"),
+                true,
+            )
         }
     };
-    Some(FormatPlan { variant, selector, merge, downgraded })
+    Some(FormatPlan {
+        variant,
+        selector,
+        merge,
+        downgraded,
+    })
 }
 
 /// TikTok normally exposes a single progressive vertical MP4, not YouTube's
 /// itag 18/140 or separate DASH video+audio streams. Retain the requested
 /// cache variant, but use its provider's actual formats.
-pub fn plan_format_source(requested: Quality, has_ffmpeg: bool, video_id: &str) -> Option<FormatPlan> {
-    if !video_id.starts_with("tt_") { return plan_format(requested, has_ffmpeg); }
-    if requested == Quality::None || (requested == Quality::Audio && !has_ffmpeg) { return None; }
-    Some(FormatPlan { variant:requested,
-        selector:"b[ext=mp4]/best".into(), merge:false, downgraded:false })
+pub fn plan_format_source(
+    requested: Quality,
+    has_ffmpeg: bool,
+    video_id: &str,
+) -> Option<FormatPlan> {
+    if !video_id.starts_with("tt_") {
+        return plan_format(requested, has_ffmpeg);
+    }
+    if requested == Quality::None || (requested == Quality::Audio && !has_ffmpeg) {
+        return None;
+    }
+    Some(FormatPlan {
+        variant: requested,
+        selector: "b[ext=mp4]/best".into(),
+        merge: false,
+        downgraded: false,
+    })
 }
 
 // --- command line and progress protocol -----------------------------------------------------------
@@ -352,7 +491,35 @@ pub struct JobSpec {
     pub cookie_file: Option<PathBuf>,
 }
 
+pub fn request_context_args_if(
+    enabled: bool,
+    user_agent: &str,
+    player_client: &str,
+) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
+    }
+    if !["web", "mweb", "tv", "ios"].contains(&player_client) {
+        return Vec::new();
+    }
+    vec![
+        "--user-agent".into(),
+        user_agent.into(),
+        "--extractor-args".into(),
+        format!("youtube:player_client={player_client}"),
+    ]
+}
+
+pub const REQUEST_CONTEXT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
+
 pub fn build_args(spec: &JobSpec) -> Vec<String> {
+    build_args_with_context(
+        spec,
+        std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1"),
+    )
+}
+
+fn build_args_with_context(spec: &JobSpec, request_context: bool) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--ignore-config".into(),
         "--no-playlist".into(),
@@ -373,11 +540,22 @@ pub fn build_args(spec: &JobSpec) -> Vec<String> {
         "--print".into(),
         "after_move:MUNINN_DONE\t%(height)s\t%(ext)s\t%(filepath)s".into(),
     ];
+    if request_context {
+        a.extend(request_context_args_if(
+            true,
+            REQUEST_CONTEXT_USER_AGENT,
+            "web",
+        ));
+    }
     if let Some(path) = &spec.cookie_file {
         a.extend(["--cookies".into(), path.display().to_string()]);
     }
     if spec.video_id.starts_with("tt_") && spec.entry_id.ends_with(".audio") {
-        a.extend(["--extract-audio".into(), "--audio-format".into(), "m4a".into()]);
+        a.extend([
+            "--extract-audio".into(),
+            "--audio-format".into(),
+            "m4a".into(),
+        ]);
     }
     if spec.merge {
         a.push("--merge-output-format".into());
@@ -402,9 +580,23 @@ pub fn build_args(spec: &JobSpec) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    Info { format_id: String, height: Option<u32>, ext: String, expected_bytes: Option<u64> },
-    Progress { downloaded: u64, total: Option<u64>, estimate: Option<u64>, speed: Option<u64> },
-    Done { height: Option<u32>, ext: String, path: String },
+    Info {
+        format_id: String,
+        height: Option<u32>,
+        ext: String,
+        expected_bytes: Option<u64>,
+    },
+    Progress {
+        downloaded: u64,
+        total: Option<u64>,
+        estimate: Option<u64>,
+        speed: Option<u64>,
+    },
+    Done {
+        height: Option<u32>,
+        ext: String,
+        path: String,
+    },
 }
 
 fn num(s: &str) -> Option<u64> {
@@ -412,7 +604,12 @@ fn num(s: &str) -> Option<u64> {
     if s.is_empty() || s == "NA" || s == "None" {
         return None;
     }
-    s.parse::<u64>().ok().or_else(|| s.parse::<f64>().ok().filter(|f| *f >= 0.0).map(|f| f as u64))
+    s.parse::<u64>().ok().or_else(|| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|f| *f >= 0.0)
+            .map(|f| f as u64)
+    })
 }
 
 pub fn parse_line(line: &str) -> Option<Event> {
@@ -423,14 +620,24 @@ pub fn parse_line(line: &str) -> Option<Event> {
             let height = num(parts.next()?).map(|h| h as u32);
             let ext = parts.next()?.to_string();
             let expected_bytes = parts.next().and_then(num);
-            Some(Event::Info { format_id, height, ext, expected_bytes })
+            Some(Event::Info {
+                format_id,
+                height,
+                ext,
+                expected_bytes,
+            })
         }
         "MUNINN_PROGRESS" => {
             let downloaded = num(parts.next()?)?;
             let total = parts.next().and_then(num);
             let estimate = parts.next().and_then(num);
             let speed = parts.next().and_then(num);
-            Some(Event::Progress { downloaded, total, estimate, speed })
+            Some(Event::Progress {
+                downloaded,
+                total,
+                estimate,
+                speed,
+            })
         }
         "MUNINN_DONE" => {
             let height = num(parts.next()?).map(|h| h as u32);
@@ -447,7 +654,12 @@ pub fn parse_line(line: &str) -> Option<Event> {
 pub trait Runner: Send + Sync {
     /// Runs one download. Calls `events` as the job reports progress; returns
     /// `Err(message)` when it fails or is canceled.
-    fn run(&self, spec: &JobSpec, events: &mut dyn FnMut(Event), cancel: &AtomicBool) -> std::result::Result<(), String>;
+    fn run(
+        &self,
+        spec: &JobSpec,
+        events: &mut dyn FnMut(Event),
+        cancel: &AtomicBool,
+    ) -> std::result::Result<(), String>;
 }
 
 pub struct YtDlpRunner {
@@ -455,7 +667,12 @@ pub struct YtDlpRunner {
 }
 
 impl Runner for YtDlpRunner {
-    fn run(&self, spec: &JobSpec, events: &mut dyn FnMut(Event), cancel: &AtomicBool) -> std::result::Result<(), String> {
+    fn run(
+        &self,
+        spec: &JobSpec,
+        events: &mut dyn FnMut(Event),
+        cancel: &AtomicBool,
+    ) -> std::result::Result<(), String> {
         let mut child = Command::new(&self.bin)
             .args(build_args(spec))
             .env("PATH", search_path())
@@ -516,7 +733,13 @@ impl Runner for YtDlpRunner {
         if status.success() {
             Ok(())
         } else {
-            let message = tail.iter().rev().find(|l| l.contains("ERROR")).or(tail.last()).cloned().unwrap_or_else(|| format!("yt-dlp exited with {status}"));
+            let message = tail
+                .iter()
+                .rev()
+                .find(|l| l.contains("ERROR"))
+                .or(tail.last())
+                .cloned()
+                .unwrap_or_else(|| format!("yt-dlp exited with {status}"));
             Err(message)
         }
     }
@@ -532,19 +755,63 @@ mod tests {
 
     impl FakeFetcher {
         fn new(files: &[(&str, &[u8])]) -> Self {
-            FakeFetcher(Mutex::new(files.iter().map(|(k, v)| (k.to_string(), v.to_vec())).collect()))
+            FakeFetcher(Mutex::new(
+                files
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_vec()))
+                    .collect(),
+            ))
         }
     }
 
     impl Fetcher for FakeFetcher {
         fn get(&self, url: &str, _max: u64) -> Result<Vec<u8>> {
-            self.0.lock().unwrap().get(url).cloned().ok_or_else(|| Error::other(format!("404 {url}")))
+            self.0
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .ok_or_else(|| Error::other(format!("404 {url}")))
         }
     }
 
     #[test]
+    fn request_context_arguments_are_allowlisted_and_exclude_cookies() {
+        let args = request_context_args_if(true, "webview-agent", "web");
+        assert_eq!(
+            args,
+            [
+                "--user-agent",
+                "webview-agent",
+                "--extractor-args",
+                "youtube:player_client=web"
+            ]
+        );
+        assert!(request_context_args_if(true, "ua", "junk").is_empty());
+        assert!(!args.join(" ").contains("cookie"));
+        let on = request_context_args_if(true, REQUEST_CONTEXT_USER_AGENT, "web");
+        assert_eq!(
+            on,
+            [
+                "--user-agent",
+                REQUEST_CONTEXT_USER_AGENT,
+                "--extractor-args",
+                "youtube:player_client=web"
+            ]
+        );
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains('\n'));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("cookie"));
+        assert!(!REQUEST_CONTEXT_USER_AGENT.contains("sid"));
+    }
+
+    #[test]
     fn parses_sha_sums() {
-        let text = format!("{}  yt-dlp\n{}  yt-dlp_macos\n{} *yt-dlp.exe\n", "a".repeat(64), "B".repeat(64), "c".repeat(64));
+        let text = format!(
+            "{}  yt-dlp\n{}  yt-dlp_macos\n{} *yt-dlp.exe\n",
+            "a".repeat(64),
+            "B".repeat(64),
+            "c".repeat(64)
+        );
         assert_eq!(parse_sha_sums(&text, "yt-dlp_macos"), Some("b".repeat(64)));
         assert_eq!(parse_sha_sums(&text, "yt-dlp.exe"), Some("c".repeat(64)));
         assert_eq!(parse_sha_sums(&text, "missing"), None);
@@ -555,10 +822,14 @@ mod tests {
     fn installs_after_verifying_the_checksum() {
         let dir = tempfile::tempdir().unwrap();
         let binary = b"#!/bin/sh\necho 2099.01.01\n";
-        let digest = hex(&Sha256::digest(binary));
+        // Fixed SHA-256 known-answer vector.
+        let digest = "a65f5b61819a2df6dcd4093ad280719579554a9ff22552bb480b5e494dd9cd34";
         let base = "https://example.test/dl";
         let fetcher = FakeFetcher::new(&[
-            (&format!("{base}/SHA2-256SUMS"), format!("{digest}  yt-dlp_macos\n").as_bytes()),
+            (
+                &format!("{base}/SHA2-256SUMS"),
+                format!("{digest}  yt-dlp_macos\n").as_bytes(),
+            ),
             (&format!("{base}/yt-dlp_macos"), binary),
         ]);
         let log = install_ytdlp(&fetcher, dir.path(), "yt-dlp_macos", base).unwrap();
@@ -567,7 +838,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(ytdlp_path(dir.path())).unwrap().permissions().mode() & 0o111, 0o111);
+            assert_eq!(
+                std::fs::metadata(ytdlp_path(dir.path()))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0o111
+            );
             // And the installed tool is detected and reports its version.
             let status = ToolsStatus::detect(dir.path(), &[]);
             assert!(status.ytdlp.installed);
@@ -580,12 +858,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = "https://example.test/dl";
         let fetcher = FakeFetcher::new(&[
-            (&format!("{base}/SHA2-256SUMS"), format!("{}  yt-dlp_macos\n", "0".repeat(64)).as_bytes()),
+            (
+                &format!("{base}/SHA2-256SUMS"),
+                format!("{}  yt-dlp_macos\n", "0".repeat(64)).as_bytes(),
+            ),
             (&format!("{base}/yt-dlp_macos"), b"tampered"),
         ]);
         let err = install_ytdlp(&fetcher, dir.path(), "yt-dlp_macos", base).unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        assert!(!ytdlp_path(dir.path()).exists(), "nothing may be installed after a mismatch");
+        assert!(
+            !ytdlp_path(dir.path()).exists(),
+            "nothing may be installed after a mismatch"
+        );
         assert!(!dir.path().join("yt-dlp.download").exists());
     }
 
@@ -593,7 +877,10 @@ mod tests {
     fn refuses_when_the_sums_file_lacks_the_asset() {
         let dir = tempfile::tempdir().unwrap();
         let base = "https://example.test/dl";
-        let fetcher = FakeFetcher::new(&[(&format!("{base}/SHA2-256SUMS"), b"x"), (&format!("{base}/yt-dlp_macos"), b"y")]);
+        let fetcher = FakeFetcher::new(&[
+            (&format!("{base}/SHA2-256SUMS"), b"x"),
+            (&format!("{base}/yt-dlp_macos"), b"y"),
+        ]);
         assert!(install_ytdlp(&fetcher, dir.path(), "yt-dlp_macos", base).is_err());
     }
 
@@ -621,7 +908,10 @@ mod tests {
         let p = plan_format(Quality::P480, true).unwrap();
         assert!(p.selector.contains("height<=480"));
         // 360p still prefers the progressive format 18 first.
-        assert!(plan_format(Quality::P360, true).unwrap().selector.starts_with("18/"));
+        assert!(plan_format(Quality::P360, true)
+            .unwrap()
+            .selector
+            .starts_with("18/"));
     }
 
     #[test]
@@ -637,36 +927,152 @@ mod tests {
             js_runtime: Some(("deno".into(), "/opt/homebrew/bin/deno".into())),
             cookie_file: Some(PathBuf::from("/private/session/cookies.txt")),
         };
-        let a = build_args(&spec);
+        let a = build_args_with_context(&spec, false);
         let joined = a.join(" ");
-        assert!(joined.contains("--no-part") && joined.contains("--no-playlist") && joined.contains("--ignore-config"));
+        assert!(
+            joined.contains("--no-part")
+                && joined.contains("--no-playlist")
+                && joined.contains("--ignore-config")
+        );
         assert!(joined.contains("-o /data/cache/video/dQw4w9WgXcQ.360.%(ext)s"));
         assert!(joined.contains("--limit-rate 500K"));
         assert!(joined.contains("--ffmpeg-location /opt/homebrew/bin"));
         assert!(joined.contains("--js-runtimes deno:/opt/homebrew/bin/deno"));
-        assert!(a.windows(2).any(|pair| pair == ["--cookies", "/private/session/cookies.txt"]));
+        assert!(a
+            .windows(2)
+            .any(|pair| pair == ["--cookies", "/private/session/cookies.txt"]));
         assert!(!joined.contains("--merge-output-format"));
         assert_eq!(a[a.len() - 2], "--");
-        assert_eq!(a.last().unwrap(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            a.last().unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn public_build_args_uses_legacy_argv_when_request_context_env_is_unset() {
+        if std::env::var_os("MUNINN_YTDLP_REQUEST_CONTEXT").is_some() {
+            return;
+        }
+        let spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            selector: "18/b".into(),
+            merge: false,
+            out_dir: PathBuf::from("/tmp/out"),
+            limit_rate_kbps: None,
+            ffmpeg_dir: None,
+            js_runtime: None,
+            cookie_file: None,
+        };
+        let legacy = vec![
+            "--ignore-config", "--no-playlist", "--no-part", "--no-mtime", "--no-warnings",
+            "--newline", "--progress", "--no-simulate", "-f", "18/b", "-o", "/tmp/out/dQw4w9WgXcQ.360.%(ext)s",
+            "--progress-template", "download:MUNINN_PROGRESS\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s",
+            "--print", "before_dl:MUNINN_INFO\t%(format_id)s\t%(height)s\t%(ext)s\t%(filesize)s",
+            "--print", "after_move:MUNINN_DONE\t%(height)s\t%(ext)s\t%(filepath)s", "--",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        ].into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(build_args(&spec), build_args_with_context(&spec, false));
+        assert_eq!(build_args(&spec), legacy);
+    }
+
+    #[test]
+    fn built_request_context_preserves_legacy_args_and_excludes_cookie_values() {
+        let spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            selector: "18/b".into(),
+            merge: false,
+            out_dir: PathBuf::from("/tmp/out"),
+            limit_rate_kbps: None,
+            ffmpeg_dir: None,
+            js_runtime: None,
+            cookie_file: None,
+        };
+        let legacy = build_args_with_context(&spec, false);
+        let args = build_args_with_context(&spec, true);
+
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--user-agent", REQUEST_CONTEXT_USER_AGENT]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--extractor-args", "youtube:player_client=web"]));
+        let mut legacy_index = 0;
+        for arg in &args {
+            if legacy_index < legacy.len() && arg == &legacy[legacy_index] {
+                legacy_index += 1;
+            }
+        }
+        assert_eq!(legacy_index, legacy.len());
+        assert!(!args.join(" ").contains("cookie"));
+    }
+
+    #[test]
+    fn cookie_argument_is_optional_single_pair_before_separator() {
+        let mut spec = JobSpec {
+            entry_id: "dQw4w9WgXcQ.360".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            selector: "18/b".into(),
+            merge: false,
+            out_dir: PathBuf::from("/tmp/out"),
+            limit_rate_kbps: None,
+            ffmpeg_dir: None,
+            js_runtime: Some(("deno".into(), "/bin/deno".into())),
+            cookie_file: Some(PathBuf::from("/private/jar")),
+        };
+        let args = build_args_with_context(&spec, false);
+        assert_eq!(args.windows(2).filter(|p| p[0] == "--cookies").count(), 1);
+        let cookies = args.iter().position(|a| a == "--cookies").unwrap();
+        let separator = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&args[cookies..cookies + 2], ["--cookies", "/private/jar"]);
+        assert!(cookies + 2 < separator);
+        assert!(args
+            .windows(2)
+            .any(|p| p == ["--js-runtimes", "deno:/bin/deno"]));
+        assert!(args.contains(&"--ignore-config".into()));
+        spec.cookie_file = None;
+        let args = build_args_with_context(&spec, false);
+        assert!(!args.iter().any(|a| a == "--cookies"));
     }
 
     #[test]
     fn parses_progress_protocol() {
         assert_eq!(
             parse_line("MUNINN_INFO\t18\t360\tmp4\t1234567"),
-            Some(Event::Info { format_id: "18".into(), height: Some(360), ext: "mp4".into(), expected_bytes: Some(1234567) })
+            Some(Event::Info {
+                format_id: "18".into(),
+                height: Some(360),
+                ext: "mp4".into(),
+                expected_bytes: Some(1234567)
+            })
         );
         assert_eq!(
             parse_line("MUNINN_INFO\t140\tNA\tm4a\tNA"),
-            Some(Event::Info { format_id: "140".into(), height: None, ext: "m4a".into(), expected_bytes: None })
+            Some(Event::Info {
+                format_id: "140".into(),
+                height: None,
+                ext: "m4a".into(),
+                expected_bytes: None
+            })
         );
         assert_eq!(
             parse_line("MUNINN_PROGRESS\t1000\tNA\t5000\t250000.5"),
-            Some(Event::Progress { downloaded: 1000, total: None, estimate: Some(5000), speed: Some(250000) })
+            Some(Event::Progress {
+                downloaded: 1000,
+                total: None,
+                estimate: Some(5000),
+                speed: Some(250000)
+            })
         );
         assert_eq!(
             parse_line("MUNINN_DONE\t360\tmp4\t/data/cache/video/x.360.mp4"),
-            Some(Event::Done { height: Some(360), ext: "mp4".into(), path: "/data/cache/video/x.360.mp4".into() })
+            Some(Event::Done {
+                height: Some(360),
+                ext: "mp4".into(),
+                path: "/data/cache/video/x.360.mp4".into()
+            })
         );
         assert_eq!(parse_line("[youtube] Extracting URL"), None);
         assert_eq!(parse_line(""), None);
@@ -703,7 +1109,13 @@ mod tests {
             let own = ytdlp_path(dir.path());
             std::fs::write(&own, "#!/bin/sh\necho updated\n").unwrap();
             std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(ToolsStatus::detect(dir.path(), &[bin.clone()]).ytdlp.version.as_deref(), Some("updated"));
+            assert_eq!(
+                ToolsStatus::detect(dir.path(), &[bin.clone()])
+                    .ytdlp
+                    .version
+                    .as_deref(),
+                Some("updated")
+            );
             std::fs::remove_file(&own).unwrap();
         }
         let none = ToolsStatus::detect(dir.path(), &[]);

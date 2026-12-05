@@ -81,14 +81,18 @@ pub enum Serves {
 /// `cached_height` is the real height of the cached file when known, else the
 /// nominal height of its quality. `None` for no cached copy at all.
 pub fn serves(cached: Option<(Quality, Option<u32>)>, watch_height: Option<u32>) -> Serves {
-    let Some((quality, actual)) = cached else { return Serves::None };
+    let Some((quality, actual)) = cached else {
+        return Serves::None;
+    };
     if quality == Quality::None {
         return Serves::None;
     }
     if quality == Quality::Audio {
         return Serves::AudioOnly;
     }
-    let cached_height = actual.filter(|h| *h > 0).unwrap_or_else(|| quality.height());
+    let cached_height = actual
+        .filter(|h| *h > 0)
+        .unwrap_or_else(|| quality.height());
     match watch_height.filter(|h| *h > 0) {
         None => Serves::Unknown,
         // A 1px tolerance is not needed: heights are standard rungs, but YouTube
@@ -126,18 +130,37 @@ mod tests {
     #[test]
     fn cached_quality_vs_watch_quality() {
         assert_eq!(serves(None, Some(720)), Serves::None);
-        assert_eq!(serves(Some((Quality::Audio, None)), Some(720)), Serves::AudioOnly);
-        assert_eq!(serves(Some((Quality::P360, Some(360))), Some(360)), Serves::Full);
-        assert_eq!(serves(Some((Quality::P360, Some(360))), Some(720)), Serves::Downgrade);
-        assert_eq!(serves(Some((Quality::P720, Some(720))), Some(360)), Serves::Full);
-        assert_eq!(serves(Some((Quality::P360, Some(358))), Some(360)), Serves::Full);
+        assert_eq!(
+            serves(Some((Quality::Audio, None)), Some(720)),
+            Serves::AudioOnly
+        );
+        assert_eq!(
+            serves(Some((Quality::P360, Some(360))), Some(360)),
+            Serves::Full
+        );
+        assert_eq!(
+            serves(Some((Quality::P360, Some(360))), Some(720)),
+            Serves::Downgrade
+        );
+        assert_eq!(
+            serves(Some((Quality::P720, Some(720))), Some(360)),
+            Serves::Full
+        );
+        assert_eq!(
+            serves(Some((Quality::P360, Some(358))), Some(360)),
+            Serves::Full
+        );
         assert_eq!(serves(Some((Quality::P480, None)), None), Serves::Unknown);
         assert_eq!(serves(Some((Quality::None, None)), Some(360)), Serves::None);
     }
 
     #[test]
     fn picks_sharpest_variant() {
-        let v = [("a", Quality::Audio, None), ("b", Quality::P360, Some(360)), ("c", Quality::P480, None)];
+        let v = [
+            ("a", Quality::Audio, None),
+            ("b", Quality::P360, Some(360)),
+            ("c", Quality::P480, None),
+        ];
         assert_eq!(best_variant(&v), Some("c"));
         let only_audio = [("a", Quality::Audio, None)];
         assert_eq!(best_variant(&only_audio), Some("a"));

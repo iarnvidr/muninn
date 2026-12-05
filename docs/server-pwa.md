@@ -112,12 +112,26 @@ verified immutable digest for rollout.
 ## Access boundary
 
 The browser-facing adapter exposes only library/feed reads, cache requests,
-retry/cancel/keep, authenticated range reads of completed files, and thumbnails. It dispatches these into
-the existing localhost router **in-process after authentication**, without opening
-an internal TCP server or capture proxy. The core's original Host/token checks
-are left intact. The gateway deliberately does not expose local-path imports,
-settings mutation, tool installation, native open hooks, captured browser cookies,
-proxy/CA state, or stream/HLS endpoints.
+retry/cancel/keep, authenticated video detail and Watch, playback reports, range
+reads of completed files, and thumbnails. Requests use the shared Core
+**in-process after authentication**, without opening an internal TCP server or
+capture proxy. The core's original Host/token checks are left intact. The gateway
+exposes same-origin Watch playlists and segments, not the native stream/HLS
+routes, local-path imports, settings mutation, tool installation, native open
+hooks, captured browser cookies, or proxy/CA state.
+
+The PWA response contract does not forward upstream URL fields or emit
+upstream links. Media and thumbnail links point to this server. Video detail
+omits descriptions and comment documents; projected JSON replaces display
+values containing explicit network URLs (including `//` and `www.` forms),
+including titles, channel names and feed queries. This is not a filter for
+obfuscated text or arbitrary domain names written as plain text.
+
+Cached playback requires a successful sample decode and positive declared
+local duration. The duration is not proof of the playable tail: reports that
+could trigger cleanup also require a short decode around the reported position.
+Unverified reports make no progress or cleanup changes and can be retried
+(`503` with `Retry-After`); browser-supplied duration never sets the saved bound.
 
 Login attempts and session counts are bounded. Exact Host and Origin checks plus
 `X-Muninn-Client: pwa` protect mutations, including login/logout. No wildcard CORS.
@@ -164,3 +178,60 @@ synchronization, resumable transfers, device-independent playback history and
 background notifications. The native macOS app continues to work independently;
 its TikTok interception uses a **separate name-constrained CA** so existing
 YouTube trust does not need to be replaced.
+
+## Optional macOS desktop bridge
+
+The standalone server's browser login is not used for desktop access. Set
+`MUNINN_DESKTOP_REMOTE=bridge` in the Mac app's environment to allow the trusted
+OptiPlex gateway to reach the running desktop Core. The bridge has no browser
+shell or login, and does not accept cookies, URL credentials, or identity headers.
+
+- Set `MUNINN_DESKTOP_REMOTE_BIND` to the Mac's Tailscale IP (from `tailscale ip`)
+  and a fixed port. The address must be assigned to an active `utun` interface.
+  The bridge pins the socket to that interface index before binding, using
+  Darwin's `IP_BOUND_IF` (IPv4) or `IPV6_BOUND_IF` (IPv6). macOS does not tell
+  Muninn which VPN owns the tunnel: the operator must verify it is Tailscale,
+  not another VPN. Restrict the port to the gateway in tailnet policy; do not
+  expose it through Tailscale Serve or Funnel.
+- Set `MUNINN_DESKTOP_REMOTE_HOST` to the exact Host the gateway sends (including
+  a port when present). Set `MUNINN_DESKTOP_REMOTE_TOKEN_FILE` to a regular,
+  owner-only `0600` file without an extended ACL, in a directory controlled by
+  the desktop user. The random bearer must be distinct from the Core token.
+- Keep browser authentication and CSRF checks at the gateway. Send the desktop
+  credential only as `Authorization: Bearer …`; do not forward browser cookies,
+  credentials, or Origin. Replace or delete the file to revoke authorization
+  for new requests within two seconds; already authorized streams may finish.
+
+Initial credential validation runs off the desktop setup thread. If validation
+fails or times out, or the interface/socket cannot be bound, the bridge stays
+inactive; the loopback API, `service.json`, Core token and capture proxy are
+unchanged. The bridge reports cached tool status, omits raw downloader
+diagnostics, builds links only from public IDs or fixed provider pages, and
+redacts either credential if it appears in exported text.
+
+Bridge reads of `/api/entries`, `/api/library`, `/api/jobs`, `/api/feeds` and
+individual feed snapshots accept `limit` (default 200, maximum 500) and `offset`
+(default 0, maximum 1,000,000). Snapshot pagination applies to `items`.
+Responses keep their list shape and include `X-Page-Limit`, `X-Page-Offset`, and
+`X-Next-Offset` when another page is available. The bridge runs JSON API work
+outside the shared HTTP workers, with four in flight; a two-second queue wait
+returns `503` with `Retry-After`. JSON responses are limited to 16 MiB. Local
+API response bodies and query handling are unchanged.
+
+Live snapshot index builds have a 250 ms SQLite progress deadline. If the
+build is interrupted, the bridge stops trying and snapshot endpoints return
+`503` with `snapshot index pending: run the desktop maintenance action`. The
+authenticated bridge `/api/session` reports `snapshot_indexes` as `pending`,
+`ready`, or `maintenance_required`. Other routes remain available.
+
+To run maintenance, fully quit Muninn (Cmd+Q; closing the window isn't enough)
+and relaunch the macOS app with its usual bridge configuration plus
+`MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE=1`. This opt-in launch may take up to
+30 seconds of index work before the capture proxy, worker threads, or HTTP
+listeners start. Check the bridge session status after launch. Unset the
+maintenance variable for normal launches. The indexes do not change the
+content database's schema version.
+
+For desktop bridge media requests, the `range` log field records parsed
+byte-range values (or `null`), never the raw `Range` header. Local media and
+HLS diagnostics retain their existing raw `range` field.

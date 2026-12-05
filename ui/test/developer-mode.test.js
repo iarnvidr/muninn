@@ -38,6 +38,13 @@ test('the Developer switch is a persisted settings field and patches by itself',
   assert.deepEqual(result.patch, { developer_mode: true });
 });
 
+test('yt-dlp request context checkbox is a persisted boolean setting', () => {
+  const field = L.SETTINGS_FIELDS.find(f => f.key === 'ytdlp_request_context');
+  assert.equal(field.kind, 'bool');
+  const result = L.settingsPatch([field], { ytdlp_request_context: false }, { ytdlp_request_context: true });
+  assert.deepEqual(result.patch, { ytdlp_request_context: true });
+});
+
 test('export outcomes: saved path, harmless cancel, clear errors', () => {
   assert.deepEqual(L.exportOutcome({ status: 'saved', path: '/tmp/x.zip' }), { kind: 'ok', text: 'Saved diagnostics to /tmp/x.zip' });
   assert.deepEqual(L.exportOutcome({ status: 'cancelled' }), { kind: 'info', text: '' });

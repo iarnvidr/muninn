@@ -9,7 +9,10 @@ pub const HOUR_MS: i64 = 3_600_000;
 pub const MINUTE_MS: i64 = 60_000;
 
 pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -24,7 +27,11 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// A 244-bit random token (two v4 UUIDs, hex, no dashes).
 pub fn random_token() -> String {
-    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 pub fn random_id() -> String {
@@ -43,8 +50,13 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 /// Legacy YouTube IDs remain unchanged; TikTok uses a separate, filesystem-safe
 /// namespace so numeric TikTok IDs cannot collide with YouTube or entry variants.
 pub fn valid_video_id(id: &str) -> bool {
-    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-        || id.strip_prefix("tt_").is_some_and(|n| (15..=22).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        || id
+            .strip_prefix("tt_")
+            .is_some_and(|n| (15..=22).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The download worker accepts provider IDs, never a user-supplied arbitrary URL.
@@ -82,7 +94,9 @@ pub fn free_space(path: &Path) -> Option<u64> {
 /// Total size of regular files below `path` (0 when it does not exist).
 pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0;
-    let Ok(read) = std::fs::read_dir(path) else { return 0 };
+    let Ok(read) = std::fs::read_dir(path) else {
+        return 0;
+    };
     for entry in read.flatten() {
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
@@ -115,7 +129,10 @@ mod tests {
         assert!(!valid_video_id("dQw4w9WgXc!"));
         assert!(valid_video_id("tt_7668090902816017671"));
         assert!(!valid_video_id("tt_1234567890/../../etc"));
-        assert_eq!(source_video_url("tt_7668090902816017671").as_deref(),Some("https://www.tiktok.com/@_/video/7668090902816017671"));
+        assert_eq!(
+            source_video_url("tt_7668090902816017671").as_deref(),
+            Some("https://www.tiktok.com/@_/video/7668090902816017671")
+        );
         assert!(source_video_url("tt_1").is_none());
     }
 

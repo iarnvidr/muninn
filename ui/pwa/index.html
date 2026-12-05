@@ -18,6 +18,7 @@
   <link rel="stylesheet" href="./style.css">
   <script src="./model.js" defer></script>
   <script src="./store.js" defer></script>
+  <script src="./hls.min.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -29,6 +30,8 @@
         <button type="button" class="pwa-top-tab" data-view="server" aria-pressed="true">Library <span id="server-count">0</span></button>
         <button type="button" class="pwa-top-tab" data-view="device" aria-pressed="false">On this device <span id="device-count">0</span></button>
         <button type="button" class="pwa-top-tab" data-view="feeds" aria-pressed="false">Feeds</button>
+        <button type="button" class="pwa-top-tab" data-view="home" aria-pressed="false">Home</button>
+        <button type="button" class="pwa-top-tab" data-view="subscriptions" aria-pressed="false">Subscriptions</button>
       </div>
     </div>
     <div class="toolbar" role="toolbar" aria-label="Muninn controls">
@@ -77,6 +80,9 @@
         <svg class="side-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M7.5 16.5 16.5 7.5M8 18h8"/></svg>
         <span class="side-label">Feeds</span>
       </button>
+      <span class="nav-caption">YouTube captures</span>
+      <button type="button" class="side-item" data-view="home" title="Captured YouTube Home"><span class="side-label">Home capture</span></button>
+      <button type="button" class="side-item" data-view="subscriptions" title="Captured YouTube Subscriptions"><span class="side-label">Subscriptions capture</span></button>
       <span class="nav-caption">Offline</span>
       <button type="button" class="side-item" data-view="device" title="On this device">
         <svg class="side-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M11 18h2"/></svg>
@@ -104,6 +110,7 @@
         <p>Enter your private server access token once. The server uses an HTTP-only session cookie.</p>
         <form id="login-form"><label for="token">Access token</label><div class="pwa-input-row"><input id="token" type="password" autocomplete="current-password" required maxlength="256"><button type="submit" class="primary">Connect</button></div></form>
       </section>
+      <section id="search-panel" class="pwa-panel"><form id="search-form"><label for="search-query">Search Muninn</label><div class="pwa-input-row"><input id="search-query" type="search" required><button type="submit">Search</button></div></form><div id="search-results"></div></section>
       <section id="queue-panel" class="pwa-panel pwa-download" hidden>
         <form id="queue-form">
           <div class="pwa-download-title"><h2>Add a video</h2><p class="muted">Download with the same cache engine as the desktop application.</p></div>
