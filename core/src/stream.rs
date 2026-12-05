@@ -414,7 +414,7 @@ pub struct ProbeError {
 
 /// Learns the exact length with a one-byte range request.
 pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result::Result<u64, ProbeError> {
-    let resp = with_headers(upstream_agent().get(url), headers).set("Range", "bytes=0-0").call().map_err(|e| {
+    let resp = get_following_redirects(url, headers, "bytes=0-0", 5).map(|(response, _)| response).map_err(|e| {
         let transient = match &e {
             ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
             ureq::Error::Transport(t) => !matches!(t.kind(), ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme),
@@ -423,7 +423,11 @@ pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result:
             ureq::Error::Status(code, _) => Some(*code),
             ureq::Error::Transport(_) => None,
         };
-        ProbeError { message: format!("probing stream length: {e}"), transient, status }
+        let redirect_note = match &e {
+            ureq::Error::Status(_, response) if response.get_url() != url => format!(" (redirected from {})", url),
+            _ => String::new(),
+        };
+        ProbeError { message: format!("probing stream length: {e}{redirect_note}"), transient, status }
     })?;
     resp.header("content-range")
         .and_then(|v| v.rsplit('/').next())
@@ -442,12 +446,12 @@ pub fn probe_len(url: &str, headers: &[(String, String)]) -> Result<u64> {
 /// Streams `[start, end]` of `source` into `send`, one chunk-sized request at a time.
 /// Returns Err when the consumer went away or the upstream kept failing.
 pub fn pump_range(source: &Source, start: u64, end: u64, send: &mut dyn FnMut(Vec<u8>) -> bool) -> std::result::Result<(), String> {
-    let agent = upstream_agent();
     let mut pos = start;
     let mut failures = 0;
     while pos <= end {
         let chunk_end = (pos + CHUNK - 1).min(end);
-        let resp = match with_headers(agent.get(&source.url), &source.headers).set("Range", &format!("bytes={pos}-{chunk_end}")).call() {
+        let range = format!("bytes={pos}-{chunk_end}");
+        let resp = match get_following_redirects(&source.url, &source.headers, &range, 5).map(|(response, _)| response) {
             Ok(r) => r,
             Err(e) => {
                 failures += 1;
@@ -1843,6 +1847,27 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             }
         });
         (format!("http://{addr}/target"), seen)
+    }
+
+    #[test]
+    fn redirecting_probe_and_media_fetch_forward_headers() {
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let headers = vec![("User-Agent".into(), "fixture-agent".into())];
+        assert_eq!(probe_len_detail(&format!("{base}/start"), &headers).unwrap(), 1000);
+
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let source = Source { url: format!("{base}/start"), headers, len: 1000, first_byte: None };
+        let mut bytes = Vec::new();
+        pump_range(&source, 0, 0, &mut |chunk| { bytes.extend(chunk); true }).unwrap();
+        assert_eq!(bytes, b"x");
+
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\\r\\nLocation: {target}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"));
+        let error = probe_len_detail(&format!("{base}/start"), &[]).unwrap_err();
+        assert_eq!(error.status, Some(403));
+        assert!(is_stale_probe_url(&error));
     }
 
     #[test]
