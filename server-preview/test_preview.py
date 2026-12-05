@@ -722,9 +722,52 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await response.json(), {"id": 12, "query": f"From {link} to {link}", "items": [{
                 **ids, "title": f"Clip at {link} is live", "channel": f"Creator at {link}",
                 "thumbnail": "/desktop/thumb/abcdefghijk",
-                "metadata": {"description": [f"See {link} for details"] * len(references) + urls_to_keep,
-                             "id": "youtu.be/opaque-id"},
+                "metadata": {"description": [f"See {link} for details"] * len(references) + urls_to_keep},
             }]})
+
+    async def test_desktop_feed_validates_id_fields_by_format(self):
+        signed_url = "https://p16-sign.tiktokcdn.com/example.jpeg?sig=fixture"
+        valid = {"video_id": "tt_1234567890123456789", "channel_id": "@creator.name_1-2",
+                 "entry_id": "abcdefghijk.720", "snapshot_id": "0012", "feed_id": 34,
+                 "row_id": "12345678901234567890", "cached": {"id": "tt_1234567890123456789.audio"}}
+        items = [valid, {"title": "Clip", "channel_id": signed_url, "video_id": "UCabcdefghijklmnopqrstuv",
+                         "id": signed_url, "row_id": "abcdefghijk", "feed_id": "１２", "snapshot_id": False,
+                         "other_id": {"title": signed_url}, "group_id": [12], "owner_id": 10**20,
+                         "entry_id": "abcdefghijk.example"},
+                 {"channel_id": "abcdefghijk", "video_id": 12345678901}]
+        for path, body, expected in (
+            ("/desktop/api/feeds/latest", {"id": "0012", "items": items},
+             {"id": "0012", "items": [valid, {"title": "Clip"}, {}]}),
+            ("/desktop/api/feeds/12", {"id": "abcdefghijk", "items": []}, {"items": []}),
+            ("/desktop/api/feeds", [{"id": "0012"}, {"id": "abcdefghijk.360"}], [{"id": "0012"}, {}]),
+        ):
+            with self.subTest(path=path):
+                self.chunks = [json.dumps(body).encode()]
+                async with self.client.get(path) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await response.json(), expected)
+
+    async def test_desktop_library_preserves_only_matching_saved_link_ids(self):
+        saved = {"id": "link:abcdefghijk", "video_id": "abcdefghijk", "state": "link"}
+        self.chunks = [json.dumps([saved, {**saved, "id": "link:lmnopqrstuv"},
+                                 {**saved, "id": "link:youtube.com?v=abc"}]).encode()]
+        async with self.client.get("/desktop/api/library") as response:
+            self.assertEqual(response.status, 200)
+            item = {"video_id": "abcdefghijk", "state": "link", "thumbnail": "/desktop/thumb/abcdefghijk"}
+            self.assertEqual(await response.json(), [{**item, "id": saved["id"]}, item, item])
+
+    async def test_desktop_feed_scrubs_authorities_without_paths_from_title_and_channel(self):
+        references = ("//cdn.example.com?sig=abc", "cdn.example.com?Expires=1&Signature=x", "youtube.com?v=abc",
+                      "//host?sig=abc", "www.cdn.example.unlisted?Policy=x", "youtu.be#frag", "youtube.com",
+                      "//ytimg.com", "cdn.example.unlisted:8443?X-Amz-Signature=x#frag", "cdn.example.com?token=fixture")
+        unsigned = ("//host?x=1", "cdn.example.com?size=120", "cdn.example.com#frag", "cdn.example.com", "notyoutube.com")
+        items = [{"title": f"Clip at {url}", "channel": f"Creator at {url} today"} for url in references + unsigned]
+        self.chunks = [json.dumps({"items": items}).encode()]
+        async with self.client.get("/desktop/api/feeds/latest") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"items": [
+                {"title": "Clip at [link removed]", "channel": "Creator at [link removed] today"},
+            ] * len(references) + items[len(references):]})
 
     async def test_desktop_feed_projects_nested_provider_urls_to_gateway_thumbnails(self):
         cover = "https://p16-sign.tiktokcdn.com/example.jpeg?x-signature=fixture&x-expires=42"
@@ -741,11 +784,12 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                          "links": [{"url": "/relative"}, {"url": "\tHtT\nPs:" + youtube_thumb[6:]},
                                    {"url": "//i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]}},
         ] + [{"video_id": ident, "thumbnail": cover} for ident in unsupported_ids]}
+        # Short TikTok IDs can remain metadata, but never get artwork.
         expected = {"id": 12, "captured_at": 1234, "count": feed["count"], "items": [
             {"video_id": tiktok_id, "title": "TikTok clip", "channel": "Creator", "metadata": [{}]},
             {"video_id": youtube_id, "title": "YouTube clip", "thumbnail": "/desktop/thumb/" + youtube_id,
              "creator": {"links": [{"url": "/relative"}, {}, {}]}},
-        ] + [{"video_id": ident} for ident in unsupported_ids]}
+        ] + [{}, {}, {"video_id": "tt_12345678"}]}
         listed_feed = {key: value for key, value in feed.items() if key != "items"}
         expected_listing = [{key: value for key, value in expected.items() if key != "items"}]
         for path, upstream_body, projected in (
@@ -768,14 +812,18 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         self.chunks = [b'{"items":[{"id":"abcdefghijk","kind":"video","title":"Video"},'
                        b'{"id":"UCabcdefghijklmnopqrstuv","kind":"channel","title":"Creator"},'
                        b'{"id":"tt_7668090902816017671","kind":"video","title":"TikTok"},'
-                       b'{"id":"../unsafe","kind":"video","title":"Invalid ID"}]}']
+                       b'{"id":"../unsafe","kind":"video","title":"Invalid ID"},'
+                       b'{"id":"abcdefghijk","kind":"channel","title":"Invalid channel ID"},'
+                       b'{"id":"@creator","kind":"channel","title":"Creator handle"}]}']
         async with self.client.post("/desktop/api/search", json={"query": "fixture", "category": "videos"}) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), {"items": [
                 {"id": "abcdefghijk", "kind": "video", "title": "Video", "thumbnail": "/desktop/thumb/abcdefghijk"},
                 {"id": "UCabcdefghijklmnopqrstuv", "kind": "channel", "title": "Creator"},
                 {"id": "tt_7668090902816017671", "kind": "video", "title": "TikTok"},
-                {"id": "../unsafe", "kind": "video", "title": "Invalid ID"},
+                {"kind": "video", "title": "Invalid ID"},
+                {"kind": "channel", "title": "Invalid channel ID"},
+                {"id": "@creator", "kind": "channel", "title": "Creator handle"},
             ]})
 
     async def test_token_free_metadata_is_forwarded_unchanged_with_correct_framing(self):
