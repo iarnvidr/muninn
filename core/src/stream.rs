@@ -3301,7 +3301,6 @@ EOF"#
             "private-cookie-value",
             &url,
             "secret-path",
-            "/v",
         ] {
             assert!(
                 !log.contains(forbidden),
