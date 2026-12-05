@@ -339,7 +339,7 @@ DESKTOP_TEXT_URL = re.compile(
     rf'(?P<bare_host>(?:{DESKTOP_HOST_CHAR})+))'
     # Match a path, query, fragment, or the end of the authority token.
     rf'(?::[0-9]*)?(?:[/?#\x5c]{DESKTOP_TEXT_URL_CHARS}*|(?![\w.@:%-]))',
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 DESKTOP_TEXT_QUERY_URL = re.compile(
     rf'(?<!{DESKTOP_TEXT_URL_CHARS})[^\s\x00-\x1f\x7f<>"?#]*\?{DESKTOP_TEXT_URL_CHARS}*'

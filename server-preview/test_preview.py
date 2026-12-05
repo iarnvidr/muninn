@@ -21,7 +21,7 @@ from collections import OrderedDict
 import socket
 from unittest.mock import patch
 from gateway import (
-    DESKTOP_BODY_LIMIT, DESKTOP_THUMBNAIL_LIMIT, DESKTOP_UNAVAILABLE, DESKTOP_UNSAFE_RESPONSE,
+    DESKTOP_BODY_LIMIT, DESKTOP_TEXT_URL, DESKTOP_THUMBNAIL_LIMIT, DESKTOP_UNAVAILABLE, DESKTOP_UNSAFE_RESPONSE,
     authenticated, boundary, browser_worker,
     child_environment, config, create_app, desktop_client_session, desktop_path, desktop_status,
     internal_identity_headers, parse_desktop_origin, proxy, proxy_response, trusted_owner,
@@ -31,6 +31,14 @@ from policy import *
 
 
 class CapturedCoverTests(unittest.TestCase):
+    def test_text_url_scrubber_handles_unicode_casefold_overlap_quickly(self):
+        import time
+
+        crafted = "k" * 5000 + "K" * 50
+        started = time.monotonic()
+        DESKTOP_TEXT_URL.search(crafted)
+        self.assertLess(time.monotonic() - started, 0.5)
+
     def test_only_verified_tiktok_cover_urls_enter_private_index(self):
         valid="https://p16-sign.tiktokcdn.com/tos/example.jpeg?x-private=1"
         self.assertEqual(safe_cover_url(valid),valid)
