@@ -1,6 +1,7 @@
 //! What the extension (and the player) send in, and what the rules engine does
 //! with it: new uploads, opened tabs and first plays become cache jobs.
 
+use crate::bridge::PageRead;
 use crate::content::*;
 use crate::engine::{Core, OpenRequest};
 use crate::error::{Error, Result};
@@ -69,6 +70,10 @@ impl Core {
     }
 
     fn remember_item(&self, item: &Item, now: i64) -> Result<()> {
+        self.remember_item_with_queue(item, now, Self::queue_thumb)
+    }
+
+    fn remember_item_with_queue(&self, item: &Item, now: i64, queue_thumb: fn(&Self, &str)) -> Result<()> {
         let ttl = ttl_ms(KIND_ITEM, &self.video.settings());
         // A feed card knows less than a watch page; never overwrite richer data with blanks.
         let merged = match self.content.get_json(KIND_ITEM, &item.video_id, now)? {
@@ -90,7 +95,7 @@ impl Core {
             None => item.clone(),
         };
         self.content.put_json(KIND_ITEM, &item.video_id, &serde_json::to_value(&merged)?, ttl, now)?;
-        self.queue_thumb(&item.video_id);
+        queue_thumb(self, &item.video_id);
         Ok(())
     }
 
@@ -225,13 +230,23 @@ impl Core {
     // --- rules and cache requests -------------------------------------------------------
 
     pub fn facts_for(&self, video_id: &str) -> VideoFacts {
-        let now = self.now();
-        let item: Option<Item> = self
-            .content
-            .get_json(KIND_ITEM, video_id, now)
-            .ok()
-            .flatten()
+        self.lookup_facts(&self.content, video_id, false)
+            .expect("non-strict video facts use local fallbacks")
+    }
+
+    pub(crate) fn lookup_facts(&self, content: &ContentCache, video_id: &str, strict: bool) -> Result<VideoFacts> {
+        let item: Option<Item> = crate::bridge::lookup_or_missing(content.get_json(KIND_ITEM, video_id, self.now()), strict)?
             .and_then(|v| serde_json::from_value(v).ok());
+        Ok(Self::item_facts(video_id, item))
+    }
+
+    pub(crate) fn page_facts(video_id: &str, blob: Option<PageItemBlob>, page: &PageRead<'_>) -> Result<VideoFacts> {
+        let item = page.decode_item_blob(blob)?.and_then(|v| serde_json::from_value(v).ok());
+        page.check_budget()?;
+        Ok(Self::item_facts(video_id, item))
+    }
+
+    fn item_facts(video_id: &str, item: Option<Item>) -> VideoFacts {
         match item {
             Some(i) => VideoFacts {
                 video_id: video_id.into(),
@@ -258,6 +273,14 @@ impl Core {
     /// A user request (button in the extension or the UI). An explicit quality
     /// overrides the rule's; retention still comes from the matching rule.
     pub fn request_cache(&self, req: CacheRequest) -> Result<(Option<EntryRow>, Decision)> {
+        self.request_cache_with_queue(req, Self::queue_thumb)
+    }
+
+    pub fn bridge_request_cache(&self, req: CacheRequest) -> Result<(Option<EntryRow>, Decision)> {
+        self.request_cache_with_queue(req, Self::queue_bridge_thumb)
+    }
+
+    fn request_cache_with_queue(&self, req: CacheRequest, queue_thumb: fn(&Self, &str)) -> Result<(Option<EntryRow>, Decision)> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -271,7 +294,7 @@ impl Core {
         facts.duration_seconds = req.duration_seconds.or(facts.duration_seconds);
         // Remember what the page told us so the entry has a title even without a feed.
         if let Some(title) = facts.title.clone() {
-            self.remember_item(
+            self.remember_item_with_queue(
                 &Item {
                     video_id: req.video_id.clone(),
                     title,
@@ -281,6 +304,7 @@ impl Core {
                     ..Item::default()
                 },
                 now,
+                queue_thumb,
             )?;
         }
         let rules = self.video.rules();
@@ -299,12 +323,16 @@ impl Core {
             return Ok((None, decision));
         }
         let quality = if decision.quality == Quality::None { Quality::P360 } else { decision.quality };
-        let entry = self.create_entry(&facts, quality, &decision, "manual", req.protect)?;
+        let entry = self.create_entry_with_queue(&facts, quality, &decision, "manual", req.protect, queue_thumb)?;
         Ok((Some(entry), decision))
     }
 
     /// Creates (or revives) the entry for a video at a quality and queues it.
     pub fn create_entry(&self, facts: &VideoFacts, quality: Quality, decision: &Decision, origin: &str, protect: bool) -> Result<EntryRow> {
+        self.create_entry_with_queue(facts, quality, decision, origin, protect, Self::queue_thumb)
+    }
+
+    fn create_entry_with_queue(&self, facts: &VideoFacts, quality: Quality, decision: &Decision, origin: &str, protect: bool, queue_thumb: fn(&Self, &str)) -> Result<EntryRow> {
         let now = self.now();
         let has_ffmpeg = self.tools().ffmpeg.found;
         let plan = plan_format_source(quality, has_ffmpeg, &facts.video_id).ok_or_else(|| Error::bad("nothing to cache for this source and quality"))?;
@@ -360,7 +388,7 @@ impl Core {
             row.error = Some(format!("ffmpeg not found: caching {}p as 360p", quality.height()));
         }
         self.video.insert_entry(&row)?;
-        self.queue_thumb(&facts.video_id);
+        queue_thumb(self, &facts.video_id);
         self.wake_scheduler();
         Ok(row)
     }

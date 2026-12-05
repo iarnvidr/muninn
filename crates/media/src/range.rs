@@ -217,7 +217,7 @@ fn body_stream(
             if st.pos > st.end {
                 return None;
             }
-            let available = std::fs::metadata(&st.media.path).map(|m| m.len()).unwrap_or(0);
+            let available = tokio::fs::metadata(&st.media.path).await.map(|m| m.len()).unwrap_or(0);
             if st.pos < available {
                 if !st.seeked {
                     if let Err(e) = st.file.seek(SeekFrom::Start(st.pos)).await {
@@ -239,7 +239,7 @@ fn body_stream(
             // Need bytes the writer has not produced yet.
             if !(st.media.growing)() {
                 // The writer finished; re-check once to close the race with its last write.
-                let available = std::fs::metadata(&st.media.path).map(|m| m.len()).unwrap_or(0);
+                let available = tokio::fs::metadata(&st.media.path).await.map(|m| m.len()).unwrap_or(0);
                 if st.pos < available {
                     continue;
                 }
