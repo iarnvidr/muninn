@@ -173,6 +173,7 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
             Err(_) => warnings.push(format!("Could not read {name}")),
         }
     }
+    join_stall_ranges(&mut events);
     let mut database = json!({});
     let mut probe_candidates = Vec::new();
     let db_path = data_dir.join("db/video.sqlite");
@@ -283,6 +284,46 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
         return Err(e);
     }
     Ok(json!({"path":output,"events":events.len(),"version":crate::VERSION,"works_offline":true}))
+}
+
+/// Join a stall sample to a nearby server-side range observation. This is a
+/// candidate association only: it is not a browser request ID or delivery result.
+/// The 30-second lookback limits coincidental matches between consumers.
+fn join_stall_ranges(events: &mut [Value]) {
+    let snapshot = events.to_vec();
+    for event in events.iter_mut() {
+        let data = event.get_mut("data").and_then(Value::as_object_mut);
+        let Some(data) = data else { continue };
+        let Some(message) = data.get("message").and_then(Value::as_str) else { continue };
+        let Ok(ui) = serde_json::from_str::<Value>(message) else { continue };
+        if message.len() > 16 * 1024 || ui.get("event").and_then(Value::as_str) != Some("ui.playback.state") {
+            continue;
+        }
+        let Some(reason) = ui.get("reason").and_then(Value::as_str) else { continue };
+        if reason != "stalled" && reason != "waiting" { continue; }
+        let entry = ui.get("entry_id").and_then(Value::as_str);
+        let sample_time = event.get("timestamp_ms").and_then(Value::as_i64);
+        let candidate = snapshot.iter().filter_map(|record| {
+            let time = record.get("timestamp_ms")?.as_i64()?;
+            let delta = sample_time?.checked_sub(time)?;
+            if !(0..=30_000).contains(&delta) { return None; }
+            let d = record.get("data")?;
+            let kind = d.get("event").and_then(Value::as_str).or_else(|| record.get("event").and_then(Value::as_str))?;
+            if kind != "media.served" && kind != "media.range_observed" { return None; }
+            let request = d.get("message").and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| d.clone());
+            if request.get("entry_id").and_then(Value::as_str) != entry || request.get("method").and_then(Value::as_str) != Some("GET") { return None; }
+            Some((time, request, kind == "media.range_observed"))
+        }).max_by_key(|(time, _, rich)| (*time, *rich));
+        let annotation = candidate.map(|(observed, r, _)| json!({
+            "candidate": true, "time_basis": if sample_time.is_some() {"sample_timestamp"} else {"server_receipt"},
+            "observation_timestamp_ms": observed, "age_ms": sample_time.map(|t| t-observed),
+            "method": "GET", "status": r.get("status"), "range": r.get("range"),
+            "advertised_length": r.get("advertised_length"), "resolved_entry": r.get("resolved_entry"),
+            "disk_bytes": r.get("disk_bytes"), "final_size": r.get("final_size"),
+            "ambiguous": false
+        })).unwrap_or(Value::Null);
+        data.insert("last_range_response".into(), annotation);
+    }
 }
 
 /// Default file name offered by the save dialog, e.g. `muninn-diagnostics-2026-10-23.zip`.
