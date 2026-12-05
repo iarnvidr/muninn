@@ -2881,6 +2881,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn target_server(
         expected_host: &str,
         expected_path: &str,
+        expected_cookie: bool,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         use std::io::{Read as _, Write as _};
         let expected_host = expected_host.to_string();
@@ -2895,11 +2896,10 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]).to_string();
                 *saved.lock().unwrap() = request.lines().map(str::to_owned).collect();
-                let ok = request
-                    .to_ascii_lowercase()
-                    .contains("user-agent: fixture-agent")
-                    && request.to_ascii_lowercase().contains("range: bytes=0-0")
-                    || request.to_ascii_lowercase().contains("cookie: sid=fixture");
+                let lower = request.to_ascii_lowercase();
+                let ok = lower.contains("user-agent: fixture-agent")
+                    && lower.contains("range: bytes=0-0")
+                    && (!expected_cookie || lower.contains("cookie: sid=fixture"));
                 let reply = if ok {
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
                 } else {
@@ -2914,7 +2914,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn redirecting_probe_and_media_fetch_forward_headers() {
-        let (target, _) = target_server("", "");
+        let (target, _) = target_server("", "", false);
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let headers = vec![("User-Agent".into(), "fixture-agent".into())];
         assert_eq!(
@@ -2963,15 +2963,15 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn redirect_cookie_provider_sets_cookie_only_on_target_hop() {
-        let (target, seen) = target_server("", "");
-        let base = redirect_server(format!("HTTP/1.1 302 Found\\r\\nLocation: {target}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"));
+        let (target, seen) = target_server("", "", true);
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let target_host = url::Url::parse(&target).unwrap().host_str().unwrap().to_owned();
         let provider = |url: &str| {
             (url::Url::parse(url).ok()?.host_str()? == target_host).then(|| "SID=fixture".to_owned())
         };
         let (response, _) = get_following_redirects(
             &format!("{base}/start"),
-            &[],
+            &[("User-Agent".into(), "fixture-agent".into())],
             "bytes=0-0",
             5,
             Some(&provider),
