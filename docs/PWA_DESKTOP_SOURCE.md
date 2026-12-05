@@ -150,12 +150,17 @@ Use an authorized account and capture evidence for each step:
    PWA and its signed-in state (do not include credentials).
 2. Open **Home**. Screenshot the feed and enough visible items to identify it.
 3. Open **Subscriptions**. Screenshot the feed and its visible items.
-4. Use the captured-feed search field labeled **Search YouTube or TikTok** to
-   search a known title. Screenshot the query and matching result. This searches
-   captured-feed content; it is not the server search.
-5. To add a video to **Library**, use server search labeled **Search Muninn**
-   to find its title. In the **Add a video URL** form, enter its YouTube or
-   TikTok URL and press **Add to server**. Wait for the download to complete;
-   playing a video from Home or Subscriptions alone does not add it to Library.
+4. In the sidebar discovery search labeled **Search videos and creators**, type
+   a known title and press **YouTube**. This is live provider search, not a
+   captured-feed search or the server search. Screenshot the query and results.
+   Check search wiring in `server-preview/gateway.py` and `ui/pwa/app.js`: if
+   search through the desktop source is supported, say so; otherwise this is
+   the server-side search.
+5. To add a video to **Library**, use the **Add a video** form: paste its URL
+   into **YouTube or TikTok URL** (placeholder: “Paste a YouTube or TikTok video
+   URL”), choose a quality (360p, 720p, 1080p, or Audio), and press **Download**.
+   Wait for completion, then use **Search Muninn** and its **Search** button to
+   find it via the server’s `/api/search`; finally open **Library**. Playing a
+   video from Home or Subscriptions alone does not add it to Library.
 6. Open **Library** and confirm the video appears with its completion/status
    indicator. Screenshot the Library entry.
