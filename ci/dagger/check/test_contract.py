@@ -56,12 +56,18 @@ class DaggerContract(unittest.TestCase):
         self.assertNotIn("taplo format", taplo)
         self.assertIn('[schema]\nenabled = false', (ROOT / ".taplo.toml").read_text())
         self.assertIn("0.9.3", taplo)
-        typos = self.source.split("pub typos: Void @check", 1)[1].split("# Report-only", 1)[0]
+        typos = self.source.split("pub typos: Void @check", 1)[1].split("pub lint:", 1)[0]
         self.assertIn("1.26.0", typos)
         self.assertIn("typos --config _typos.toml --format brief .", typos)
         self.assertIn('dagger --progress plain -vvv check --check="$check"', self.linux)
         self.assertTrue((ROOT / ".taplo.toml").is_file())
         self.assertTrue((ROOT / "_typos.toml").is_file())
+
+    def test_lint_is_a_blocking_gate_over_full_desktop_source(self):
+        lint = self.source.split("pub lint: Void @check", 1)[1].split("pub exportCratePackages", 1)[0]
+        self.assertIn('withMountedDirectory("/input", desktopSource)', lint)
+        self.assertIn('"cargo fmt --all --check"', lint)
+        self.assertNotIn("||", lint)
 
     def test_dagger_js_mount_includes_browser_sources_read_by_pwa_tests(self):
         # The container runs Node tests from a source-filtered workspace.
