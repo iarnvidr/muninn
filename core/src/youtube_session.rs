@@ -143,6 +143,20 @@ impl Drop for CookieFile {
     }
 }
 
+pub(crate) struct YoutubeCookieSnapshot {
+    cookies: Vec<YoutubeCookie>,
+    source: &'static str,
+    login_present: bool,
+}
+
+impl std::fmt::Debug for YoutubeCookieSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YoutubeCookieSnapshot")
+            .field("cookie_count", &self.cookies.len())
+            .finish()
+    }
+}
+
 impl Core {
     /// The TikTok session lives in a different private browser jar. Never hand
     /// TikTok cookies to a YouTube download (or vice versa). This path is set by
@@ -216,7 +230,7 @@ impl Core {
         true
     }
 
-    pub(crate) fn youtube_cookie_file(&self) -> Result<Option<CookieFile>> {
+    fn youtube_cookie_snapshot(&self) -> Result<YoutubeCookieSnapshot> {
         // Browser credentials are authoritative. Page account IDs are only for
         // account-bound subscription actions, and may not exist at startup.
         let reader = self
@@ -229,7 +243,7 @@ impl Core {
             c.expires
                 .map_or(true, |expiry| expiry <= 0 || expiry > now_seconds)
         };
-        let (text, login_cookies, source, diagnostics) = if let Some(reader) = reader {
+        let (cookies, source, login_present) = if let Some(reader) = reader {
             let cookies = reader().map_err(|_| {
                 self.log_event(
                     "warn",
@@ -245,39 +259,61 @@ impl Core {
                 .filter(|c| current(c) && cookie_line(c).is_some())
                 .collect();
             let login = youtube_login_present(&cookies);
-            let diagnostics = cookies
-                .iter()
-                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires}))
-                .collect::<Vec<_>>();
-            (
-                cookies.iter().filter_map(cookie_line).collect::<String>(),
-                login,
-                "native_browser",
-                diagnostics,
-            )
+            (cookies, "native_browser", login)
         } else {
             let account = self.account.read().unwrap_or_else(|e| e.into_inner());
-            let text = if account.signed_in == Some(true) {
+            let cookies = if account.signed_in == Some(true) {
                 account
                     .cookies
                     .iter()
-                    .filter(|c| current(c))
-                    .filter_map(cookie_line)
-                    .collect::<String>()
+                    .filter(|c| current(c) && cookie_line(c).is_some())
+                    .map(|c| YoutubeCookie {
+                        domain: c.domain.clone(),
+                        path: c.path.clone(),
+                        name: c.name.clone(),
+                        value: c.value.clone(),
+                        secure: c.secure,
+                        http_only: c.http_only,
+                        expires: c.expires,
+                    })
+                    .collect()
             } else {
-                String::new()
+                Vec::new()
             };
-            let diagnostics = account
-                .cookies
-                .iter()
-                .filter(|c| current(c) && cookie_line(c).is_some())
-                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires}))
-                .collect();
-            (text, false, "observation", diagnostics)
+            (cookies, "observation", false)
         };
-        // Names and expiry are useful for diagnosis; values and cookie paths are credentials.
-        self.log_event("info", "youtube.session", serde_json::json!({"source":source,"jar_supplied":!text.is_empty(),"login_present":login_cookies,"helper_version":self.tools().ytdlp.version,"jar_entries":diagnostics}));
-        write_cookie_file(&text)
+        Ok(YoutubeCookieSnapshot {
+            cookies,
+            source,
+            login_present,
+        })
+    }
+
+    pub(crate) fn youtube_cookie_snapshot_and_file(
+        &self,
+    ) -> Result<(
+        Option<CookieFile>,
+        Option<std::sync::Arc<Vec<YoutubeCookie>>>,
+    )> {
+        let snapshot = self.youtube_cookie_snapshot()?;
+        let text = snapshot
+            .cookies
+            .iter()
+            .filter_map(cookie_line)
+            .collect::<String>();
+        let diagnostics = snapshot
+            .cookies
+            .iter()
+            .map(|c| serde_json::json!({"name":c.name,"expires":c.expires}))
+            .collect::<Vec<_>>();
+        self.log_event("info", "youtube.session", serde_json::json!({"source":snapshot.source,"jar_supplied":!text.is_empty(),"login_present":snapshot.login_present,"helper_version":self.tools().ytdlp.version,"jar_entries":diagnostics}));
+        let cookies = (!snapshot.cookies.is_empty()).then(|| std::sync::Arc::new(snapshot.cookies));
+        Ok((write_cookie_file(&text)?, cookies))
+    }
+
+    pub(crate) fn youtube_cookie_file(&self) -> Result<Option<CookieFile>> {
+        self.youtube_cookie_snapshot_and_file()
+            .map(|(file, _)| file)
     }
 }
 
@@ -379,6 +415,34 @@ mod tests {
         assert!(!youtube_login_present(&[empty]));
         assert!(!youtube_login_present(&[]));
     }
+    #[test]
+    fn snapshot_and_file_reads_once_and_debug_hides_cookie_values() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let (_d, core) = test_core(None, None);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![cookie(".youtube.com")])
+        }));
+        let (file, snapshot) = core.youtube_cookie_snapshot_and_file().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(file.is_some());
+        let debug = format!(
+            "{:?}",
+            YoutubeCookieSnapshot {
+                cookies: vec![cookie(".youtube.com")],
+                source: "native_browser",
+                login_present: true,
+            }
+        );
+        assert!(!debug.contains("synthetic-secret"));
+        drop(file);
+    }
+
     #[test]
     fn diagnostics_only_describe_cookie_names_and_expiry() {
         let (_d, core) = test_core(None, None);
