@@ -1742,19 +1742,26 @@ async fn web_watch_busy_overrides_old_failures_but_not_active_playback() {
 }
 
 #[cfg(unix)]
-fn real_playback_probe_harness() -> (Harness, String) {
+fn real_playback_probe_harness() -> Option<(Harness, String)> {
     // The Rust CI image supplies FFmpeg, including the built-in encoders.
     let ffmpeg = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
         .map(|dir| dir.join("ffmpeg"))
-        .find(|path| path.is_file())
-        .expect("FFmpeg is required for the cached playback regressions");
+        .find(|path| path.is_file());
+    let Some(ffmpeg) = ffmpeg else {
+        let message = "FFmpeg is required for the cached playback regressions";
+        if cfg!(target_os = "macos") {
+            eprintln!("skipping: {message}");
+            return None;
+        }
+        panic!("{message}");
+    };
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("tools");
     std::fs::create_dir(&bin).unwrap();
     std::os::unix::fs::symlink(ffmpeg.canonicalize().unwrap(), bin.join("ffmpeg")).unwrap();
     let h = harness_with_tools(dir, vec![bin]);
     let ffmpeg = h.core.tools().ffmpeg.path.expect("FFmpeg detected");
-    (h, ffmpeg)
+    Some((h, ffmpeg))
 }
 
 #[cfg(unix)]
@@ -1765,7 +1772,9 @@ async fn cached_playback_rejects_near_end_of_real_truncated_mp4() {
     use muninn_core::videodb::{EntryRow, STATUS_COMPLETE};
     use std::process::Command;
 
-    let (h, ffmpeg) = real_playback_probe_harness();
+    let Some((h, ffmpeg)) = real_playback_probe_harness() else {
+        return;
+    };
     let full = h.core.paths.video_dir.join("complete.mp4");
     let tail_missing = h.core.paths.video_dir.join("truncated.mp4");
     let made = Command::new(&ffmpeg)
@@ -1873,7 +1882,9 @@ async fn cached_playback_completion_uses_decoded_video_extent_not_longer_audio()
     };
     use std::process::Command;
 
-    let (h, ffmpeg) = real_playback_probe_harness();
+    let Some((h, ffmpeg)) = real_playback_probe_harness() else {
+        return;
+    };
     let path = h.core.paths.video_dir.join("short-video.mp4");
     let made = Command::new(&ffmpeg)
         .args([
