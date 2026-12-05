@@ -350,7 +350,7 @@ DESKTOP_PROVIDER_DOMAINS = (
 ) + CDN_DOMAINS
 DESKTOP_SIGNED_QUERY = re.compile(
     rb"(?:^|[&;])(?:(?:x-)?(?:sig(?:nature)?|expires?)|(?:access[_-])?token|key|"
-    rb"x-(?:amz|goog)-[a-z0-9_-]+|policy)(?:=|[&;]|$)", re.IGNORECASE,
+    rb"x-(?:amz|goog)-[a-z0-9_-]+|policy|hdnea|hdnts)(?:=|[&;]|$)", re.IGNORECASE,
 )
 DESKTOP_BODY_LIMIT = 1024 * 1024
 DESKTOP_THUMBNAIL_LIMIT = 2 * 1024 * 1024

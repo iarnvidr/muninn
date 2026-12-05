@@ -840,17 +840,24 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_desktop_feed_scrubs_signed_relative_reference_names_and_values(self):
         references = ("/art/cover?sig=fixture", "../cover?size=120&%73ignature=fixture",
                       "cover.jpg?Expires=42#fragment", "?X-Amz-Credential=fixture",
-                      "/cover?size=120&Poli\tcy=fixture", "/art?x-signature=fixture")
-        keep = ("/art/cover?size=120", "cover.jpg?size=120#fragment", "/cover#fragment?sig=example")
+                      "/cover?size=120&Poli\tcy=fixture", "/art?x-signature=fixture",
+                      "art/cover?hdnea=fixture", "../cover?hdnts=fixture",
+                      "cdn.example.test/art?hdnea=fixture", "cdn.example.test/art?hdnts=fixture")
+        keep = ("/art/cover?size=120", "cover.jpg?size=120#fragment", "/cover#fragment?sig=example",
+                "art/cover?hdneax=fixture", "../cover?xhdnts=fixture")
         self.chunks = [json.dumps({"metadata": {
             "text": [f"See {reference} today" for reference in references] + list(keep),
-            "members": dict.fromkeys(references + keep, "fixture"),
+            "members": {**dict.fromkeys(references + keep, "fixture"),
+                        "relative-value": "../cover?hdnea=fixture",
+                        "scheme-less-value": "cdn.example.test/art?hdnts=fixture"},
         }}).encode()]
         async with self.client.get("/desktop/api/feeds/latest") as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), {"metadata": {
                 "text": ["See [link removed] today"] * len(references) + list(keep),
-                "members": dict.fromkeys(keep, "fixture"),
+                "members": {**dict.fromkeys(keep, "fixture"),
+                            "relative-value": "[link removed]",
+                            "scheme-less-value": "[link removed]"},
             }})
 
     async def test_desktop_feed_scrubs_canonical_provider_names_and_values(self):
