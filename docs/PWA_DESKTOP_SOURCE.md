@@ -79,12 +79,19 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
 desktop's listener address and port. Do not use Serve or Funnel. Keep the token
 private and never put gateway settings in the PWA.
 
-If authenticated `/api/session` reports `snapshot_indexes: maintenance_required`
-or a snapshot returns `503` with `snapshot index pending`, fully quit Muninn,
-then relaunch with `MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE=1` in its launch
-environment. Wait for maintenance to finish and unset the variable for normal
-launches. Check authenticated `GET /api/session` for `snapshot_indexes` status;
-there is no separate public status endpoint.
+A snapshot request can return `503` in either of two distinct index states:
+
+- `snapshot index pending` means the index is still building. This is transient;
+  wait briefly and retry the snapshot request.
+- `snapshot index pending: run the desktop maintenance action` means index
+  building was interrupted and maintenance is required. Fully quit Muninn, then
+  relaunch it once with `MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE=1` in its launch
+  environment. Wait for maintenance to finish, then unset the variable for
+  normal launches.
+
+Authenticated `/api/session` also reports `snapshot_indexes: maintenance_required`
+when maintenance is needed. Check authenticated `GET /api/session` for
+`snapshot_indexes` status; there is no separate public status endpoint.
 
 ## What you see
 
