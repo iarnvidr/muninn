@@ -87,10 +87,17 @@ A snapshot request can return `503` in either of two distinct index states:
   environment. Wait for maintenance to finish, then unset the variable for
   normal launches.
 
-Authenticated `GET /api/session` reports `snapshot_indexes` as `pending`
-(indexes are still building), `ready` (indexes are available), or
-`maintenance_required` (index building was interrupted; run maintenance).
-There is no separate public status endpoint.
+Authenticated `GET /desktop/api/session` reports `snapshot_indexes` as
+`pending` (indexes are still building), `ready` (indexes are available), or
+`maintenance_required` (index building was interrupted; run maintenance). The
+PWA gateway does not expose this session route. Query it directly from a
+terminal on a tailnet device using the bearer in the token file (replace the
+quoted host placeholder with the desktop tailnet host and port):
+
+```sh
+curl -H "Authorization: Bearer $(cat "$HOME/Library/Application Support/Muninn/desktop-remote-token")" \
+  'http://<desktop-tailnet-host>:47875/api/session'
+```
 
 For a one-time maintenance launch, set the desktop user's launch environment,
 fully quit and reopen Muninn, and wait for maintenance to finish:
@@ -143,10 +150,12 @@ Use an authorized account and capture evidence for each step:
    PWA and its signed-in state (do not include credentials).
 2. Open **Home**. Screenshot the feed and enough visible items to identify it.
 3. Open **Subscriptions**. Screenshot the feed and its visible items.
-4. Search for a known title. Screenshot the query and matching result.
-5. To add the video to **Library**, use **Search Muninn** to find its title,
-   then enter its YouTube or TikTok URL in **Add a video** and press **Download**.
-   Wait for the download to complete; playing a video from Home or Subscriptions
-   alone does not add it to Library.
+4. Use the captured-feed search field labeled **Search YouTube or TikTok** to
+   search a known title. Screenshot the query and matching result. This searches
+   captured-feed content; it is not the server search.
+5. To add a video to **Library**, use server search labeled **Search Muninn**
+   to find its title. In the **Add a video URL** form, enter its YouTube or
+   TikTok URL and press **Add to server**. Wait for the download to complete;
+   playing a video from Home or Subscriptions alone does not add it to Library.
 6. Open **Library** and confirm the video appears with its completion/status
    indicator. Screenshot the Library entry.
