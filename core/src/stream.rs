@@ -1390,7 +1390,8 @@ impl Core {
                 "Could not prepare the provider session",
             )
         })?;
-        let request_context = std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1");
+        let request_context = self.video.settings().ytdlp_request_context
+            || std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1");
         args.extend(crate::ytdlp::request_context_args_if(
             request_context,
             crate::ytdlp::REQUEST_CONTEXT_USER_AGENT,
