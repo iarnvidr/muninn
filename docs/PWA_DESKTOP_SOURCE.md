@@ -55,7 +55,7 @@ address (for example `launchctl setenv NAME '100.64.0.1:47875'`):
      <key>ProgramArguments</key>
      <array>
        <string>/bin/sh</string><string>-c</string>
-       <string>/bin/launchctl setenv MUNINN_DESKTOP_REMOTE bridge; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_BIND '&lt;desktop-tailnet-IP&gt;:47875'; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_HOST '&lt;desktop-tailnet-IP&gt;:47875'; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE '/Users/&lt;you&gt;/Library/Application Support/Muninn/desktop-remote-token'</string>
+       <string>/bin/launchctl setenv MUNINN_DESKTOP_REMOTE bridge &amp;&amp; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_BIND '&lt;desktop-tailnet-IP&gt;:47875' &amp;&amp; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_HOST '&lt;desktop-tailnet-IP&gt;:47875' &amp;&amp; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE '/Users/&lt;you&gt;/Library/Application Support/Muninn/desktop-remote-token'</string>
      </array>
      <key>RunAtLoad</key><true/>
    </dict>
