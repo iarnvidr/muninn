@@ -96,7 +96,7 @@ quoted host placeholder with the desktop tailnet host and port):
 
 ```sh
 curl -H "Authorization: Bearer $(cat "$HOME/Library/Application Support/Muninn/desktop-remote-token")" \
-  'http://<desktop-tailnet-host>:47875/api/session'
+  'http://<desktop-tailnet-host>:47875/desktop/api/session'
 ```
 
 For a one-time maintenance launch, set the desktop user's launch environment,
