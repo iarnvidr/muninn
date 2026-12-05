@@ -231,13 +231,25 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
     let tools = crate::ytdlp::ToolsStatus::detect(&data_dir.join("bin"), &tool_dirs);
     let mut helper = serde_json::to_value(crate::ytdlp::helper_diagnostics(&tools, None, None))?;
     let request_context = std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1")
-        || Connection::open_with_flags(&data_dir.join("db/video.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        || Connection::open_with_flags(
+            &data_dir.join("db/video.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()
+        .and_then(|db| {
+            db.query_row("SELECT value FROM kv WHERE key='settings'", [], |r| {
+                r.get::<_, String>(0)
+            })
             .ok()
-            .and_then(|db| db.query_row("SELECT value FROM kv WHERE key='settings'", [], |r| r.get::<_, String>(0)).ok())
-            .and_then(|s| serde_json::from_str::<crate::settings::Settings>(&s).ok())
-            .is_some_and(|settings| settings.ytdlp_request_context);
+        })
+        .and_then(|s| serde_json::from_str::<crate::settings::Settings>(&s).ok())
+        .is_some_and(|settings| settings.ytdlp_request_context);
     helper["request_context"] = json!(request_context);
-    helper["request_context_player_client"] = if request_context { json!("web") } else { Value::Null };
+    helper["request_context_player_client"] = if request_context {
+        json!("web")
+    } else {
+        Value::Null
+    };
     let helper = scrub(helper, &secrets, &home);
     let report = json!({"schema_version":2,"app_version":crate::VERSION,"helper":helper,"build":build.map(|v| scrub(v, &secrets, &home)),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"exported_at_ms":crate::util::now_ms(),"database":database,"warnings":warnings,"privacy":"No cookies, browser storage, raw databases, keys or media. Video IDs and error details may remain; review before sharing."});
     let mut options = std::fs::OpenOptions::new();

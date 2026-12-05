@@ -215,7 +215,8 @@ mod tests {
     fn ytdlp_request_context_defaults_migrates_and_round_trips() {
         let old: Settings = serde_json::from_str(r#"{"developer_mode":true}"#).unwrap();
         assert!(!old.ytdlp_request_context);
-        let configured: Settings = serde_json::from_str(r#"{"ytdlp_request_context":true}"#).unwrap();
+        let configured: Settings =
+            serde_json::from_str(r#"{"ytdlp_request_context":true}"#).unwrap();
         assert!(configured.ytdlp_request_context);
         let text = serde_json::to_string(&configured).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), configured);
