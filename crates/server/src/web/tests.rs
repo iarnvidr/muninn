@@ -1103,8 +1103,13 @@ mod desktop_remote {
     }
 
     fn req(method: &str, path: &str, host: &str, token: Option<&str>) -> Request {
-        let mut builder = axum::http::Request::builder().method(method).uri(path).header(header::HOST, host);
-        if let Some(token) = token { builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}")); }
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
         builder.body(Body::empty()).unwrap()
     }
 
@@ -1179,25 +1184,55 @@ mod desktop_remote {
         tokio::time::sleep(CREDENTIAL_TTL).await; // allow the cached permission failure to expire
 
         for token in [None, Some("wrong"), Some(&local), Some(SECRET)] {
-            assert_eq!(send(query(token)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                send(query(token)).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
         }
         let mut spoof = query(None);
-        for (name, value) in [("remote-user", "esben"), ("tailscale-user-login", "owner@example.test"),
-            ("x-forwarded-proto", "https"), ("x-muninn-gateway-auth", &bridge), ("x-muninn-token", &bridge)] {
+        for (name, value) in [
+            ("remote-user", "esben"),
+            ("tailscale-user-login", "owner@example.test"),
+            ("x-forwarded-proto", "https"),
+            ("x-muninn-gateway-auth", &bridge),
+            ("x-muninn-token", &bridge),
+        ] {
             spoof.headers_mut().insert(name, value.parse().unwrap());
         }
-        spoof.headers_mut().insert(header::COOKIE, h.login().await.parse().unwrap());
-        assert_eq!(send(spoof).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(send(req("GET", "/api/entries", "other.test", Some(&bridge))).await.unwrap().status(), StatusCode::FORBIDDEN);
+        spoof
+            .headers_mut()
+            .insert(header::COOKIE, h.login().await.parse().unwrap());
+        assert_eq!(
+            send(spoof).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(req("GET", "/api/entries", "other.test", Some(&bridge)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         let mut duplicate_host = query(Some(&bridge));
-        duplicate_host.headers_mut().append(header::HOST, BIND.parse().unwrap());
-        assert_eq!(send(duplicate_host).await.unwrap().status(), StatusCode::FORBIDDEN);
+        duplicate_host
+            .headers_mut()
+            .append(header::HOST, BIND.parse().unwrap());
+        assert_eq!(
+            send(duplicate_host).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
         let mut duplicate_auth = query(Some(&bridge));
-        duplicate_auth.headers_mut().append(header::AUTHORIZATION, "Bearer duplicate".parse().unwrap());
-        assert_eq!(send(duplicate_auth).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        duplicate_auth
+            .headers_mut()
+            .append(header::AUTHORIZATION, "Bearer duplicate".parse().unwrap());
+        assert_eq!(
+            send(duplicate_auth).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
         for origin in ["https://evil.test", ORIGIN, "null"] {
             let mut r = query(Some(&bridge));
-            r.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
+            r.headers_mut()
+                .insert(header::ORIGIN, origin.parse().unwrap());
             assert_eq!(send(r).await.unwrap().status(), StatusCode::FORBIDDEN);
         }
         for key in ["token", "%74oken", "access_token"] {
@@ -2029,9 +2064,19 @@ mod desktop_remote {
         response
     }
 
-    fn wire_request(method: &str, uri: &str, host: &str, token: Option<&str>, fields: &str) -> String {
-        let auth = token.map_or(String::new(), |token| format!("Authorization: Bearer {token}\r\n"));
-        format!("{method} {uri} HTTP/1.1\r\nHost: {host}\r\n{auth}{fields}Connection: close\r\n\r\n")
+    fn wire_request(
+        method: &str,
+        uri: &str,
+        host: &str,
+        token: Option<&str>,
+        fields: &str,
+    ) -> String {
+        let auth = token.map_or(String::new(), |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        format!(
+            "{method} {uri} HTTP/1.1\r\nHost: {host}\r\n{auth}{fields}Connection: close\r\n\r\n"
+        )
     }
 
     fn split_wire(response: &[u8]) -> (&str, &[u8]) {

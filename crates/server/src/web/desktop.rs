@@ -765,10 +765,15 @@ async fn authorize_and_forward(state: &DesktopState, req: Request) -> Response {
     }
     // Forward only constructed headers and validated fields. Never reuse the
     // original request (including its cookie, URI authority, or extensions).
-    let mut authorization: HeaderValue = format!("Bearer {}", secrets.core).parse().expect("ASCII Core token");
+    let mut authorization: HeaderValue = format!("Bearer {}", secrets.core)
+        .parse()
+        .expect("ASCII Core token");
     authorization.set_sensitive(true);
-    let mut inner = axum::http::Request::builder().method(method).uri(uri.clone())
-        .header(header::HOST, "127.0.0.1").header(header::AUTHORIZATION, authorization);
+    let mut inner = axum::http::Request::builder()
+        .method(method)
+        .uri(uri.clone())
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, authorization);
     if matches!(uri.path(), "/api/cache" | "/api/search") {
         inner = inner.header(header::CONTENT_TYPE, "application/json");
     }
@@ -1510,13 +1515,22 @@ mod tests {
         let _held = credential.refresh.try_acquire().unwrap();
         let page_reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
         let state = DesktopState {
-            inner: crate::router(core.clone()), core, page_reads, authority: "bridge.test".into(),
-            credential: credential.clone(), deadlines: DEADLINES,
+            inner: crate::router(core.clone()),
+            core,
+            page_reads,
+            authority: "bridge.test".into(),
+            credential: credential.clone(),
+            deadlines: DEADLINES,
             api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
         };
-        let request = |auth: &str| axum::http::Request::builder().uri("/api/session")
-            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, auth)
-            .body(Body::empty()).unwrap();
+        let request = |auth: &str| {
+            axum::http::Request::builder()
+                .uri("/api/session")
+                .header(header::HOST, "bridge.test")
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap()
+        };
         let foreign = muninn_core::util::random_token();
         let valid = authorize_and_forward(&state, request(&format!("Bearer {foreign}"))).await;
         assert_eq!(valid.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1693,13 +1707,29 @@ mod tests {
 
         let path = dir.path().join("private");
         let secret = muninn_core::util::random_token();
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
         writeln!(file, "{secret}").unwrap();
         drop(file);
-        let app = DesktopRemote::router("bridge.test".into(), core, Arc::new(Credential::new(path)), DEADLINES, reads.clone());
-        let request = |uri: &str| axum::http::Request::builder().uri(uri)
-            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {secret}"))
-            .body(Body::empty()).unwrap();
+        let app = DesktopRemote::router(
+            "bridge.test".into(),
+            core,
+            Arc::new(Credential::new(path)),
+            DEADLINES,
+            reads.clone(),
+        );
+        let request = |uri: &str| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header(header::HOST, "bridge.test")
+                .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap()
+        };
         let detail = format!("/api/feeds/{id}");
         let snapshots = ["/api/feeds", "/api/feeds/latest", detail.as_str()];
         for uri in snapshots {
@@ -1759,12 +1789,25 @@ mod tests {
             .with_test_snapshot_index_status(SnapshotIndexStatus::MaintenanceRequired);
         let path = dir.path().join("private");
         let secret = muninn_core::util::random_token();
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
         writeln!(file, "{secret}").unwrap();
         drop(file);
-        let app = DesktopRemote::router("bridge.test".into(), core, Arc::new(Credential::new(path)), DEADLINES, Arc::new(reads));
+        let app = DesktopRemote::router(
+            "bridge.test".into(),
+            core,
+            Arc::new(Credential::new(path)),
+            DEADLINES,
+            Arc::new(reads),
+        );
         let request = |uri: &str, authenticated: bool| {
-            let mut request = axum::http::Request::builder().uri(uri).header(header::HOST, "bridge.test");
+            let mut request = axum::http::Request::builder()
+                .uri(uri)
+                .header(header::HOST, "bridge.test");
             if authenticated {
                 request = request.header(header::AUTHORIZATION, format!("Bearer {secret}"));
             }
@@ -1885,13 +1928,22 @@ mod tests {
         let credential = Arc::new(Credential::new(path));
         assert!(credential.accepts(&secret).await.unwrap());
         let state = Arc::new(DesktopState {
-            inner: crate::router(core.clone()), core, credential, page_reads: Arc::new(page_reads),
-            authority: "bridge.test".into(), deadlines: DEADLINES,
+            inner: crate::router(core.clone()),
+            core,
+            credential,
+            page_reads: Arc::new(page_reads),
+            authority: "bridge.test".into(),
+            deadlines: DEADLINES,
             api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
         });
-        let request = |uri: &str| axum::http::Request::builder().uri(uri)
-            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {secret}"))
-            .body(Body::empty()).unwrap();
+        let request = |uri: &str| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header(header::HOST, "bridge.test")
+                .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap()
+        };
         let slow_request = request("/api/feeds/latest?limit=1&offset=1");
         let slow = {
             let state = state.clone();
@@ -2405,12 +2457,24 @@ mod tests {
             }
         });
         let page_reads = Arc::new(BridgeReads::open(&core.paths.db_dir).unwrap());
-        let state = Arc::new(DesktopState { inner, core, page_reads, authority: "bridge.test".into(), credential,
-            deadlines: DEADLINES, api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)) });
+        let state = Arc::new(DesktopState {
+            inner,
+            core,
+            page_reads,
+            authority: "bridge.test".into(),
+            credential,
+            deadlines: DEADLINES,
+            api_slots: Arc::new(Semaphore::new(MAX_API_REQUESTS)),
+        });
         let app = Router::new().fallback(dispatch).with_state(state);
-        let request = || axum::http::Request::builder().uri("/api/entries")
-            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty()).unwrap();
+        let request = || {
+            axum::http::Request::builder()
+                .uri("/api/entries")
+                .header(header::HOST, "bridge.test")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
         let mut workers = Vec::new();
         let caller = std::thread::current().id();
         for _ in 0..MAX_API_REQUESTS {
@@ -2502,9 +2566,14 @@ mod tests {
         let media = format!("/media/{}", entry.id);
         let thumb = format!("/thumb/{video_id}");
         let missing_media = "/media/bbbbbbbbbbb.360";
-        let request = |path: &str| axum::http::Request::builder().uri(path)
-            .header(header::HOST, "bridge.test").header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty()).unwrap();
+        let request = |path: &str| {
+            axum::http::Request::builder()
+                .uri(path)
+                .header(header::HOST, "bridge.test")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
 
         let held = api_slots.try_acquire_many(MAX_API_REQUESTS as u32).unwrap();
         let (video, thumbnail, missing) = tokio::join!(
