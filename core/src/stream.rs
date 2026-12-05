@@ -53,6 +53,7 @@ pub struct Source {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub len: u64,
+    pub cookies: Option<Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
     /// Set when the first media byte has been handed to ffmpeg.
     pub first_byte: Option<Arc<AtomicBool>>,
 }
@@ -317,6 +318,7 @@ pub fn ffmpeg_args(
 /// Resolved stream URLs from `yt-dlp -J`.
 #[derive(Debug, Clone)]
 pub struct Resolved {
+    pub cookie_snapshot: Option<Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
     pub is_live: bool,
     pub duration: Option<f64>,
     pub height: Option<u32>,
@@ -389,6 +391,7 @@ pub fn parse_resolved(json: &Value) -> Result<Resolved> {
         return Err(Error::other("selected format is a playlist/manifest, not a byte-range HTTP source; choose another format"));
     }
     Ok(Resolved {
+        cookie_snapshot: None,
         is_live: json["is_live"].as_bool().unwrap_or(false),
         duration: json["duration"].as_f64(),
         height: json["height"].as_u64().map(|h| h as u32),
@@ -571,7 +574,22 @@ pub fn probe_len_detail(
     url: &str,
     headers: &[(String, String)],
 ) -> std::result::Result<u64, ProbeError> {
-    let resp = get_following_redirects(url, headers, "bytes=0-0", 5, None)
+    probe_len_detail_with_cookies(url, headers, None)
+}
+
+pub fn probe_len_detail_with_cookies(
+    url: &str,
+    headers: &[(String, String)],
+    cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
+) -> std::result::Result<u64, ProbeError> {
+    let now_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let provider = |hop: &str| {
+        cookies.and_then(|cookies| crate::youtube_session::cookie_header_for(cookies, hop, now_seconds))
+    };
+    let resp = get_following_redirects(url, headers, "bytes=0-0", 5, Some(&provider))
         .map(|(response, _)| response)
         .map_err(|e| {
             let transient = match &e {
@@ -1379,10 +1397,11 @@ impl Core {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let cookies = if video_id.starts_with("tt_") {
-            self.tiktok_cookie_file()
+        let (cookies, cookie_snapshot) = if video_id.starts_with("tt_") {
+            (self.tiktok_cookie_file(), None)
         } else {
-            self.youtube_cookie_file()
+            let (file, snapshot) = self.youtube_cookie_snapshot_and_file();
+            (file, snapshot)
         }
         .map_err(|_| {
             Failure::new(
@@ -1489,14 +1508,16 @@ impl Core {
                 "yt-dlp returned unreadable output",
             )
         })?;
-        parse_resolved(&json).map_err(|e| {
+        let mut resolved = parse_resolved(&json).map_err(|e| {
             let message = e.to_string();
             if message.contains("selected format") {
                 Failure::new(FailureReason::FormatUnavailable, message)
             } else {
                 Failure::from_text(message, FailureReason::Unknown)
             }
-        })
+        })?;
+        resolved.cookie_snapshot = cookie_snapshot;
+        Ok(resolved)
     }
 
     /// Resolves with one re-resolve for failures that can be transient (network trouble or an
@@ -1542,7 +1563,7 @@ impl Core {
         let mut current = st.clone();
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
-            match probe_len_detail(&current.url, &current.headers) {
+            match probe_len_detail_with_cookies(&current.url, &current.headers, None) {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) => {
                     self.record_probe_403(job, n, false, &current);
@@ -1574,7 +1595,7 @@ impl Core {
                                 "stream URL refresh returned no matching stream after HTTP 403",
                             )
                         })?;
-                    match probe_len_detail(&current.url, &current.headers) {
+                    match probe_len_detail_with_cookies(&current.url, &current.headers, None) {
                         Ok(len) => return Ok(len),
                         Err(e) => {
                             if is_stale_probe_url(&e) {
@@ -1779,6 +1800,7 @@ impl Core {
                         url: source.url.clone(),
                         headers: source.headers.clone(),
                         len,
+                        cookies: resolved.cookie_snapshot.clone(),
                         first_byte: Some(seen_bytes.clone()),
                     },
                 );
@@ -2308,6 +2330,7 @@ mod tests {
             url: format!("http://{addr}/v"),
             headers: vec![("X-Test".into(), "1".into())],
             len: data.len() as u64,
+            cookies: None,
             first_byte: None,
         };
         let mut got = Vec::new();
@@ -2949,6 +2972,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             url: format!("{base}/start"),
             headers,
             len: 1000,
+            cookies: None,
             first_byte: None,
         };
         let mut bytes = Vec::new();
