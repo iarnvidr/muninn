@@ -14,6 +14,8 @@ test('desktop read builders allow only operation-specific paths and query parame
     '/desktop/search?limit=9&offset=2&kind=search']);
   for(const id of ['0','-1','1.2','01','../1','/api/session'])assert.equal(M.desktopFeedURL(id),null);
   assert.equal(M.desktopFeedsURL({limit:'x',offset:-1,kind:'home',snapshot_id:4}),'/desktop/feeds');
+  assert.equal(M.desktopFeedsURL({limit:'0',offset:'12'}),'/desktop/feeds?limit=0&offset=12');
+  assert.equal(M.desktopLatestFeedURL({limit:'10',offset:'2'}),'/desktop/feeds/latest?limit=10&offset=2');
   assert.equal(M.desktopCaptureTimestamp(1234),1234);assert.equal(M.desktopCaptureTimestamp('1234'),null);
   assert.equal(M.desktopOffset(12),12);assert.equal(M.desktopOffset(-1),null);
   assert.deepEqual(M.desktopSnapshot({id:1,video_id:ID,title:'x',captured_at:1234,offset:2,source:'evil',media:'/media/x'}),

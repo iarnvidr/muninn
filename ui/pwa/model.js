@@ -90,7 +90,7 @@
     const query = new URLSearchParams();
     for (const key of allowed) {
       const value = values && values[key];
-      if (value !== undefined && /^(0|[1-9]\\d*)$/.test(String(value))) query.set(key, String(value));
+      if (value !== undefined && (key === 'kind' ? /^[A-Za-z0-9_-]+$/.test(String(value)) : /^(0|[1-9]\d*)$/.test(String(value)))) query.set(key, String(value));
     }
     return query.toString();
   };
