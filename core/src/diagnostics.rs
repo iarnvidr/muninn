@@ -165,7 +165,7 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
                         continue;
                     }
                     if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        events.push(scrub(v, &secrets, &home));
+                        events.push(v);
                     }
                 }
             }
@@ -173,6 +173,29 @@ pub fn export_with_build(data_dir: &Path, output: &Path, build: Option<Value>) -
             Err(_) => warnings.push(format!("Could not read {name}")),
         }
     }
+    let joined = crate::stall_join::join_stalls_to_ranges(&events);
+    for (index, candidate) in joined {
+        let Some(event) = events.get_mut(index) else {
+            continue;
+        };
+        let annotation = candidate.map_or(Value::Null, |candidate| {
+            json!({
+                "basis": "server_side_candidate",
+                "age_ms": candidate.age_ms,
+                "method": candidate.method,
+                "status": candidate.status,
+                "range": candidate.range,
+                "advertised_length": candidate.advertised_length,
+            })
+        });
+        if let Some(data) = event.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert("last_range_response".into(), annotation);
+        }
+    }
+    events = events
+        .into_iter()
+        .map(|event| scrub(event, &secrets, &home))
+        .collect();
     let mut database = json!({});
     let mut probe_candidates = Vec::new();
     let db_path = data_dir.join("db/video.sqlite");
@@ -394,6 +417,49 @@ echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
             std::fs::read_to_string(hit_count).unwrap().lines().count(),
             1
         );
+    }
+
+    #[test]
+    fn export_joins_stalls_to_recent_exact_entry_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let served = json!({"ts":1000,"event":"media.served","data":{"entry_id":"entry-a","method":"GET","status":206,"range":"bytes=0-9","content_length":"10","url":"https://private.test/video","path":"/private/video","headers":{"Range":"bytes=0-9"}}});
+        let stall = |ts, entry| json!({"ts":ts,"event":"ui.playback.state","data":{"message":format!(r#"{{"reason":"stalled","entry_id":"{entry}"}}"#)}});
+        std::fs::write(
+            logs.join("muninn.previous.jsonl"),
+            served.to_string() + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            logs.join("muninn.jsonl"),
+            stall(1100, "entry-a").to_string() + "\n" + &stall(1200, "entry-b").to_string() + "\n",
+        )
+        .unwrap();
+        let output = dir.path().join("joined.zip");
+        export(dir.path(), &output).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
+        let mut logs_json = String::new();
+        archive
+            .by_name("logs.json")
+            .unwrap()
+            .read_to_string(&mut logs_json)
+            .unwrap();
+        let events: Vec<Value> = serde_json::from_str(&logs_json).unwrap();
+        let joined = events.iter().find(|event| event["ts"] == 1100).unwrap();
+        assert_eq!(
+            joined["data"]["last_range_response"]["basis"],
+            "server_side_candidate"
+        );
+        assert_eq!(joined["data"]["last_range_response"]["age_ms"], 100);
+        assert!(
+            events.iter().find(|event| event["ts"] == 1200).unwrap()["data"]["last_range_response"]
+                .is_null()
+        );
+        let annotation = joined["data"]["last_range_response"].to_string();
+        for forbidden in ["private.test", "/private/video", "headers", "url", "path"] {
+            assert!(!annotation.contains(forbidden));
+        }
     }
 
     #[test]
