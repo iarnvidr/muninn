@@ -375,7 +375,7 @@ fn get_following_redirects(
 
 #[allow(dead_code)]
 fn redirect_error(message: &str) -> ureq::Error {
-    ureq::Error::Transport(ureq::Transport::new(message))
+    ureq::Error::from(std::io::Error::new(std::io::ErrorKind::Other, message))
 }
 
 #[allow(dead_code)]
@@ -1807,6 +1807,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     fn target_server(expected_host: &str, expected_path: &str) -> (String, Arc<Mutex<Vec<String>>>) {
         use std::io::{Read as _, Write as _};
+        let expected_host = expected_host.to_string();
+        let expected_path = expected_path.to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new())); let saved = seen.clone();
@@ -1830,6 +1832,11 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let (response, final_url) = get_following_redirects(&format!("{base}/start"), &[("User-Agent".into(), "fixture-agent".into())], "bytes=0-0", 5).unwrap();
         assert_eq!(response.status(), 206); assert_eq!(final_url, target);
+    }
+
+    #[test]
+    fn redirect_errors_are_transport_errors() {
+        assert!(matches!(redirect_error("maximum redirect hops exceeded"), ureq::Error::Transport(_)));
     }
 
     #[test]
