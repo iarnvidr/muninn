@@ -1507,6 +1507,7 @@ mod tests {
             url: format!("http://{upstream_addr}/"),
             headers: vec![],
             len: 6,
+            cookies: None,
             first_byte: None,
         };
         h.core
