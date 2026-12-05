@@ -11,7 +11,7 @@ proxy setup. Sign in to <your-sso-provider> once, then use the PWA.
 3. Your YouTube session stays on the desktop; it is not copied to the gateway.
 4. The PWA reads the desktop's captured Home and Subscriptions snapshots.
 5. It reaches the desktop through the gateway over your private network.
-6. The gateway plays requested videos itself; playback needs no desktop session.
+6. The gateway proxies desktop metadata and thumbnails only; video playback uses the gateway’s server-side YouTube path, not the desktop listener or its session.
 
 ## What must be enabled
 
@@ -43,7 +43,8 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
 
    Save the following as `~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
    Replace the address and username placeholders with your values; these settings
-   contain no secrets.
+   contain no secrets. This single agent sets all four variables. Quoting preserves
+   spaces in the token path.
 
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -53,28 +54,19 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
      <key>Label</key><string>io.muninn.desktop-remote-env</string>
      <key>ProgramArguments</key>
      <array>
-       <string>/bin/launchctl</string>
-       <string>setenv</string>
-       <string>MUNINN_DESKTOP_REMOTE</string>
-       <string>bridge</string>
+       <string>/bin/sh</string><string>-c</string>
+       <string>/bin/launchctl setenv MUNINN_DESKTOP_REMOTE bridge; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_BIND '&lt;desktop-tailnet-IP&gt;:47875'; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_HOST '&lt;desktop-tailnet-IP&gt;:47875'; /bin/launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE '/Users/&lt;you&gt;/Library/Application Support/Muninn/desktop-remote-token'</string>
      </array>
      <key>RunAtLoad</key><true/>
    </dict>
    </plist>
    ```
 
-   Create one plist per variable, using the corresponding variable name and
-   value as the final two `<string>` arguments after `setenv`. For example, the
-   token-file plist uses `MUNINN_DESKTOP_REMOTE_TOKEN_FILE` followed by
-   `/Users/<you>/Library/Application Support/Muninn/desktop-remote-token`.
-   This avoids shell parsing of paths containing spaces. These plists only run
-   `launchctl setenv`; they set the user launchd environment and do not launch
-   or restart Muninn. Load each agent with
-   `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
-   Verify each setting with `launchctl getenv NAME`, substituting the variable
-   name (for example, `launchctl getenv MUNINN_DESKTOP_REMOTE`). Then quit Muninn
-   completely and reopen it from the Dock or Finder (not from a shell), so it
-   inherits the user launchd environment.
+   Load it with `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
+   Verify each setting with `launchctl getenv NAME`, substituting each variable
+   name. This agent sets the user launchd environment; it does not launch or
+   restart Muninn. Quit Muninn completely and reopen it from the Dock or Finder
+   (not from a shell), so it inherits that environment.
 
 3. Configure the gateway deployment with:
 
@@ -114,8 +106,9 @@ there is no separate public status endpoint.
 ## Limits
 
 A sleeping desktop or closed Muninn app cannot provide fresh snapshots. Captures
-contain metadata; video playback is performed by the gateway and does not use
-the desktop's YouTube session. A YouTube bot-check encountered by the server while
+contain metadata; the gateway proxies desktop metadata and thumbnails only.
+Video playback uses the gateway's server-side YouTube path, not the desktop
+listener or its session. A YouTube bot-check encountered by the server while
 obtaining video is a separate server-side problem; refreshing the desktop capture
 will not necessarily resolve it.
 
