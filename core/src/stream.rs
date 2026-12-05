@@ -1889,8 +1889,10 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     #[test]
     fn without_the_headers_the_target_answers_403() {
         let (target, _) = target_server("", "");
-        let result = get_following_redirects(&target, &[], "bytes=0-0", 0).unwrap();
-        assert_eq!(result.0.status(), 403);
+        match get_following_redirects(&target, &[], "bytes=0-0", 0) {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected HTTP 403, got {other:?}"),
+        }
     }
 
     #[test]
