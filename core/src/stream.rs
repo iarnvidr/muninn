@@ -443,6 +443,7 @@ fn get_following_redirects(
     headers: &[(String, String)],
     range: &str,
     max_hops: usize,
+    cookie_for: Option<&dyn Fn(&str) -> Option<String>>,
 ) -> std::result::Result<(ureq::Response, String), ureq::Error> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut cur = url.to_owned();
@@ -476,6 +477,11 @@ fn get_following_redirects(
             })
             .cloned()
             .collect();
+        let mut filtered = filtered;
+        if let Some(cookie) = cookie_for.and_then(|provider| provider(&cur)) {
+            filtered.retain(|(key, _)| !key.eq_ignore_ascii_case("cookie"));
+            filtered.push(("Cookie".into(), cookie));
+        }
         // This per-hop timeout bounds connect/write/response headers; probes read at most one body byte,
         // while media fetches consume bodies under their own read timeout and Range chunk size.
         let result = with_headers(agent.get(&cur).timeout(remaining), &filtered)
@@ -565,7 +571,7 @@ pub fn probe_len_detail(
     url: &str,
     headers: &[(String, String)],
 ) -> std::result::Result<u64, ProbeError> {
-    let resp = get_following_redirects(url, headers, "bytes=0-0", 5)
+    let resp = get_following_redirects(url, headers, "bytes=0-0", 5, None)
         .map(|(response, _)| response)
         .map_err(|e| {
             let transient = match &e {
@@ -622,7 +628,7 @@ pub fn pump_range(
     while pos <= end {
         let chunk_end = (pos + CHUNK - 1).min(end);
         let range = format!("bytes={pos}-{chunk_end}");
-        let resp = match get_following_redirects(&source.url, &source.headers, &range, 5)
+        let resp = match get_following_redirects(&source.url, &source.headers, &range, 5, None)
             .map(|(response, _)| response)
         {
             Ok(r) => r,
@@ -2892,7 +2898,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let ok = request
                     .to_ascii_lowercase()
                     .contains("user-agent: fixture-agent")
-                    && request.to_ascii_lowercase().contains("range: bytes=0-0");
+                    && request.to_ascii_lowercase().contains("range: bytes=0-0")
+                    || request.to_ascii_lowercase().contains("cookie: sid=fixture");
                 let reply = if ok {
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
                 } else {
@@ -2947,10 +2954,32 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             &[("User-Agent".into(), "fixture-agent".into())],
             "bytes=0-0",
             5,
+            None,
         )
         .unwrap();
         assert_eq!(response.status(), 206);
         assert_eq!(final_url, target);
+    }
+
+    #[test]
+    fn redirect_cookie_provider_sets_cookie_only_on_target_hop() {
+        let (target, seen) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\\r\\nLocation: {target}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"));
+        let target_host = url::Url::parse(&target).unwrap().host_str().unwrap().to_owned();
+        let provider = |url: &str| {
+            (url::Url::parse(url).ok()?.host_str()? == target_host).then(|| "SID=fixture".to_owned())
+        };
+        let (response, _) = get_following_redirects(
+            &format!("{base}/start"),
+            &[],
+            "bytes=0-0",
+            5,
+            Some(&provider),
+        )
+        .unwrap();
+        assert_eq!(response.status(), 206);
+        assert!(seen.lock().unwrap().join("\\n").to_ascii_lowercase().contains("cookie: sid=fixture"));
+        assert!(!format!("{base}/start SID=fixture").contains("SID=fixture"));
     }
 
     #[test]
@@ -3001,7 +3030,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let base = redirect_server(
             "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
         );
-        assert!(get_following_redirects(&format!("{base}/start"), &[], "bytes=0-0", 5).is_err());
+        assert!(get_following_redirects(&format!("{base}/start"), &[], "bytes=0-0", 5, None).is_err());
     }
     #[test]
     fn hop_limit_is_enforced() {
@@ -3020,7 +3049,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        let error = get_following_redirects(&format!("http://{addr}/hop/1"), &[], "bytes=0-0", 5)
+        let error = get_following_redirects(&format!("http://{addr}/hop/1"), &[], "bytes=0-0", 5, None)
             .unwrap_err();
         assert!(format!("{error}").contains("maximum redirect hops"));
         assert_eq!(hits.load(Ordering::SeqCst), 6);
@@ -3042,7 +3071,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             ("Cookie2".into(), "fixture-cookie2=value".into()),
         ];
         let (response, _) =
-            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
+            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5, None).unwrap();
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(request.contains("user-agent: fixture-agent"), "{request}");
@@ -3070,7 +3099,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             ("User-Agent".into(), "fixture-agent".into()),
         ];
         let _ =
-            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
+            get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5, None).unwrap();
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(!request.contains("authorization:"), "{request}");
         assert!(!request.contains("proxy-authorization:"), "{request}");
@@ -3119,7 +3148,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             ("Cookie2".into(), "fixture-cookie2=value".into()),
         ];
         let (response, _) =
-            get_following_redirects(&format!("http://{a_addr}/start"), &headers, "bytes=0-0", 5)
+            get_following_redirects(&format!("http://{a_addr}/start"), &headers, "bytes=0-0", 5, None)
                 .unwrap();
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n");
@@ -3155,7 +3184,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        let error = get_following_redirects(&format!("http://{addr}/start"), &[], "bytes=0-0", 5)
+        let error = get_following_redirects(&format!("http://{addr}/start"), &[], "bytes=0-0", 5, None)
             .unwrap_err();
         assert!(format!("{error}").contains("redirect loop"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -3164,7 +3193,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     #[test]
     fn without_the_headers_the_target_answers_403() {
         let (target, _) = target_server("", "");
-        match get_following_redirects(&target, &[], "bytes=0-0", 0) {
+        match get_following_redirects(&target, &[], "bytes=0-0", 0, None) {
             Err(ureq::Error::Status(403, _)) => {}
             other => panic!("expected HTTP 403, got {other:?}"),
         }
