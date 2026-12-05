@@ -243,13 +243,14 @@
     const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'';
     if(state.snapshotKind!==kind||state.snapshotSource!==source){state.snapshot=null;state.snapshotKind=kind;state.snapshotSource=source;}
     const title=kind==='home'?'Home':'Subscriptions';
+    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&state.snapshotKind===kind&&state.snapshotSource===source;
     content.append(el('p','Checking captured '+title+'…','pwa-empty'));
     try {
       const query=new URLSearchParams({kind});if(source)query.set('source',source);
       const response=await fetch('/api/feeds/latest?'+query.toString(),{credentials:'same-origin',cache:'no-store'});
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
-      if(sequence!==snapshotPageSequence||state.view!==kind||state.snapshotKind!==kind||state.snapshotSource!==source)return;
+      if(!isCurrent())return;
       if(!data||!data.snapshot){state.snapshot=null;content.replaceChildren(el('p','No '+title+' capture is available. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));return;}
       state.snapshot=data.snapshot;
       content.replaceChildren();
@@ -265,11 +266,16 @@
       if(data.next_offset!=null){const next=button('More captured videos',async()=>{const snapshotId=String(data.snapshot.id),pageSequence=sequence;
         const token={kind,source,snapshotId,sequence:pageSequence};
         const page=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(data.next_offset)});if(source)page.set('source',source);
-        const result=await api('/api/feeds/latest?'+page.toString());
-        if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
-        for(const item of result.items||[]){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
+        try {
+          const result=await api('/api/feeds/latest?'+page.toString());
+          if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
+          for(const item of result.items||[]){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
+        } catch(error) {
+          if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
+          notice('Could not read the '+title+' capture: '+error.message,true);
+        }
       });content.append(next);}
-    } catch(error) {content.replaceChildren(el('p',navigator.onLine?'Could not read the '+title+' capture: '+error.message:'Muninn is unreachable. Connect to Muninn on your Mac to check the '+title+' capture.','pwa-empty'));}
+    } catch(error) {if(!isCurrent())return;content.replaceChildren(el('p',navigator.onLine?'Could not read the '+title+' capture: '+error.message:'Muninn is unreachable. Connect to Muninn on your Mac to check the '+title+' capture.','pwa-empty'));}
   }
   function renderFeeds() {
     const filters=$('#feed-filters');filters.replaceChildren();
