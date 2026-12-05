@@ -314,10 +314,9 @@ type MuninnCi {
     null
   }
 
-  # Report-only until the existing workspace formatting baseline is verified.
   pub lint: Void @check {
-    rustBase.withMountedDirectory("/input", workspaceSkeleton)
-      .withExec(["bash", "/run-rust.sh", "/input", "/cache", "bash", "-c", "cargo fmt --all --check || echo 'cargo fmt failed; report-only until baseline verification'"])
+    rustBase.withMountedDirectory("/input", desktopSource)
+      .withExec(["bash", "/run-rust.sh", "/input", "/cache", "bash", "-c", "cargo fmt --all --check"])
       .sync
     null
   }
