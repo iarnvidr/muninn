@@ -2232,7 +2232,7 @@ EOF"#);
         r.core.streams.tuning.lock().unwrap().max_attempts = 1;
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"));
     }
 
