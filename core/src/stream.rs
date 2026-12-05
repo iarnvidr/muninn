@@ -582,6 +582,7 @@ pub struct ProbeError {
     pub message: String,
     pub transient: bool,
     pub status: Option<u16>,
+    pub sent_jar_cookie: bool,
 }
 
 /// Learns the exact length with a one-byte range request.
@@ -598,10 +599,15 @@ pub fn probe_len_detail_with_cookies(
     cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
     now_seconds: i64,
 ) -> std::result::Result<u64, ProbeError> {
+    let sent_jar_cookie = std::cell::Cell::new(false);
     let provider = |hop: &str| {
-        cookies.and_then(|cookies| {
+        let header = cookies.and_then(|cookies| {
             crate::youtube_session::cookie_header_for(cookies, hop, now_seconds)
-        })
+        });
+        if header.is_some() {
+            sent_jar_cookie.set(true);
+        }
+        header
     };
     let resp = get_following_redirects(url, headers, "bytes=0-0", 5, Some(&provider))
         .map(|(response, _)| response)
@@ -627,6 +633,7 @@ pub fn probe_len_detail_with_cookies(
                 message: format!("probing stream length: {e}{redirect_note}"),
                 transient,
                 status,
+                sent_jar_cookie: sent_jar_cookie.get(),
             }
         })?;
     resp.header("content-range")
@@ -636,6 +643,7 @@ pub fn probe_len_detail_with_cookies(
             message: "the stream did not report its length".into(),
             transient: false,
             status: None,
+            sent_jar_cookie: sent_jar_cookie.get(),
         })
 }
 
@@ -1618,6 +1626,7 @@ impl Core {
                         job,
                         n,
                         false,
+                        e.sent_jar_cookie,
                         &current,
                         cookie_snapshot.map(|v| v.as_slice()),
                     );
@@ -1666,8 +1675,13 @@ impl Core {
                                     job,
                                     n,
                                     true,
+                                    e.sent_jar_cookie,
                                     &current,
-                                    cookie_snapshot.map(|v| v.as_slice()),
+                                    refreshed
+                                        .as_ref()
+                                        .and_then(|(_, cookies)| cookies.as_deref())
+                                        .or_else(|| cookie_snapshot.map(|v| v.as_ref()))
+                                        .map(|cookies| cookies.as_slice()),
                                 );
                             }
                             return Err(Failure::new(
@@ -1697,6 +1711,7 @@ impl Core {
             message: "the stream did not report its length".into(),
             transient: false,
             status: None,
+            sent_jar_cookie: false,
         });
         Err(Failure::new(FailureReason::LengthProbeFailed, e.message))
     }
@@ -1706,6 +1721,7 @@ impl Core {
         job: &StreamJob,
         probe_index: u32,
         refreshed: bool,
+        sent_jar_cookie: bool,
         stream: &ResolvedStream,
         cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
     ) {
@@ -1716,15 +1732,6 @@ impl Core {
             .unwrap_or("");
         let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(host);
         let host = host.split(':').next().unwrap_or(host);
-        let sent_jar_header = cookies
-            .and_then(|jar| {
-                crate::youtube_session::cookie_header_for(
-                    jar,
-                    &stream.url,
-                    self.now().div_euclid(1000),
-                )
-            })
-            .is_some();
         let headers: Vec<String> = stream
             .headers
             .iter()
@@ -1732,7 +1739,7 @@ impl Core {
             .collect();
         self.stream_event("warn", "source.probe_403", job, json!({
             "probe_index":probe_index, "refreshed":refreshed, "header_names":headers,
-            "range_present":true, "sent_jar_header":sent_jar_header || stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
+            "range_present":true, "sent_jar_header":sent_jar_cookie || stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
             "request_host":host, "protocol":stream.protocol, "ext":null,
             "format_id":stream.format_id, "has_clen":stream.has_clen
         }));
@@ -3074,6 +3081,71 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
 
     #[test]
+    fn probe_with_jar_cookie_succeeds_through_a_redirect() {
+        let (target, _) = target_server("", "", true);
+        let base = redirect_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let headers = vec![("User-Agent".into(), "fixture-agent".into())];
+        let cookies = [crate::youtube_session::YoutubeCookie {
+            domain: "127.0.0.1".into(),
+            path: "/".into(),
+            name: "SID".into(),
+            value: "fixture".into(),
+            secure: false,
+            http_only: false,
+            expires: None,
+        }];
+
+        assert_eq!(
+            probe_len_detail_with_cookies(&format!("{base}/start"), &headers, Some(&cookies), 1_000)
+                .unwrap(),
+            1000
+        );
+    }
+
+    #[test]
+    fn probe_without_the_jar_cookie_is_a_stale_403() {
+        let (target, _) = target_server("", "", true);
+        let base = redirect_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let headers = vec![("User-Agent".into(), "fixture-agent".into())];
+        let error = probe_len_detail_with_cookies(&format!("{base}/start"), &headers, None, 1_000)
+            .unwrap_err();
+
+        assert_eq!(error.status, Some(403));
+        assert!(is_stale_probe_url(&error));
+    }
+
+    #[test]
+    fn jar_cookie_for_another_domain_is_not_sent() {
+        let (target, _) = target_server("", "", true);
+        let base = redirect_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let headers = vec![("User-Agent".into(), "fixture-agent".into())];
+        let cookies = [crate::youtube_session::YoutubeCookie {
+            domain: "example.invalid".into(),
+            path: "/".into(),
+            name: "SID".into(),
+            value: "fixture".into(),
+            secure: false,
+            http_only: false,
+            expires: None,
+        }];
+        let error = probe_len_detail_with_cookies(
+            &format!("{base}/start"),
+            &headers,
+            Some(&cookies),
+            1_000,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.status, Some(403));
+    }
+
+    #[test]
     fn redirect_hop_resends_user_agent_and_range() {
         let (target, _) = target_server("", "", false);
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
@@ -3359,6 +3431,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             message: "transport failed with 403 in diagnostic".into(),
             transient: true,
             status: None,
+            sent_jar_cookie: false,
         };
         assert!(!is_stale_probe_url(&error));
     }
