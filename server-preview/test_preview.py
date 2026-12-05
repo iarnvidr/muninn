@@ -615,6 +615,47 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                     self.assert_security_headers(response, thumbnail=path.startswith("/thumb/"))
         self.assertEqual(self.calls, [])
 
+    async def test_desktop_query_is_allowlisted_per_route(self):
+        cases = (
+            ("GET", "/api/library", "limit=10&offset=2&kind=home&unknown=drop", "limit=10&offset=2"),
+            ("GET", "/api/entries", "state=complete&offset=3&kind=home", "state=complete&offset=3"),
+            ("GET", "/api/feeds", "kind=home&limit=25&offset=4&state=complete", "kind=home&limit=25&offset=4"),
+            ("GET", "/api/feeds/latest", "kind=subscriptions&offset=5&unknown=drop", "kind=subscriptions&offset=5"),
+            ("GET", "/api/feeds/12", "kind=home&limit=6&offset=1", "limit=6&offset=1"),
+            ("POST", "/api/search", "limit=10&kind=home", ""),
+            ("GET", "/thumb/abcdefghijk", "limit=10&cache=drop", ""),
+        )
+        for method, path, incoming, forwarded in cases:
+            with self.subTest(path=path):
+                thumbnail = path.startswith("/thumb/")
+                self.headers = {"Content-Type": "image/jpeg" if thumbnail else "application/json"}
+                self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if thumbnail else b'{"ok":true}']
+                async with self.client.request(method, f"/desktop{path}?{incoming}") as response:
+                    self.assertEqual(response.status, 200)
+                    await response.read()
+        self.assertEqual([(method, url.path, url.raw_query_string) for method, url, _ in self.calls],
+                         [(method, path, forwarded) for method, path, _, forwarded in cases])
+
+    async def test_desktop_query_rejects_credentials_before_upstream(self):
+        for method, path in (("GET", "/api/feeds"), ("POST", "/api/search"), ("GET", "/thumb/abcdefghijk")):
+            for name in ("token", "ACCESS_TOKEN", "%74oken", "%2574oken", "to%09ken", "key", "auth", "api-key",
+                         "Authorization", "client_secret", "accessToken", "X-Amz-Signature"):
+                with self.subTest(path=path, name=name):
+                    url = URL(f"/desktop{path}?limit=2&{name}=fixture", encoded=True)
+                    async with self.client.request(method, url) as response:
+                        self.assertEqual(response.status, 400)
+                        self.assertEqual(await response.text(), "Credential query parameters are not allowed")
+                        self.assert_security_headers(response, thumbnail=path.startswith("/thumb/"))
+        self.assertEqual(self.calls, [])
+
+    async def test_desktop_query_rejects_ambiguous_or_free_form_filters(self):
+        for query in ("kind=home&kind=search", "limit=fixture", "kind=home%26token%3Dfixture", "offset=-1"):
+            async with self.client.get("/desktop/api/feeds?" + query) as response:
+                self.assertEqual(response.status, 400)
+                self.assertEqual(await response.text(), "Invalid desktop query parameter")
+                self.assert_security_headers(response)
+        self.assertEqual(self.calls, [])
+
     def assert_security_headers(self, response, *, thumbnail=False):
         self.assertEqual(response.headers["Cache-Control"], "private, no-store" if thumbnail else "no-store")
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
@@ -639,6 +680,16 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.chunks = chunks
             await self.assert_unsafe_response("/desktop/api/entries")
+
+    async def test_json_rejects_browser_normalized_native_paths_and_queries_before_projection(self):
+        for reference in ("/h/a\tb12/index.m3u8", "/\rs/ab12\n/seg.ts", "/%09h/ab12/index.m3u8",
+                          "/play?to\r\nken=fixture", "/play?to%09ken=fixture", "/play?token=fixture"):
+            for metadata in ({"title": reference}, {reference: "value"}, {"url": reference},
+                             {"thumbnail": {"nested": [reference]}}):
+                self.chunks = [json.dumps({"items": [{"metadata": metadata}]}).encode()]
+                await self.assert_unsafe_response("/desktop/api/feeds/latest")
+        self.chunks = [json.dumps({"url": "clip.m3u8?token=fixture"}).encode()]
+        await self.assert_unsafe_response("/desktop/api/feeds/latest")
 
     async def test_json_rejects_the_configured_bearer_without_a_url_marker(self):
         for representation in (self.fixture, quote(self.fixture, safe=""), quote(self.fixture, safe="").lower(),
@@ -777,6 +828,38 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                     "Also [link removed] today",
                 ]},
             }]})
+
+    async def test_desktop_feed_scrubs_signed_relative_reference_names_and_values(self):
+        references = ("/art/cover?sig=fixture", "../cover?size=120&%73ignature=fixture",
+                      "cover.jpg?Expires=42#fragment", "?X-Amz-Credential=fixture",
+                      "/cover?size=120&Poli\tcy=fixture", "/art?x-signature=fixture")
+        keep = ("/art/cover?size=120", "cover.jpg?size=120#fragment", "/cover#fragment?sig=example")
+        self.chunks = [json.dumps({"metadata": {
+            "text": [f"See {reference} today" for reference in references] + list(keep),
+            "members": dict.fromkeys(references + keep, "fixture"),
+        }}).encode()]
+        async with self.client.get("/desktop/api/feeds/latest") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"metadata": {
+                "text": ["See [link removed] today"] * len(references) + list(keep),
+                "members": dict.fromkeys(keep, "fixture"),
+            }})
+
+    async def test_desktop_feed_scrubs_canonical_provider_names_and_values(self):
+        references = ("//%79outube.com/watch?v=abcdefghijk", "YOUTUBE。COM/watch?v=abcdefghijk",
+                      "//viewer@ｉ．ｙｔｉｍｇ．ｃｏｍ./art", "//%E2%80%8Byoutu.be/abcdefghijk",
+                      "i%2Eytimg%2ecom/art", "//yout\rube｡com:/watch?v=abcdefghijk")
+        keep = ("//notyoutube.com/art", "//youtube.com.example.org/art", "//other.com/artwork")
+        self.chunks = [json.dumps({"metadata": {
+            "text": [f"See {reference} today" for reference in references] + list(keep),
+            "members": dict.fromkeys(references + keep, "fixture"),
+        }}, ensure_ascii=False).encode()]
+        async with self.client.get("/desktop/api/feeds/latest") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"metadata": {
+                "text": ["See [link removed] today"] * len(references) + list(keep),
+                "members": dict.fromkeys(keep, "fixture"),
+            }})
 
     async def test_desktop_feed_validates_id_fields_by_format(self):
         signed_url = "https://p16-sign.tiktokcdn.com/example.jpeg?sig=fixture"
@@ -927,6 +1010,17 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 for key in self.headers.keys() - {"Content-Type", "Content-Length", "Cache-Control"}:
                     self.assertNotIn(key, response.headers)
                 self.assertEqual(self.calls[-1][1].path, "/thumb/abcdefghijk")
+
+    async def test_thumbnail_rejects_configured_bearer_across_chunks_before_sending_bytes(self):
+        bearer = self.fixture.encode("ascii")
+        # A complete one-pixel GIF, so the extra bytes follow its trailer.
+        gif = bytes.fromhex("47494638396101000100800000000000ffffff2c00000000010001000002024401003b")
+        for mime, signature in self.IMAGE_SIGNATURES.items():
+            with self.subTest(mime=mime):
+                self.headers = {"Content-Type": mime}
+                image = gif if mime == "image/gif" else signature + b"image bytes"
+                self.chunks = [image + bearer[:8], bearer[8:]]
+                await self.assert_unsafe_response("/desktop/thumb/abcdefghijk", thumbnail=True)
 
     async def test_thumbnail_non_success_returns_fixed_error_without_reading_upstream(self):
         self.headers = {"Content-Type": "image/jpeg", "Location": "https://example.test/elsewhere"}

@@ -56,20 +56,27 @@ The desktop allowlist is `GET /desktop/api/library`, `GET /desktop/api/entries`,
 `GET /desktop/api/feeds`, `GET /desktop/api/feeds/latest`,
 `GET /desktop/api/feeds/<n>`, `POST /desktop/api/search`, and
 `GET /desktop/thumb/<id>`. There is no desktop video-detail endpoint; playback
-stays on local Core.
+stays on local Core. The gateway forwards `limit` and `offset` only for library,
+entries, and feed reads, `state` only for entries, and `kind` only for the feed
+list and latest feed. Unknown query parameters are dropped; credential query
+names, duplicate filters, and values outside the allowed filter syntax get a
+400 before the gateway contacts the desktop.
 
 The gateway checks JSON up to 1 MiB and strips provider source and artwork
 fields. It drops JSON members whose names contain HTTP(S) links, scheme-less
-provider links, or signed URLs, and replaces those links in metadata text with
-`[link removed]` without changing IDs. It generates thumbnail links only for
-11-character YouTube IDs without the `tt_` prefix. For TikTok and other
-unsupported IDs, the PWA shows a placeholder.
+provider links (including browser-normalized hostnames), or signed URLs
+(including relative references). It replaces those links in metadata text with
+`[link removed]` without changing IDs, and rejects native credential markers
+in decoded names and values even after browser URL whitespace removal. It
+generates thumbnail links only for 11-character YouTube IDs without the `tt_`
+prefix. For TikTok and other unsupported IDs, the PWA shows a placeholder.
 
 Desktop thumbnails are limited to 2 MiB. The gateway checks that successful
 responses have a JPEG, PNG, WebP, or GIF signature matching the declared image
-type before sending any bytes. It does not forward upstream metadata headers
-or non-success response bodies. It does not decode or remove embedded image
-metadata.
+type and do not contain the literal desktop bearer before sending any bytes.
+It does not forward upstream metadata headers or non-success response bodies.
+It does not decode images or remove embedded metadata or trailing bytes, so
+other metadata may still be present.
 
 Offline tests verify a library GET and search POST on the wire against a fake
 upstream that returns 404 for unknown paths. Verify both operations end to end

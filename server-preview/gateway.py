@@ -13,8 +13,9 @@ import shutil
 import socket
 import stat
 from pathlib import Path
-from urllib.parse import quote, unquote_to_bytes, urlsplit
+from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError, DummyCookieJar
+from idna import uts46_remap  # Required by yarl; Python's built-in codec uses older IDNA rules.
 from yarl import URL
 from browser import Browser
 from thumbnails import CDN_DOMAINS, PublicResolver, TIKTOK_ID, MAX_COVER_BYTES, image_type, remember_covers
@@ -298,6 +299,25 @@ DESKTOP_ROUTES = re.compile(
     rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?)|thumb/{VIDEO_ID})"
     r"|POST /api/search"
 )
+# Match the desktop bridge's public filters. Never relay free-form values,
+# even under an allowed name, or give unknown parameters upstream semantics.
+DESKTOP_PAGE_QUERY = dict.fromkeys(("limit", "offset"), re.compile(r"[0-9]{1,7}"))
+DESKTOP_FEED_QUERY = {
+    **DESKTOP_PAGE_QUERY,
+    "kind": re.compile(r"home|subscriptions|search|related|channel|other|"
+                       r"tiktok-(?:for-you|following|profile|search|related)"),
+}
+DESKTOP_QUERY_FIELDS = {
+    "/api/library": DESKTOP_PAGE_QUERY,
+    "/api/entries": {**DESKTOP_PAGE_QUERY, "state": re.compile(r"(?:complete|partial|protected|speculative)?")},
+    "/api/feeds": DESKTOP_FEED_QUERY,
+    "/api/feeds/latest": DESKTOP_FEED_QUERY,
+}
+DESKTOP_CREDENTIAL_QUERY_NAME = re.compile(
+    r"(?:^|[^a-z0-9])(?:(?:access|refresh|auth|id|session)?token|(?:api|access)?key|"
+    r"auth|authorization|bearer|credentials?|secret|password|passwd|cookie|session(?:id)?|"
+    r"signature|sig|jwt|oauth|policy|x-(?:amz|goog)-[a-z0-9_-]+)(?:$|[^a-z0-9])",
+)
 DESKTOP_JSON_MIME = re.compile(r"application/json(?:[ \t]*;[ \t]*charset=utf-8)?", re.IGNORECASE | re.ASCII)
 DESKTOP_IMAGE_MIMES = {mime: mime for mime in ("image/jpeg", "image/png", "image/webp", "image/gif")}
 DESKTOP_PRIVATE_URL_FIELDS = {"source_url", "thumbnail", "thumb", "thumb_url", "cover", "cover_url", "avatar"}
@@ -306,24 +326,31 @@ DESKTOP_URL_LINE_WHITESPACE = str.maketrans("", "", "\t\r\n")
 DESKTOP_URL_LEADING_SPACE = "".join(map(chr, range(33)))
 DESKTOP_HTTP_SCHEME = r"https?:"
 DESKTOP_TEXT_URL_CHARS = r'[^\s\x00-\x1f\x7f<>"]'
-DESKTOP_HOST_LABEL = r"[^\W_](?:[^\W_]|-){0,62}"
+DESKTOP_HOST_CHAR = r"[a-zA-Z0-9_.%\x2d]|[^\x00-\x7f\s]"
+DESKTOP_HOST_DOT = r"[.\u3002\uff0e\uff61]|%2e|%e3%80%82|%ef%bc%8e|%ef%bd%a1"
 DESKTOP_TEXT_URL = re.compile(
     # Browsers accept special-scheme URLs without a literal :// delimiter.
     rf'{DESKTOP_HTTP_SCHEME}{DESKTOP_TEXT_URL_CHARS}+'
-    # Without a scheme or slashes, require a dotted hostname.
     rf'|(?:(?<![/\x5c])[/\x5c]{{2,}}(?:[^\s\x00-\x1f\x7f/\x5c?#<>"]*@)?'
-    rf'|(?<![\w./@-])(?={DESKTOP_HOST_LABEL}\.[^\W_]))'
-    rf'(?P<host>\[[0-9a-f:.]+\]|(?:{DESKTOP_HOST_LABEL}\.)*{DESKTOP_HOST_LABEL})'
+    rf'(?P<network_host>\[[0-9a-f:.]+\]|(?:{DESKTOP_HOST_CHAR})+)'
+    # Without a scheme or slashes, require a dotted hostname. Include URL
+    # host escapes and Unicode dot variants so they reach canonicalization.
+    rf'|(?<![/@\x5c]|{DESKTOP_HOST_CHAR})(?=(?:{DESKTOP_HOST_CHAR})*?(?:{DESKTOP_HOST_DOT})(?:{DESKTOP_HOST_CHAR}))'
+    rf'(?P<bare_host>(?:{DESKTOP_HOST_CHAR})+))'
     # Match a path, query, fragment, or the end of the authority token.
-    rf'\.?(?::[0-9]+)?(?:[/?#\x5c]{DESKTOP_TEXT_URL_CHARS}*|(?![\w.@:%-]))',
+    rf'(?::[0-9]*)?(?:[/?#\x5c]{DESKTOP_TEXT_URL_CHARS}*|(?![\w.@:%-]))',
     re.IGNORECASE,
+)
+DESKTOP_TEXT_QUERY_URL = re.compile(
+    rf'(?<!{DESKTOP_TEXT_URL_CHARS})[^\s\x00-\x1f\x7f<>"?#]*\?{DESKTOP_TEXT_URL_CHARS}*'
 )
 DESKTOP_EMBEDDED_HTTP = re.compile(DESKTOP_HTTP_SCHEME, re.IGNORECASE | re.ASCII)
 DESKTOP_PROVIDER_DOMAINS = (
     "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com", "tiktok.com",
 ) + CDN_DOMAINS
 DESKTOP_SIGNED_QUERY = re.compile(
-    rb"(?:^|[&;])(?:sig(?:nature)?|expires?|token|key|x-amz-[a-z0-9_-]+|policy)(?:=|[&;]|$)", re.IGNORECASE,
+    rb"(?:^|[&;])(?:(?:x-)?(?:sig(?:nature)?|expires?)|(?:access[_-])?token|key|"
+    rb"x-(?:amz|goog)-[a-z0-9_-]+|policy)(?:=|[&;]|$)", re.IGNORECASE,
 )
 DESKTOP_BODY_LIMIT = 1024 * 1024
 DESKTOP_THUMBNAIL_LIMIT = 2 * 1024 * 1024
@@ -343,6 +370,25 @@ def desktop_path(method, raw_path):
         if DESKTOP_ROUTES.fullmatch(f"{method} {path}"):
             return path
     return None
+
+
+def desktop_query(request, path):
+    allowed = DESKTOP_QUERY_FIELDS.get(path)
+    if allowed is None:
+        allowed = DESKTOP_PAGE_QUERY if path.startswith("/api/feeds/") else {}
+    query = {}
+    for name, value in request.query.items():
+        # aiohttp already decoded the name. Reject nested escapes and URL
+        # line whitespace variants as well, but allowlist only exact names.
+        candidate = unquote(name).translate(DESKTOP_URL_LINE_WHITESPACE).lower()
+        if DESKTOP_CREDENTIAL_QUERY_NAME.search(candidate):
+            raise web.HTTPBadRequest(text="Credential query parameters are not allowed")
+        pattern = allowed.get(name)
+        if pattern is not None:
+            if name in query or not pattern.fullmatch(value):
+                raise web.HTTPBadRequest(text="Invalid desktop query parameter")
+            query[name] = value
+    return query
 
 
 def connection_fields(headers):
@@ -376,40 +422,75 @@ async def bounded_desktop_body(upstream, limit):
 async def checked_desktop_body(upstream, bearer):
     body = await bounded_desktop_body(upstream, DESKTOP_BODY_LIMIT)
     # Still reject credentials and native paths before projection. A bare
-    # token= parameter can belong to a provider URL; check for it again after
-    # display URLs have been removed.
+    # token= parameter can belong to a provider URL; disambiguate on decoded
+    # JSON text below, then recheck the complete projected response.
     if unsafe_desktop_body(body, bearer, check_token_query=False):
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     return body
 
 
-async def checked_desktop_thumbnail(upstream, mime):
+async def checked_desktop_thumbnail(upstream, mime, bearer):
     body = await bounded_desktop_body(upstream, DESKTOP_THUMBNAIL_LIMIT)
     if mime == "image/gif":
         valid = body.startswith((b"GIF87a", b"GIF89a"))
     else:
         valid = image_type(body, mime) == mime
-    if not valid:
+    if not valid or bearer.encode("ascii") in body:
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     # Do not relay upstream metadata headers. The signature check does not
     # decode the image or strip metadata embedded in its bytes.
     return body
 
 
-def desktop_text_url_spans(value):
+def desktop_provider_host(host):
+    # Special-scheme hosts are percent-decoded and mapped with UTS #46 before
+    # comparison. We only need the ASCII suffix, not DNS validation or lookup.
+    try:
+        host = unquote_to_bytes(host).decode("utf-8")
+        if not host.isascii():
+            host = uts46_remap(host, std3_rules=False)
+    except UnicodeError:
+        return False
+    host = host.lower().removesuffix(".")
+    return any(host == domain or host.endswith("." + domain) for domain in DESKTOP_PROVIDER_DOMAINS)
+
+
+def desktop_signed_url(url):
+    query = url.partition("#")[0].partition("?")[2]
+    return DESKTOP_SIGNED_QUERY.search(unquote_to_bytes(query)) is not None
+
+
+def desktop_authority_url_spans(value):
     for match in DESKTOP_TEXT_URL.finditer(value):
         url = match[0]
-        host = match["host"]
+        host = match["network_host"] or match["bare_host"]
         # An absolute link can also be embedded in the path or query of a
         # scheme-less link. Remove the whole reference in that case.
         if host is None or DESKTOP_EMBEDDED_HTTP.search(url):
             yield match.span()
             continue
-        host = host.lower()
-        query = url.partition("?")[2].partition("#")[0]
-        if (any(host == domain or host.endswith("." + domain) for domain in DESKTOP_PROVIDER_DOMAINS)
-                or DESKTOP_SIGNED_QUERY.search(unquote_to_bytes(query))):
+        if desktop_provider_host(host) or desktop_signed_url(url):
             yield match.span()
+
+
+def desktop_text_url_spans(value):
+    yield from desktop_authority_url_spans(value)
+    for match in DESKTOP_TEXT_QUERY_URL.finditer(value):
+        if desktop_signed_url(match[0]):
+            yield match.span()
+
+
+def merged_desktop_spans(spans):
+    start = end = 0
+    for next_start, next_end in sorted(spans):
+        if next_start >= end:
+            if end > start:
+                yield start, end
+            start, end = next_start, next_end
+        else:
+            end = max(end, next_end)
+    if end > start:
+        yield start, end
 
 
 def desktop_text_redactions(value):
@@ -431,22 +512,49 @@ def desktop_text_redactions(value):
         return index + offset
 
     # Translate only the matched spans back, not the surrounding display text.
-    for start, end in desktop_text_url_spans(normalized):
+    for start, end in merged_desktop_spans(desktop_text_url_spans(normalized)):
         yield original_index(start), original_index(end - 1) + 1
 
 
-def scrub_desktop_text(value):
-    spans = sorted(desktop_text_redactions(value))
-    if not spans:
-        return value
+def redact_desktop_spans(value, spans):
     parts = []
     last_end = 0
-    for start, end in spans:
-        if start >= last_end:
-            parts.extend((value[last_end:start], "[link removed]"))
-        last_end = max(last_end, end)
+    for start, end in merged_desktop_spans(spans):
+        parts.extend((value[last_end:start], "[link removed]"))
+        last_end = end
+    if not parts:
+        return value
     parts.append(value[last_end:])
     return "".join(parts)
+
+
+def decoded_desktop_url_bytes(value):
+    return unquote_to_bytes(value.translate(DESKTOP_URL_LINE_WHITESPACE)).translate(None, b"\t\r\n")
+
+
+def validate_desktop_json_text(value, *, url_field=False):
+    if isinstance(value, str):
+        candidate = decoded_desktop_url_bytes(value)
+        if DESKTOP_TOKEN_SHAPE.search(candidate):
+            raise ValueError("Native desktop credential marker")
+        if DESKTOP_TOKEN_QUERY.search(candidate):
+            if url_field:
+                raise ValueError("Tokenized desktop URL")
+            # Keep scrubbing already-recognized signed authority links in
+            # display text, but don't let new redactions hide native relative
+            # token queries or ones formed by browser whitespace removal.
+            spans = ((start, end) for start, end in desktop_authority_url_spans(value)
+                     if DESKTOP_TOKEN_QUERY.search(unquote_to_bytes(value[start:end])))
+            remaining = redact_desktop_spans(value, spans)
+            if DESKTOP_TOKEN_QUERY.search(decoded_desktop_url_bytes(remaining)):
+                raise ValueError("Tokenized desktop URL")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            validate_desktop_json_text(key)
+            validate_desktop_json_text(item, url_field=key == "url")
+    elif isinstance(value, list):
+        for item in value:
+            validate_desktop_json_text(item)
 
 
 def valid_desktop_id(key, item, *, search, record, feed_snapshot):
@@ -479,7 +587,7 @@ def valid_desktop_id(key, item, *, search, record, feed_snapshot):
 
 def project_desktop_json(value, *, search, feed_snapshot=False):
     if isinstance(value, str):
-        return scrub_desktop_text(value)
+        return redact_desktop_spans(value, desktop_text_redactions(value))
     if isinstance(value, list):
         return [project_desktop_json(item, search=search, feed_snapshot=feed_snapshot) for item in value]
     if not isinstance(value, dict):
@@ -497,9 +605,6 @@ def project_desktop_json(value, *, search, feed_snapshot=False):
             # Browsers ignore URL line whitespace and leading C0 controls.
             candidate = item.translate(DESKTOP_URL_LINE_WHITESPACE).lstrip(DESKTOP_URL_LEADING_SPACE)
             if DESKTOP_EXTERNAL_URL.match(candidate):
-                # Keep rejecting native-style tokenized links in URL fields.
-                if DESKTOP_TOKEN_QUERY.search(unquote_to_bytes(candidate)):
-                    raise ValueError("Tokenized desktop URL")
                 continue
         projected[key] = project_desktop_json(item, search=search)
     video_id = projected.get("video_id")
@@ -519,6 +624,7 @@ def reject_json_constant(_):
 def desktop_json_response_body(body, bearer, *, search, feed_snapshot=False):
     try:
         value = json.loads(body.decode("utf-8"), parse_constant=reject_json_constant)
+        validate_desktop_json_text(value)
         projected = project_desktop_json(value, search=search, feed_snapshot=feed_snapshot)
         body = json.dumps(projected, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, RecursionError):
@@ -581,7 +687,7 @@ async def proxy(request):
 
 
 async def proxy_desktop(request, path):
-    url = URL(request.app["desktop_url"]).with_path(path).with_query(request.query)
+    url = URL(request.app["desktop_url"]).with_path(path).with_query(desktop_query(request, path))
     bearer = request.app["desktop_token"]
     thumbnail = path.startswith("/thumb/")
     search = path == "/api/search"
@@ -616,7 +722,7 @@ async def proxy_desktop(request, path):
                 if upstream.status >= 500:
                     raise web.HTTPServiceUnavailable(text=DESKTOP_UNAVAILABLE)
                 if thumbnail:
-                    body = await checked_desktop_thumbnail(upstream, response_headers["Content-Type"])
+                    body = await checked_desktop_thumbnail(upstream, response_headers["Content-Type"], bearer)
                 else:
                     body = await checked_desktop_body(upstream, bearer)
                     body = desktop_json_response_body(body, bearer, search=search, feed_snapshot=feed_snapshot)
