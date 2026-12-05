@@ -62,10 +62,13 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
    </plist>
    ```
 
-   Load the agent with `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
+   This plist only runs `launchctl setenv`; it sets the user launchd environment
+   and does not launch or restart Muninn. Load the agent with
+   `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
    Verify each setting with `launchctl getenv NAME`, substituting the variable
-   name (for example, `launchctl getenv MUNINN_DESKTOP_REMOTE`). Quit Muninn
-   completely and relaunch it afterwards so it inherits the launch-agent environment.
+   name (for example, `launchctl getenv MUNINN_DESKTOP_REMOTE`). Then quit Muninn
+   completely and reopen it from the Dock or Finder (not from a shell), so it
+   inherits the user launchd environment.
 
 3. Configure the gateway deployment with:
 
@@ -87,8 +90,12 @@ there is no separate public status endpoint.
 
 ## What you see
 
-- The PWA reports when no Home or Subscriptions capture exists, or when a
-  capture contains no items: “No items in this capture. Open Muninn on your Mac to refresh <Home|Subscriptions>.” The latter is distinct from a missing snapshot.
+- If no Home or Subscriptions snapshot exists, the PWA displays exactly:
+  “No <Home|Subscriptions> capture is available. Open Muninn on your Mac to
+  refresh <Home|Subscriptions>.”
+- If a snapshot exists but contains no items, it displays exactly: “No items in
+  this capture. Open Muninn on your Mac to refresh <Home|Subscriptions>.” This
+  empty-capture message is distinct from the missing-snapshot message.
 - If the PWA cannot reach Muninn while offline, it reports that Muninn is
   unreachable and asks you to connect to Muninn on your Mac to check the
   relevant capture. Wake the desktop, check its network connection and listener,
