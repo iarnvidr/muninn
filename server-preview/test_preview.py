@@ -553,23 +553,36 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         cases = (
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42"}, "42"),
             ("/desktop/api/feeds/12", 200, {"X-Next-Offset": "1000000"}, "1000000"),
+            ("/desktop/api/feeds/0012", 200, {"X-Next-Offset": "00042"}, "42"),
+            ("/desktop/api/library", 200, {"X-Next-Offset": "2"}, "2"),
+            ("/desktop/api/entries", 200, {"X-Next-Offset": "3"}, "3"),
+            ("/desktop/api/feeds/latest", 200, {}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "9" * 5000}, None),
+            ("/desktop/api/search", 200, {"X-Next-Offset": "2"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Other": "private"}, None),
             ("/desktop/api/feeds", 200, {"X-Next-Offset": "1"}, "1"),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1000001"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1x"}, None),
             ("/desktop/api/feeds/latest", 200, CIMultiDict([("X-Next-Offset", "1"), ("X-Next-Offset", "2")]), None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "2", "Connection": "X-Next-Offset"}, None),
-            ("/desktop/api/library", 200, {"X-Next-Offset": "2"}, None),
             ("/desktop/thumb/abcdefghijk", 200, {"Content-Type": "image/jpeg", "X-Next-Offset": "2"}, None),
             ("/desktop/api/feeds/latest", 503, {"X-Next-Offset": "2"}, None),
         )
         for path, status, headers, expected in cases:
             with self.subTest(path=path, status=status, headers=dict(headers)):
                 self.status = status
-                self.headers = headers
+                self.headers = CIMultiDict(headers)
+                if "/thumb/" not in path:
+                    self.headers.setdefault("Content-Type", "application/json")
                 self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if "/thumb/" in path else b"{}"]
                 async with self.client.get(path) as response:
-                    self.assertEqual(response.headers.get("X-Next-Offset"), expected)
+                    self.assertEqual(response.status, 503 if status == 503 else 200)
+                    self.assertEqual(await response.read(), DESKTOP_UNAVAILABLE.encode() if status == 503 else b"{}")
+                    cursors = response.headers.getall("X-Next-Offset", [])
+                    self.assertEqual(cursors, [expected] if expected is not None else [])
+                    if path == "/desktop/api/feeds/latest" and headers == {"X-Other": "private"}:
+                        self.assertNotIn("X-Other", response.headers)
 
     async def test_desktop_adapter_headers_on_the_wire(self):
         calls = []

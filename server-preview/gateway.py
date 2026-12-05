@@ -721,13 +721,17 @@ async def proxy_desktop(request, path):
                 response_headers = desktop_response_headers(upstream, thumbnail=thumbnail)
                 if (not thumbnail and 200 <= upstream.status < 300
                         and (path == "/api/feeds" or path == "/api/feeds/latest"
-                             or re.fullmatch(r"/api/feeds/[1-9][0-9]*", path))):
+                             or path in {"/api/library", "/api/entries"}
+                             or re.fullmatch(r"/api/feeds/[0-9]+", path))):
                     offsets = upstream.headers.getall("X-Next-Offset", [])
-                    if (len(offsets) == 1 and "x-next-offset" not in connection_fields(upstream.headers)
-                            and re.fullmatch(r"[0-9]+", offsets[0].strip())):
-                        offset = int(offsets[0].strip())
-                        if 1 <= offset <= 1_000_000:
-                            response_headers["X-Next-Offset"] = str(offset)
+                    if len(offsets) == 1 and "x-next-offset" not in connection_fields(upstream.headers):
+                        raw_offset = offsets[0].strip(" \\t")
+                        if re.fullmatch(r"[0-9]+", raw_offset):
+                            significant = raw_offset.lstrip("0")
+                            if significant and len(significant) <= 7:
+                                offset = int(significant)
+                                if 1 <= offset <= 1_000_000:
+                                    response_headers["X-Next-Offset"] = str(offset)
                 if upstream.status >= 500:
                     raise web.HTTPServiceUnavailable(text=DESKTOP_UNAVAILABLE)
                 if thumbnail:
