@@ -351,10 +351,16 @@ fn get_following_redirects(
     range: &str,
     max_hops: usize,
 ) -> std::result::Result<(ureq::Response, String), ureq::Error> {
-    let agent = no_redirect_agent();
+    let deadline = Instant::now() + Duration::from_secs(30);
     let first_host = url.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_ascii_lowercase());
     let mut cur = url.to_owned();
     for hop in 0..=max_hops {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(redirect_error("redirect request deadline exhausted")); }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(remaining.min(Duration::from_secs(15)))
+            .timeout_read(remaining.min(Duration::from_secs(30)))
+            .redirects(0).build();
         let host = cur.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_ascii_lowercase());
         let filtered: Vec<(String, String)> = headers.iter().filter(|(k, _)| {
             !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length")
@@ -382,15 +388,24 @@ fn redirect_error(message: &str) -> ureq::Error {
 
 #[allow(dead_code)]
 fn resolve_redirect(base: &str, location: &str) -> Option<String> {
-    if location.starts_with("http://") || location.starts_with("https://") { return Some(location.to_owned()); }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        if base.starts_with("https://") && location.starts_with("http://") { return None; }
+        return Some(location.to_owned());
+    }
     if location.contains("://") { return None; }
     let (scheme, rest) = base.split_once("://")?;
     let authority = rest.split('/').next()?;
     let origin = format!("{scheme}://{authority}");
-    if location.starts_with('/') { return Some(format!("{origin}{location}")); }
     let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
-    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    Some(format!("{origin}{dir}/{location}"))
+    let resolved = if location.starts_with('/') { location.to_owned() } else {
+        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        format!("{dir}/{location}")
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in resolved.split('/') {
+        match segment { "" | "." => {}, ".." => { segments.pop(); }, _ => segments.push(segment) }
+    }
+    Some(format!("{origin}/{}", segments.join("/")))
 }
 
 fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::Request {
@@ -1864,7 +1879,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert_eq!(bytes, b"x");
 
         let (target, _) = target_server("", "");
-        let base = redirect_server(format!("HTTP/1.1 302 Found\\r\\nLocation: {target}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"));
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let error = probe_len_detail(&format!("{base}/start"), &[]).unwrap_err();
         assert_eq!(error.status, Some(403));
         assert!(is_stale_probe_url(&error));
@@ -1885,7 +1900,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn relative_location_is_resolved() {
-        assert_eq!(resolve_redirect("http://example.test/a/b", "../c"), Some("http://example.test/a/../c".into()));
+        assert_eq!(resolve_redirect("http://example.test/a/b", "../c"), Some("http://example.test/c".into()));
+        assert!(resolve_redirect("https://example.test/a", "http://example.test/b").is_none());
     }
     #[test]
     fn hop_limit_is_enforced() {
