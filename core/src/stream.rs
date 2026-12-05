@@ -352,7 +352,7 @@ fn get_following_redirects(
     max_hops: usize,
 ) -> std::result::Result<(ureq::Response, String), ureq::Error> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let first_host = url.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_ascii_lowercase());
+    let first_host = url::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase));
     let mut cur = url.to_owned();
     for hop in 0..=max_hops {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -361,12 +361,13 @@ fn get_following_redirects(
             .timeout_connect(remaining.min(Duration::from_secs(15)))
             .timeout_read(remaining.min(Duration::from_secs(30)))
             .redirects(0).build();
-        let host = cur.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest).to_ascii_lowercase());
+        let parsed = url::Url::parse(&cur).map_err(|_| redirect_error("unsupported redirect URL"))?;
+        let host = parsed.host_str().map(str::to_ascii_lowercase);
         let filtered: Vec<(String, String)> = headers.iter().filter(|(k, _)| {
             !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length")
                 || k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")) && host != first_host)
         }).cloned().collect();
-        let result = with_headers(agent.get(&cur), &filtered).set("Range", range).call();
+        let result = with_headers(agent.get(&cur).timeout(remaining), &filtered).set("Range", range).call();
         let response = match result {
             Ok(response) => response,
             Err(ureq::Error::Status(code, response)) if matches!(code, 301 | 302 | 303 | 307 | 308) => response,
@@ -375,7 +376,7 @@ fn get_following_redirects(
         let code = response.status();
         if !matches!(code, 301 | 302 | 303 | 307 | 308) { return Ok((response, cur)); }
         if hop == max_hops { break; }
-        let location = match response.header("Location") { Some(value) => value, None => return Ok((response, cur)) };
+        let location = match response.header("Location") { Some(value) => value, None => return Err(redirect_error("redirect response missing Location")) };
         cur = resolve_redirect(&cur, location).ok_or_else(|| redirect_error("unsupported redirect URL"))?;
     }
     Err(redirect_error("maximum redirect hops exceeded"))
@@ -388,24 +389,14 @@ fn redirect_error(message: &str) -> ureq::Error {
 
 #[allow(dead_code)]
 fn resolve_redirect(base: &str, location: &str) -> Option<String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        if base.starts_with("https://") && location.starts_with("http://") { return None; }
-        return Some(location.to_owned());
+    let base = url::Url::parse(base).ok()?;
+    let resolved = base.join(location).ok()?;
+    if !matches!(resolved.scheme(), "http" | "https")
+        || (base.scheme() == "https" && resolved.scheme() == "http")
+    {
+        return None;
     }
-    if location.contains("://") { return None; }
-    let (scheme, rest) = base.split_once("://")?;
-    let authority = rest.split('/').next()?;
-    let origin = format!("{scheme}://{authority}");
-    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
-    let resolved = if location.starts_with('/') { location.to_owned() } else {
-        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        format!("{dir}/{location}")
-    };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in resolved.split('/') {
-        match segment { "" | "." => {}, ".." => { segments.pop(); }, _ => segments.push(segment) }
-    }
-    Some(format!("{origin}/{}", segments.join("/")))
+    Some(resolved.to_string())
 }
 
 fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::Request {
@@ -1902,6 +1893,22 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     fn relative_location_is_resolved() {
         assert_eq!(resolve_redirect("http://example.test/a/b", "../c"), Some("http://example.test/c".into()));
         assert!(resolve_redirect("https://example.test/a", "http://example.test/b").is_none());
+    }
+
+    #[test]
+    fn redirect_resolution_preserves_url_components() {
+        assert_eq!(resolve_redirect("https://example.test/a/b?old=1", "?new=2").as_deref(), Some("https://example.test/a/b?new=2"));
+        assert_eq!(resolve_redirect("https://example.test/a/b?old=1", "#part").as_deref(), Some("https://example.test/a/b?old=1#part"));
+        assert_eq!(resolve_redirect("https://example.test/a/b", "https://example.test/a/../c?x=1").as_deref(), Some("https://example.test/c?x=1"));
+        let origin = url::Url::parse("https://EXAMPLE.test").unwrap();
+        let explicit_port = url::Url::parse("https://example.test:443").unwrap();
+        assert_eq!(origin.host_str().map(str::to_ascii_lowercase), explicit_port.host_str().map(str::to_ascii_lowercase));
+    }
+
+    #[test]
+    fn redirect_without_location_is_an_error() {
+        let base = redirect_server("HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+        assert!(get_following_redirects(&format!("{base}/start"), &[], "bytes=0-0", 5).is_err());
     }
     #[test]
     fn hop_limit_is_enforced() {
