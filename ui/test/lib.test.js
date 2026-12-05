@@ -31,6 +31,18 @@ test('playback stall sample safely evaluates lazy diagnostic fields', () => {
   assert.equal(sample.time, null);
 });
 
+test('playback stall sample falls back when fields accessors and clock throw', () => {
+  const fields = { reason: 'waiting', source_instance: 'source' };
+  Object.defineProperty(fields, 'video_id', { enumerable: true, get() { throw Error('hostile field'); } });
+  const now = Date.now;
+  Date.now = () => { throw Error('clock'); };
+  try {
+    assert.deepEqual(L.playbackStallSample({ readyState: 0 }, fields), {
+      reason: 'waiting', source_instance: 'source', sampled_at: null,
+    });
+  } finally { Date.now = now; }
+});
+
 test('playback stall samples are bounded and source scoped', () => {
   const video = { readyState: 0 };
   for (const name of ['currentTime', 'duration', 'buffered', 'seekable', 'getVideoPlaybackQuality']) Object.defineProperty(video, name, { configurable: true, get() { throw Error('early getter'); } });

@@ -963,6 +963,7 @@
   }
 
   function playbackStallSample(video, fields) {
+    try {
     const safeNumber = read => { try { const value = read(); return typeof value === 'number' && Number.isFinite(value) ? value : null; } catch (_) { return null; } };
     const safeBool = read => { try { const value = read(); return typeof value === 'boolean' ? value : null; } catch (_) { return null; } };
     const readyState = safeNumber(() => video.readyState);
@@ -981,14 +982,15 @@
     const allowed = ['video_id', 'entry_id', 'container', 'kind', 'source_instance', 'window_offset', 'original_time', 'local_compatibility', 'reason', 'version', 'resume_target', 'resume_pending', 'resume_done'];
     const numeric = new Set(['window_offset', 'original_time', 'resume_target']);
     const boolean = new Set(['resume_pending', 'resume_done']);
-    const sample = Object.fromEntries(allowed.filter(key => fields && Object.hasOwn(fields, key)).map(key => {
-      let value = fields[key];
+    const sample = Object.fromEntries(allowed.map(key => {
+      let value;
+      try { if (!fields || !Object.hasOwn(fields, key)) return null; value = fields[key]; } catch (_) { return [key, null]; }
       if (typeof value === 'function') { try { value = value(); } catch (_) { value = null; } }
       if (numeric.has(key)) return [key, typeof value === 'number' && Number.isFinite(value) ? value : null];
       if (boolean.has(key)) return [key, typeof value === 'boolean' ? value : null];
       if (key === 'local_compatibility') return [key, typeof value === 'boolean' ? value : null];
       return [key, typeof value === 'string' ? value.slice(0, 64) : null];
-    }));
+    }).filter(Boolean));
     Object.assign(sample, {
       sampled_at: Date.now(), time: ready ? safeNumber(() => video.currentTime) : null, duration: ready ? safeNumber(() => video.duration) : null,
       ready_state: readyState, network_state: safeNumber(() => video.networkState),
@@ -1009,8 +1011,16 @@
     }
     if (json.length > 3900) return { sampled_at: Date.now(), time: null, duration: null, ready_state: null, network_state: null, paused: null, seeking: null, decoded_frames: null, buffered: [], seekable: [] };
     return JSON.parse(json);
+    } catch (_) {
+      let reason = null;
+      let source_instance = null;
+      try { if (fields && Object.hasOwn(fields, 'reason')) { const value = fields.reason; reason = typeof value === 'string' ? value.slice(0, 64) : null; } } catch (_) {}
+      try { if (fields && Object.hasOwn(fields, 'source_instance')) { const value = fields.source_instance; source_instance = typeof value === 'string' ? value.slice(0, 64) : null; } } catch (_) {}
+      let sampled_at = null;
+      try { const now = Date.now(); sampled_at = typeof now === 'number' && Number.isFinite(now) ? now : null; } catch (_) {}
+      return { reason, source_instance, sampled_at };
+    }
   }
-
   return {
     playbackStallSample,
     observedAccountState, youtubeSessionLabel, settingsReadiness,
