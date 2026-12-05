@@ -47,8 +47,8 @@ class DaggerContract(unittest.TestCase):
         packages = ["muninn-domain", "muninn-policy", "muninn-capture", "muninn-storage",
                     "muninn-media", "muninn-navigation", "muninn-protocol", "muninn-client",
                     "muninn-core", "muninn-ui-assets", "muninn-server", "muninn-cli", "muninn"]
-        self.assertIn('cargo clippy --locked -p \"$1\" --all-targets', self.source)
-        self.assertIn("printf '%s\t%s\t%s\t%s\n' \"$1\" \"$status\"", self.source)
+        self.assertIn(r'cargo clippy --locked -p \"$1\" --all-targets', self.source)
+        self.assertIn(r"printf '%s\t%s\t%s\t%s\n' \"$1\" \"$status\"", self.source)
         self.assertNotIn("@check", self.source.split("pub clippyPackage", 1)[1])
         for package in packages:
             self.assertIn('"' + package + '"', self.source)
