@@ -331,8 +331,88 @@ fn clen_from_url(url: &str) -> Option<u64> {
     crate::extract::parse_query(q).into_iter().find(|(k, _)| k == "clen").and_then(|(_, v)| v.parse().ok())
 }
 
+#[allow(dead_code)] // wired in a follow-up PR
 fn upstream_agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build()
+}
+
+#[allow(dead_code)]
+fn no_redirect_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .redirects(0)
+        .build()
+}
+
+#[allow(dead_code)]
+fn get_following_redirects(
+    url: &str,
+    headers: &[(String, String)],
+    range: &str,
+    max_hops: usize,
+) -> std::result::Result<(ureq::Response, String), ureq::Error> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut cur = url.to_owned();
+    let mut credentials_allowed = true;
+    let mut visited = std::collections::HashSet::new();
+    for hop in 0..=max_hops {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(redirect_error("redirect request deadline exhausted")); }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(remaining.min(Duration::from_secs(15)))
+            .timeout_read(remaining.min(Duration::from_secs(30)))
+            .redirects(0).build();
+        let parsed = url::Url::parse(&cur).map_err(|_| redirect_error("unsupported redirect URL"))?;
+        let normalized = parsed.to_string();
+        if !visited.insert(normalized) { return Err(redirect_error("redirect loop")); }
+        let filtered: Vec<(String, String)> = headers.iter().filter(|(k, _)| {
+            !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length"))
+                || (!credentials_allowed && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("proxy-authorization") || k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("cookie2"))))
+        }).cloned().collect();
+        // This per-hop timeout bounds connect/write/response headers; probes read at most one body byte,
+        // while media fetches consume bodies under their own read timeout and Range chunk size.
+        let result = with_headers(agent.get(&cur).timeout(remaining), &filtered).set("Range", range).call();
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, response)) if matches!(code, 301 | 302 | 303 | 307 | 308) => response,
+            Err(error) => return Err(error),
+        };
+        let code = response.status();
+        if !matches!(code, 301 | 302 | 303 | 307 | 308) { return Ok((response, cur)); }
+        let location = match response.header("Location") { Some(value) => value, None => return Err(redirect_error("redirect response missing Location")) };
+        let next = resolve_redirect(&cur, location).ok_or_else(|| redirect_error("unsupported redirect URL"))?;
+        if visited.contains(&url::Url::parse(&next).map_err(|_| redirect_error("unsupported redirect URL"))?.to_string()) {
+            return Err(redirect_error("redirect loop"));
+        }
+        let next_parsed = url::Url::parse(&next).map_err(|_| redirect_error("unsupported redirect URL"))?;
+        if parsed.scheme() != next_parsed.scheme()
+            || parsed.host_str().map(str::to_ascii_lowercase) != next_parsed.host_str().map(str::to_ascii_lowercase)
+            || parsed.port_or_known_default() != next_parsed.port_or_known_default()
+        {
+            credentials_allowed = false;
+        }
+        if hop == max_hops { break; }
+        cur = next;
+    }
+    Err(redirect_error("maximum redirect hops exceeded"))
+}
+
+#[allow(dead_code)]
+fn redirect_error(message: &str) -> ureq::Error {
+    ureq::Error::from(std::io::Error::new(std::io::ErrorKind::Other, message))
+}
+
+#[allow(dead_code)]
+fn resolve_redirect(base: &str, location: &str) -> Option<String> {
+    let base = url::Url::parse(base).ok()?;
+    let resolved = base.join(location).ok()?;
+    if !matches!(resolved.scheme(), "http" | "https")
+        || (base.scheme() == "https" && resolved.scheme() == "http")
+    {
+        return None;
+    }
+    Some(resolved.to_string())
 }
 
 fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::Request {
@@ -356,7 +436,7 @@ pub struct ProbeError {
 
 /// Learns the exact length with a one-byte range request.
 pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result::Result<u64, ProbeError> {
-    let resp = with_headers(upstream_agent().get(url), headers).set("Range", "bytes=0-0").call().map_err(|e| {
+    let resp = get_following_redirects(url, headers, "bytes=0-0", 5).map(|(response, _)| response).map_err(|e| {
         let transient = match &e {
             ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
             ureq::Error::Transport(t) => !matches!(t.kind(), ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme),
@@ -365,7 +445,11 @@ pub fn probe_len_detail(url: &str, headers: &[(String, String)]) -> std::result:
             ureq::Error::Status(code, _) => Some(*code),
             ureq::Error::Transport(_) => None,
         };
-        ProbeError { message: format!("probing stream length: {e}"), transient, status }
+        let redirect_note = match &e {
+            ureq::Error::Status(_, response) if response.get_url() != url => format!(" (redirected from {})", url),
+            _ => String::new(),
+        };
+        ProbeError { message: format!("probing stream length: {e}{redirect_note}"), transient, status }
     })?;
     resp.header("content-range")
         .and_then(|v| v.rsplit('/').next())
@@ -384,12 +468,12 @@ pub fn probe_len(url: &str, headers: &[(String, String)]) -> Result<u64> {
 /// Streams `[start, end]` of `source` into `send`, one chunk-sized request at a time.
 /// Returns Err when the consumer went away or the upstream kept failing.
 pub fn pump_range(source: &Source, start: u64, end: u64, send: &mut dyn FnMut(Vec<u8>) -> bool) -> std::result::Result<(), String> {
-    let agent = upstream_agent();
     let mut pos = start;
     let mut failures = 0;
     while pos <= end {
         let chunk_end = (pos + CHUNK - 1).min(end);
-        let resp = match with_headers(agent.get(&source.url), &source.headers).set("Range", &format!("bytes={pos}-{chunk_end}")).call() {
+        let range = format!("bytes={pos}-{chunk_end}");
+        let resp = match get_following_redirects(&source.url, &source.headers, &range, 5).map(|(response, _)| response) {
             Ok(r) => r,
             Err(e) => {
                 failures += 1;
@@ -1751,6 +1835,229 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             }
         });
         (url, hits)
+    }
+
+    fn redirect_server(reply: String) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0; 4096]; let _ = stream.read(&mut buf);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn target_server(expected_host: &str, expected_path: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let expected_host = expected_host.to_string();
+        let expected_path = expected_path.to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new())); let saved = seen.clone();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0; 4096]; let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                *saved.lock().unwrap() = request.lines().map(str::to_owned).collect();
+                let ok = request.to_ascii_lowercase().contains("user-agent: fixture-agent") && request.to_ascii_lowercase().contains("range: bytes=0-0");
+                let reply = if ok { "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx" } else { "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = (expected_host, expected_path);
+            }
+        });
+        (format!("http://{addr}/target"), seen)
+    }
+
+    #[test]
+    fn redirecting_probe_and_media_fetch_forward_headers() {
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let headers = vec![("User-Agent".into(), "fixture-agent".into())];
+        assert_eq!(probe_len_detail(&format!("{base}/start"), &headers).unwrap(), 1000);
+
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let source = Source { url: format!("{base}/start"), headers, len: 1000, first_byte: None };
+        let mut bytes = Vec::new();
+        pump_range(&source, 0, 0, &mut |chunk| { bytes.extend(chunk); true }).unwrap();
+        assert_eq!(bytes, b"x");
+
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let error = probe_len_detail(&format!("{base}/start"), &[]).unwrap_err();
+        assert_eq!(error.status, Some(403));
+        assert!(is_stale_probe_url(&error));
+    }
+
+    #[test]
+    fn redirect_hop_resends_user_agent_and_range() {
+        let (target, _) = target_server("", "");
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let (response, final_url) = get_following_redirects(&format!("{base}/start"), &[("User-Agent".into(), "fixture-agent".into())], "bytes=0-0", 5).unwrap();
+        assert_eq!(response.status(), 206); assert_eq!(final_url, target);
+    }
+
+    #[test]
+    fn redirect_errors_are_transport_errors() {
+        assert!(matches!(redirect_error("maximum redirect hops exceeded"), ureq::Error::Transport(_)));
+    }
+
+    #[test]
+    fn relative_location_is_resolved() {
+        assert_eq!(resolve_redirect("http://example.test/a/b", "../c"), Some("http://example.test/c".into()));
+        assert!(resolve_redirect("https://example.test/a", "http://example.test/b").is_none());
+    }
+
+    #[test]
+    fn redirect_resolution_preserves_url_components() {
+        assert_eq!(resolve_redirect("https://example.test/a/b?old=1", "?new=2").as_deref(), Some("https://example.test/a/b?new=2"));
+        assert_eq!(resolve_redirect("https://example.test/a/b?old=1", "#part").as_deref(), Some("https://example.test/a/b?old=1#part"));
+        assert_eq!(resolve_redirect("https://example.test/a/b", "https://example.test/a/../c?x=1").as_deref(), Some("https://example.test/c?x=1"));
+        let origin = url::Url::parse("https://EXAMPLE.test").unwrap();
+        let explicit_port = url::Url::parse("https://example.test:443").unwrap();
+        assert_eq!(origin.host_str().map(str::to_ascii_lowercase), explicit_port.host_str().map(str::to_ascii_lowercase));
+    }
+
+    #[test]
+    fn redirect_without_location_is_an_error() {
+        let base = redirect_server("HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into());
+        assert!(get_following_redirects(&format!("{base}/start"), &[], "bytes=0-0", 5).is_err());
+    }
+    #[test]
+    fn hop_limit_is_enforced() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0; 4096];
+                let _ = stream.read(&mut buf);
+                let n = server_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", n + 1);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let error = get_following_redirects(&format!("http://{addr}/hop/1"), &[], "bytes=0-0", 5).unwrap_err();
+        assert!(format!("{error}").contains("maximum redirect hops"));
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+    }
+    #[test]
+    fn non_http_scheme_location_is_refused() {
+        assert!(resolve_redirect("http://example.test/", "ftp://example.test/a").is_none());
+    }
+    #[test]
+    fn authorization_is_not_forwarded_to_a_different_host() {
+        let (target, seen) = target_server("", "");
+        let target_port = target.split(':').last().unwrap().split('/').next().unwrap();
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let headers = vec![
+            ("User-Agent".into(), "fixture-agent".into()),
+            ("Authorization".into(), "fixture-secret".into()),
+            ("Proxy-Authorization".into(), "fixture-proxy-secret".into()),
+            ("Cookie".into(), "fixture-cookie=value".into()),
+            ("Cookie2".into(), "fixture-cookie2=value".into()),
+        ];
+        let (response, _) = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
+        assert_eq!(response.status(), 206);
+        let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(request.contains("user-agent: fixture-agent"), "{request}");
+        assert!(request.contains("range: bytes=0-0"), "{request}");
+        assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("proxy-authorization:"), "{request}");
+        assert!(!request.contains("cookie:"), "{request}");
+        assert!(!request.contains("cookie2:"), "{request}");
+    }
+    #[test]
+    fn redirect_same_host_different_port_drops_credentials() {
+        let (target, seen) = target_server("", "");
+        let host_port = target.strip_prefix("http://127.0.0.1:").unwrap().split('/').next().unwrap();
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{host_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let headers = vec![("Authorization".into(), "secret".into()), ("Proxy-Authorization".into(), "proxy-secret".into()), ("Cookie".into(), "a=b".into()), ("Cookie2".into(), "b=c".into()), ("User-Agent".into(), "fixture-agent".into())];
+        let _ = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
+        let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("proxy-authorization:"), "{request}");
+        assert!(!request.contains("cookie:"), "{request}");
+        assert!(!request.contains("cookie2:"), "{request}");
+        assert!(request.contains("user-agent: fixture-agent"), "{request}");
+        assert!(request.contains("range: bytes=0-0"), "{request}");
+    }
+
+    #[test]
+    fn credentials_stay_stripped_after_redirecting_back_to_original_origin() {
+        use std::io::{Read as _, Write as _};
+        let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a_addr = a.local_addr().unwrap();
+        let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_addr = b.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saved = seen.clone();
+        std::thread::spawn(move || {
+            for (index, incoming) in a.incoming().take(2).enumerate() {
+                let mut stream = incoming.unwrap();
+                let mut buf = [0; 4096]; let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if index == 0 {
+                    let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{b_addr}/back\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    *saved.lock().unwrap() = request.lines().map(str::to_owned).collect();
+                    let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1000\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx");
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = b.incoming().next() {
+                let mut buf = [0; 4096]; let _ = stream.read(&mut buf);
+                let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{a_addr}/again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let headers = vec![("Authorization".into(), "fixture-secret".into()), ("Proxy-Authorization".into(), "fixture-proxy-secret".into()), ("Cookie".into(), "fixture-cookie=value".into()), ("Cookie2".into(), "fixture-cookie2=value".into())];
+        let (response, _) = get_following_redirects(&format!("http://{a_addr}/start"), &headers, "bytes=0-0", 5).unwrap();
+        assert_eq!(response.status(), 206);
+        let request = seen.lock().unwrap().join("\n");
+        assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("proxy-authorization:"), "{request}");
+        assert!(!request.contains("cookie:"), "{request}");
+        assert!(!request.contains("cookie2:"), "{request}");
+    }
+
+    #[test]
+    fn redirect_to_self_is_detected_before_hop_limit() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0)); let server_hits = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0; 4096]; let _ = stream.read(&mut buf);
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let path = text.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+                let destination = "/self";
+                let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}{destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let error = get_following_redirects(&format!("http://{addr}/start"), &[], "bytes=0-0", 5).unwrap_err();
+        assert!(format!("{error}").contains("redirect loop"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn without_the_headers_the_target_answers_403() {
+        let (target, _) = target_server("", "");
+        match get_following_redirects(&target, &[], "bytes=0-0", 0) {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected HTTP 403, got {other:?}"),
+        }
     }
 
     #[test]
