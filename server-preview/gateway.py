@@ -304,16 +304,18 @@ DESKTOP_PRIVATE_URL_FIELDS = {"source_url", "thumbnail", "thumb", "thumb_url", "
 DESKTOP_EXTERNAL_URL = re.compile(r"(?:https?:|[/\x5c]{2})", re.IGNORECASE | re.ASCII)
 DESKTOP_URL_LINE_WHITESPACE = str.maketrans("", "", "\t\r\n")
 DESKTOP_URL_LEADING_SPACE = "".join(map(chr, range(33)))
-DESKTOP_HTTP_SCHEME = r"https?://"
+DESKTOP_HTTP_SCHEME = r"https?:"
 DESKTOP_TEXT_URL_CHARS = r'[^\s\x00-\x1f\x7f<>"]'
 DESKTOP_HOST_LABEL = r"[^\W_](?:[^\W_]|-){0,62}"
 DESKTOP_TEXT_URL = re.compile(
+    # Browsers accept special-scheme URLs without a literal :// delimiter.
     rf'{DESKTOP_HTTP_SCHEME}{DESKTOP_TEXT_URL_CHARS}+'
-    # Without //, require a dotted hostname to avoid matching ordinary words.
-    rf'|(?<![\w./@-])(?://|(?={DESKTOP_HOST_LABEL}\.[^\W_]))'
-    rf'(?P<host>(?:{DESKTOP_HOST_LABEL}\.)*{DESKTOP_HOST_LABEL})'
+    # Without a scheme or slashes, require a dotted hostname.
+    rf'|(?:(?<![/\x5c])[/\x5c]{{2,}}(?:[^\s\x00-\x1f\x7f/\x5c?#<>"]*@)?'
+    rf'|(?<![\w./@-])(?={DESKTOP_HOST_LABEL}\.[^\W_]))'
+    rf'(?P<host>\[[0-9a-f:.]+\]|(?:{DESKTOP_HOST_LABEL}\.)*{DESKTOP_HOST_LABEL})'
     # Match a path, query, fragment, or the end of the authority token.
-    rf'\.?(?::[0-9]{{1,5}})?(?:[/?#]{DESKTOP_TEXT_URL_CHARS}*|(?![\w.@:%-]))',
+    rf'\.?(?::[0-9]+)?(?:[/?#\x5c]{DESKTOP_TEXT_URL_CHARS}*|(?![\w.@:%-]))',
     re.IGNORECASE,
 )
 DESKTOP_EMBEDDED_HTTP = re.compile(DESKTOP_HTTP_SCHEME, re.IGNORECASE | re.ASCII)
@@ -324,6 +326,7 @@ DESKTOP_SIGNED_QUERY = re.compile(
     rb"(?:^|[&;])(?:sig(?:nature)?|expires?|token|key|x-amz-[a-z0-9_-]+|policy)(?:=|[&;]|$)", re.IGNORECASE,
 )
 DESKTOP_BODY_LIMIT = 1024 * 1024
+DESKTOP_THUMBNAIL_LIMIT = 2 * 1024 * 1024
 DESKTOP_JSON_DEADLINE = 30
 DESKTOP_THUMBNAIL_DEADLINE = 60
 DESKTOP_UNSAFE_RESPONSE = "Desktop source returned an unsafe response"
@@ -359,15 +362,19 @@ def unsafe_desktop_body(body, bearer, *, check_token_query=True):
                for value in (candidate, unescaped, unquote_to_bytes(unescaped)))
 
 
-async def checked_desktop_body(upstream, bearer):
+async def bounded_desktop_body(upstream, limit):
     body = bytearray()
-    # read(n) is allowed to return short before EOF. Inspect the complete body,
-    # including markers split across chunks, before preparing a downstream reply.
+    # read(n) is allowed to return short before EOF. Inspect the complete body
+    # before preparing a downstream reply.
     async for chunk in upstream.content.iter_chunked(64 * 1024):
-        if len(body) + len(chunk) > DESKTOP_BODY_LIMIT:
+        if len(body) + len(chunk) > limit:
             raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
         body.extend(chunk)
-    body = bytes(body)
+    return bytes(body)
+
+
+async def checked_desktop_body(upstream, bearer):
+    body = await bounded_desktop_body(upstream, DESKTOP_BODY_LIMIT)
     # Still reject credentials and native paths before projection. A bare
     # token= parameter can belong to a provider URL; check for it again after
     # display URLs have been removed.
@@ -376,21 +383,70 @@ async def checked_desktop_body(upstream, bearer):
     return body
 
 
-def scrub_desktop_text(value):
-    def replace(match):
+async def checked_desktop_thumbnail(upstream, mime):
+    body = await bounded_desktop_body(upstream, DESKTOP_THUMBNAIL_LIMIT)
+    if mime == "image/gif":
+        valid = body.startswith((b"GIF87a", b"GIF89a"))
+    else:
+        valid = image_type(body, mime) == mime
+    if not valid:
+        raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
+    # Do not relay upstream metadata headers. The signature check does not
+    # decode the image or strip metadata embedded in its bytes.
+    return body
+
+
+def desktop_text_url_spans(value):
+    for match in DESKTOP_TEXT_URL.finditer(value):
         url = match[0]
         host = match["host"]
         # An absolute link can also be embedded in the path or query of a
         # scheme-less link. Remove the whole reference in that case.
         if host is None or DESKTOP_EMBEDDED_HTTP.search(url):
-            return "[link removed]"
+            yield match.span()
+            continue
         host = host.lower()
-        if any(host == domain or host.endswith("." + domain) for domain in DESKTOP_PROVIDER_DOMAINS):
-            return "[link removed]"
         query = url.partition("?")[2].partition("#")[0]
-        return "[link removed]" if DESKTOP_SIGNED_QUERY.search(unquote_to_bytes(query)) else url
+        if (any(host == domain or host.endswith("." + domain) for domain in DESKTOP_PROVIDER_DOMAINS)
+                or DESKTOP_SIGNED_QUERY.search(unquote_to_bytes(query))):
+            yield match.span()
 
-    return DESKTOP_TEXT_URL.sub(replace, value)
+
+def desktop_text_redactions(value):
+    # Retain matches at original text boundaries as well: removing a newline
+    # can join a bare hostname to the preceding word.
+    yield from desktop_text_url_spans(value)
+    normalized = value.translate(DESKTOP_URL_LINE_WHITESPACE)
+    if normalized == value:
+        return
+    gaps = re.finditer(r"[\t\r\n]+", value)
+    gap = next(gaps, None)
+    offset = 0
+
+    def original_index(index):
+        nonlocal gap, offset
+        while gap is not None and gap.start() <= index + offset:
+            offset += gap.end() - gap.start()
+            gap = next(gaps, None)
+        return index + offset
+
+    # Translate only the matched spans back, not the surrounding display text.
+    for start, end in desktop_text_url_spans(normalized):
+        yield original_index(start), original_index(end - 1) + 1
+
+
+def scrub_desktop_text(value):
+    spans = sorted(desktop_text_redactions(value))
+    if not spans:
+        return value
+    parts = []
+    last_end = 0
+    for start, end in spans:
+        if start >= last_end:
+            parts.extend((value[last_end:start], "[link removed]"))
+        last_end = max(last_end, end)
+    parts.append(value[last_end:])
+    return "".join(parts)
 
 
 def valid_desktop_id(key, item, *, search, record, feed_snapshot):
@@ -430,7 +486,8 @@ def project_desktop_json(value, *, search, feed_snapshot=False):
         return value
     projected = {}
     for key, item in value.items():
-        if key in DESKTOP_PRIVATE_URL_FIELDS:
+        # Drop rather than rename keys so redaction cannot collide with another member.
+        if key in DESKTOP_PRIVATE_URL_FIELDS or next(desktop_text_redactions(key), None) is not None:
             continue
         if key == "id" or key.endswith("_id"):
             if valid_desktop_id(key, item, search=search, record=value, feed_snapshot=feed_snapshot):
@@ -549,6 +606,8 @@ async def proxy_desktop(request, path):
             body = await request.read() if search else None
             async with request.app["desktop_http"].request(request.method, url, headers=headers,
                                                             data=body or None, allow_redirects=False) as upstream:
+                if thumbnail and not 200 <= upstream.status < 300:
+                    raise web.HTTPBadGateway(text=DESKTOP_UNAVAILABLE)
                 if upstream.status in {206, 416}:
                     raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
                 if 300 <= upstream.status < 400:
@@ -556,17 +615,16 @@ async def proxy_desktop(request, path):
                 response_headers = desktop_response_headers(upstream, thumbnail=thumbnail)
                 if upstream.status >= 500:
                     raise web.HTTPServiceUnavailable(text=DESKTOP_UNAVAILABLE)
-                if not thumbnail:
+                if thumbnail:
+                    body = await checked_desktop_thumbnail(upstream, response_headers["Content-Type"])
+                else:
                     body = await checked_desktop_body(upstream, bearer)
                     body = desktop_json_response_body(body, bearer, search=search, feed_snapshot=feed_snapshot)
-                    response_headers["Content-Length"] = str(len(body))
+                response_headers["Content-Length"] = str(len(body))
                 response = web.StreamResponse(status=upstream.status, headers=response_headers)
                 await response.prepare(request)
                 headers_sent = True
-                if thumbnail:
-                    async for chunk in upstream.content.iter_chunked(256 * 1024):
-                        await response.write(chunk)
-                elif body:
+                if body:
                     await response.write(body)
                 await response.write_eof()
     except (OSError, ClientError, TimeoutError) as error:
@@ -597,8 +655,6 @@ def desktop_response_headers(upstream, *, thumbnail):
     if canonical is None:
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     headers = {"Content-Type": canonical, "Referrer-Policy": "no-referrer"}
-    if thumbnail and "content-length" not in nominated and "Content-Length" in upstream.headers:
-        headers["Content-Length"] = upstream.headers["Content-Length"]
     desktop_security_headers(headers, thumbnail=thumbnail)
     return headers
 

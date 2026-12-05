@@ -58,11 +58,18 @@ The desktop allowlist is `GET /desktop/api/library`, `GET /desktop/api/entries`,
 `GET /desktop/thumb/<id>`. There is no desktop video-detail endpoint; playback
 stays on local Core.
 
-The gateway checks JSON up to 1 MiB, strips provider source and artwork fields,
-and replaces HTTP(S) links, scheme-less provider links, and signed URLs in
-metadata text with `[link removed]` without changing IDs. It generates thumbnail
-links only for 11-character YouTube IDs without the `tt_` prefix. For TikTok
-and other unsupported IDs, the PWA shows a placeholder.
+The gateway checks JSON up to 1 MiB and strips provider source and artwork
+fields. It drops JSON members whose names contain HTTP(S) links, scheme-less
+provider links, or signed URLs, and replaces those links in metadata text with
+`[link removed]` without changing IDs. It generates thumbnail links only for
+11-character YouTube IDs without the `tt_` prefix. For TikTok and other
+unsupported IDs, the PWA shows a placeholder.
+
+Desktop thumbnails are limited to 2 MiB. The gateway checks that successful
+responses have a JPEG, PNG, WebP, or GIF signature matching the declared image
+type before sending any bytes. It does not forward upstream metadata headers
+or non-success response bodies. It does not decode or remove embedded image
+metadata.
 
 Offline tests verify a library GET and search POST on the wire against a fake
 upstream that returns 404 for unknown paths. Verify both operations end to end

@@ -21,7 +21,8 @@ from collections import OrderedDict
 import socket
 from unittest.mock import patch
 from gateway import (
-    DESKTOP_BODY_LIMIT, DESKTOP_UNSAFE_RESPONSE, authenticated, boundary, browser_worker,
+    DESKTOP_BODY_LIMIT, DESKTOP_THUMBNAIL_LIMIT, DESKTOP_UNAVAILABLE, DESKTOP_UNSAFE_RESPONSE,
+    authenticated, boundary, browser_worker,
     child_environment, config, create_app, desktop_client_session, desktop_path, desktop_status,
     internal_identity_headers, parse_desktop_origin, proxy, proxy_response, trusted_owner,
     upstream_headers, validate_request,
@@ -468,6 +469,13 @@ class DesktopBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
+    IMAGE_SIGNATURES = {
+        "image/jpeg": b"\xff\xd8\xff",
+        "image/png": b"\x89PNG\r\n\x1a\n",
+        "image/webp": b"RIFF\x00\x00\x00\x00WEBP",
+        "image/gif": b"GIF89a",
+    }
+
     @staticmethod
     def fake_adapter(handler):
         # Keep the fake's routes independent of the gateway allowlist.
@@ -571,7 +579,9 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                    ("GET", "/thumb/abcdefghijk"), ("GET", "/thumb/tt_7668090902816017671")]
         for method, path in allowed:
             with self.subTest(method=method, path=path):
-                self.headers = {"Content-Type": "image/jpeg" if path.startswith("/thumb/") else "application/json"}
+                thumbnail = path.startswith("/thumb/")
+                self.headers = {"Content-Type": "image/jpeg" if thumbnail else "application/json"}
+                self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if thumbnail else b'{"ok":true}']
                 async with self.client.request(method, "/desktop" + path) as response:
                     self.assertEqual(response.status, 200)
                     await response.read()
@@ -725,6 +735,49 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 "metadata": {"description": [f"See {link} for details"] * len(references) + urls_to_keep},
             }]})
 
+    async def test_desktop_feed_drops_url_bearing_member_names_in_nested_objects(self):
+        keep = {"[link removed]": "literal member name", "ordinary.name": "ordinary value"}
+        hidden = {
+            "artwork at https://i.ytimg.com/vi/abcdefghijk/default.jpg": "absolute",
+            "youtu.be/abcdefghijk": "provider",
+            "cdn.example.test/art?sig=fixture": "signed",
+            "asset at /\n/[2001:db8::1]:8443/art?Signa\tture=fixture": "normalized",
+        }
+        feed = {"items": [{"metadata": {"references": [{**keep, **hidden}]}}]}
+        self.chunks = [json.dumps(feed).encode()]
+        async with self.client.get("/desktop/api/feeds/latest") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"items": [{"metadata": {"references": [keep]}}]})
+
+    async def test_desktop_feed_scrubs_browser_normalized_references_from_text(self):
+        feed = {"items": [{
+            "title": "Clip at hT\tT\rP\nS:/\n/example.test/a now",
+            "description": "Plain\ntext and //\t[2001:d\rb8::1]:8443/art?size=120&%73ig=fixture today",
+            "metadata": {"related": [
+                "Open https:example.test/clip now",
+                "Open https:" + chr(92) * 2 + "example.test/clip now",
+                "Line break\nyoutu.be/abcdefghijk here",
+                "Keep //[2001:db8::2]/art?size=120 and ordinary\ttext",
+                "Two: https://example.test/one and /\t/[::ffff:192.0.2.1]?policy=fixture",
+                "Also //viewer@[2001:db8::1]:443/art?Expires=42 today",
+            ]},
+        }]}
+        self.chunks = [json.dumps(feed).encode()]
+        async with self.client.get("/desktop/api/feeds/latest") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"items": [{
+                "title": "Clip at [link removed] now",
+                "description": "Plain\ntext and [link removed] today",
+                "metadata": {"related": [
+                    "Open [link removed] now",
+                    "Open [link removed] now",
+                    "Line break\n[link removed] here",
+                    "Keep //[2001:db8::2]/art?size=120 and ordinary\ttext",
+                    "Two: [link removed] and [link removed]",
+                    "Also [link removed] today",
+                ]},
+            }]})
+
     async def test_desktop_feed_validates_id_fields_by_format(self):
         signed_url = "https://p16-sign.tiktokcdn.com/example.jpeg?sig=fixture"
         valid = {"video_id": "tt_1234567890123456789", "channel_id": "@creator.name_1-2",
@@ -858,10 +911,10 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             self.assert_security_headers(response)
 
     async def test_thumbnails_keep_binary_bytes_but_not_upstream_cache_headers(self):
-        body = b"\x00/h/ab12/\xff" + b"\x00" * DESKTOP_BODY_LIMIT
-        self.chunks = [body]
-        for mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
-            self.headers = {"Content-Type": mime.upper(), "Content-Length": str(len(body)),
+        for mime, signature in self.IMAGE_SIGNATURES.items():
+            body = signature + b"\x00/h/ab12/\xff" + b"\x00" * DESKTOP_BODY_LIMIT
+            self.chunks = [body[:2], body[2:]]
+            self.headers = {"Content-Type": mime.upper(), "Content-Length": "2",
                             "ETag": '"edition"', "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT",
                             "Expires": "Thu, 01 Jan 2037 00:00:00 GMT", "Pragma": "cache",
                             "Cache-Control": "public, max-age=60", "Refresh": "0"}
@@ -874,6 +927,50 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 for key in self.headers.keys() - {"Content-Type", "Content-Length", "Cache-Control"}:
                     self.assertNotIn(key, response.headers)
                 self.assertEqual(self.calls[-1][1].path, "/thumb/abcdefghijk")
+
+    async def test_thumbnail_non_success_returns_fixed_error_without_reading_upstream(self):
+        self.headers = {"Content-Type": "image/jpeg", "Location": "https://example.test/elsewhere"}
+        self.read_gate = asyncio.Event()  # A body read would block.
+        for self.status in (302, 304, 401, 404, 416, 500, 503):
+            with self.subTest(status=self.status):
+                async with asyncio.timeout(2), self.client.get("/desktop/thumb/abcdefghijk") as response:
+                    self.assertEqual(response.status, 502)
+                    self.assertEqual(await response.text(), DESKTOP_UNAVAILABLE)
+                    self.assertNotIn("Location", response.headers)
+                    self.assert_security_headers(response, thumbnail=True)
+
+    async def test_thumbnail_rejects_mislabeled_bodies_and_mismatched_signatures(self):
+        for mime, signature in self.IMAGE_SIGNATURES.items():
+            self.headers = {"Content-Type": mime}
+            other_mime = "image/png" if mime == "image/jpeg" else "image/jpeg"
+            for body in (b"", b'{"error":"fixture"}', signature[:-1], self.IMAGE_SIGNATURES[other_mime]):
+                with self.subTest(mime=mime, body=body):
+                    self.chunks = [body]
+                    await self.assert_unsafe_response("/desktop/thumb/abcdefghijk", thumbnail=True)
+
+    async def test_thumbnail_bounds_total_body_without_trusting_content_length(self):
+        path = "/desktop/thumb/abcdefghijk"
+        self.headers = {"Content-Type": "image/gif"}
+        signature = b"GIF87a"
+        body = signature + b"\x00" * (DESKTOP_THUMBNAIL_LIMIT - len(signature))
+        self.chunks = [body[:65536], body[65536:]]
+        async with self.client.get(path) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Content-Length"], str(DESKTOP_THUMBNAIL_LIMIT))
+            self.assertEqual(await response.read(), body)
+        self.chunks.append(b"x")
+        await self.assert_unsafe_response(path, thumbnail=True)
+
+    async def test_thumbnail_rejects_partial_and_encoded_responses(self):
+        path = "/desktop/thumb/abcdefghijk"
+        self.headers = {"Content-Type": "image/jpeg", "Content-Range": "bytes 0-2/10"}
+        self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"]]
+        self.status = 206
+        await self.assert_unsafe_response(path, thumbnail=True)
+        self.status = 200
+        self.headers = {"Content-Type": "image/jpeg", "Content-Encoding": "gzip"}
+        self.chunks = [gzip.compress(self.IMAGE_SIGNATURES["image/jpeg"])]
+        await self.assert_unsafe_response(path, thumbnail=True)
 
     async def test_sources_reports_connectivity_without_playback_capabilities(self):
         @contextlib.asynccontextmanager
@@ -930,7 +1027,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await response.text(), "Desktop source timed out")
                 self.assert_security_headers(response)
 
-    async def test_thumbnail_deadline_aborts_transport_on_stalled_upstream_read(self):
+    async def test_thumbnail_deadline_returns_504_before_preparing_on_stalled_upstream_read(self):
         self.headers = {"Content-Type": "image/jpeg"}
         self.read_gate = asyncio.Event()
         transport = Mock()
@@ -939,16 +1036,19 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         response = Mock(prepared=True, prepare=AsyncMock(), write=AsyncMock(), write_eof=AsyncMock())
         with (patch("gateway.web.StreamResponse", return_value=response),
               patch("gateway.DESKTOP_THUMBNAIL_DEADLINE", 0.05)):
-            self.assertIs(await asyncio.wait_for(proxy(request), 2), response)
-        response.prepare.assert_awaited_once_with(request)
+            with self.assertRaises(web.HTTPGatewayTimeout) as error:
+                await asyncio.wait_for(proxy(request), 2)
+        self.assertEqual(error.exception.text, "Desktop source timed out")
+        response.prepare.assert_not_awaited()
         response.write.assert_not_awaited()
         response.write_eof.assert_not_awaited()
-        transport.abort.assert_called_once_with()
+        transport.abort.assert_not_called()
 
     async def test_deadline_aborts_transport_on_stalled_downstream_writes(self):
         for thumbnail in (False, True):
             path = "/desktop/thumb/abcdefghijk" if thumbnail else "/desktop/api/library"
             self.headers = {"Content-Type": "image/jpeg" if thumbnail else "application/json"}
+            self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if thumbnail else b'{"ok":true}']
             transport = Mock()
             request = make_mocked_request("GET", path, app=self.app, transport=transport)
 
