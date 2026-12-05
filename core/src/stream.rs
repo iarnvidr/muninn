@@ -331,6 +331,7 @@ fn clen_from_url(url: &str) -> Option<u64> {
     crate::extract::parse_query(q).into_iter().find(|(k, _)| k == "clen").and_then(|(_, v)| v.parse().ok())
 }
 
+#[allow(dead_code)] // wired in a follow-up PR
 fn upstream_agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).build()
 }
@@ -367,7 +368,7 @@ fn get_following_redirects(
         if !visited.insert(normalized) { return Err(redirect_error("redirect loop")); }
         let filtered: Vec<(String, String)> = headers.iter().filter(|(k, _)| {
             !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length"))
-                || (!credentials_allowed && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))))
+                || (!credentials_allowed && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("proxy-authorization") || k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("cookie2"))))
         }).cloned().collect();
         // This per-hop timeout bounds connect/write/response headers; probes read at most one body byte,
         // while media fetches consume bodies under their own read timeout and Range chunk size.
@@ -1958,7 +1959,9 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         let headers = vec![
             ("User-Agent".into(), "fixture-agent".into()),
             ("Authorization".into(), "fixture-secret".into()),
+            ("Proxy-Authorization".into(), "fixture-proxy-secret".into()),
             ("Cookie".into(), "fixture-cookie=value".into()),
+            ("Cookie2".into(), "fixture-cookie2=value".into()),
         ];
         let (response, _) = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
         assert_eq!(response.status(), 206);
@@ -1966,18 +1969,22 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert!(request.contains("user-agent: fixture-agent"), "{request}");
         assert!(request.contains("range: bytes=0-0"), "{request}");
         assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("proxy-authorization:"), "{request}");
         assert!(!request.contains("cookie:"), "{request}");
+        assert!(!request.contains("cookie2:"), "{request}");
     }
     #[test]
     fn redirect_same_host_different_port_drops_credentials() {
         let (target, seen) = target_server("", "");
         let host_port = target.strip_prefix("http://127.0.0.1:").unwrap().split('/').next().unwrap();
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{host_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-        let headers = vec![("Authorization".into(), "secret".into()), ("Cookie".into(), "a=b".into()), ("User-Agent".into(), "fixture-agent".into())];
+        let headers = vec![("Authorization".into(), "secret".into()), ("Proxy-Authorization".into(), "proxy-secret".into()), ("Cookie".into(), "a=b".into()), ("Cookie2".into(), "b=c".into()), ("User-Agent".into(), "fixture-agent".into())];
         let _ = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("proxy-authorization:"), "{request}");
         assert!(!request.contains("cookie:"), "{request}");
+        assert!(!request.contains("cookie2:"), "{request}");
         assert!(request.contains("user-agent: fixture-agent"), "{request}");
         assert!(request.contains("range: bytes=0-0"), "{request}");
     }
@@ -2012,12 +2019,14 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        let headers = vec![("Authorization".into(), "fixture-secret".into()), ("Cookie".into(), "fixture-cookie=value".into())];
+        let headers = vec![("Authorization".into(), "fixture-secret".into()), ("Proxy-Authorization".into(), "fixture-proxy-secret".into()), ("Cookie".into(), "fixture-cookie=value".into()), ("Cookie2".into(), "fixture-cookie2=value".into())];
         let (response, _) = get_following_redirects(&format!("http://{a_addr}/start"), &headers, "bytes=0-0", 5).unwrap();
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n");
         assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("proxy-authorization:"), "{request}");
         assert!(!request.contains("cookie:"), "{request}");
+        assert!(!request.contains("cookie2:"), "{request}");
     }
 
     #[test]
@@ -2030,8 +2039,9 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             for mut stream in listener.incoming().flatten() {
                 let mut buf = [0; 4096]; let _ = stream.read(&mut buf);
                 server_hits.fetch_add(1, Ordering::SeqCst);
-                let path = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
-                let destination = if path == "/start" { "/self" } else { "/self" };
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let path = text.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+                let destination = "/self";
                 let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}{destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 let _ = stream.write_all(reply.as_bytes());
             }

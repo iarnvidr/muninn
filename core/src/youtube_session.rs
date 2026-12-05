@@ -16,6 +16,7 @@ pub struct YoutubeCookie {
     pub expires: Option<i64>,
 }
 
+#[allow(dead_code)] // wired in a follow-up PR
 pub(crate) fn cookie_header_for(cookies: &[YoutubeCookie], url: &str, now_seconds: i64) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
