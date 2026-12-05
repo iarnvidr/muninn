@@ -1,9 +1,8 @@
 //! Opt-in server + PWA. This never replaces the desktop's embedded Service.
 #[path = "../web/browser_capture.rs"]
 mod browser_capture;
-#[path = "../web/mod.rs"]
-mod web;
 use muninn_core::{Core, CoreConfig};
+use muninn_server::web;
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     path::PathBuf,

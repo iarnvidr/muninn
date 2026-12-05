@@ -201,6 +201,26 @@ mod tests {
     }
 
     #[test]
+    fn video_startup_preserves_main_schema_version_and_skips_bridge_index() {
+        // main ships video schema version 2; do not derive this expectation
+        // from the migration count under test.
+        const MAIN_VIDEO_VERSION: i64 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.sqlite");
+        drop(open_db(&path, &VIDEO_MIGRATIONS[..MAIN_VIDEO_VERSION as usize]).unwrap());
+
+        for path in [path, dir.path().join("fresh.sqlite")] {
+            let conn = open_db(&path, VIDEO_MIGRATIONS).unwrap();
+            assert_eq!(version(&conn), MAIN_VIDEO_VERSION);
+            let has_bridge_index: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'entries_access_order')",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(!has_bridge_index);
+        }
+    }
+
+    #[test]
     fn migrations_are_idempotent_and_incremental() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.sqlite");

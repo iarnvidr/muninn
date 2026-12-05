@@ -1,5 +1,7 @@
 //! Declarative completion policies. Same JSON contract for the UI, API and CLI.
+use crate::bridge::lookup_or_missing;
 use crate::rules::{Match, VideoFacts};
+use crate::videodb::VideoDb;
 use crate::{Core, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,12 +102,12 @@ impl Core {
             .is_some_and(|until| *until > self.now())
     }
     pub fn automation(&self) -> Automation {
-        self.video
-            .kv_get("automation")
-            .ok()
-            .flatten()
+        Self::automation_in(&self.video, false).unwrap_or_default()
+    }
+    pub(crate) fn automation_in(video: &VideoDb, strict: bool) -> Result<Automation> {
+        Ok(lookup_or_missing(video.kv_get("automation"), strict)?
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
     /// The effective watched/cleanup policy displayed by the player.
     pub(crate) fn completion_policy(&self, video_id: &str) -> Value {
@@ -145,12 +147,12 @@ impl Core {
         Ok(())
     }
     pub(crate) fn completions(&self) -> BTreeMap<String, i64> {
-        self.video
-            .kv_get("completed")
-            .ok()
-            .flatten()
+        Self::completions_in(&self.video, false).unwrap_or_default()
+    }
+    pub(crate) fn completions_in(video: &VideoDb, strict: bool) -> Result<BTreeMap<String, i64>> {
+        Ok(lookup_or_missing(video.kv_get("completed"), strict)?
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
     pub fn mark_completed(&self, video_id: &str) -> Result<()> {
         let _guard = self
