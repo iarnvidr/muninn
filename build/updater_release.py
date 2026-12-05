@@ -49,6 +49,16 @@ def verify_source_version(bundle_version, requested_version):
     if not stable(requested_version) or bundle_version != requested_version:
         raise ValueError("actual app bundle version must equal requested stable version")
 
+def truncate_notes(notes, version, cap=MAX_NOTES_SIZE):
+    suffix = f"\n\n[Full release notes]({RELEASE_URL.format(version)})"
+    budget = cap - len(suffix.encode("utf-8"))
+    prefix = notes.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    candidate = prefix[:prefix.rfind("\n")]
+    body = candidate if candidate.strip() else prefix.strip()
+    if not body:
+        body = f"Muninn {version}"
+    return body + suffix
+
 def release_notes(version, notes_dir=None):
     if not stable(version): raise ValueError("release version must be stable SemVer without preview/prerelease/build metadata")
     path = Path(notes_dir) / f"{version}.md" if notes_dir else Path(__file__).parent / "release-notes" / f"{version}.md"
@@ -59,13 +69,7 @@ def release_notes(version, notes_dir=None):
     if not notes.strip():
         notes = f"Muninn {version}"
     if len(notes.encode("utf-8")) > MAX_NOTES_SIZE:
-        suffix = f"\n\n[Full release notes]({RELEASE_URL.format(version)})"
-        budget = MAX_NOTES_SIZE - len(suffix.encode("utf-8"))
-        prefix = notes.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
-        last_newline = prefix.rfind("\n")
-        if last_newline >= 0 and prefix[:last_newline].strip():
-            prefix = prefix[:last_newline]
-        notes = prefix + suffix
+        notes = truncate_notes(notes, version)
     return notes
 
 def make_feed(version, url, signature, pub_date=None, notes_dir=None):

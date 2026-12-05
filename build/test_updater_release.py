@@ -2,7 +2,7 @@ import json, unittest, sys, tempfile, os
 from pathlib import Path
 import subprocess
 sys.path.insert(0, str(Path(__file__).parent))
-from updater_release import MAX_NOTES_SIZE, stable, make_feed, release_notes, validate_feed, verify_source_version
+from updater_release import MAX_NOTES_SIZE, stable, make_feed, release_notes, truncate_notes, validate_feed, verify_source_version
 
 class UpdaterReleaseTests(unittest.TestCase):
     def test_stable_only(self):
@@ -72,6 +72,37 @@ class UpdaterReleaseTests(unittest.TestCase):
                 self.assertTrue(result[:-len(suffix)])
             (notes / "1.2.3.md").write_text("first line\n" + "second line " * 2000 + "\nthird line")
             self.assertEqual(release_notes("1.2.3", notes).split(suffix)[0], "first line")
+
+    def test_truncate_notes_edge_cases_and_randomized_inputs(self):
+        import random
+        suffix = "\n\n[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"
+        cases = (
+            ("\n" + "x" * (MAX_NOTES_SIZE * 2), "leading newline and long line", True),
+            ("first line\n" + "second line " * MAX_NOTES_SIZE + "\nlast", "multi-line", True),
+            ("x" * (MAX_NOTES_SIZE * 2), "single long line", True),
+            ("a" * (MAX_NOTES_SIZE - len(suffix.encode()) - 1) + "€" + "b" * 1000, "multibyte boundary", True),
+            (" \t\n" * MAX_NOTES_SIZE, "whitespace fallback", False),
+        )
+        for source, label, expect_prefix in cases:
+            with self.subTest(case=label):
+                result = truncate_notes(source, "1.2.3")
+                body = result[:-len(suffix)]
+                self.assertTrue(body)
+                self.assertLessEqual(len(result.encode("utf-8")), MAX_NOTES_SIZE)
+                self.assertEqual(result.encode("utf-8").decode("utf-8"), result)
+                if expect_prefix:
+                    self.assertTrue(body)
+                else:
+                    self.assertEqual(body, "Muninn 1.2.3")
+        rng = random.Random(144)
+        alphabet = ["\n", " ", "x", "y" * 200, "é", "€"]
+        for _ in range(100):
+            source = "".join(rng.choice(alphabet) for _ in range(rng.randrange(1, 200)))
+            result = truncate_notes(source, "1.2.3")
+            encoded = result.encode("utf-8")
+            self.assertTrue(result)
+            self.assertEqual(encoded.decode("utf-8"), result)
+            self.assertLessEqual(len(encoded), MAX_NOTES_SIZE)
 
     def test_release_notes_rejects_traversal_version(self):
         from unittest.mock import patch
