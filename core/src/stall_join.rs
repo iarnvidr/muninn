@@ -1,7 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
-#[allow(dead_code)]
 pub(crate) struct RangeCandidate {
     pub(crate) age_ms: i64,
     pub(crate) method: String,
@@ -10,7 +9,6 @@ pub(crate) struct RangeCandidate {
     pub(crate) advertised_length: Option<u64>,
 }
 
-#[allow(dead_code)]
 pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<RangeCandidate>)> {
     let mut result = Vec::new();
     let mut served_by_entry: HashMap<&str, Vec<(i64, &Value)>> = HashMap::new();
