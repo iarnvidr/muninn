@@ -138,6 +138,15 @@ impl Core {
 
     /// Set the private loopback feeder port before the scheduler can start jobs.
     pub fn open_with_feeder_port(config: CoreConfig, feeder_port: u16) -> Result<Arc<Core>> {
+        Self::open_before_workers(config, feeder_port, |_| {})
+    }
+
+    /// Run opt-in startup work after opening the stores, but before any workers start.
+    pub fn open_before_workers(
+        config: CoreConfig,
+        feeder_port: u16,
+        before_workers: impl FnOnce(&Core),
+    ) -> Result<Arc<Core>> {
         let paths = Paths::new(&config.data_dir);
         paths.create_all()?;
         let token = load_or_create_token(&paths.data_dir.join("token"))?;
@@ -210,6 +219,7 @@ impl Core {
             "app.started",
             serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}),
         );
+        before_workers(&core);
         if config.spawn_workers {
             core.clone().spawn_workers();
             core.bootstrap_tools();

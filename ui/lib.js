@@ -803,6 +803,7 @@
     { group: 'Freshness', key: 'comments_ttl_hours', label: 'Comments kept', unit: 'hours', kind: 'int', min: 1 },
     { group: 'Freshness', key: 'search_ttl_hours', label: 'Searches kept', unit: 'hours', kind: 'int', min: 1 },
     { group: 'Freshness', key: 'metadata_ttl_days', label: 'Video info kept', unit: 'days', kind: 'int', min: 1 },
+    { group: 'Updates and diagnostics', key: 'ytdlp_request_context', label: 'Use browser-like YouTube request context (experimental)', kind: 'bool', hint: 'May improve YouTube compatibility by making yt-dlp requests resemble a browser.' },
     { group: 'Developer', key: 'developer_mode', label: 'Developer mode', kind: 'bool', hint: 'Shows detailed diagnostics, raw technical status and logs, and lets you export a support package. Muninn keeps its short, redacted activity log either way.' },
   ];
 
