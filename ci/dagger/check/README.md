@@ -60,6 +60,21 @@ omitted the build-time Tauri `frontendDist: ../shell` path, although the full
 checkout and native Mac build both had it. Always account for files read by
 build scripts, proc macros and configuration outside a crate's Rust imports.
 
+## Manual Clippy reports
+
+Run a non-blocking Clippy report for an individual package from the repository root:
+
+```sh
+dagger -m ci/dagger/check call clippy-core
+```
+
+The 13 targets are `clippy-domain`, `clippy-policy`, `clippy-capture`,
+`clippy-storage`, `clippy-media`, `clippy-navigation`, `clippy-protocol`,
+`clippy-client`, `clippy-core`, `clippy-ui-assets`, `clippy-server`,
+`clippy-cli`, and `clippy-desktop`. `clippy-report` lists the available targets.
+Each reports the command status and captured diagnostics without acting as a
+blocking `@check`.
+
 ## Caching on a fresh hosted runner
 
 ### Published, independently reusable compiled crate binaries
