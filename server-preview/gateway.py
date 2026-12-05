@@ -726,9 +726,9 @@ async def proxy_desktop(request, path):
                     offsets = upstream.headers.getall("X-Next-Offset", [])
                     if len(offsets) == 1 and "x-next-offset" not in connection_fields(upstream.headers):
                         raw_offset = offsets[0].strip(" \\t")
-                        if re.fullmatch(r"[0-9]+", raw_offset):
+                        if re.fullmatch(r"[0-9]+", raw_offset) and len(raw_offset) <= 7:
                             significant = raw_offset.lstrip("0")
-                            if significant and len(significant) <= 7:
+                            if significant:
                                 offset = int(significant)
                                 if 1 <= offset <= 1_000_000:
                                     response_headers["X-Next-Offset"] = str(offset)

@@ -564,6 +564,9 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1000001"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1x"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42\t"}, "42"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42t"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0" * 5000 + "1"}, None),
             ("/desktop/api/feeds/latest", 200, CIMultiDict([("X-Next-Offset", "1"), ("X-Next-Offset", "2")]), None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "2", "Connection": "X-Next-Offset"}, None),
             ("/desktop/thumb/abcdefghijk", 200, {"Content-Type": "image/jpeg", "X-Next-Offset": "2"}, None),
@@ -576,9 +579,13 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 if "/thumb/" not in path:
                     self.headers.setdefault("Content-Type", "application/json")
                 self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if "/thumb/" in path else b"{}"]
-                async with self.client.get(path) as response:
+                request = (self.client.post(path, json={"query": "fixture"}) if path == "/desktop/api/search"
+                           else self.client.get(path))
+                async with request as response:
+                    expected_body = (DESKTOP_UNAVAILABLE.encode() if status == 503 else
+                                     self.IMAGE_SIGNATURES["image/jpeg"] if "/thumb/" in path else b"{}")
                     self.assertEqual(response.status, 503 if status == 503 else 200)
-                    self.assertEqual(await response.read(), DESKTOP_UNAVAILABLE.encode() if status == 503 else b"{}")
+                    self.assertEqual(await response.read(), expected_body)
                     cursors = response.headers.getall("X-Next-Offset", [])
                     self.assertEqual(cursors, [expected] if expected is not None else [])
                     if path == "/desktop/api/feeds/latest" and headers == {"X-Other": "private"}:
