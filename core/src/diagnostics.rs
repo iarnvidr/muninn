@@ -425,9 +425,7 @@ echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         let logs = dir.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let served = json!({"ts":1000,"event":"media.served","data":{"entry_id":"entry-a","method":"GET","status":206,"range":"bytes=0-9","content_length":"10","url":"https://private.test/video","path":"/private/video","headers":{"Range":"bytes=0-9"}}});
-        let stall = |ts, entry| {
-            json!({"ts":ts,"event":"ui.playback.state","data":{"message":format!(r#"{{"reason":"stalled","entry_id":"{entry}"}}"#)}})
-        };
+        let stall = |ts, entry| json!({"ts":ts,"event":"ui.playback.state","data":{"message":format!(r#"{{"reason":"stalled","entry_id":"{entry}"}}"#)}});
         std::fs::write(
             logs.join("muninn.previous.jsonl"),
             served.to_string() + "\n",
@@ -455,10 +453,7 @@ echo 'SECRET-PRIVATE-PATH'\nfi\n", hit_count.display())).unwrap();
         );
         assert_eq!(joined["data"]["last_range_response"]["age_ms"], 100);
         assert!(
-            events
-                .iter()
-                .find(|event| event["ts"] == 1200)
-                .unwrap()["data"]["last_range_response"]
+            events.iter().find(|event| event["ts"] == 1200).unwrap()["data"]["last_range_response"]
                 .is_null()
         );
         let annotation = joined["data"]["last_range_response"].to_string();
