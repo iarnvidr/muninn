@@ -15,30 +15,41 @@ proxy setup. Sign in to <your-sso-provider> once, then use the PWA.
 
 ## What must be enabled
 
-This is a deployment prerequisite, not a phone/browser setting. It
-requires the build containing PR #131; gateway configuration requires PR #130.
-On the desktop, configure the app's launch
-environment (for example its launch agent) with the opt-in listener variables
-below. Do not expose the listener to the public internet.
+This deployment requires the desktop build containing PR #131 (listener) and
+the gateway build containing PR #130. Do not expose the listener to the public
+internet.
 
-```sh
-export MUNINN_DESKTOP_REMOTE=bridge
-export MUNINN_DESKTOP_REMOTE_BIND="$(tailscale ip -4):47875"
-export MUNINN_DESKTOP_REMOTE_HOST="$(tailscale ip -4):47875"
-export MUNINN_DESKTOP_REMOTE_TOKEN_FILE="$HOME/.config/muninn/desktop-remote-token"
-mkdir -p -m 700 "$HOME/.config/muninn"
-openssl rand -hex 32 > "$HOME/.config/muninn/desktop-remote-token"
-chmod 600 "$HOME/.config/muninn/desktop-remote-token"
-```
+1. Create the shared bearer token on the desktop before configuring either
+   service:
 
-Set these variables in the persistent app-launch configuration; shell exports
-only affect an app launched from that shell. The bind IP must be the desktop's
-Tailscale IP. Add a Tailscale ACL allowing only the gateway to reach port 47875.
-Configure the gateway deployment with `MUNINN_DESKTOP_UPSTREAM`
-set to `http://<desktop-tailnet-IP>:47875` and `MUNINN_DESKTOP_TOKEN_FILE` set to
-the mounted secret file path. Keep the token file private and never share its
-contents. The gateway variables are deployment configuration; do not put them
-in the PWA.
+   ```sh
+   mkdir -p -m 700 "$HOME/.config/muninn"
+   umask 077; openssl rand -hex 32 > "$HOME/.config/muninn/desktop-remote-token"
+   chmod 600 "$HOME/.config/muninn/desktop-remote-token"
+   ```
+
+2. Configure the desktop app's persistent launch agent environment (not just
+a temporary shell export) with these keys. Substitute the current Tailscale
+IPv4 address for `<desktop-tailnet-IP>`; the listener requires a nonzero port
+and a Tailscale bind address. Port 47875 is an example fixed port.
+
+   ```text
+   MUNINN_DESKTOP_REMOTE=bridge
+   MUNINN_DESKTOP_REMOTE_BIND=<desktop-tailnet-IP>:47875
+   MUNINN_DESKTOP_REMOTE_HOST=<desktop-tailnet-IP>:47875
+   MUNINN_DESKTOP_REMOTE_TOKEN_FILE=$HOME/.config/muninn/desktop-remote-token
+   ```
+
+3. Configure the gateway deployment with:
+
+   | Variable | Value | Meaning |
+   |---|---|---|
+   | `MUNINN_DESKTOP_URL` | `http://<desktop-tailnet-IP>:47875` | Desktop listener upstream URL |
+   | `MUNINN_DESKTOP_TOKEN_FILE` | Path to mounted token file | File containing the same bearer, kept private |
+
+4. Add a tailnet ACL permitting only the gateway host/device to connect to the
+desktop's listener address and port. Do not use Serve or Funnel. Keep the token
+private and never put gateway settings in the PWA.
 
 If authenticated `/api/session` reports `snapshot_indexes: maintenance_required`
 or a snapshot returns `503` with `snapshot index pending`, fully quit Muninn,
@@ -49,16 +60,12 @@ there is no separate public status endpoint.
 
 ## What you see
 
-- **“No Home capture is available. Open Muninn on your desktop to refresh Home.”**
-  and **“No Subscriptions capture is available. Open Muninn on your desktop to
-  refresh Subscriptions.”** mean no saved snapshot exists.
-- **“No items in this capture. Open Muninn on your desktop to refresh Home.”** and
-  **“No items in this capture. Open Muninn on your desktop to refresh Subscriptions.”**
-  mean the snapshot exists but has no items.
-- **“Muninn is unreachable. Connect to Muninn on your desktop to check the Home
-  capture.”** or **“Muninn is unreachable. Connect to Muninn on your desktop to
-  check the Subscriptions capture.”** means the PWA could not check that capture.
-  Wake the desktop, check its network connection and listener, then retry.
+- The PWA reports when no Home or Subscriptions capture exists, or when a
+  capture contains no items. The latter is distinct from a missing snapshot.
+- If the PWA cannot reach Muninn while offline, it reports that Muninn is
+  unreachable and asks you to connect to Muninn on your Mac to check the
+  relevant capture. Wake the desktop, check its network connection and listener,
+  then retry.
 - A displayed Home or Subscriptions feed is captured metadata, not a live
   browser session. Refresh by browsing the corresponding page on the desktop.
 
