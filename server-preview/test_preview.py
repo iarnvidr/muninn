@@ -309,6 +309,7 @@ class GatewayAutheliaTests(unittest.TestCase):
         self.assertEqual(desktop_path("GET", '/desktop/thumb/tt_7668090902816017671'),
                          '/thumb/tt_7668090902816017671')
         self.assertIsNone(desktop_path("GET", '/desktop/discover/thumb/tt_7668090902816017671'))
+        self.assertIsNone(desktop_path("GET", '/desktop/api/video/abcdefghijk'))
         for path in ('/desktop/api/../session', '/desktop/api/%2e%2e/session',
                      '/desktop/api/%2E%2E/session', '/desktop/api/%252e%252e/session',
                      '/desktop/api/%252E%252E/session', '/desktop/api/..%2fsecret',
@@ -467,6 +468,16 @@ class DesktopBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def fake_adapter(handler):
+        # Keep the fake's routes independent of the gateway allowlist.
+        app = web.Application()
+        for path in ("/api/library", "/api/entries", "/api/feeds", "/api/feeds/latest",
+                     r"/api/feeds/{id:[1-9][0-9]*}", "/thumb/{id}"):
+            app.router.add_get(path, handler)
+        app.router.add_post("/api/search", handler)
+        return app
+
     async def asyncSetUp(self):
         self.calls = []
         self.status = 200
@@ -474,6 +485,11 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         self.chunks = [b'{"ok":true}']
         self.read_gate = None
         self.fixture = "offline-fixture" + "/+="
+
+        async def unused_handler(request):
+            raise AssertionError("This mock resolves routes without calling their handlers")
+
+        adapter = self.fake_adapter(unused_handler)
 
         @contextlib.asynccontextmanager
         async def upstream_request(method, url, *, headers, allow_redirects, **kwargs):
@@ -489,8 +505,17 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 for chunk in self.chunks:
                     yield chunk
 
-            yield SimpleNamespace(status=self.status, headers=CIMultiDict(self.headers),
-                                  content=SimpleNamespace(iter_chunked=iter_chunked))
+            route = await adapter.router.resolve(make_mocked_request(method, url.raw_path_qs))
+            if route.http_exception is not None:
+                async def error_body(size):
+                    yield b'{"error":"operation not exposed by this server"}'
+
+                yield SimpleNamespace(status=route.http_exception.status,
+                                      headers=CIMultiDict({"Content-Type": "application/json"}),
+                                      content=SimpleNamespace(iter_chunked=error_body))
+            else:
+                yield SimpleNamespace(status=self.status, headers=CIMultiDict(self.headers),
+                                      content=SimpleNamespace(iter_chunked=iter_chunked))
 
         app = web.Application(middlewares=[boundary])
         app.update(desktop_enabled=True, origin="https://preview.test", authority="preview.test",
@@ -519,9 +544,9 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             calls.append((request.method, request.path, authorized, headers, await request.read()))
             return web.json_response({"ok": True})
 
-        upstream_app = web.Application()
-        upstream_app.router.add_route("*", "/{tail:.*}", upstream)
-        async with TestServer(upstream_app) as server, desktop_client_session() as session:
+        async with TestServer(self.fake_adapter(upstream)) as server, desktop_client_session() as session:
+            async with session.get(server.make_url("/api/video/abcdefghijk")) as response:
+                self.assertEqual(response.status, 404)
             with patch.dict(self.app, desktop_url=str(server.make_url("/")), desktop_http=session):
                 browser_headers = {"Accept": "application/json, */*;q=0.1", "Referer": "https://preview.test/app/",
                                    "X-Forwarded-For": "192.0.2.1", "X-Forwarded-Host": "preview.test",
@@ -543,8 +568,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_method_path_allowlist_before_bearer_is_attached(self):
         allowed = [("GET", "/api/library"), ("GET", "/api/entries"), ("GET", "/api/feeds"),
                    ("GET", "/api/feeds/latest"), ("GET", "/api/feeds/12?limit=2"), ("POST", "/api/search"),
-                   ("GET", "/api/video/abcdefghijk"), ("GET", "/api/video/tt_7668090902816017671"),
-                   ("GET", "/thumb/tt_7668090902816017671")]
+                   ("GET", "/thumb/abcdefghijk"), ("GET", "/thumb/tt_7668090902816017671")]
         for method, path in allowed:
             with self.subTest(method=method, path=path):
                 self.headers = {"Content-Type": "image/jpeg" if path.startswith("/thumb/") else "application/json"}
@@ -557,6 +581,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         denied = [("GET", "/api/feeds/12/items"), ("GET", "/api/feeds/latest/"), ("GET", "/api/feeds/x"),
                   ("GET", "/api/feedstuff"), ("HEAD", "/api/library"), ("GET", "/api/search"),
                   ("POST", "/api/search/extra"), ("GET", "/api/ingest/playback"),
+                  ("GET", "/api/video/abcdefghijk"), ("GET", "/api/video/tt_7668090902816017671"),
                   ("GET", "/api/video/short"), ("GET", "/api/video/abcdefghijk.x"),
                   ("GET", "/api/watch/abcdefghijk/extra"), ("GET", "/api/watch/abcdefghijk/"),
                   ("POST", "/api/watch/abcdefghijk/playlist.m3u8"),
@@ -597,6 +622,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             [b'{"url":"/h/ab', b'12/index.m3u8"}'],
             [b'{"url":"/s/AB12/seg.ts"}'],
             [b'{"url":"https://h/play?token=fixture"}'],
+            [b'{"description":"Open /play?token=fixture"}'],
             [b'{"text":"Bea', b'rer fixture"}'],
             [rb'{"url":"\/s\/ab12\u002Findex.m3u8"}'],
             [b'{"url":"%2Fh%2FAB12%2Findex.m3u8"}'],
@@ -609,9 +635,9 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                                self.fixture.replace("/", r"\/")):
             body = ('{"description":"' + representation + '"}').encode("ascii")
             self.chunks = [body[:22], body[22:]]
-            await self.assert_unsafe_response("/desktop/api/video/abcdefghijk")
+            await self.assert_unsafe_response("/desktop/api/feeds/12")
         self.status = 404
-        await self.assert_unsafe_response("/desktop/api/video/abcdefghijk")
+        await self.assert_unsafe_response("/desktop/api/feeds/12")
 
     async def test_json_strips_range_and_validators_and_rejects_partial_responses(self):
         headers = {"Range": "bytes=0-4", "If-Range": '"edition"', "If-None-Match": '"edition"',
@@ -648,7 +674,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_unsafe_response("/desktop/thumb/abcdefghijk", thumbnail=True)
 
     async def test_text_body_size_and_encoding_fail_closed(self):
-        path = "/desktop/api/video/abcdefghijk"
+        path = "/desktop/api/feeds/12"
         body = b'{"title":"' + b"x" * (DESKTOP_BODY_LIMIT - len(b'{"title":""}')) + b'"}'
         split = DESKTOP_BODY_LIMIT // 2
         self.chunks = [body[:split], body[split:]]
@@ -671,26 +697,55 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.chunks = [body]
                 await self.assert_unsafe_response("/desktop/api/library")
 
+    async def test_desktop_feed_scrubs_urls_from_display_fields_and_nested_metadata(self):
+        link = "[link removed]"
+        signed_title = "https://p16-sign.tiktokcdn.com/example.jpeg?x-signature=fixture&x-expires=42"
+        signed_channel = "images.example.test/cover.jpg?size=120&X-Amz-Signature=fixture"
+        references = ["YouTube.com/watch?v=abcdefghijk", "youtu.be/abcdefghijk",
+                      "www.tiktok.com/@creator/video/123", "rr1.googlevideo.com/videoplayback",
+                      "i.ytimg.com/vi/abcdefghijk/default.jpg", "yt3.ggpht.com/avatar",
+                      "//cdn.example.test/art?size=100&Expires=42", "http://example.test/story"]
+        references.extend(f"cdn.example.test/path?a=1&{name}=fixture" for name in (
+            "sig", "signature", "expire", "Expires", "token", "key", "X-Amz-Credential", "policy", "%73ig",
+        ))
+        descriptions = ["See " + url + " for details" for url in references]
+        urls_to_keep = ["images.example.test/cover.jpg?size=120", "/relative/path", "ordinary text"]
+        ids = {"video_id": "abcdefghijk", "channel_id": "UCabcdefghijklmnopqrstuv",
+               "id": "abcdefghijk.360"}
+        feed = {"id": 12, "query": "From youtu.be/abcdefghijk to https://example.test/story", "items": [{
+            **ids, "title": f"Clip at {signed_title} is live", "channel": f"Creator at {signed_channel}",
+            "metadata": {"description": descriptions + urls_to_keep, "id": "youtu.be/opaque-id"},
+        }]}
+        self.chunks = [json.dumps(feed).encode()]
+        async with self.client.get("/desktop/api/feeds/latest") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"id": 12, "query": f"From {link} to {link}", "items": [{
+                **ids, "title": f"Clip at {link} is live", "channel": f"Creator at {link}",
+                "thumbnail": "/desktop/thumb/abcdefghijk",
+                "metadata": {"description": [f"See {link} for details"] * len(references) + urls_to_keep,
+                             "id": "youtu.be/opaque-id"},
+            }]})
+
     async def test_desktop_feed_projects_nested_provider_urls_to_gateway_thumbnails(self):
         cover = "https://p16-sign.tiktokcdn.com/example.jpeg?x-signature=fixture&x-expires=42"
         youtube_thumb = "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
         source = "https://www.tiktok.com/foryou"
         tiktok_id = "tt_7668090902816017671"
         youtube_id = "abcdefghijk"
-        feed = {"id": 12, "captured_at": 1234, "count": 2, "source_url": source, "items": [
+        unsupported_ids = ("short-id", "abcdefghij!", "tt_12345678")
+        feed = {"id": 12, "captured_at": 1234, "count": 2 + len(unsupported_ids), "source_url": source, "items": [
             {"video_id": tiktok_id, "title": "TikTok clip", "channel": "Creator", "thumbnail": cover,
              "thumb_url": "/thumb/" + tiktok_id, "metadata": [{"cover": cover, "cover_url": cover}]},
             {"video_id": youtube_id, "title": "YouTube clip", "thumbnail": youtube_thumb,
              "creator": {"thumb": youtube_thumb, "avatar": youtube_thumb, "url": youtube_thumb,
                          "links": [{"url": "/relative"}, {"url": "\tHtT\nPs:" + youtube_thumb[6:]},
                                    {"url": "//i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"}]}},
-        ]}
-        expected = {"id": 12, "captured_at": 1234, "count": 2, "items": [
-            {"video_id": tiktok_id, "title": "TikTok clip", "channel": "Creator",
-             "thumbnail": "/desktop/thumb/" + tiktok_id, "metadata": [{}]},
+        ] + [{"video_id": ident, "thumbnail": cover} for ident in unsupported_ids]}
+        expected = {"id": 12, "captured_at": 1234, "count": feed["count"], "items": [
+            {"video_id": tiktok_id, "title": "TikTok clip", "channel": "Creator", "metadata": [{}]},
             {"video_id": youtube_id, "title": "YouTube clip", "thumbnail": "/desktop/thumb/" + youtube_id,
              "creator": {"links": [{"url": "/relative"}, {}, {}]}},
-        ]}
+        ] + [{"video_id": ident} for ident in unsupported_ids]}
         listed_feed = {key: value for key, value in feed.items() if key != "items"}
         expected_listing = [{key: value for key, value in expected.items() if key != "items"}]
         for path, upstream_body, projected in (
@@ -699,7 +754,6 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             ("/desktop/api/feeds/12", feed, expected),
             ("/desktop/api/library", feed["items"], expected["items"]),
             ("/desktop/api/entries", feed["items"], expected["items"]),
-            ("/desktop/api/video/abcdefghijk", feed["items"][1], expected["items"][1]),
         ):
             with self.subTest(path=path):
                 self.chunks = [json.dumps(upstream_body).encode()]
@@ -713,18 +767,20 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_desktop_search_projects_video_ids_without_rewriting_channels(self):
         self.chunks = [b'{"items":[{"id":"abcdefghijk","kind":"video","title":"Video"},'
                        b'{"id":"UCabcdefghijklmnopqrstuv","kind":"channel","title":"Creator"},'
+                       b'{"id":"tt_7668090902816017671","kind":"video","title":"TikTok"},'
                        b'{"id":"../unsafe","kind":"video","title":"Invalid ID"}]}']
         async with self.client.post("/desktop/api/search", json={"query": "fixture", "category": "videos"}) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), {"items": [
                 {"id": "abcdefghijk", "kind": "video", "title": "Video", "thumbnail": "/desktop/thumb/abcdefghijk"},
                 {"id": "UCabcdefghijklmnopqrstuv", "kind": "channel", "title": "Creator"},
+                {"id": "tt_7668090902816017671", "kind": "video", "title": "TikTok"},
                 {"id": "../unsafe", "kind": "video", "title": "Invalid ID"},
             ]})
 
     async def test_token_free_metadata_is_forwarded_unchanged_with_correct_framing(self):
         for path, mime, body in (
-            ("/api/video/abcdefghijk", "application/json", b'{"id":"abcdefghijk"}'),
+            ("/api/library", "application/json", b'{"id":"abcdefghijk"}'),
             ("/api/feeds/12", "Application/JSON; Charset=UTF-8", b'{"entries":[]}'),
         ):
             self.headers = {"Content-Type": mime, "Content-Length": "999", "Cache-Control": "public"}

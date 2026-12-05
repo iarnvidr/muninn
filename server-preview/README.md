@@ -52,13 +52,22 @@ the browser's Host. The gateway sends `Authorization: Bearer …`, `Accept`,
 `Accept-Encoding: identity`, and `Content-Type` for POST search, but no browser
 Origin, Referer, cookies, CSRF, forwarding, or identity headers.
 
-Desktop responses are metadata and thumbnails only; playback stays on local
-Core. The gateway checks JSON up to 1 MiB, strips provider source and artwork
-URLs, and emits `/desktop/thumb/<video_id>` links for known video IDs.
+The desktop allowlist is `GET /desktop/api/library`, `GET /desktop/api/entries`,
+`GET /desktop/api/feeds`, `GET /desktop/api/feeds/latest`,
+`GET /desktop/api/feeds/<n>`, `POST /desktop/api/search`, and
+`GET /desktop/thumb/<id>`. There is no desktop video-detail endpoint; playback
+stays on local Core.
+
+The gateway checks JSON up to 1 MiB, strips provider source and artwork fields,
+and replaces HTTP(S) links, scheme-less provider links, and signed URLs in
+metadata text with `[link removed]` without changing IDs. It generates thumbnail
+links only for 11-character YouTube IDs without the `tt_` prefix. For TikTok
+and other unsupported IDs, the PWA shows a placeholder.
 
 Offline tests verify a library GET and search POST on the wire against a fake
-upstream. Verify both operations end to end against the Mac listener after
-PR #131 merges; the fake does not establish live compatibility.
+upstream that returns 404 for unknown paths. Verify both operations end to end
+against the Mac listener after PR #131 merges; the fake does not establish live
+compatibility.
 
 ## Image and deploy
 

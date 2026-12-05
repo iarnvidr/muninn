@@ -17,7 +17,7 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 from aiohttp import web, ClientSession, ClientTimeout, TCPConnector, ClientError, DummyCookieJar
 from yarl import URL
 from browser import Browser
-from thumbnails import PublicResolver, TIKTOK_ID, MAX_COVER_BYTES, image_type, remember_covers
+from thumbnails import CDN_DOMAINS, PublicResolver, TIKTOK_ID, MAX_COVER_BYTES, image_type, remember_covers
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
 ROOT = Path(__file__).resolve().parent
@@ -282,10 +282,12 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
 
 
 # Desktop is for metadata and thumbnails only. Playback stays on local Core.
-VIDEO_ID = r"(?:[A-Za-z0-9_-]{11}|tt_[0-9]{15,22})"
-DESKTOP_VIDEO_ID = re.compile(VIDEO_ID)
+YOUTUBE_ID = r"[A-Za-z0-9_-]{11}"
+# Direct thumbnail requests can still read already-cached TikTok artwork.
+VIDEO_ID = rf"(?:{YOUTUBE_ID}|tt_[0-9]{{15,22}})"
+DESKTOP_YOUTUBE_THUMB_ID = re.compile(rf"(?!tt_){YOUTUBE_ID}")
 DESKTOP_ROUTES = re.compile(
-    rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?|video/{VIDEO_ID})|thumb/{VIDEO_ID})"
+    rf"GET /(?:api/(?:library|entries|feeds(?:/(?:latest|[0-9]+))?)|thumb/{VIDEO_ID})"
     r"|POST /api/search"
 )
 DESKTOP_JSON_MIME = re.compile(r"application/json(?:[ \t]*;[ \t]*charset=utf-8)?", re.IGNORECASE | re.ASCII)
@@ -294,12 +296,29 @@ DESKTOP_PRIVATE_URL_FIELDS = {"source_url", "thumbnail", "thumb", "thumb_url", "
 DESKTOP_EXTERNAL_URL = re.compile(r"(?:https?:|[/\x5c]{2})", re.IGNORECASE | re.ASCII)
 DESKTOP_URL_LINE_WHITESPACE = str.maketrans("", "", "\t\r\n")
 DESKTOP_URL_LEADING_SPACE = "".join(map(chr, range(33)))
+DESKTOP_HTTP_SCHEME = r"https?://"
+DESKTOP_TEXT_URL_CHARS = r'[^\s\x00-\x1f\x7f<>"]'
+DESKTOP_HOST_LABEL = r"[^\W_](?:[^\W_]|-){0,62}"
+DESKTOP_TEXT_URL = re.compile(
+    rf'{DESKTOP_HTTP_SCHEME}{DESKTOP_TEXT_URL_CHARS}+'
+    rf'|(?<![\w./@-])(?://)?(?P<host>(?:{DESKTOP_HOST_LABEL}\.)+{DESKTOP_HOST_LABEL})'
+    rf'\.?(?::[0-9]{{1,5}})?/{DESKTOP_TEXT_URL_CHARS}*',
+    re.IGNORECASE,
+)
+DESKTOP_EMBEDDED_HTTP = re.compile(DESKTOP_HTTP_SCHEME, re.IGNORECASE | re.ASCII)
+DESKTOP_PROVIDER_DOMAINS = (
+    "youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com", "ggpht.com", "tiktok.com",
+) + CDN_DOMAINS
+DESKTOP_SIGNED_QUERY = re.compile(
+    rb"(?:^|[&;])(?:sig(?:nature)?|expires?|token|key|x-amz-[a-z0-9_-]+|policy)(?:=|[&;]|$)", re.IGNORECASE,
+)
 DESKTOP_BODY_LIMIT = 1024 * 1024
 DESKTOP_JSON_DEADLINE = 30
 DESKTOP_THUMBNAIL_DEADLINE = 60
 DESKTOP_UNSAFE_RESPONSE = "Desktop source returned an unsafe response"
 DESKTOP_UNAVAILABLE = "Desktop source unavailable"
-DESKTOP_TOKEN_SHAPE = re.compile(rb"/(?:h|s)/[0-9a-f]+/|[?&]token=|\bbearer\b", re.IGNORECASE)
+DESKTOP_TOKEN_SHAPE = re.compile(rb"/(?:h|s)/[0-9a-f]+/|\bbearer\b", re.IGNORECASE)
+DESKTOP_TOKEN_QUERY = re.compile(rb"[?&]token=", re.IGNORECASE)
 JSON_ASCII_ESCAPE = re.compile(rb"\x5c(?:/|u00([0-7][0-9a-fA-F]))")
 
 
@@ -317,7 +336,7 @@ def connection_fields(headers):
             for field in value.split(",") if field.strip()}
 
 
-def unsafe_desktop_body(body, bearer):
+def unsafe_desktop_body(body, bearer, *, check_token_query=True):
     # Also inspect ASCII URL characters escaped in JSON or percent-encoded.
     candidate = body.replace(b"\x00", b"")  # UTF-16/32 ASCII characters
     unescaped = JSON_ASCII_ESCAPE.sub(
@@ -325,6 +344,7 @@ def unsafe_desktop_body(body, bearer):
     )
     exact, encoded = bearer.encode("ascii"), quote(bearer, safe="").encode("ascii")
     return any(exact in value or encoded in value or DESKTOP_TOKEN_SHAPE.search(value)
+               or (check_token_query and DESKTOP_TOKEN_QUERY.search(value))
                for value in (candidate, unescaped, unquote_to_bytes(unescaped)))
 
 
@@ -337,12 +357,34 @@ async def checked_desktop_body(upstream, bearer):
             raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
         body.extend(chunk)
     body = bytes(body)
-    if unsafe_desktop_body(body, bearer):
+    # Still reject credentials and native paths before projection. A bare
+    # token= parameter can belong to a provider URL; check for it again after
+    # display URLs have been removed.
+    if unsafe_desktop_body(body, bearer, check_token_query=False):
         raise web.HTTPBadGateway(text=DESKTOP_UNSAFE_RESPONSE)
     return body
 
 
+def scrub_desktop_text(value):
+    def replace(match):
+        url = match[0]
+        host = match["host"]
+        # An absolute link can also be embedded in the path or query of a
+        # scheme-less link. Remove the whole reference in that case.
+        if host is None or DESKTOP_EMBEDDED_HTTP.search(url):
+            return "[link removed]"
+        host = host.lower()
+        if any(host == domain or host.endswith("." + domain) for domain in DESKTOP_PROVIDER_DOMAINS):
+            return "[link removed]"
+        query = url.partition("?")[2].partition("#")[0]
+        return "[link removed]" if DESKTOP_SIGNED_QUERY.search(unquote_to_bytes(query)) else url
+
+    return DESKTOP_TEXT_URL.sub(replace, value)
+
+
 def project_desktop_json(value, *, search):
+    if isinstance(value, str):
+        return scrub_desktop_text(value)
     if isinstance(value, list):
         return [project_desktop_json(item, search=search) for item in value]
     if not isinstance(value, dict):
@@ -351,17 +393,25 @@ def project_desktop_json(value, *, search):
     for key, item in value.items():
         if key in DESKTOP_PRIVATE_URL_FIELDS:
             continue
-        if key == "url" and isinstance(item, str):
-            # Browsers ignore URL line whitespace and leading C0 controls.
-            candidate = item.translate(DESKTOP_URL_LINE_WHITESPACE).lstrip(DESKTOP_URL_LEADING_SPACE)
-            if DESKTOP_EXTERNAL_URL.match(candidate):
+        if isinstance(item, str):
+            if key == "id" or key.endswith("_id"):
+                projected[key] = item
                 continue
+            if key == "url":
+                # Browsers ignore URL line whitespace and leading C0 controls.
+                candidate = item.translate(DESKTOP_URL_LINE_WHITESPACE).lstrip(DESKTOP_URL_LEADING_SPACE)
+                if DESKTOP_EXTERNAL_URL.match(candidate):
+                    # Keep rejecting native-style tokenized links in URL fields.
+                    if DESKTOP_TOKEN_QUERY.search(unquote_to_bytes(candidate)):
+                        raise ValueError("Tokenized desktop URL")
+                    continue
         projected[key] = project_desktop_json(item, search=search)
     video_id = value.get("video_id")
     # The search API returns `id` rather than `video_id` for video hits.
     if video_id is None and search and value.get("kind", "video") == "video":
         video_id = value.get("id")
-    if isinstance(video_id, str) and DESKTOP_VIDEO_ID.fullmatch(video_id):
+    # The adapter does not queue a thumbnail cache fill for TikTok IDs.
+    if isinstance(video_id, str) and DESKTOP_YOUTUBE_THUMB_ID.fullmatch(video_id):
         projected["thumbnail"] = f"/desktop/thumb/{video_id}"
     return projected
 
