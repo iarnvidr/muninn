@@ -20,22 +20,45 @@ pub struct YoutubeCookie {
 }
 
 #[allow(dead_code)] // wired in a follow-up PR
-pub(crate) fn cookie_header_for(cookies: &[YoutubeCookie], url: &str, now_seconds: i64) -> Option<String> {
+pub(crate) fn cookie_header_for(
+    cookies: &[YoutubeCookie],
+    url: &str,
+    now_seconds: i64,
+) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority)
-        .split(':').next()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority)
+        .split(':')
+        .next()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let secure = scheme.eq_ignore_ascii_case("https");
-    let path = rest.find('/').map(|i| rest[i..].split(['?', '#']).next().unwrap_or("/")) .unwrap_or("/");
-    let values: Vec<String> = cookies.iter().filter(|c| {
-        let domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
-        let domain_match = host == domain || host.ends_with(&format!(".{domain}"));
-        let path_match = path == c.path || path.strip_prefix(&c.path).is_some_and(|s| c.path.ends_with('/') || s.starts_with('/'));
-        domain_match && path_match && (!c.secure || secure)
-            && c.expires.map_or(true, |e| e <= 0 || e > now_seconds)
-            && !c.name.is_empty() && !c.name.chars().any(char::is_control)
-            && !c.value.chars().any(char::is_control)
-    }).map(|c| format!("{}={}", c.name, c.value)).collect();
+    let path = rest
+        .find('/')
+        .map(|i| rest[i..].split(['?', '#']).next().unwrap_or("/"))
+        .unwrap_or("/");
+    let values: Vec<String> = cookies
+        .iter()
+        .filter(|c| {
+            let domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
+            let domain_match = host == domain || host.ends_with(&format!(".{domain}"));
+            let path_match = path == c.path
+                || path
+                    .strip_prefix(&c.path)
+                    .is_some_and(|s| c.path.ends_with('/') || s.starts_with('/'));
+            domain_match
+                && path_match
+                && (!c.secure || secure)
+                && c.expires.map_or(true, |e| e <= 0 || e > now_seconds)
+                && !c.name.is_empty()
+                && !c.name.chars().any(char::is_control)
+                && !c.value.chars().any(char::is_control)
+        })
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect();
     (!values.is_empty()).then(|| values.join("; "))
 }
 
@@ -304,20 +327,41 @@ mod tests {
     }
     #[test]
     fn cookie_header_obeys_domain_path_secure_and_expiry_rules() {
-        let mut c = cookie(".example.com"); c.secure = false;
-        assert_eq!(cookie_header_for(&[c], "http://example.com/", 10).as_deref(), Some("SID=synthetic-secret"));
-        let mut c = cookie("example.com"); c.secure = false;
-        assert_eq!(cookie_header_for(&[c], "https://sub.example.com/", 10).as_deref(), Some("SID=synthetic-secret"));
-        let mut c = cookie("example.com"); c.secure = false;
+        let mut c = cookie(".example.com");
+        c.secure = false;
+        assert_eq!(
+            cookie_header_for(&[c], "http://example.com/", 10).as_deref(),
+            Some("SID=synthetic-secret")
+        );
+        let mut c = cookie("example.com");
+        c.secure = false;
+        assert_eq!(
+            cookie_header_for(&[c], "https://sub.example.com/", 10).as_deref(),
+            Some("SID=synthetic-secret")
+        );
+        let mut c = cookie("example.com");
+        c.secure = false;
         assert_eq!(cookie_header_for(&[c], "https://notexample.com/", 10), None);
-        let mut c = cookie("example.com"); c.secure = false; c.path = "/watch".into();
-        assert_eq!(cookie_header_for(&[c], "https://example.com/other", 10), None);
+        let mut c = cookie("example.com");
+        c.secure = false;
+        c.path = "/watch".into();
+        assert_eq!(
+            cookie_header_for(&[c], "https://example.com/other", 10),
+            None
+        );
         let c = cookie("example.com");
         assert_eq!(cookie_header_for(&[c], "http://example.com/", 10), None);
-        let mut c = cookie("example.com"); c.secure = false; c.expires = Some(10);
+        let mut c = cookie("example.com");
+        c.secure = false;
+        c.expires = Some(10);
         assert_eq!(cookie_header_for(&[c], "http://example.com/", 10), None);
-        let mut c = cookie("example.com"); c.secure = false; c.expires = Some(0);
-        assert_eq!(cookie_header_for(&[c], "http://example.com/", 10).as_deref(), Some("SID=synthetic-secret"));
+        let mut c = cookie("example.com");
+        c.secure = false;
+        c.expires = Some(0);
+        assert_eq!(
+            cookie_header_for(&[c], "http://example.com/", 10).as_deref(),
+            Some("SID=synthetic-secret")
+        );
     }
 
     #[test]
