@@ -1,6 +1,7 @@
 //! Muninn application core: caches, rules, scheduler and yt-dlp workers.
 //! HTTP, UI assets and the native shell are adapters outside this crate.
 
+pub use muninn_storage::bridge;
 pub use muninn_storage::browsing;
 pub mod automation;
 pub mod organization;
