@@ -549,6 +549,28 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
+    async def test_paged_desktop_cursor_is_validated_and_only_exposed_on_json_routes(self):
+        cases = (
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42"}, "42"),
+            ("/desktop/api/feeds/12", 200, {"X-Next-Offset": "1000000"}, "1000000"),
+            ("/desktop/api/feeds", 200, {"X-Next-Offset": "1"}, "1"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1000001"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1x"}, None),
+            ("/desktop/api/feeds/latest", 200, CIMultiDict([("X-Next-Offset", "1"), ("X-Next-Offset", "2")]), None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "2", "Connection": "X-Next-Offset"}, None),
+            ("/desktop/api/library", 200, {"X-Next-Offset": "2"}, None),
+            ("/desktop/thumb/abcdefghijk", 200, {"Content-Type": "image/jpeg", "X-Next-Offset": "2"}, None),
+            ("/desktop/api/feeds/latest", 503, {"X-Next-Offset": "2"}, None),
+        )
+        for path, status, headers, expected in cases:
+            with self.subTest(path=path, status=status, headers=dict(headers)):
+                self.status = status
+                self.headers = headers
+                self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if "/thumb/" in path else b"{}"]
+                async with self.client.get(path) as response:
+                    self.assertEqual(response.headers.get("X-Next-Offset"), expected)
+
     async def test_desktop_adapter_headers_on_the_wire(self):
         calls = []
 
