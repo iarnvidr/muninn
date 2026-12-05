@@ -10,6 +10,14 @@ MAX_NOTES_SIZE = 16 * 1024
 RELEASE_URL = "https://github.com/iarnvidr/muninn/releases/tag/v{}"
 RFC3339_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00)$")
 
+def parse_pub_date(value):
+    if not isinstance(value, str) or not RFC3339_UTC.fullmatch(value):
+        raise ValueError("pub_date must be an RFC 3339 UTC timestamp")
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("pub_date must be an RFC 3339 UTC timestamp") from exc
+
 def stable(version):
     return bool(SEMVER.fullmatch(version))
 
@@ -23,12 +31,7 @@ def validate_feed(feed):
     if feed.get("pub_date") is not None and not isinstance(feed["pub_date"], str):
         raise ValueError("pub_date must be null or text")
     if feed.get("pub_date") is not None:
-        try:
-            datetime.fromisoformat(feed["pub_date"].replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("pub_date must be RFC 3339 text") from exc
-        if not feed["pub_date"].endswith("Z"):
-            raise ValueError("pub_date must be UTC RFC 3339 text")
+        parse_pub_date(feed["pub_date"])
     if not isinstance(feed.get("platforms"), dict) or set(feed["platforms"]) != {"darwin-aarch64"}:
         raise ValueError("feed must contain only darwin-aarch64")
     for platform, item in feed["platforms"].items():
@@ -60,7 +63,7 @@ def release_notes(version, notes_dir=None):
         budget = MAX_NOTES_SIZE - len(suffix.encode("utf-8"))
         prefix = notes.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
         last_newline = prefix.rfind("\n")
-        if last_newline >= 0:
+        if last_newline >= 0 and prefix[:last_newline].strip():
             prefix = prefix[:last_newline]
         notes = prefix + suffix
     return notes
@@ -69,12 +72,7 @@ def make_feed(version, url, signature, pub_date=None, notes_dir=None):
     if not stable(version): raise ValueError("release version must be stable SemVer without preview/prerelease/build metadata")
     if not isinstance(url, str) or not isinstance(signature, str): raise ValueError("HTTPS URL and signature required")
     if pub_date is not None:
-        if not isinstance(pub_date, str) or not RFC3339_UTC.fullmatch(pub_date):
-            raise ValueError("pub_date must be an RFC 3339 UTC timestamp")
-        try:
-            parsed = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("pub_date must be an RFC 3339 UTC timestamp") from exc
+        parsed = parse_pub_date(pub_date)
         pub_date = parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     feed={"version":version,"notes":release_notes(version, notes_dir),"pub_date":pub_date,"platforms":{"darwin-aarch64":{"url":url,"signature":signature}}}
     validate_feed(feed); return feed

@@ -59,6 +59,7 @@ class UpdaterReleaseTests(unittest.TestCase):
             self.assertTrue(feed["notes"].endswith("[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"))
             suffix = "\n\n[Full release notes](https://github.com/iarnvidr/muninn/releases/tag/v1.2.3)"
             for source, expected_nonempty in (
+                ("\n" + "long line " * 2000, True),
                 ("a" * 20000, True),
                 ("a" * (MAX_NOTES_SIZE - len(suffix.encode()) - 1) + "€" + "b" * 1000, True),
                 ("first line\n" + "second line " * 2000 + "\nthird line", True),
@@ -83,6 +84,16 @@ class UpdaterReleaseTests(unittest.TestCase):
             with self.subTest(pub_date=pub_date):
                 with self.assertRaisesRegex(ValueError, "pub_date must be an RFC 3339 UTC timestamp"):
                     make_feed("1.2.3", "https://example/Muninn.app.tar.gz", "signed", pub_date)
+
+    def test_validate_feed_requires_strict_utc_timestamp(self):
+        feed = make_feed("1.2.3", "https://example/Muninn.app.tar.gz", "signed",
+                         "2025-03-04T05:06:07Z")
+        validate_feed(feed)
+        for pub_date in ("2025-03-04 05:06:07Z", "2025-03-04", "2025-03-04T05:06:07"):
+            with self.subTest(pub_date=pub_date):
+                invalid_feed = dict(feed, pub_date=pub_date)
+                with self.assertRaisesRegex(ValueError, "pub_date must be an RFC 3339 UTC timestamp"):
+                    validate_feed(invalid_feed)
 
     def test_path_and_signature_requirements(self):
         with self.assertRaises(ValueError): make_feed('1.2.3','file:///tmp/app.tar.gz','sig')
