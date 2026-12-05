@@ -58,7 +58,14 @@ const MAX_HTML_OCCURRENCES: usize = 2_000;
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
     )
 }
 
@@ -210,7 +217,12 @@ pub fn walk<'a>(root: &'a Value, visit: impl FnMut(&'a Value) -> Visit) -> usize
 
 /// [`walk`] with explicit caps. A node at `max_depth` is visited but its
 /// children are not.
-pub fn walk_with<'a>(root: &'a Value, mut visit: impl FnMut(&'a Value) -> Visit, max_nodes: usize, max_depth: usize) -> usize {
+pub fn walk_with<'a>(
+    root: &'a Value,
+    mut visit: impl FnMut(&'a Value) -> Visit,
+    max_nodes: usize,
+    max_depth: usize,
+) -> usize {
     if !is_obj(root) {
         return 0;
     }
@@ -278,7 +290,10 @@ fn collect_strings(root: &Value, keys: &[&str], cap: usize) -> Vec<String> {
 
 /// `"1:02:03"` -> 3723, `"12:34"` -> 754, `"12345"` -> 12345, otherwise `None`.
 pub fn parse_duration_str(s: &str) -> Option<u32> {
-    let t: String = s.chars().filter(|c| !is_js_space(*c) && *c != '\u{200e}' && *c != '\u{200f}').collect();
+    let t: String = s
+        .chars()
+        .filter(|c| !is_js_space(*c) && *c != '\u{200e}' && *c != '\u{200f}')
+        .collect();
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     if digits(&t) && t.len() < 9 {
         return t.parse().ok();
@@ -286,8 +301,12 @@ pub fn parse_duration_str(s: &str) -> Option<u32> {
     let parts: Vec<&str> = t.split(':').collect();
     let ok = |p: &str, max: usize| digits(p) && p.len() <= max;
     match parts.as_slice() {
-        [a, b] if ok(a, 3) && ok(b, 2) => Some(a.parse::<u32>().ok()? * 60 + b.parse::<u32>().ok()?),
-        [a, b, c] if ok(a, 3) && ok(b, 2) && ok(c, 2) => Some(a.parse::<u32>().ok()? * 3600 + b.parse::<u32>().ok()? * 60 + c.parse::<u32>().ok()?),
+        [a, b] if ok(a, 3) && ok(b, 2) => {
+            Some(a.parse::<u32>().ok()? * 60 + b.parse::<u32>().ok()?)
+        }
+        [a, b, c] if ok(a, 3) && ok(b, 2) && ok(c, 2) => Some(
+            a.parse::<u32>().ok()? * 3600 + b.parse::<u32>().ok()? * 60 + c.parse::<u32>().ok()?,
+        ),
         _ => None,
     }
 }
@@ -370,7 +389,11 @@ pub fn parse_count_str(s: &str) -> Option<u64> {
     }
     let Some((e, suffix)) = found else {
         let lower: Vec<char> = ch.iter().take(3).map(|c| c.to_ascii_lowercase()).collect();
-        return if lower.len() == 3 && lower[0] == 'n' && lower[1] == 'o' && is_js_space(lower[2]) { Some(0) } else { None };
+        return if lower.len() == 3 && lower[0] == 'n' && lower[1] == 'o' && is_js_space(lower[2]) {
+            Some(0)
+        } else {
+            None
+        };
     };
     let group = &ch[..=e];
     if let Some(sfx) = suffix {
@@ -421,7 +444,11 @@ fn to_int(v: Option<&Value>) -> Option<u64> {
                 None
             }
         }
-        Value::String(s) if !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        Value::String(s)
+            if !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            s.parse().ok()
+        }
         _ => None,
     }
 }
@@ -444,8 +471,14 @@ pub fn pick_thumbnail(list: Option<&Value>, id: Option<&str>) -> Option<String> 
         let mut best: Option<(&str, f64)> = None;
         let mut big: Option<(&str, f64)> = None;
         for t in list.iter().take(50) {
-            let u = if truthy(t.get("url")) { t.get("url") } else { t.get("src") };
-            let Some(u) = u.and_then(Value::as_str).filter(|u| !u.is_empty()) else { continue };
+            let u = if truthy(t.get("url")) {
+                t.get("url")
+            } else {
+                t.get("src")
+            };
+            let Some(u) = u.and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+                continue;
+            };
             let w = t.get("width").and_then(Value::as_f64).unwrap_or(0.0);
             if w >= 320.0 && best.is_none_or(|(_, bw)| w < bw) {
                 best = Some((u, w));
@@ -455,8 +488,15 @@ pub fn pick_thumbnail(list: Option<&Value>, id: Option<&str>) -> Option<String> 
             }
         }
         if let Some((pick, _)) = best.or(big) {
-            let pick = if pick.starts_with("//") { format!("https:{pick}") } else { pick.to_string() };
-            let lower = pick.get(..8).map(str::to_ascii_lowercase).unwrap_or_default();
+            let pick = if pick.starts_with("//") {
+                format!("https:{pick}")
+            } else {
+                pick.to_string()
+            };
+            let lower = pick
+                .get(..8)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
             if lower.starts_with("https://") || lower.starts_with("http://") {
                 return Some(pick);
             }
@@ -468,7 +508,21 @@ pub fn pick_thumbnail(list: Option<&Value>, id: Option<&str>) -> Option<String> 
 // ---- item builders --------------------------------------------------------------
 
 fn browse_id_of(text_obj: Option<&Value>) -> Option<String> {
-    text_obj.and_then(|t| g_str(t, &["runs", "0", "navigationEndpoint", "browseEndpoint", "browseId"])).filter(|s| !s.is_empty()).map(str::to_string)
+    text_obj
+        .and_then(|t| {
+            g_str(
+                t,
+                &[
+                    "runs",
+                    "0",
+                    "navigationEndpoint",
+                    "browseEndpoint",
+                    "browseId",
+                ],
+            )
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn item_from_video_renderer(r: &Value, allow_shorts: bool) -> Option<Item> {
@@ -481,19 +535,42 @@ fn item_from_video_renderer(r: &Value, allow_shorts: bool) -> Option<Item> {
     }
     let mut title = clip(&text_or(r.get("title"), r.get("headline")), 500);
     if title.is_empty() {
-        title = clip(g_str(r, &["title", "accessibility", "accessibilityData", "label"]).unwrap_or(""), 500);
+        title = clip(
+            g_str(r, &["title", "accessibility", "accessibilityData", "label"]).unwrap_or(""),
+            500,
+        );
     }
-    let byline = ["ownerText", "longBylineText", "shortBylineText", "channelName"].iter().map(|k| r.get(*k)).find(|v| truthy(*v)).flatten();
+    let byline = [
+        "ownerText",
+        "longBylineText",
+        "shortBylineText",
+        "channelName",
+    ]
+    .iter()
+    .map(|k| r.get(*k))
+    .find(|v| truthy(*v))
+    .flatten();
     let channel = clip(&text(byline), 200);
-    let channel_id = browse_id_of(r.get("ownerText")).or_else(|| browse_id_of(r.get("longBylineText"))).or_else(|| browse_id_of(r.get("shortBylineText")));
+    let channel_id = browse_id_of(r.get("ownerText"))
+        .or_else(|| browse_id_of(r.get("longBylineText")))
+        .or_else(|| browse_id_of(r.get("shortBylineText")));
 
     let mut duration: Option<u32> = None;
     let mut live = false;
     let mut shorts = false;
     if let Some(Value::Array(overlays)) = r.get("thumbnailOverlays") {
         for o in overlays.iter().take(20) {
-            let Some(ts) = o.get("thumbnailOverlayTimeStatusRenderer").filter(|t| truthy(Some(t))) else { continue };
-            let style = ts.get("style").and_then(Value::as_str).unwrap_or("").to_uppercase();
+            let Some(ts) = o
+                .get("thumbnailOverlayTimeStatusRenderer")
+                .filter(|t| truthy(Some(t)))
+            else {
+                continue;
+            };
+            let style = ts
+                .get("style")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_uppercase();
             if style == "LIVE" {
                 live = true;
             }
@@ -533,7 +610,9 @@ fn item_from_video_renderer(r: &Value, allow_shorts: bool) -> Option<Item> {
         let mut b = None;
         if let Some(Value::Array(badges)) = r.get("badges") {
             for badge in badges.iter().take(10) {
-                if let Some(label) = g_str(badge, &["metadataBadgeRenderer", "label"]).filter(|l| !l.is_empty()) {
+                if let Some(label) =
+                    g_str(badge, &["metadataBadgeRenderer", "label"]).filter(|l| !l.is_empty())
+                {
                     b = ne(clip(label, 40));
                     break;
                 }
@@ -551,7 +630,10 @@ fn item_from_video_renderer(r: &Value, allow_shorts: bool) -> Option<Item> {
         duration_seconds: duration,
         thumbnail: pick_thumbnail(g(r, &["thumbnail", "thumbnails"]), Some(id)),
         published_text: ne(clip(&text(r.get("publishedTimeText")), 100)),
-        view_text: ne(clip(&text_or(r.get("viewCountText"), r.get("shortViewCountText")), 100)),
+        view_text: ne(clip(
+            &text_or(r.get("viewCountText"), r.get("shortViewCountText")),
+            100,
+        )),
         badge,
     })
 }
@@ -573,7 +655,10 @@ fn item_from_reel(r: &Value, allow_shorts: bool) -> Option<Item> {
 
 /// `/^UC[\w-]{10,}$/`
 fn is_channel_id(s: &str) -> bool {
-    s.len() >= 12 && s.starts_with("UC") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    s.len() >= 12
+        && s.starts_with("UC")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn item_from_lockup(r: &Value) -> Option<Item> {
@@ -588,7 +673,9 @@ fn item_from_lockup(r: &Value) -> Option<Item> {
     let title = clip(&text(meta.and_then(|m| m.get("title"))), 500);
 
     let mut parsed_rows: Vec<Vec<String>> = Vec::new();
-    if let Some(Value::Array(rows)) = meta.and_then(|m| g(m, &["metadata", "contentMetadataViewModel", "metadataRows"])) {
+    if let Some(Value::Array(rows)) =
+        meta.and_then(|m| g(m, &["metadata", "contentMetadataViewModel", "metadataRows"]))
+    {
         for row in rows.iter().take(6) {
             let mut texts = Vec::new();
             if let Some(Value::Array(parts)) = row.get("metadataParts") {
@@ -635,13 +722,19 @@ fn item_from_lockup(r: &Value) -> Option<Item> {
 
     let mut duration: Option<u32> = None;
     let mut badge: Option<String> = None;
-    if let Some(overlays @ Value::Array(_)) = g(r, &["contentImage", "thumbnailViewModel", "overlays"]) {
+    if let Some(overlays @ Value::Array(_)) =
+        g(r, &["contentImage", "thumbnailViewModel", "overlays"])
+    {
         for s in collect_strings(overlays, &["text", "simpleText"], 20) {
             if duration.is_none() {
                 duration = parse_duration_str(&s);
             }
             let t = s.trim_matches(is_js_space);
-            if badge.is_none() && ["LIVE", "PREMIERE", "UPCOMING"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+            if badge.is_none()
+                && ["LIVE", "PREMIERE", "UPCOMING"]
+                    .iter()
+                    .any(|k| t.eq_ignore_ascii_case(k))
+            {
                 badge = Some(t.to_ascii_uppercase());
             }
         }
@@ -654,14 +747,27 @@ fn item_from_lockup(r: &Value) -> Option<Item> {
         channel_id,
         creator_handle: None,
         duration_seconds: duration,
-        thumbnail: pick_thumbnail(g(r, &["contentImage", "thumbnailViewModel", "image", "sources"]), Some(id)),
+        thumbnail: pick_thumbnail(
+            g(
+                r,
+                &["contentImage", "thumbnailViewModel", "image", "sources"],
+            ),
+            Some(id),
+        ),
         published_text: published,
         view_text,
         badge,
     })
 }
 
-const RENDERER_KEYS: [&str; 6] = ["videoRenderer", "compactVideoRenderer", "gridVideoRenderer", "playlistVideoRenderer", "reelItemRenderer", "lockupViewModel"];
+const RENDERER_KEYS: [&str; 6] = [
+    "videoRenderer",
+    "compactVideoRenderer",
+    "gridVideoRenderer",
+    "playlistVideoRenderer",
+    "reelItemRenderer",
+    "lockupViewModel",
+];
 
 /// Extract every video from a YouTube JSON document, in page order,
 /// deduplicated by video id (first occurrence wins).
@@ -669,19 +775,33 @@ pub fn extract_feed(json: &Value, include_shorts: bool) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     walk(json, |node| {
-        let Value::Object(m) = node else { return Visit::Continue };
+        let Value::Object(m) = node else {
+            return Visit::Continue;
+        };
         // Never turn nested advertised videos into cached recommendations or
         // rule-driven downloads. Skip the ad subtree before video deduplication.
-        if ["adSlotRenderer", "inFeedAdLayoutRenderer", "displayAdRenderer",
-            "promotedVideoRenderer", "promotedSparklesWebRenderer",
-            "promotedSparklesTextSearchRenderer", "searchPyvRenderer",
-            "actionCompanionAdRenderer", "bannerPromoRenderer", "adPlacementRenderer"]
-            .iter().any(|key| m.contains_key(*key)) {
+        if [
+            "adSlotRenderer",
+            "inFeedAdLayoutRenderer",
+            "displayAdRenderer",
+            "promotedVideoRenderer",
+            "promotedSparklesWebRenderer",
+            "promotedSparklesTextSearchRenderer",
+            "searchPyvRenderer",
+            "actionCompanionAdRenderer",
+            "bannerPromoRenderer",
+            "adPlacementRenderer",
+        ]
+        .iter()
+        .any(|key| m.contains_key(*key))
+        {
             return Visit::SkipChildren;
         }
         let mut matched = false;
         for key in RENDERER_KEYS {
-            let Some(v) = m.get(key).filter(|v| is_obj(v)) else { continue };
+            let Some(v) = m.get(key).filter(|v| is_obj(v)) else {
+                continue;
+            };
             matched = true;
             let it = match key {
                 "lockupViewModel" => item_from_lockup(v),
@@ -707,7 +827,10 @@ pub fn extract_feed(json: &Value, include_shorts: bool) -> Vec<Item> {
 // ---- video metadata ---------------------------------------------------------------
 
 fn description_of(secondary: &Value) -> String {
-    let d = text_or(secondary.get("attributedDescription"), secondary.get("description"));
+    let d = text_or(
+        secondary.get("attributedDescription"),
+        secondary.get("description"),
+    );
     take_chars(&d, 5000)
 }
 
@@ -736,13 +859,25 @@ pub fn extract_video_meta(json: &Value) -> Option<VideoIngest> {
         video_id = valid_id(vd.get("videoId")).map(str::to_string);
         title = clip(vd.get("title").and_then(Value::as_str).unwrap_or(""), 500);
         channel = clip(vd.get("author").and_then(Value::as_str).unwrap_or(""), 200);
-        channel_id = vd.get("channelId").and_then(Value::as_str).unwrap_or("").to_string();
+        channel_id = vd
+            .get("channelId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         duration = to_u32(vd.get("lengthSeconds"));
-        description = take_chars(vd.get("shortDescription").and_then(Value::as_str).unwrap_or(""), 5000);
+        description = take_chars(
+            vd.get("shortDescription")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            5000,
+        );
         thumbnail = pick_thumbnail(g(vd, &["thumbnail", "thumbnails"]), video_id.as_deref());
         view_count = to_int(vd.get("viewCount"));
         if let Some(mf) = mf.filter(|m| is_obj(m)) {
-            published_text = clip(mf.get("publishDate").and_then(Value::as_str).unwrap_or(""), 100);
+            published_text = clip(
+                mf.get("publishDate").and_then(Value::as_str).unwrap_or(""),
+                100,
+            );
         }
         if let Some(Value::Bool(b)) = vd.get("isLive") {
             is_live = Some(*b);
@@ -781,13 +916,17 @@ pub fn extract_video_meta(json: &Value) -> Option<VideoIngest> {
             title = clip(&text(p.get("title")), 500);
         }
         if view_count.is_none() {
-            view_count = parse_count_str(&text(g(p, &["viewCount", "videoViewCountRenderer", "viewCount"])));
+            view_count = parse_count_str(&text(g(
+                p,
+                &["viewCount", "videoViewCountRenderer", "viewCount"],
+            )));
         }
         if published_text.is_empty() {
             published_text = clip(&text(p.get("dateText")), 100);
         }
         if is_live.is_none() {
-            if let Some(vcr) = g(p, &["viewCount", "videoViewCountRenderer"]).filter(|v| is_obj(v)) {
+            if let Some(vcr) = g(p, &["viewCount", "videoViewCountRenderer"]).filter(|v| is_obj(v))
+            {
                 if vcr.get("isLive") == Some(&Value::Bool(true)) {
                     is_live = Some(true);
                 }
@@ -800,7 +939,19 @@ pub fn extract_video_meta(json: &Value) -> Option<VideoIngest> {
             channel = clip(&text(owner.and_then(|o| o.get("title"))), 200);
         }
         if channel_id.is_empty() {
-            if let Some(cid) = owner.and_then(|o| g_str(o, &["title", "runs", "0", "navigationEndpoint", "browseEndpoint", "browseId"])) {
+            if let Some(cid) = owner.and_then(|o| {
+                g_str(
+                    o,
+                    &[
+                        "title",
+                        "runs",
+                        "0",
+                        "navigationEndpoint",
+                        "browseEndpoint",
+                        "browseId",
+                    ],
+                )
+            }) {
                 channel_id = cid.to_string();
             }
         }
@@ -814,7 +965,14 @@ pub fn extract_video_meta(json: &Value) -> Option<VideoIngest> {
         return None;
     }
     let thumbnail = thumbnail.or_else(|| Some(thumb_url(&video_id)));
-    let related = if vd.is_none() { extract_feed(json, false).into_iter().filter(|it| it.video_id != video_id).collect() } else { Vec::new() };
+    let related = if vd.is_none() {
+        extract_feed(json, false)
+            .into_iter()
+            .filter(|it| it.video_id != video_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Some(VideoIngest {
         video_id,
@@ -851,23 +1009,44 @@ pub struct Format {
 /// The itag table of a player response (`formats` then `adaptiveFormats`).
 pub fn extract_formats(json: &Value) -> Vec<Format> {
     let mut out = Vec::new();
-    let Some(sd) = json.get("streamingData").filter(|v| is_obj(v)) else { return out };
+    let Some(sd) = json.get("streamingData").filter(|v| is_obj(v)) else {
+        return out;
+    };
     for key in ["formats", "adaptiveFormats"] {
-        let Some(Value::Array(list)) = sd.get(key) else { continue };
+        let Some(Value::Array(list)) = sd.get(key) else {
+            continue;
+        };
         for f in list.iter().take(100) {
             if !is_obj(f) {
                 continue;
             }
-            let Some(itag) = to_int(f.get("itag")).and_then(|i| i64::try_from(i).ok()) else { continue };
-            let mut label = f.get("qualityLabel").and_then(Value::as_str).unwrap_or("").to_string();
+            let Some(itag) = to_int(f.get("itag")).and_then(|i| i64::try_from(i).ok()) else {
+                continue;
+            };
+            let mut label = f
+                .get("qualityLabel")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if label.is_empty() {
                 if let Some(aq) = f.get("audioQuality").and_then(Value::as_str) {
-                    label = format!("audio:{}", aq.strip_prefix("AUDIO_QUALITY_").unwrap_or(aq).to_lowercase());
+                    label = format!(
+                        "audio:{}",
+                        aq.strip_prefix("AUDIO_QUALITY_")
+                            .unwrap_or(aq)
+                            .to_lowercase()
+                    );
                 }
             }
             out.push(Format {
                 itag,
-                mime: f.get("mimeType").and_then(Value::as_str).and_then(|m| ne(m.split(';').next().unwrap_or("").trim_matches(is_js_space).to_string())),
+                mime: f.get("mimeType").and_then(Value::as_str).and_then(|m| {
+                    ne(m.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(is_js_space)
+                        .to_string())
+                }),
                 quality_label: ne(label),
                 height: to_u32(f.get("height")),
                 bitrate: to_int(f.get("bitrate")),
@@ -905,9 +1084,16 @@ fn comment_from_renderer(c: &Value, is_reply: bool) -> Option<Comment> {
         return None;
     }
     let votes = text(c.get("voteCount"));
-    let likes = if votes.is_empty() { Some(0) } else { parse_count_str(&votes) };
+    let likes = if votes.is_empty() {
+        Some(0)
+    } else {
+        parse_count_str(&votes)
+    };
     Some(Comment {
-        id: c.get("commentId").and_then(Value::as_str).and_then(|s| ne(s.to_string())),
+        id: c
+            .get("commentId")
+            .and_then(Value::as_str)
+            .and_then(|s| ne(s.to_string())),
         author,
         text: take_chars(&body, 4000),
         likes,
@@ -934,14 +1120,21 @@ fn comment_from_entity(p: &Value) -> Option<Comment> {
         Some(Value::String(s)) => parse_count_str(s),
         _ => None,
     };
-    let level = prop("replyLevel").and_then(|v| if v.is_number() { v.as_f64() } else { None }).unwrap_or(0.0);
+    let level = prop("replyLevel")
+        .and_then(|v| if v.is_number() { v.as_f64() } else { None })
+        .unwrap_or(0.0);
     Some(Comment {
-        id: prop("commentId").and_then(Value::as_str).and_then(|s| ne(s.to_string())),
+        id: prop("commentId")
+            .and_then(Value::as_str)
+            .and_then(|s| ne(s.to_string())),
         author,
         text: take_chars(&body, 4000),
         likes,
         published_text: ne(clip(&text(prop("publishedTime")), 100)),
-        reply_count: tb.and_then(|t| t.get("replyCount")).and_then(Value::as_str).and_then(parse_count_str),
+        reply_count: tb
+            .and_then(|t| t.get("replyCount"))
+            .and_then(Value::as_str)
+            .and_then(parse_count_str),
         is_reply: (level > 0.0).then_some(true),
     })
 }
@@ -958,7 +1151,9 @@ pub fn extract_comments(json: &Value) -> ExtractedComments {
     let mut entity_order: Vec<String> = Vec::new();
 
     walk(json, |n| {
-        let Value::Object(m) = n else { return Visit::Continue };
+        let Value::Object(m) = n else {
+            return Visit::Continue;
+        };
         if let Some(thread) = m.get("commentThreadRenderer").filter(|t| is_obj(t)) {
             if let Some(cr) = g(thread, &["comment", "commentRenderer"]).filter(|c| is_obj(c)) {
                 handled.push(cr);
@@ -975,13 +1170,20 @@ pub fn extract_comments(json: &Value) -> ExtractedComments {
             }
         }
         if let Some(vm) = m.get("commentViewModel").filter(|v| is_obj(v)) {
-            let inner = vm.get("commentViewModel").filter(|v| is_obj(v)).unwrap_or(vm);
+            let inner = vm
+                .get("commentViewModel")
+                .filter(|v| is_obj(v))
+                .unwrap_or(vm);
             if let Some(Value::String(k)) = inner.get("commentKey") {
                 order.push(k.clone());
             }
         }
         if let Some(payload) = g(n, &["payload", "commentEntityPayload"]).filter(|p| is_obj(p)) {
-            let ekey = m.get("entityKey").and_then(Value::as_str).or_else(|| payload.get("key").and_then(Value::as_str)).map(str::to_string);
+            let ekey = m
+                .get("entityKey")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("key").and_then(Value::as_str))
+                .map(str::to_string);
             if let Some(ent) = comment_from_entity(payload) {
                 let ekey = ekey.unwrap_or_else(|| format!("anon:{}", entity_order.len()));
                 if !entities.contains_key(&ekey) {
@@ -992,11 +1194,17 @@ pub fn extract_comments(json: &Value) -> ExtractedComments {
         }
         if let Some(header) = m.get("commentsHeaderRenderer").filter(|h| is_obj(h)) {
             if total.is_none() {
-                total = parse_count_str(&text_or(header.get("countText"), header.get("commentsCount")));
+                total = parse_count_str(&text_or(
+                    header.get("countText"),
+                    header.get("commentsCount"),
+                ));
             }
         }
         if total.is_none() {
-            if let Some(ep) = m.get("commentsEntryPointHeaderRenderer").filter(|h| is_obj(h)) {
+            if let Some(ep) = m
+                .get("commentsEntryPointHeaderRenderer")
+                .filter(|h| is_obj(h))
+            {
                 total = parse_count_str(&text(ep.get("commentCount")));
             }
         }
@@ -1020,7 +1228,10 @@ pub fn extract_comments(json: &Value) -> ExtractedComments {
     }
 
     let mut seen: HashSet<String> = HashSet::new();
-    let comments = list.into_iter().filter(|c| seen.insert(comment_key(c))).collect();
+    let comments = list
+        .into_iter()
+        .filter(|c| seen.insert(comment_key(c)))
+        .collect();
     ExtractedComments { comments, total }
 }
 
@@ -1045,7 +1256,12 @@ pub fn parse_url(input: &str) -> Option<Url> {
     let s = input.trim_matches(|c: char| c <= ' ');
     let colon = s.find(':')?;
     let scheme = &s[..colon];
-    if scheme.is_empty() || !scheme.as_bytes()[0].is_ascii_alphabetic() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
         return None;
     }
     let rest = s[colon + 1..].strip_prefix("//")?;
@@ -1059,7 +1275,10 @@ pub fn parse_url(input: &str) -> Option<Url> {
     let hostport = authority.rsplit('@').next().unwrap_or("");
     let (host, port_str) = if hostport.starts_with('[') {
         let end = hostport.find(']')?;
-        (&hostport[..=end], hostport[end + 1..].strip_prefix(':').unwrap_or(""))
+        (
+            &hostport[..=end],
+            hostport[end + 1..].strip_prefix(':').unwrap_or(""),
+        )
     } else {
         match hostport.rfind(':') {
             Some(i) => (&hostport[..i], &hostport[i + 1..]),
@@ -1080,7 +1299,11 @@ pub fn parse_url(input: &str) -> Option<Url> {
         scheme: scheme.to_ascii_lowercase(),
         host: host.to_ascii_lowercase(),
         port,
-        path: if path.is_empty() { "/".to_string() } else { path.to_string() },
+        path: if path.is_empty() {
+            "/".to_string()
+        } else {
+            path.to_string()
+        },
         query: query.to_string(),
     })
 }
@@ -1096,7 +1319,10 @@ pub fn percent_decode(s: &str, plus_as_space: bool) -> String {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() && hex_val(b[i + 1]).is_some() && hex_val(b[i + 2]).is_some() => {
+            b'%' if i + 2 < b.len()
+                && hex_val(b[i + 1]).is_some()
+                && hex_val(b[i + 2]).is_some() =>
+            {
                 out.push(hex_val(b[i + 1]).unwrap_or(0) * 16 + hex_val(b[i + 2]).unwrap_or(0));
                 i += 3;
                 continue;
@@ -1168,8 +1394,14 @@ fn is_youtube_host(host: &str) -> bool {
 /// Page URL -> kind, search query and video id. Non-YouTube or unparseable
 /// URLs are `Kind::Other`.
 pub fn page_context(page_url: &str) -> PageContext {
-    let mut res = PageContext { kind: Kind::Other, query: None, video_id: None };
-    let Some(u) = parse_url(page_url) else { return res };
+    let mut res = PageContext {
+        kind: Kind::Other,
+        query: None,
+        video_id: None,
+    };
+    let Some(u) = parse_url(page_url) else {
+        return res;
+    };
     if !is_youtube_host(&u.host) {
         return res;
     }
@@ -1177,7 +1409,9 @@ pub fn page_context(page_url: &str) -> PageContext {
     let q = parse_query(&u.query);
     let param = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
     let live_or_embed_id = || -> Option<&str> {
-        let rest = p.strip_prefix("/live/").or_else(|| p.strip_prefix("/embed/"))?;
+        let rest = p
+            .strip_prefix("/live/")
+            .or_else(|| p.strip_prefix("/embed/"))?;
         valid_video_id(rest).then_some(rest)
     };
     if p == "/" || p.is_empty() {
@@ -1186,14 +1420,20 @@ pub fn page_context(page_url: &str) -> PageContext {
         res.kind = Kind::Subscriptions;
     } else if p == "/results" {
         res.kind = Kind::Search;
-        res.query = param("search_query").filter(|s| !s.is_empty()).map(str::to_string);
+        res.query = param("search_query")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     } else if p == "/watch" {
         res.kind = Kind::Related;
         res.video_id = param("v").filter(|v| valid_video_id(v)).map(str::to_string);
     } else if let Some(id) = live_or_embed_id() {
         res.kind = Kind::Related;
         res.video_id = Some(id.to_string());
-    } else if p.starts_with("/@") || p.starts_with("/channel/") || p.starts_with("/c/") || p.starts_with("/user/") {
+    } else if p.starts_with("/@")
+        || p.starts_with("/channel/")
+        || p.starts_with("/c/")
+        || p.starts_with("/user/")
+    {
         res.kind = Kind::Channel;
     }
     res
@@ -1223,9 +1463,17 @@ fn youtubei_endpoint(url: &str) -> Option<&str> {
     let mut from = 0;
     while let Some(rel) = url[from..].find(PREFIX) {
         let start = from + rel + PREFIX.len();
-        let name_len = url[start..].bytes().take_while(|b| b.is_ascii_lowercase() || *b == b'_').count();
+        let name_len = url[start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_lowercase() || *b == b'_')
+            .count();
         let end = start + name_len;
-        if name_len > 0 && url[end..].bytes().next().is_none_or(|b| matches!(b, b'?' | b'/' | b'#')) {
+        if name_len > 0
+            && url[end..]
+                .bytes()
+                .next()
+                .is_none_or(|b| matches!(b, b'?' | b'/' | b'#'))
+        {
             return Some(&url[start..end]);
         }
         from += rel + 1;
@@ -1236,14 +1484,36 @@ fn youtubei_endpoint(url: &str) -> Option<&str> {
 /// Full classification of a youtubei request. `body` is the parsed JSON
 /// request body (anything that is not an object contributes nothing).
 pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Classified {
-    let mut out = Classified { endpoint: None, kind: None, browse_id: None, query: None, video_id: None, continuation: false };
-    let Some(ep) = youtubei_endpoint(url) else { return out };
+    let mut out = Classified {
+        endpoint: None,
+        kind: None,
+        browse_id: None,
+        query: None,
+        video_id: None,
+        continuation: false,
+    };
+    let Some(ep) = youtubei_endpoint(url) else {
+        return out;
+    };
     out.endpoint = Some(ep.to_string());
-    out.browse_id = body.get("browseId").and_then(Value::as_str).map(str::to_string);
-    out.query = body.get("query").and_then(Value::as_str).map(str::to_string);
+    out.browse_id = body
+        .get("browseId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    out.query = body
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     out.video_id = valid_id(body.get("videoId")).map(str::to_string);
-    out.continuation = body.get("continuation").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-    let page = page_url.map(page_context).unwrap_or(PageContext { kind: Kind::Other, query: None, video_id: None });
+    out.continuation = body
+        .get("continuation")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let page = page_url.map(page_context).unwrap_or(PageContext {
+        kind: Kind::Other,
+        query: None,
+        video_id: None,
+    });
     match ep {
         "browse" => {
             let id = out.browse_id.as_deref().filter(|s| !s.is_empty());
@@ -1275,7 +1545,11 @@ pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Clas
 
 /// [`classify_request`] with the raw request body bytes (JSON). Unparseable or
 /// oversized bodies count as empty.
-pub fn classify_request_bytes(url: &str, body: Option<&[u8]>, page_url: Option<&str>) -> Classified {
+pub fn classify_request_bytes(
+    url: &str,
+    body: Option<&[u8]>,
+    page_url: Option<&str>,
+) -> Classified {
     let parsed = body.and_then(parse_request_body).unwrap_or(Value::Null);
     classify_request(url, &parsed, page_url)
 }
@@ -1315,7 +1589,8 @@ fn continuation_token(v: &Value) -> Option<String> {
     walk_with(
         v,
         |n| {
-            let t = g_str(n, &["continuationCommand", "token"]).or_else(|| g_str(n, &["nextContinuationData", "continuation"]));
+            let t = g_str(n, &["continuationCommand", "token"])
+                .or_else(|| g_str(n, &["nextContinuationData", "continuation"]));
             if let Some(t) = t.filter(|t| !t.is_empty()) {
                 tok = Some(t.to_string());
                 return Visit::Stop;
@@ -1329,7 +1604,13 @@ fn continuation_token(v: &Value) -> Option<String> {
 }
 
 fn is_comment_item(item: &Value) -> bool {
-    ["commentThreadRenderer", "commentViewModel", "commentRenderer"].iter().any(|k| item.get(*k).is_some())
+    [
+        "commentThreadRenderer",
+        "commentViewModel",
+        "commentRenderer",
+    ]
+    .iter()
+    .any(|k| item.get(*k).is_some())
 }
 
 /// Continuation tokens for the comments of a video: from a watch page's
@@ -1347,10 +1628,14 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
         }
     };
     walk(json, |n| {
-        let Value::Object(m) = n else { return Visit::Continue };
+        let Value::Object(m) = n else {
+            return Visit::Continue;
+        };
         // watch page: <itemSectionRenderer sectionIdentifier="comment-item-section">
         if let Some(sec) = m.get("itemSectionRenderer").filter(|v| is_obj(v)) {
-            let is_comments = sec.get("sectionIdentifier").and_then(Value::as_str) == Some("comment-item-section") || sec.get("targetId").and_then(Value::as_str) == Some("comments-section");
+            let is_comments = sec.get("sectionIdentifier").and_then(Value::as_str)
+                == Some("comment-item-section")
+                || sec.get("targetId").and_then(Value::as_str) == Some("comments-section");
             if is_comments {
                 if let Some(Value::Array(contents)) = sec.get("contents") {
                     for item in contents.iter().take(50) {
@@ -1362,8 +1647,14 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
             }
         }
         // engagement panel holding the comments
-        if let Some(panel) = m.get("engagementPanelSectionListRenderer").filter(|v| is_obj(v)) {
-            let id = panel.get("panelIdentifier").and_then(Value::as_str).unwrap_or("");
+        if let Some(panel) = m
+            .get("engagementPanelSectionListRenderer")
+            .filter(|v| is_obj(v))
+        {
+            let id = panel
+                .get("panelIdentifier")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if id.contains("comments") {
                 let mut cirs: Vec<&Value> = Vec::new();
                 walk_with(
@@ -1385,7 +1676,9 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
         // comments response: continuationItems next to loaded comments
         if let Some(Value::Array(items)) = m.get("continuationItems") {
             let target = m.get("targetId").and_then(Value::as_str).unwrap_or("");
-            let for_comments = target == "comments-section" || target == "engagement-panel-comments-section" || items.iter().take(200).any(is_comment_item);
+            let for_comments = target == "comments-section"
+                || target == "engagement-panel-comments-section"
+                || items.iter().take(200).any(is_comment_item);
             if for_comments {
                 for item in items.iter().take(200) {
                     if let Some(cir) = item.get("continuationItemRenderer") {
@@ -1411,9 +1704,15 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
         }
         // sort menu of the comments header
         if let Some(header) = m.get("commentsHeaderRenderer").filter(|v| is_obj(v)) {
-            if let Some(Value::Array(opts)) = g(header, &["sortMenu", "sortFilterSubMenuRenderer", "subMenuItems"]) {
+            if let Some(Value::Array(opts)) = g(
+                header,
+                &["sortMenu", "sortFilterSubMenuRenderer", "subMenuItems"],
+            ) {
                 for o in opts.iter().take(10) {
-                    add(o.get("serviceEndpoint").and_then(continuation_token), ContinuationKind::Sort);
+                    add(
+                        o.get("serviceEndpoint").and_then(continuation_token),
+                        ContinuationKind::Sort,
+                    );
                 }
             }
         }
@@ -1425,7 +1724,10 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
 /// The first-page comments token of a watch page's `ytInitialData` (or a
 /// `next` response), if the comments section is present.
 pub fn comments_section_token(json: &Value) -> Option<String> {
-    extract_comment_continuations(json).into_iter().find(|c| c.kind == ContinuationKind::Section).map(|c| c.token)
+    extract_comment_continuations(json)
+        .into_iter()
+        .find(|c| c.kind == ContinuationKind::Section)
+        .map(|c| c.token)
 }
 
 /// Associate each reply continuation with its parent, including entity-backed comments.
@@ -1433,7 +1735,10 @@ pub fn comment_reply_tokens(json: &Value) -> Vec<(String, String)> {
     let mut entities = HashMap::new();
     walk(json, |n| {
         if let Some(p) = g(n, &["payload", "commentEntityPayload"]) {
-            if let (Some(key), Some(id)) = (n.get("entityKey").and_then(Value::as_str), g_str(p, &["properties", "commentId"])) {
+            if let (Some(key), Some(id)) = (
+                n.get("entityKey").and_then(Value::as_str),
+                g_str(p, &["properties", "commentId"]),
+            ) {
                 entities.insert(key.to_string(), id.to_string());
             }
         }
@@ -1443,17 +1748,29 @@ pub fn comment_reply_tokens(json: &Value) -> Vec<(String, String)> {
     walk(json, |n| {
         if let Some(thread) = n.get("commentThreadRenderer") {
             let mut parent = None;
-            if let Some(comment) = thread.get("comment").or_else(|| thread.get("commentViewModel")) {
+            if let Some(comment) = thread
+                .get("comment")
+                .or_else(|| thread.get("commentViewModel"))
+            {
                 walk(comment, |c| {
                     if parent.is_none() {
-                        parent = c.get("commentId").and_then(Value::as_str).map(str::to_string)
-                            .or_else(||c.get("commentKey").and_then(Value::as_str).and_then(|k|entities.get(k).cloned()));
+                        parent = c
+                            .get("commentId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| {
+                                c.get("commentKey")
+                                    .and_then(Value::as_str)
+                                    .and_then(|k| entities.get(k).cloned())
+                            });
                     }
                     Visit::Continue
                 });
             }
             if let (Some(id), Some(replies)) = (parent, thread.get("replies")) {
-                if let Some(token) = continuation_token(replies) { result.push((id, token)); }
+                if let Some(token) = continuation_token(replies) {
+                    result.push((id, token));
+                }
             }
         }
         Visit::Continue
@@ -1477,7 +1794,10 @@ pub fn parse_request_body(bytes: &[u8]) -> Option<Value> {
 /// Strip an XSSI prefix (`)]}'`) and parse JSON; `None` on failure.
 pub fn parse_json_text(s: &str) -> Option<Value> {
     let s = match s.strip_prefix(")]}") {
-        Some(rest) => rest.strip_prefix('\'').unwrap_or(rest).trim_start_matches(is_js_space),
+        Some(rest) => rest
+            .strip_prefix('\'')
+            .unwrap_or(rest)
+            .trim_start_matches(is_js_space),
         None => s,
     };
     serde_json::from_str(s).ok()
@@ -1499,7 +1819,10 @@ pub struct InitialData {
 /// matching. Also accepts the `= JSON.parse('...')` form. Work is bounded
 /// ([`MAX_HTML_OBJECT`], a handful of candidates); never panics.
 pub fn initial_data_from_html(html: &str) -> InitialData {
-    InitialData { yt_initial_data: find_assigned_json(html, "ytInitialData"), yt_initial_player_response: find_assigned_json(html, "ytInitialPlayerResponse") }
+    InitialData {
+        yt_initial_data: find_assigned_json(html, "ytInitialData"),
+        yt_initial_player_response: find_assigned_json(html, "ytInitialPlayerResponse"),
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1629,7 +1952,9 @@ fn find_assigned_json(html: &str, name: &str) -> Option<Value> {
             }
         } else if html[i..].starts_with("JSON.parse(") {
             let q = skip_ws(b, i + "JSON.parse(".len());
-            let Some(&quote) = b.get(q).filter(|c| **c == b'\'' || **c == b'"') else { continue };
+            let Some(&quote) = b.get(q).filter(|c| **c == b'\'' || **c == b'"') else {
+                continue;
+            };
             let mut j = q + 1;
             let limit = b.len().min(q.saturating_add(MAX_HTML_OBJECT));
             let mut esc = false;
@@ -1644,7 +1969,12 @@ fn find_assigned_json(html: &str, name: &str) -> Option<Value> {
                 j += 1;
             }
             if j < limit {
-                if let Some(v) = html.get(q + 1..j).and_then(unescape_js_string).as_deref().and_then(parse_object) {
+                if let Some(v) = html
+                    .get(q + 1..j)
+                    .and_then(unescape_js_string)
+                    .as_deref()
+                    .and_then(parse_object)
+                {
                     return Some(v);
                 }
             }
@@ -1818,7 +2148,10 @@ mod tests {
         assert_eq!(it.duration_seconds, Some(3723));
         assert_eq!(it.published_text.as_deref(), Some("3 days ago"));
         assert_eq!(it.view_text.as_deref(), Some("1,234 views"));
-        assert_eq!(it.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/x/hq2.jpg?sqp=b")); // smallest >= 320 wide
+        assert_eq!(
+            it.thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/x/hq2.jpg?sqp=b")
+        ); // smallest >= 320 wide
     }
 
     #[test]
@@ -1846,7 +2179,9 @@ mod tests {
 
     #[test]
     fn unplayable_playlist_items_are_skipped() {
-        let items = feed(&json!({ "playlistVideoRenderer": { "videoId": ID1, "title": { "simpleText": "x" }, "isPlayable": false } }));
+        let items = feed(
+            &json!({ "playlistVideoRenderer": { "videoId": ID1, "title": { "simpleText": "x" }, "isPlayable": false } }),
+        );
         assert_eq!(items.len(), 0);
     }
 
@@ -1862,7 +2197,10 @@ mod tests {
         assert_eq!(it.duration_seconds, Some(754));
         assert_eq!(it.view_text.as_deref(), Some("5.6K views"));
         assert_eq!(it.published_text.as_deref(), Some("2 weeks ago"));
-        assert_eq!(it.thumbnail.as_deref(), Some(format!("https://i.ytimg.com/vi/{ID1}/hq720.jpg").as_str()));
+        assert_eq!(
+            it.thumbnail.as_deref(),
+            Some(format!("https://i.ytimg.com/vi/{ID1}/hq720.jpg").as_str())
+        );
     }
 
     #[test]
@@ -1876,8 +2214,14 @@ mod tests {
 
     #[test]
     fn live_and_upcoming_badges_on_video_renderer() {
-        let live = video_renderer(ID1, json!({ "lengthText": null, "thumbnailOverlays": [{ "thumbnailOverlayTimeStatusRenderer": { "style": "LIVE", "text": { "simpleText": "LIVE" } } }] }));
-        let up = video_renderer(ID2, json!({ "upcomingEventData": { "startTime": "1" }, "lengthText": null }));
+        let live = video_renderer(
+            ID1,
+            json!({ "lengthText": null, "thumbnailOverlays": [{ "thumbnailOverlayTimeStatusRenderer": { "style": "LIVE", "text": { "simpleText": "LIVE" } } }] }),
+        );
+        let up = video_renderer(
+            ID2,
+            json!({ "upcomingEventData": { "startTime": "1" }, "lengthText": null }),
+        );
         let items = feed(&json!([{ "videoRenderer": live }, { "videoRenderer": up }]));
         assert_eq!(items[0].badge.as_deref(), Some("LIVE"));
         assert_eq!(items[0].duration_seconds, None);
@@ -1886,14 +2230,26 @@ mod tests {
 
     #[test]
     fn metadata_badge_label_is_used() {
-        let r = video_renderer(ID1, json!({ "badges": [{ "metadataBadgeRenderer": { "label": "  New  " } }] }));
-        assert_eq!(feed(&json!({ "videoRenderer": r }))[0].badge.as_deref(), Some("New"));
+        let r = video_renderer(
+            ID1,
+            json!({ "badges": [{ "metadataBadgeRenderer": { "label": "  New  " } }] }),
+        );
+        assert_eq!(
+            feed(&json!({ "videoRenderer": r }))[0].badge.as_deref(),
+            Some("New")
+        );
     }
 
     #[test]
     fn duration_from_overlay_when_length_text_missing() {
-        let r = video_renderer(ID1, json!({ "lengthText": null, "thumbnailOverlays": [{ "thumbnailOverlayTimeStatusRenderer": { "style": "DEFAULT", "text": { "simpleText": "4:05" } } }] }));
-        assert_eq!(feed(&json!({ "videoRenderer": r }))[0].duration_seconds, Some(245));
+        let r = video_renderer(
+            ID1,
+            json!({ "lengthText": null, "thumbnailOverlays": [{ "thumbnailOverlayTimeStatusRenderer": { "style": "DEFAULT", "text": { "simpleText": "4:05" } } }] }),
+        );
+        assert_eq!(
+            feed(&json!({ "videoRenderer": r }))[0].duration_seconds,
+            Some(245)
+        );
     }
 
     #[test]
@@ -1915,7 +2271,9 @@ mod tests {
     fn dedupes_within_a_feed_keeping_first_occurrence_and_page_order() {
         let a = video_renderer(ID1, json!({}));
         let b = video_renderer(ID1, json!({ "title": { "simpleText": "second copy" } }));
-        let items = feed(&json!({ "x": [{ "videoRenderer": a }, { "videoRenderer": video_renderer(ID2, json!({})) }, { "videoRenderer": b }] }));
+        let items = feed(
+            &json!({ "x": [{ "videoRenderer": a }, { "videoRenderer": video_renderer(ID2, json!({})) }, { "videoRenderer": b }] }),
+        );
         assert_eq!(ids(&items), [ID1, ID2]);
         assert_eq!(items[0].title, format!("Title {ID1}"));
     }
@@ -1935,26 +2293,58 @@ mod tests {
 
     #[test]
     fn thumbnail_falls_back_to_built_mqdefault_url_protocol_relative_fixed() {
-        let no_thumb = &feed(&json!({ "videoRenderer": video_renderer(ID1, json!({ "thumbnail": null })) }))[0];
-        assert_eq!(no_thumb.thumbnail.as_deref(), Some(format!("https://i.ytimg.com/vi/{ID1}/mqdefault.jpg").as_str()));
-        let rel = &feed(&json!({ "videoRenderer": video_renderer(ID1, json!({ "thumbnail": { "thumbnails": [{ "url": "//i.ytimg.com/vi/x/a.jpg", "width": 400 }] } })) }))[0];
-        assert_eq!(rel.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/x/a.jpg"));
-        let small = &feed(&json!({ "videoRenderer": video_renderer(ID1, json!({ "thumbnail": { "thumbnails": [{ "url": "https://a/1.jpg", "width": 100 }, { "url": "https://a/2.jpg", "width": 200 }] } })) }))[0];
+        let no_thumb =
+            &feed(&json!({ "videoRenderer": video_renderer(ID1, json!({ "thumbnail": null })) }))
+                [0];
+        assert_eq!(
+            no_thumb.thumbnail.as_deref(),
+            Some(format!("https://i.ytimg.com/vi/{ID1}/mqdefault.jpg").as_str())
+        );
+        let rel = &feed(
+            &json!({ "videoRenderer": video_renderer(ID1, json!({ "thumbnail": { "thumbnails": [{ "url": "//i.ytimg.com/vi/x/a.jpg", "width": 400 }] } })) }),
+        )[0];
+        assert_eq!(
+            rel.thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/x/a.jpg")
+        );
+        let small = &feed(
+            &json!({ "videoRenderer": video_renderer(ID1, json!({ "thumbnail": { "thumbnails": [{ "url": "https://a/1.jpg", "width": 100 }, { "url": "https://a/2.jpg", "width": 200 }] } })) }),
+        )[0];
         assert_eq!(small.thumbnail.as_deref(), Some("https://a/2.jpg"));
         // a non-http url is rejected and the built url used instead
-        let odd = pick_thumbnail(Some(&json!([{ "url": "data:image/png;base64,AA", "width": 400 }])), Some(ID1));
+        let odd = pick_thumbnail(
+            Some(&json!([{ "url": "data:image/png;base64,AA", "width": 400 }])),
+            Some(ID1),
+        );
         assert_eq!(odd.as_deref(), Some(thumb_url(ID1).as_str()));
         assert_eq!(pick_thumbnail(None, None), None);
     }
 
     #[test]
     fn items_have_no_empty_fields() {
-        let it = &feed(&json!({ "videoRenderer": { "videoId": ID1, "title": { "simpleText": "T" } } }))[0];
+        let it =
+            &feed(&json!({ "videoRenderer": { "videoId": ID1, "title": { "simpleText": "T" } } }))
+                [0];
         assert!(!it.title.is_empty());
-        for s in [&it.channel, &it.channel_id, &it.thumbnail, &it.published_text, &it.view_text, &it.badge].into_iter().flatten() {
+        for s in [
+            &it.channel,
+            &it.channel_id,
+            &it.thumbnail,
+            &it.published_text,
+            &it.view_text,
+            &it.badge,
+        ]
+        .into_iter()
+        .flatten()
+        {
             assert!(!s.is_empty());
         }
-        assert!(it.channel.is_none() && it.published_text.is_none() && it.view_text.is_none() && it.badge.is_none());
+        assert!(
+            it.channel.is_none()
+                && it.published_text.is_none()
+                && it.view_text.is_none()
+                && it.badge.is_none()
+        );
     }
 
     // ---- video meta ----
@@ -2021,7 +2411,10 @@ mod tests {
     #[test]
     fn video_meta_is_none_without_id_or_title() {
         assert!(extract_video_meta(&json!({})).is_none());
-        assert!(extract_video_meta(&json!({ "videoDetails": { "videoId": "bad", "title": "x" } })).is_none());
+        assert!(
+            extract_video_meta(&json!({ "videoDetails": { "videoId": "bad", "title": "x" } }))
+                .is_none()
+        );
         assert!(extract_video_meta(&json!({ "videoDetails": { "videoId": ID1 } })).is_none());
         assert!(extract_video_meta(&Value::Null).is_none());
         assert!(extract_video_meta(&json!("str")).is_none());
@@ -2038,7 +2431,17 @@ mod tests {
             ]
         } }));
         assert_eq!(f.len(), 3);
-        assert_eq!(f[0], Format { itag: 18, mime: Some("video/mp4".into()), quality_label: Some("360p".into()), height: Some(360), bitrate: None, content_length: Some(1000) });
+        assert_eq!(
+            f[0],
+            Format {
+                itag: 18,
+                mime: Some("video/mp4".into()),
+                quality_label: Some("360p".into()),
+                height: Some(360),
+                bitrate: None,
+                content_length: Some(1000)
+            }
+        );
         assert_eq!(f[1].bitrate, Some(4_000_000));
         assert_eq!(f[2].quality_label.as_deref(), Some("audio:medium"));
         assert!(extract_formats(&Value::Null).is_empty());
@@ -2065,7 +2468,11 @@ mod tests {
         ] } }] });
         let r = extract_comments(&json);
         assert_eq!(r.total, Some(1234));
-        let cid: Vec<_> = r.comments.iter().map(|c| c.id.as_deref().unwrap()).collect();
+        let cid: Vec<_> = r
+            .comments
+            .iter()
+            .map(|c| c.id.as_deref().unwrap())
+            .collect();
         assert_eq!(cid, ["Ugx1", "Ugx1.r1", "Ugx2"]);
         assert_eq!(r.comments[0].text, "hello world");
         assert_eq!(r.comments[0].likes, Some(1200));
@@ -2098,7 +2505,11 @@ mod tests {
             ] } }
         });
         let r = extract_comments(&json);
-        let cid: Vec<_> = r.comments.iter().map(|c| c.id.as_deref().unwrap()).collect();
+        let cid: Vec<_> = r
+            .comments
+            .iter()
+            .map(|c| c.id.as_deref().unwrap())
+            .collect();
         assert_eq!(cid, ["c2", "c1", "c3"]); // page order, then leftovers
         assert_eq!(r.comments[0].likes, Some(0));
         assert_eq!(r.comments[1].likes, Some(12));
@@ -2112,15 +2523,27 @@ mod tests {
     #[test]
     fn comments_are_deduplicated() {
         let c = json!({ "commentThreadRenderer": { "comment": { "commentRenderer": { "commentId": "dup", "authorText": { "simpleText": "a" }, "contentText": { "simpleText": "x" } } } } });
-        assert_eq!(extract_comments(&json!([c.clone(), c.clone(), c])).comments.len(), 1);
+        assert_eq!(
+            extract_comments(&json!([c.clone(), c.clone(), c]))
+                .comments
+                .len(),
+            1
+        );
         // without ids the author + text prefix is the key
         let anon = |t: &str| json!({ "commentRenderer": { "authorText": { "simpleText": "a" }, "contentText": { "simpleText": t } } });
-        assert_eq!(extract_comments(&json!([anon("x"), anon("x"), anon("y")])).comments.len(), 2);
+        assert_eq!(
+            extract_comments(&json!([anon("x"), anon("x"), anon("y")]))
+                .comments
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn comment_count_from_entry_point_header() {
-        let r = extract_comments(&json!({ "commentsEntryPointHeaderRenderer": { "commentCount": { "simpleText": "2.5K" } } }));
+        let r = extract_comments(
+            &json!({ "commentsEntryPointHeaderRenderer": { "commentCount": { "simpleText": "2.5K" } } }),
+        );
         assert_eq!(r.total, Some(2500));
         assert!(r.comments.is_empty());
     }
@@ -2134,17 +2557,46 @@ mod tests {
     #[test]
     fn classify_browse_search_next_player() {
         let c = |p: &str, body: Value| classify(&yt(p), &body, None).map(Kind::as_str);
-        assert_eq!(c("browse", json!({ "browseId": "FEwhat_to_watch" })), Some("home"));
-        assert_eq!(c("browse", json!({ "browseId": "FEsubscriptions" })), Some("subscriptions"));
-        assert_eq!(c("browse", json!({ "browseId": "UCabcdefghijklmnopqrstuv" })), Some("channel"));
-        assert_eq!(c("browse", json!({ "browseId": "FEhistory" })), Some("other"));
+        assert_eq!(
+            c("browse", json!({ "browseId": "FEwhat_to_watch" })),
+            Some("home")
+        );
+        assert_eq!(
+            c("browse", json!({ "browseId": "FEsubscriptions" })),
+            Some("subscriptions")
+        );
+        assert_eq!(
+            c("browse", json!({ "browseId": "UCabcdefghijklmnopqrstuv" })),
+            Some("channel")
+        );
+        assert_eq!(
+            c("browse", json!({ "browseId": "FEhistory" })),
+            Some("other")
+        );
         assert_eq!(c("search", json!({ "query": "cats" })), Some("search"));
         assert_eq!(c("next", json!({ "videoId": ID1 })), Some("related"));
         assert_eq!(c("player", json!({ "videoId": ID1 })), Some("video"));
-        assert_eq!(classify("https://www.youtube.com/youtubei/v1/log_event", &json!({}), None), None);
+        assert_eq!(
+            classify(
+                "https://www.youtube.com/youtubei/v1/log_event",
+                &json!({}),
+                None
+            ),
+            None
+        );
         assert_eq!(classify("https://example.com/", &json!({}), None), None);
-        assert_eq!(classify("https://www.youtube.com/youtubei/v1/browsefoo.bar", &json!({}), None), None);
-        assert_eq!(classify("https://www.youtube.com/youtubei/v1/", &json!({}), None), None);
+        assert_eq!(
+            classify(
+                "https://www.youtube.com/youtubei/v1/browsefoo.bar",
+                &json!({}),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            classify("https://www.youtube.com/youtubei/v1/", &json!({}), None),
+            None
+        );
     }
 
     #[test]
@@ -2153,46 +2605,122 @@ mod tests {
         let body = json!({ "continuation": "TOKEN" });
         let k = |page: &str| classify(url, &body, Some(page)).map(Kind::as_str);
         assert_eq!(k("https://www.youtube.com/"), Some("home"));
-        assert_eq!(k("https://www.youtube.com/feed/subscriptions"), Some("subscriptions"));
-        assert_eq!(k("https://www.youtube.com/@someone/videos"), Some("channel"));
+        assert_eq!(
+            k("https://www.youtube.com/feed/subscriptions"),
+            Some("subscriptions")
+        );
+        assert_eq!(
+            k("https://www.youtube.com/@someone/videos"),
+            Some("channel")
+        );
         assert_eq!(k("https://www.youtube.com/feed/history"), Some("other"));
     }
 
     #[test]
     fn classify_request_details_and_raw_bodies() {
-        let c = classify_request_bytes("https://www.youtube.com/youtubei/v1/search", Some(br#"{"query":"q1"}"#), None);
+        let c = classify_request_bytes(
+            "https://www.youtube.com/youtubei/v1/search",
+            Some(br#"{"query":"q1"}"#),
+            None,
+        );
         assert_eq!(c.kind, Some(Kind::Search));
         assert_eq!(c.endpoint.as_deref(), Some("search"));
         assert_eq!(c.query.as_deref(), Some("q1"));
-        let n = classify_request("https://www.youtube.com/youtubei/v1/next", &json!({ "continuation": "T" }), Some(&format!("https://www.youtube.com/watch?v={ID1}")));
+        let n = classify_request(
+            "https://www.youtube.com/youtubei/v1/next",
+            &json!({ "continuation": "T" }),
+            Some(&format!("https://www.youtube.com/watch?v={ID1}")),
+        );
         assert_eq!(n.video_id.as_deref(), Some(ID1));
         assert!(n.continuation);
-        let s = classify_request("https://www.youtube.com/youtubei/v1/search", &json!({ "continuation": "T" }), Some("https://www.youtube.com/results?search_query=hello+world"));
+        let s = classify_request(
+            "https://www.youtube.com/youtubei/v1/search",
+            &json!({ "continuation": "T" }),
+            Some("https://www.youtube.com/results?search_query=hello+world"),
+        );
         assert_eq!(s.query.as_deref(), Some("hello world"));
-        assert_eq!(classify_request_bytes("https://www.youtube.com/youtubei/v1/browse", Some(b"{not json"), None).kind, Some(Kind::Other));
-        assert_eq!(classify_request_bytes("https://www.youtube.com/youtubei/v1/browse", None, None).kind, Some(Kind::Other));
-        let bid = classify_request_bytes("https://www.youtube.com/youtubei/v1/browse", Some(br#"{"context":{"client":{"clientName":"WEB"}},"browseId":"FEwhat_to_watch"}"#), None);
-        assert_eq!((bid.kind, bid.browse_id.as_deref()), (Some(Kind::Home), Some("FEwhat_to_watch")));
+        assert_eq!(
+            classify_request_bytes(
+                "https://www.youtube.com/youtubei/v1/browse",
+                Some(b"{not json"),
+                None
+            )
+            .kind,
+            Some(Kind::Other)
+        );
+        assert_eq!(
+            classify_request_bytes("https://www.youtube.com/youtubei/v1/browse", None, None).kind,
+            Some(Kind::Other)
+        );
+        let bid = classify_request_bytes(
+            "https://www.youtube.com/youtubei/v1/browse",
+            Some(br#"{"context":{"client":{"clientName":"WEB"}},"browseId":"FEwhat_to_watch"}"#),
+            None,
+        );
+        assert_eq!(
+            (bid.kind, bid.browse_id.as_deref()),
+            (Some(Kind::Home), Some("FEwhat_to_watch"))
+        );
         // unknown endpoints are not interesting
-        let lg = classify_request("https://www.youtube.com/youtubei/v1/log_event", &json!({}), None);
+        let lg = classify_request(
+            "https://www.youtube.com/youtubei/v1/log_event",
+            &json!({}),
+            None,
+        );
         assert_eq!((lg.endpoint, lg.kind), (None, None));
     }
 
     #[test]
     fn page_context_and_video_id_from_url() {
-        assert_eq!(page_context(&format!("https://www.youtube.com/watch?v={ID1}&t=5")), PageContext { kind: Kind::Related, query: None, video_id: Some(ID1.into()) });
-        assert_eq!(video_id_from_url("https://www.youtube.com/watch?v=bad"), None);
+        assert_eq!(
+            page_context(&format!("https://www.youtube.com/watch?v={ID1}&t=5")),
+            PageContext {
+                kind: Kind::Related,
+                query: None,
+                video_id: Some(ID1.into())
+            }
+        );
+        assert_eq!(
+            video_id_from_url("https://www.youtube.com/watch?v=bad"),
+            None
+        );
         assert_eq!(video_id_from_url("https://www.youtube.com/"), None);
-        assert_eq!(video_id_from_url(&format!("https://evil.example/watch?v={ID1}")), None);
-        assert_eq!(video_id_from_url(&format!("https://youtube.com.evil.example/watch?v={ID1}")), None);
-        assert_eq!(video_id_from_url(&format!("https://youtube.com@evil.example/watch?v={ID1}")), None);
-        assert_eq!(video_id_from_url(&format!("https://m.youtube.com/watch?v={ID1}")), Some(ID1.into()));
-        assert_eq!(video_id_from_url(&format!("https://www.youtube.com/live/{ID1}")), Some(ID1.into()));
-        assert_eq!(video_id_from_url(&format!("https://www.youtube.com/embed/{ID1}?x=1")), Some(ID1.into()));
+        assert_eq!(
+            video_id_from_url(&format!("https://evil.example/watch?v={ID1}")),
+            None
+        );
+        assert_eq!(
+            video_id_from_url(&format!("https://youtube.com.evil.example/watch?v={ID1}")),
+            None
+        );
+        assert_eq!(
+            video_id_from_url(&format!("https://youtube.com@evil.example/watch?v={ID1}")),
+            None
+        );
+        assert_eq!(
+            video_id_from_url(&format!("https://m.youtube.com/watch?v={ID1}")),
+            Some(ID1.into())
+        );
+        assert_eq!(
+            video_id_from_url(&format!("https://www.youtube.com/live/{ID1}")),
+            Some(ID1.into())
+        );
+        assert_eq!(
+            video_id_from_url(&format!("https://www.youtube.com/embed/{ID1}?x=1")),
+            Some(ID1.into())
+        );
         assert_eq!(page_context("garbage").kind, Kind::Other);
         assert_eq!(page_context("").kind, Kind::Other);
-        assert_eq!(page_context("https://www.youtube.com/results?search_query=a%20b").query.as_deref(), Some("a b"));
-        assert_eq!(page_context("https://www.youtube.com/channel/UCabc").kind, Kind::Channel);
+        assert_eq!(
+            page_context("https://www.youtube.com/results?search_query=a%20b")
+                .query
+                .as_deref(),
+            Some("a b")
+        );
+        assert_eq!(
+            page_context("https://www.youtube.com/channel/UCabc").kind,
+            Kind::Channel
+        );
         assert_eq!(page_context("https://www.youtube.com").kind, Kind::Home);
     }
 
@@ -2201,13 +2729,39 @@ mod tests {
     #[test]
     fn url_parsing() {
         let u = parse_url("HTTPS://user:pw@WWW.YouTube.com:8443/watch?v=abc&x=1#frag?no").unwrap();
-        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.port, u.path.as_str(), u.query.as_str()), ("https", "www.youtube.com", Some(8443), "/watch", "v=abc&x=1"));
+        assert_eq!(
+            (
+                u.scheme.as_str(),
+                u.host.as_str(),
+                u.port,
+                u.path.as_str(),
+                u.query.as_str()
+            ),
+            (
+                "https",
+                "www.youtube.com",
+                Some(8443),
+                "/watch",
+                "v=abc&x=1"
+            )
+        );
         let u = parse_url("https://a.example").unwrap();
         assert_eq!((u.path.as_str(), u.query.as_str(), u.port), ("/", "", None));
         let u = parse_url("https://a.example?q=1").unwrap();
         assert_eq!((u.path.as_str(), u.query.as_str()), ("/", "q=1"));
         assert_eq!(parse_url("https://[::1]:80/x").unwrap().host, "[::1]");
-        for bad in ["", "garbage", "javascript:alert(1)", "https://", "https:///x", "://x", "1http://x", "https://h:99999/", "https://h:ab/", "//x/y"] {
+        for bad in [
+            "",
+            "garbage",
+            "javascript:alert(1)",
+            "https://",
+            "https:///x",
+            "://x",
+            "1http://x",
+            "https://h:99999/",
+            "https://h:ab/",
+            "//x/y",
+        ] {
             assert!(parse_url(bad).is_none(), "{bad}");
         }
     }
@@ -2234,7 +2788,10 @@ mod tests {
     }
 
     fn toks(v: &Value) -> Vec<(String, ContinuationKind)> {
-        extract_comment_continuations(v).into_iter().map(|c| (c.token, c.kind)).collect()
+        extract_comment_continuations(v)
+            .into_iter()
+            .map(|c| (c.token, c.kind))
+            .collect()
     }
 
     #[test]
@@ -2244,8 +2801,14 @@ mod tests {
             { "itemSectionRenderer": { "sectionIdentifier": "other", "contents": [cir("NOT_COMMENTS")] } },
             { "itemSectionRenderer": { "sectionIdentifier": "comment-item-section", "contents": [cir("SECTION_TOKEN")] } }
         ] } } } } });
-        assert_eq!(toks(&data), [("SECTION_TOKEN".to_string(), ContinuationKind::Section)]);
-        assert_eq!(comments_section_token(&data).as_deref(), Some("SECTION_TOKEN"));
+        assert_eq!(
+            toks(&data),
+            [("SECTION_TOKEN".to_string(), ContinuationKind::Section)]
+        );
+        assert_eq!(
+            comments_section_token(&data).as_deref(),
+            Some("SECTION_TOKEN")
+        );
     }
 
     #[test]
@@ -2256,7 +2819,10 @@ mod tests {
                 { "itemSectionRenderer": { "contents": [cir("PANEL_TOKEN")] } }
             ] } } } }
         ] });
-        assert_eq!(toks(&data), [("PANEL_TOKEN".to_string(), ContinuationKind::Section)]);
+        assert_eq!(
+            toks(&data),
+            [("PANEL_TOKEN".to_string(), ContinuationKind::Section)]
+        );
         let old = json!({ "itemSectionRenderer": { "targetId": "comments-section", "contents": [cir("OLD")] } });
         assert_eq!(comments_section_token(&old).as_deref(), Some("OLD"));
         // the same token found twice is reported once
@@ -2312,12 +2878,25 @@ mod tests {
         let replies = json!({ "appendContinuationItemsAction": { "continuationItems": [
             { "commentViewModel": { "commentViewModel": { "commentKey": "k" } } }, cir("MORE_REPLIES")
         ] } });
-        assert_eq!(toks(&replies), [("MORE_REPLIES".to_string(), ContinuationKind::Page)]);
+        assert_eq!(
+            toks(&replies),
+            [("MORE_REPLIES".to_string(), ContinuationKind::Page)]
+        );
     }
 
     #[test]
     fn continuation_extraction_survives_garbage() {
-        for g in [Value::Null, json!(1), json!("s"), json!([]), json!({}), json!({ "itemSectionRenderer": 5 }), json!({ "continuationItems": [null, 1, "x", []] }), json!({ "commentRepliesRenderer": { "contents": [5], "continuations": [null] } }), json!({ "engagementPanelSectionListRenderer": [] })] {
+        for g in [
+            Value::Null,
+            json!(1),
+            json!("s"),
+            json!([]),
+            json!({}),
+            json!({ "itemSectionRenderer": 5 }),
+            json!({ "continuationItems": [null, 1, "x", []] }),
+            json!({ "commentRepliesRenderer": { "contents": [5], "continuations": [null] } }),
+            json!({ "engagementPanelSectionListRenderer": [] }),
+        ] {
             assert!(toks(&g).is_empty(), "{g}");
             assert!(comments_section_token(&g).is_none());
         }
@@ -2329,9 +2908,15 @@ mod tests {
 
     #[test]
     fn request_body_parsing() {
-        let rb = parse_request_body(br#"{"context":{"client":{"clientName":"WEB"}},"browseId":"FEwhat_to_watch"}"#).unwrap();
+        let rb = parse_request_body(
+            br#"{"context":{"client":{"clientName":"WEB"}},"browseId":"FEwhat_to_watch"}"#,
+        )
+        .unwrap();
         assert_eq!(rb["browseId"], "FEwhat_to_watch");
-        assert_eq!(parse_request_body(br#"{"query":"cats"}"#).unwrap()["query"], "cats");
+        assert_eq!(
+            parse_request_body(br#"{"query":"cats"}"#).unwrap()["query"],
+            "cats"
+        );
         assert!(parse_request_body(&[0xff, 0xfe, 1]).is_none());
         assert!(parse_request_body(b"[1,2]").is_none());
         assert!(parse_request_body(b"").is_none());
@@ -2453,7 +3038,14 @@ mod tests {
         // root, a, a.b, a.b.c, d, d[0], d[1]
         assert_eq!(walk(&v, |_| Visit::Continue), 7);
         // `a` holds the key "b": it is visited but its subtree is skipped
-        assert_eq!(walk(&v, |n| if n.get("b").is_some() { Visit::SkipChildren } else { Visit::Continue }), 5);
+        assert_eq!(
+            walk(&v, |n| if n.get("b").is_some() {
+                Visit::SkipChildren
+            } else {
+                Visit::Continue
+            }),
+            5
+        );
         assert_eq!(walk(&v, |_| Visit::Stop), 1);
         assert_eq!(walk(&json!(5), |_| Visit::Continue), 0);
         // depth cap 1: root plus its two children
@@ -2465,11 +3057,15 @@ mod tests {
     #[test]
     fn oversized_strings_are_clipped() {
         let big = "x".repeat(100_000);
-        let it = &feed(&json!({ "videoRenderer": video_renderer(ID1, json!({ "title": { "simpleText": big.clone() } })) }))[0];
+        let it = &feed(
+            &json!({ "videoRenderer": video_renderer(ID1, json!({ "title": { "simpleText": big.clone() } })) }),
+        )[0];
         assert!(it.title.chars().count() <= 500);
         let m = extract_video_meta(&json!({ "videoDetails": { "videoId": ID1, "title": "t", "shortDescription": big.clone() } })).unwrap();
         assert!(m.description.unwrap().chars().count() <= 5000);
-        let c = extract_comments(&json!({ "commentRenderer": { "authorText": { "simpleText": "a" }, "contentText": { "simpleText": big } } }));
+        let c = extract_comments(
+            &json!({ "commentRenderer": { "authorText": { "simpleText": "a" }, "contentText": { "simpleText": big } } }),
+        );
         assert_eq!(c.comments[0].text.chars().count(), 4000);
     }
 
@@ -2483,9 +3079,17 @@ mod tests {
 
     #[test]
     fn text_shapes() {
-        assert_eq!(text(Some(&json!({ "simpleText": "s", "content": "c" }))), "s");
+        assert_eq!(
+            text(Some(&json!({ "simpleText": "s", "content": "c" }))),
+            "s"
+        );
         assert_eq!(text(Some(&json!({ "content": "c" }))), "c");
-        assert_eq!(text(Some(&json!({ "runs": [{ "text": "a" }, { "nope": 1 }, { "text": "b" }] }))), "ab");
+        assert_eq!(
+            text(Some(
+                &json!({ "runs": [{ "text": "a" }, { "nope": 1 }, { "text": "b" }] })
+            )),
+            "ab"
+        );
         assert_eq!(text(Some(&json!("plain"))), "plain");
         assert_eq!(text(Some(&json!(12))), "12");
         assert_eq!(text(Some(&json!(true))), "");
@@ -2524,9 +3128,18 @@ mod tests {
         let d = initial_data_from_html(&watch_page());
         let pr = d.yt_initial_player_response.expect("player response");
         assert_eq!(pr["videoDetails"]["videoId"], ID1);
-        assert_eq!(pr["videoDetails"]["title"], "Weird } title { with \"quotes\" and \\ backslash");
-        assert_eq!(pr["videoDetails"]["author"], "Rick \u{e5}\u{e4}\u{f6} \u{1f600}");
-        assert_eq!(pr["videoDetails"]["shortDescription"], "line1\nline2 };var x = {");
+        assert_eq!(
+            pr["videoDetails"]["title"],
+            "Weird } title { with \"quotes\" and \\ backslash"
+        );
+        assert_eq!(
+            pr["videoDetails"]["author"],
+            "Rick \u{e5}\u{e4}\u{f6} \u{1f600}"
+        );
+        assert_eq!(
+            pr["videoDetails"]["shortDescription"],
+            "line1\nline2 };var x = {"
+        );
         let m = extract_video_meta(&pr).unwrap();
         assert_eq!(m.video_id, ID1);
         assert_eq!(extract_formats(&pr)[0].itag, 18);
@@ -2542,16 +3155,25 @@ mod tests {
             json!({ "a": 1 })
         );
         let d = initial_data_from_html(&home);
-        assert_eq!(ids(&extract_feed(&d.yt_initial_data.unwrap(), false)), [ID1]);
+        assert_eq!(
+            ids(&extract_feed(&d.yt_initial_data.unwrap(), false)),
+            [ID1]
+        );
         assert_eq!(d.yt_initial_player_response.unwrap()["a"], 1);
     }
 
     #[test]
     fn html_search_page_without_a_player_response() {
-        let page = format!("<script>var ytInitialData  =\n   {};</script>", json!({ "contents": { "a": [{ "videoRenderer": video_renderer(ID3, json!({})) }] } }));
+        let page = format!(
+            "<script>var ytInitialData  =\n   {};</script>",
+            json!({ "contents": { "a": [{ "videoRenderer": video_renderer(ID3, json!({})) }] } })
+        );
         let d = initial_data_from_html(&page);
         assert!(d.yt_initial_player_response.is_none());
-        assert_eq!(ids(&extract_feed(&d.yt_initial_data.unwrap(), false)), [ID3]);
+        assert_eq!(
+            ids(&extract_feed(&d.yt_initial_data.unwrap(), false)),
+            [ID3]
+        );
     }
 
     #[test]
@@ -2569,7 +3191,10 @@ mod tests {
     fn html_json_parse_form() {
         let page = r#"<script>var ytInitialData = JSON.parse('\x7b\x22a\x22:\x22b\\\x22c\x22,\x22u\x22:\x22å\x22\x7d');</script>"#;
         let d = initial_data_from_html(page);
-        assert_eq!(d.yt_initial_data.unwrap(), json!({ "a": "b\"c", "u": "\u{e5}" }));
+        assert_eq!(
+            d.yt_initial_data.unwrap(),
+            json!({ "a": "b\"c", "u": "\u{e5}" })
+        );
         let bad = r#"<script>var ytInitialData = JSON.parse('\x7b\x22a');</script>"#;
         assert!(initial_data_from_html(bad).yt_initial_data.is_none());
     }
@@ -2577,16 +3202,37 @@ mod tests {
     #[test]
     fn html_truncated_malformed_and_hostile_pages_yield_none() {
         assert!(initial_data_from_html("").yt_initial_data.is_none());
-        assert!(initial_data_from_html("var ytInitialData = ").yt_initial_data.is_none());
-        assert!(initial_data_from_html("var ytInitialData = {").yt_initial_data.is_none());
-        assert!(initial_data_from_html("var ytInitialData = {\"a\": \"unterminated").yt_initial_data.is_none());
-        assert!(initial_data_from_html("var ytInitialData = {\"a\":}").yt_initial_data.is_none());
-        assert!(initial_data_from_html("var ytInitialData = [1,2];").yt_initial_data.is_none());
-        assert!(initial_data_from_html("var ytInitialData = }}}{").yt_initial_data.is_none());
-        assert!(initial_data_from_html("ytInitialData\u{e5}\u{e5} = {}\u{1f600}").yt_initial_data.is_none());
+        assert!(initial_data_from_html("var ytInitialData = ")
+            .yt_initial_data
+            .is_none());
+        assert!(initial_data_from_html("var ytInitialData = {")
+            .yt_initial_data
+            .is_none());
+        assert!(
+            initial_data_from_html("var ytInitialData = {\"a\": \"unterminated")
+                .yt_initial_data
+                .is_none()
+        );
+        assert!(initial_data_from_html("var ytInitialData = {\"a\":}")
+            .yt_initial_data
+            .is_none());
+        assert!(initial_data_from_html("var ytInitialData = [1,2];")
+            .yt_initial_data
+            .is_none());
+        assert!(initial_data_from_html("var ytInitialData = }}}{")
+            .yt_initial_data
+            .is_none());
+        assert!(
+            initial_data_from_html("ytInitialData\u{e5}\u{e5} = {}\u{1f600}")
+                .yt_initial_data
+                .is_none()
+        );
         // a truncated first assignment does not hide a good second one
         let page = "var ytInitialData = {\"a\": [1,2; var ytInitialData = {\"ok\":1};";
-        assert_eq!(initial_data_from_html(page).yt_initial_data, Some(json!({ "ok": 1 })));
+        assert_eq!(
+            initial_data_from_html(page).yt_initial_data,
+            Some(json!({ "ok": 1 }))
+        );
         // unbalanced brace spam is rejected quickly
         let spam = format!("var ytInitialData = {};", "{\"a\":".repeat(50_000));
         let t0 = std::time::Instant::now();
@@ -2598,13 +3244,19 @@ mod tests {
         assert!(initial_data_from_html(&many).yt_initial_data.is_none());
         assert!(t0.elapsed().as_secs() < 5);
         // deeper than serde_json's recursion limit: rejected, not a crash
-        let deep = format!("var ytInitialData = {}{};", "{\"a\":".repeat(500), format!("1{}", "}".repeat(500)));
+        let deep = format!(
+            "var ytInitialData = {}{};",
+            "{\"a\":".repeat(500),
+            format!("1{}", "}".repeat(500))
+        );
         assert!(initial_data_from_html(&deep).yt_initial_data.is_none());
     }
 
     #[test]
     fn html_large_realistic_page_is_found_quickly() {
-        let rows: Vec<Value> = (0..3000).map(|i| json!({ "videoRenderer": video_renderer(&format!("vid{:08}", i), json!({})) })).collect();
+        let rows: Vec<Value> = (0..3000)
+            .map(|i| json!({ "videoRenderer": video_renderer(&format!("vid{:08}", i), json!({})) }))
+            .collect();
         let data = json!({ "contents": { "rows": rows } }).to_string();
         let pad = "<div class=\"x\">padding {not json}</div>".repeat(5000);
         let page = format!("<html>{pad}<script>var ytInitialData = {data};</script>{pad}</html>");

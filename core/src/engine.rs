@@ -43,7 +43,12 @@ impl Paths {
     }
 
     pub fn create_all(&self) -> Result<()> {
-        for dir in [&self.video_dir, &self.library_dir, &self.db_dir, &self.bin_dir] {
+        for dir in [
+            &self.video_dir,
+            &self.library_dir,
+            &self.db_dir,
+            &self.bin_dir,
+        ] {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
@@ -96,7 +101,7 @@ pub struct Core {
     pub(crate) completion_lock: Mutex<()>,
     pub(crate) entry_lock: Mutex<()>,
     pub(crate) organization_lock: Mutex<()>,
-    pub(crate) playback_leases: Mutex<HashMap<String,i64>>,
+    pub(crate) playback_leases: Mutex<HashMap<String, i64>>,
     pub(crate) subscription_polling: AtomicBool,
     pub paths: Paths,
     pub video: VideoDb,
@@ -149,7 +154,10 @@ impl Core {
         if let Some(dir) = &config.bundled_bin {
             crate::ytdlp::set_bundled_dir(dir.clone());
         }
-        let tool_dirs = config.tool_dirs.clone().unwrap_or_else(crate::ytdlp::search_dirs);
+        let tool_dirs = config
+            .tool_dirs
+            .clone()
+            .unwrap_or_else(crate::ytdlp::search_dirs);
         let tools = ToolsStatus::detect(&paths.bin_dir, &tool_dirs);
         let core = Arc::new_cyclic(|weak| Core {
             youtube_cookie_reader: RwLock::new(config.youtube_cookie_reader),
@@ -183,7 +191,10 @@ impl Core {
             opens: Mutex::new((0, VecDeque::new())),
             open_hook: RwLock::new(None),
             wake: (Mutex::new(false), Condvar::new()),
-            thumbs: (Mutex::new((VecDeque::new(), HashSet::new())), Condvar::new()),
+            thumbs: (
+                Mutex::new((VecDeque::new(), HashSet::new())),
+                Condvar::new(),
+            ),
             shutdown: AtomicBool::new(false),
             port: AtomicU16::new(feeder_port),
             now_override: Mutex::new(None),
@@ -201,8 +212,16 @@ impl Core {
         core.migrate_watch_retention()?;
         core.video.requeue_interrupted()?;
         core.reconcile()?;
+<<<<<<< HEAD
         core.log_event("info", "app.started", serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}));
         before_workers(&core);
+=======
+        core.log_event(
+            "info",
+            "app.started",
+            serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}),
+        );
+>>>>>>> origin/main
         if config.spawn_workers {
             core.clone().spawn_workers();
             core.bootstrap_tools();
@@ -212,7 +231,11 @@ impl Core {
 
     /// Current time in ms; tests can pin it.
     pub fn now(&self) -> i64 {
-        self.now_override.lock().ok().and_then(|g| *g).unwrap_or_else(crate::util::now_ms)
+        self.now_override
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or_else(crate::util::now_ms)
     }
 
     pub fn set_now_for_tests(&self, now: Option<i64>) {
@@ -235,22 +258,34 @@ impl Core {
         self.port.store(port, Ordering::SeqCst);
         let _ = std::fs::write(
             self.paths.data_dir.join("service.json"),
-            serde_json::json!({"port": port, "version": VERSION, "pid": std::process::id()}).to_string(),
+            serde_json::json!({"port": port, "version": VERSION, "pid": std::process::id()})
+                .to_string(),
         );
     }
 
-    pub fn set_proxy(&self, stats: Arc<crate::proxy::ProxyStats>, ca: Arc<crate::ca::Ca>, tiktok_ca: Arc<crate::ca::Ca>) {
+    pub fn set_proxy(
+        &self,
+        stats: Arc<crate::proxy::ProxyStats>,
+        ca: Arc<crate::ca::Ca>,
+        tiktok_ca: Arc<crate::ca::Ca>,
+    ) {
         *self.proxy_stats.write().unwrap_or_else(|e| e.into_inner()) = Some(stats);
         *self.ca.write().unwrap_or_else(|e| e.into_inner()) = Some(ca);
         *self.tiktok_ca.write().unwrap_or_else(|e| e.into_inner()) = Some(tiktok_ca);
     }
 
     pub fn proxy_info(&self) -> Option<crate::proxy::ProxyInfo> {
-        self.proxy_info.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.proxy_info
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn proxy_stats(&self) -> Option<Arc<crate::proxy::ProxyStats>> {
-        self.proxy_stats.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.proxy_stats
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn ca(&self) -> Option<Arc<crate::ca::Ca>> {
@@ -258,7 +293,10 @@ impl Core {
     }
 
     pub fn tiktok_ca(&self) -> Option<Arc<crate::ca::Ca>> {
-        self.tiktok_ca.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.tiktok_ca
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn tools(&self) -> ToolsStatus {
@@ -301,13 +339,18 @@ impl Core {
                     core.tick();
                     let (lock, cv) = &core.wake;
                     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let (mut guard, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |woken| !*woken).unwrap_or_else(|e| e.into_inner());
+                    let (mut guard, _) = cv
+                        .wait_timeout_while(guard, Duration::from_secs(5), |woken| !*woken)
+                        .unwrap_or_else(|e| e.into_inner());
                     *guard = false;
                 }
             })
             .ok();
         let core = self;
-        std::thread::Builder::new().name("muninn-thumbs".into()).spawn(move || core.thumb_loop()).ok();
+        std::thread::Builder::new()
+            .name("muninn-thumbs".into())
+            .spawn(move || core.thumb_loop())
+            .ok();
     }
 
     /// Brings the index and the disk back into agreement after a crash or a manual delete.
@@ -317,7 +360,8 @@ impl Core {
                 (Some(path), "complete") => match std::fs::metadata(path) {
                     Ok(m) => {
                         if m.len() != e.size_bytes {
-                            self.video.set_progress(&e.id, m.len(), Some(m.len()), 1.0, None)?;
+                            self.video
+                                .set_progress(&e.id, m.len(), Some(m.len()), 1.0, None)?;
                         }
                     }
                     Err(_) => self.video.delete_entry(&e.id)?,
@@ -359,7 +403,10 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
 pub(crate) mod testutil {
     use super::*;
 
-    pub fn test_core(runner: Option<Arc<dyn Runner>>, fetcher: Option<Arc<dyn Fetcher>>) -> (tempfile::TempDir, Arc<Core>) {
+    pub fn test_core(
+        runner: Option<Arc<dyn Runner>>,
+        fetcher: Option<Arc<dyn Fetcher>>,
+    ) -> (tempfile::TempDir, Arc<Core>) {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(CoreConfig {
             data_dir: dir.path().to_path_buf(),
@@ -389,11 +436,20 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(perms.permissions().mode() & 0o777, 0o600, "token file must be private");
+            assert_eq!(
+                perms.permissions().mode() & 0o777,
+                0o600,
+                "token file must be private"
+            );
         }
         let _ = perms;
         drop(core);
-        let again = Core::open(CoreConfig { data_dir: dir.path().to_path_buf(), tool_dirs: Some(vec![]), ..CoreConfig::default() }).unwrap();
+        let again = Core::open(CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            tool_dirs: Some(vec![]),
+            ..CoreConfig::default()
+        })
+        .unwrap();
         assert_ne!(again.token(), t, "a new token every launch");
         assert!(!again.check_token(&t));
         assert!(again.check_token(&again.token()));

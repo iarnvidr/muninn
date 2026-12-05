@@ -16,24 +16,65 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[test]
     fn persistent_pages_refresh_without_duplicate_fetches_or_losing_stale_data() {
-        let (dir,core)=test_core(None,None);core.set_now_for_tests(Some(1_000_000_000));
-        let tool=dir.path().join("catalogue-fixture");let calls=dir.path().join("calls");
-        let script=|title:&str,delay:bool|format!("#!/bin/sh\necho call >> '{}'\n{}\nprintf '%s' '{{\"entries\":[{{\"id\":\"aaaaaaaaaaa\",\"title\":\"{title}\"}}]}}'\n",calls.display(),if delay{"sleep 1"}else{":"});
-        std::fs::write(&tool,script("Original",false)).unwrap();std::fs::set_permissions(&tool,std::fs::Permissions::from_mode(0o755)).unwrap();
-        core.tools.write().unwrap().ytdlp.path=Some(tool.display().to_string());let id="UCabcdefghijklmnopqrstuv";
-        assert_eq!(core.channel_uploads(id,0,false).unwrap()["items"][0]["title"],"Original");
-        assert_eq!(core.channel_uploads(id,0,false).unwrap()["cached"],true);assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(),1);
-        std::fs::write(&tool,script("Updated",true)).unwrap();core.set_now_for_tests(Some(1_000_000_000+25*3_600_000));
-        let start=Instant::now();let stale=core.channel_uploads(id,0,false).unwrap();
-        assert!(start.elapsed()<Duration::from_millis(500));assert_eq!(stale["items"][0]["title"],"Original");assert_eq!(stale["refreshing"],true);
-        for _ in 0..3 {assert_eq!(core.channel_uploads(id,0,false).unwrap()["items"][0]["title"],"Original");}
-        while !core.catalog_running.lock().unwrap().is_empty()&&start.elapsed()<Duration::from_secs(5){std::thread::sleep(Duration::from_millis(50));}
-        assert_eq!(core.channel_uploads(id,0,false).unwrap()["items"][0]["title"],"Updated");assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(),2);
-        std::fs::write(&tool,"#!/bin/sh\nexit 1\n").unwrap();let fallback=core.channel_uploads(id,0,true).unwrap();
-        assert_eq!(fallback["items"][0]["title"],"Updated");assert!(fallback["refresh_error"].is_string());
-        let mut settings=core.video.settings();settings.offline_mode=true;core.apply_settings(&settings).unwrap();drop(core);
-        let reopened=Core::open(crate::CoreConfig{data_dir:dir.path().into(),tool_dirs:Some(vec![]),..Default::default()}).unwrap();
-        assert!(reopened.is_offline());assert_eq!(reopened.channel_uploads(id,0,true).unwrap()["items"][0]["title"],"Updated");
+        let (dir, core) = test_core(None, None);
+        core.set_now_for_tests(Some(1_000_000_000));
+        let tool = dir.path().join("catalogue-fixture");
+        let calls = dir.path().join("calls");
+        let script = |title: &str, delay: bool| {
+            format!("#!/bin/sh\necho call >> '{}'\n{}\nprintf '%s' '{{\"entries\":[{{\"id\":\"aaaaaaaaaaa\",\"title\":\"{title}\"}}]}}'\n",calls.display(),if delay{"sleep 1"}else{":"})
+        };
+        std::fs::write(&tool, script("Original", false)).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        core.tools.write().unwrap().ytdlp.path = Some(tool.display().to_string());
+        let id = "UCabcdefghijklmnopqrstuv";
+        assert_eq!(
+            core.channel_uploads(id, 0, false).unwrap()["items"][0]["title"],
+            "Original"
+        );
+        assert_eq!(core.channel_uploads(id, 0, false).unwrap()["cached"], true);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        std::fs::write(&tool, script("Updated", true)).unwrap();
+        core.set_now_for_tests(Some(1_000_000_000 + 25 * 3_600_000));
+        let start = Instant::now();
+        let stale = core.channel_uploads(id, 0, false).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(stale["items"][0]["title"], "Original");
+        assert_eq!(stale["refreshing"], true);
+        for _ in 0..3 {
+            assert_eq!(
+                core.channel_uploads(id, 0, false).unwrap()["items"][0]["title"],
+                "Original"
+            );
+        }
+        while !core.catalog_running.lock().unwrap().is_empty()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            core.channel_uploads(id, 0, false).unwrap()["items"][0]["title"],
+            "Updated"
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+        std::fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
+        let fallback = core.channel_uploads(id, 0, true).unwrap();
+        assert_eq!(fallback["items"][0]["title"], "Updated");
+        assert!(fallback["refresh_error"].is_string());
+        let mut settings = core.video.settings();
+        settings.offline_mode = true;
+        core.apply_settings(&settings).unwrap();
+        drop(core);
+        let reopened = Core::open(crate::CoreConfig {
+            data_dir: dir.path().into(),
+            tool_dirs: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(reopened.is_offline());
+        assert_eq!(
+            reopened.channel_uploads(id, 0, true).unwrap()["items"][0]["title"],
+            "Updated"
+        );
     }
 }
 
@@ -88,45 +129,93 @@ impl Core {
         Ok(json!({"items":items,"source":"library"}))
     }
 
-    pub fn channel_uploads(self: &Arc<Self>, id: &str, offset: usize, refresh: bool) -> Result<Value> {
+    pub fn channel_uploads(
+        self: &Arc<Self>,
+        id: &str,
+        offset: usize,
+        refresh: bool,
+    ) -> Result<Value> {
         if !valid_channel(id) || offset > 10000 {
             return Err(Error::bad("invalid channel or page"));
         }
         let key = format!("channel-videos:{id}:{offset}");
-        let cached = self.video.kv_get(&key)?.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let cached = self
+            .video
+            .kv_get(&key)?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
         if let Some(mut page) = cached.clone() {
             let stale = self.now() - page["updated_at"].as_i64().unwrap_or(0)
                 >= self.video.settings().channel_list_ttl_hours as i64 * 3_600_000;
             page["cached"] = json!(true);
             page["stale"] = json!(stale);
             page["offline"] = json!(self.is_offline());
-            if self.is_offline() || (!refresh && !stale) { return Ok(page); }
+            if self.is_offline() || (!refresh && !stale) {
+                return Ok(page);
+            }
             if !refresh {
                 if self.claim_catalogue(&key, false) {
-                    let core = self.clone(); let id = id.to_owned(); let key = key.clone();
-                    std::thread::spawn(move || { let _ = core.update_channel_uploads(&id, offset, &key); });
+                    let core = self.clone();
+                    let id = id.to_owned();
+                    let key = key.clone();
+                    std::thread::spawn(move || {
+                        let _ = core.update_channel_uploads(&id, offset, &key);
+                    });
                 }
-                page["refreshing"] = json!(self.catalog_running.lock().unwrap_or_else(|e|e.into_inner()).contains(&key));
+                page["refreshing"] = json!(self
+                    .catalog_running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&key));
                 return Ok(page);
             }
         }
         self.require_online()?;
         if !self.claim_catalogue(&key, refresh) {
-            if let Some(mut page) = cached { page["refreshing"] = json!(self.catalog_running.lock().unwrap_or_else(|e|e.into_inner()).contains(&key)); return Ok(page); }
-            return Err(Error::Conflict("Channel listings are loading; try again shortly".into()));
+            if let Some(mut page) = cached {
+                page["refreshing"] = json!(self
+                    .catalog_running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&key));
+                return Ok(page);
+            }
+            return Err(Error::Conflict(
+                "Channel listings are loading; try again shortly".into(),
+            ));
         }
-        self.update_channel_uploads(id, offset, &key).or_else(|error| {
-            if let Some(mut page) = cached { page["refresh_error"] = json!(error.to_string()); Ok(page) }
-            else { Err(error) }
-        })
+        self.update_channel_uploads(id, offset, &key)
+            .or_else(|error| {
+                if let Some(mut page) = cached {
+                    page["refresh_error"] = json!(error.to_string());
+                    Ok(page)
+                } else {
+                    Err(error)
+                }
+            })
     }
 
     fn claim_catalogue(&self, key: &str, explicit: bool) -> bool {
-        let mut running = self.catalog_running.lock().unwrap_or_else(|e|e.into_inner());
-        let recent = self.video.kv_get(&format!("catalog-attempt:{key}")).ok().flatten()
-            .and_then(|s|s.parse::<i64>().ok()).is_some_and(|at|self.now()-at < 60_000);
-        if self.is_offline() || (!explicit&&recent) || running.len() >= 2 || !running.insert(key.to_owned()) { return false; }
-        let _ = self.video.kv_put(&format!("catalog-attempt:{key}"), &self.now().to_string());
+        let mut running = self
+            .catalog_running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let recent = self
+            .video
+            .kv_get(&format!("catalog-attempt:{key}"))
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|at| self.now() - at < 60_000);
+        if self.is_offline()
+            || (!explicit && recent)
+            || running.len() >= 2
+            || !running.insert(key.to_owned())
+        {
+            return false;
+        }
+        let _ = self
+            .video
+            .kv_put(&format!("catalog-attempt:{key}"), &self.now().to_string());
         true
     }
 
@@ -171,7 +260,10 @@ impl Core {
         })();
         // A finished refresh must expose its persisted page, not a window where
         // callers see "not running" together with the previous page.
-        self.catalog_running.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.catalog_running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         result
     }
 
@@ -222,7 +314,8 @@ impl Core {
                 Ok(Some(status)) => break Ok(Some(status)),
                 Ok(None)
                     if started.elapsed() < Duration::from_secs(45)
-                        && !self.shutdown.load(Ordering::SeqCst) && !self.is_offline() =>
+                        && !self.shutdown.load(Ordering::SeqCst)
+                        && !self.is_offline() =>
                 {
                     std::thread::sleep(Duration::from_millis(100))
                 }

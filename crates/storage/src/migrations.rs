@@ -121,8 +121,7 @@ pub const CONTENT_MIGRATIONS: &[&str] = &[
 ];
 
 /// Browsing state: tiny. Tab URLs, history, scroll and playback position.
-pub const BROWSING_MIGRATIONS: &[&str] = &[
-    r#"
+pub const BROWSING_MIGRATIONS: &[&str] = &[r#"
     CREATE TABLE tabs (
         tab_id TEXT PRIMARY KEY,
         url TEXT NOT NULL,
@@ -143,12 +142,12 @@ pub const BROWSING_MIGRATIONS: &[&str] = &[
         ts INTEGER NOT NULL
     );
     CREATE INDEX history_ts ON history(ts);
-    "#,
-];
+    "#];
 
 /// Brings `conn` up to the latest schema. Refuses a database written by a newer app.
 pub fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
-    let current: usize = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
+    let current: usize =
+        conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if current > migrations.len() {
         return Err(Error::other(format!(
             "database schema version {current} is newer than this app understands ({})",
@@ -171,7 +170,9 @@ pub fn open_db(path: &Path, migrations: &[&str]) -> Result<Connection> {
     }
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+    )?;
     migrate(&mut conn, migrations)?;
     Ok(conn)
 }
@@ -187,7 +188,8 @@ mod tests {
     use super::*;
 
     fn version(conn: &Connection) -> i64 {
-        conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -228,12 +230,15 @@ mod tests {
             let longer: Vec<&str> = vec![CONTENT_MIGRATIONS[0], "CREATE TABLE later (x INTEGER);"];
             migrate(&mut conn, &longer[..1]).unwrap();
             assert_eq!(version(&conn), 1);
-            conn.execute("INSERT INTO seen_videos VALUES ('abc', 1)", []).unwrap();
+            conn.execute("INSERT INTO seen_videos VALUES ('abc', 1)", [])
+                .unwrap();
             migrate(&mut conn, &longer).unwrap();
             assert_eq!(version(&conn), 2);
             migrate(&mut conn, &longer).unwrap();
             assert_eq!(version(&conn), 2);
-            let kept: i64 = conn.query_row("SELECT COUNT(*) FROM seen_videos", [], |r| r.get(0)).unwrap();
+            let kept: i64 = conn
+                .query_row("SELECT COUNT(*) FROM seen_videos", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(kept, 1, "existing data survives later migrations");
         }
         // And the real opener is idempotent across restarts.
@@ -254,11 +259,18 @@ mod tests {
     #[test]
     fn a_failing_migration_rolls_back() {
         let mut conn = Connection::open_in_memory().unwrap();
-        let bad = ["CREATE TABLE ok (x INTEGER);", "CREATE TABLE half (x INTEGER); THIS IS NOT SQL;"];
+        let bad = [
+            "CREATE TABLE ok (x INTEGER);",
+            "CREATE TABLE half (x INTEGER); THIS IS NOT SQL;",
+        ];
         assert!(migrate(&mut conn, &bad).is_err());
         assert_eq!(version(&conn), 1);
         let half: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'half'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'half'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(half, 0);
     }

@@ -6,8 +6,11 @@
 //! browsing-state DB, and the chrome shows a restore view from the content cache
 //! until the live page is back.
 
+use muninn_client::{
+    tabs::{self, classify_input, Face, Input, Loc, Move, Tab, HOME_URL},
+    Client,
+};
 use muninn_core::model::TabIngest;
-use muninn_client::{Client, tabs::{self, classify_input, Face, Input, Loc, Move, Tab, HOME_URL}};
 use muninn_core::Core;
 use muninn_server::{EmbeddedBackend, Service};
 use serde::Serialize;
@@ -34,25 +37,42 @@ pub fn youtube_cookie_reader(app: AppHandle) -> muninn_core::youtube_session::Co
         let handle = app.clone();
         app.run_on_main_thread(move || {
             let result = (|| -> Result<tauri::Webview, &'static str> {
-                if let Some(view) = handle.get_webview("youtube-session") { return Ok(view); }
+                if let Some(view) = handle.get_webview("youtube-session") {
+                    return Ok(view);
+                }
                 let window = handle.get_window(MAIN).ok_or("main window unavailable")?;
                 #[allow(unused_mut)]
-                let mut builder = WebviewBuilder::new("youtube-session", WebviewUrl::External("about:blank".parse().unwrap()));
+                let mut builder = WebviewBuilder::new(
+                    "youtube-session",
+                    WebviewUrl::External("about:blank".parse().unwrap()),
+                );
                 #[cfg(target_os = "macos")]
-                { builder = builder.data_store_identifier(YT_STORE); }
+                {
+                    builder = builder.data_store_identifier(YT_STORE);
+                }
                 #[cfg(target_os = "linux")]
                 {
-                    let dir = handle.path().app_data_dir().map_err(|_| "browser store unavailable")?;
+                    let dir = handle
+                        .path()
+                        .app_data_dir()
+                        .map_err(|_| "browser store unavailable")?;
                     builder = builder.data_directory(dir.join("webdata-youtube"));
                 }
-                let view = window.add_child(builder, LogicalPosition::new(0.0, 0.0), LogicalSize::new(1.0, 1.0))
+                let view = window
+                    .add_child(
+                        builder,
+                        LogicalPosition::new(0.0, 0.0),
+                        LogicalSize::new(1.0, 1.0),
+                    )
                     .map_err(|_| "session view unavailable")?;
                 view.hide().map_err(|_| "could not hide session view")?;
                 Ok(view)
             })();
             let _ = sender.send(result);
-        }).map_err(|_| muninn_core::Error::other("YouTube session event loop unavailable"))?;
-        let view = receiver.recv_timeout(Duration::from_secs(10))
+        })
+        .map_err(|_| muninn_core::Error::other("YouTube session event loop unavailable"))?;
+        let view = receiver
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|_| muninn_core::Error::other("YouTube session read timed out"))?
             .map_err(muninn_core::Error::other)?;
         // Tauri cookie reads must run off the UI thread.
@@ -240,7 +260,9 @@ impl Shell {
     pub fn tabs_state(&self) -> Value {
         let settings = self.core.video.settings();
         let inner = self.lock();
-        let video_ids: Vec<String> = inner.tabs.iter()
+        let video_ids: Vec<String> = inner
+            .tabs
+            .iter()
             .filter(|tab| tab.face() == Face::Watch)
             .filter_map(|tab| tab.video_id.clone())
             .collect();
@@ -288,7 +310,9 @@ impl Shell {
                     state,
                     media_cache: if t.face() == Face::Watch {
                         t.video_id.as_deref().and_then(|id| media.get(id).cloned())
-                    } else { None },
+                    } else {
+                        None
+                    },
                     live: t.live && !t.restoring,
                     kind: t.kind_str(),
                     query,
@@ -417,7 +441,11 @@ impl Shell {
                 let core = self.core.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if let Err(error) = client.prepare_background(&loc, created) {
-                        core.log_event("warn", "tab.background.acquire", json!({"error":error.to_string()}));
+                        core.log_event(
+                            "warn",
+                            "tab.background.acquire",
+                            json!({"error":error.to_string()}),
+                        );
                     }
                 });
             }

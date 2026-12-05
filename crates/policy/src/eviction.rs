@@ -79,7 +79,8 @@ pub struct Plan {
 /// bytes over the cache cap (always curable by evicting cache) and bytes under the free-space
 /// floor (curable only if enough evictable cache exists).
 fn deficits(used_cache: u64, free: Option<u64>, incoming: u64, caps: Caps) -> (u128, u128) {
-    let over_cap = (used_cache as u128 + incoming as u128).saturating_sub(caps.max_disk_bytes as u128);
+    let over_cap =
+        (used_cache as u128 + incoming as u128).saturating_sub(caps.max_disk_bytes as u128);
     let over_free = match free {
         Some(free) => (caps.min_free_bytes as u128 + incoming as u128).saturating_sub(free as u128),
         None => 0,
@@ -99,9 +100,18 @@ pub fn bytes_needed(used_cache: u64, free: Option<u64>, incoming: u64, caps: Cap
 
 /// Decides what to evict. Expired entries always go; beyond that entries go in
 /// policy order until the caps hold for `incoming` additional bytes.
-pub fn plan(candidates: &[Candidate], now: i64, used_cache: u64, free: Option<u64>, incoming: u64, caps: Caps) -> Plan {
-    let mut ranked: Vec<(Class, &Candidate)> =
-        candidates.iter().filter_map(|c| classify(c, now).map(|class| (class, c))).collect();
+pub fn plan(
+    candidates: &[Candidate],
+    now: i64,
+    used_cache: u64,
+    free: Option<u64>,
+    incoming: u64,
+    caps: Caps,
+) -> Plan {
+    let mut ranked: Vec<(Class, &Candidate)> = candidates
+        .iter()
+        .filter_map(|c| classify(c, now).map(|class| (class, c)))
+        .collect();
     ranked.sort_by(|(ca, a), (cb, b)| {
         ca.cmp(cb)
             .then(a.last_access_at.cmp(&b.last_access_at))
@@ -131,8 +141,15 @@ pub fn plan(candidates: &[Candidate], now: i64, used_cache: u64, free: Option<u6
         needed = needed.saturating_sub(c.size_bytes as u128);
         freed += c.size_bytes as u128;
     }
-    let free_shortfall = if free_uncoverable { over_free.saturating_sub(freed) } else { 0 };
-    Plan { evict, shortfall: clamp(needed.max(free_shortfall)) }
+    let free_shortfall = if free_uncoverable {
+        over_free.saturating_sub(freed)
+    } else {
+        0
+    };
+    Plan {
+        evict,
+        shortfall: clamp(needed.max(free_shortfall)),
+    }
 }
 
 #[cfg(test)]
@@ -157,7 +174,10 @@ mod tests {
     }
 
     fn caps(max: u64, min_free: u64) -> Caps {
-        Caps { max_disk_bytes: max, min_free_bytes: min_free }
+        Caps {
+            max_disk_bytes: max,
+            min_free_bytes: min_free,
+        }
     }
 
     #[test]
@@ -168,7 +188,14 @@ mod tests {
         let mut active = cand("dl", 100, 0);
         active.active = true;
         active.complete = false;
-        let p = plan(&[lib, active], NOW, 10_000, Some(0), 5_000, caps(100, 1_000_000));
+        let p = plan(
+            &[lib, active],
+            NOW,
+            10_000,
+            Some(0),
+            5_000,
+            caps(100, 1_000_000),
+        );
         assert!(p.evict.is_empty());
         assert!(p.shortfall > 0);
     }
@@ -184,7 +211,14 @@ mod tests {
         let mut manual = cand("manual", 100, 2);
         manual.origin = "manual".into();
         // Need to free 300 of 400 used.
-        let p = plan(&[partial_old, manual, watched, spec_new], NOW, 400, None, 0, caps(100, 0));
+        let p = plan(
+            &[partial_old, manual, watched, spec_new],
+            NOW,
+            400,
+            None,
+            0,
+            caps(100, 0),
+        );
         assert_eq!(p.evict, vec!["spec-new", "done", "manual"]);
         assert_eq!(p.shortfall, 0);
     }
@@ -211,18 +245,35 @@ mod tests {
         queued.expires_at = None;
         let spec = cand("spec", 10, 1);
         // Under the cap: only the expired entry is removed.
-        let p = plan(&[spec.clone(), junk.clone(), queued.clone(), expired.clone()], NOW, 40, None, 0, caps(1_000, 0));
+        let p = plan(
+            &[spec.clone(), junk.clone(), queued.clone(), expired.clone()],
+            NOW,
+            40,
+            None,
+            0,
+            caps(1_000, 0),
+        );
         assert_eq!(p.evict, vec!["expired"]);
         // Queued entries are ineligible even when older than candidates that must be evicted.
         // After expired and junk, the speculative entry goes; the queued entry stays.
-        let p = plan(&[spec, junk, queued, expired], NOW, 40, None, 0, caps(15, 0));
+        let p = plan(
+            &[spec, junk, queued, expired],
+            NOW,
+            40,
+            None,
+            0,
+            caps(15, 0),
+        );
         assert_eq!(p.evict, vec!["expired", "junk", "spec"]);
     }
 
     #[test]
     fn disk_caps_account_for_incoming_bytes_and_min_free() {
         // Cap: 1000 total, we use 900, a 300 byte download is coming -> free 200.
-        assert_eq!(bytes_needed(900, Some(u64::MAX / 2), 300, caps(1000, 0)), 200);
+        assert_eq!(
+            bytes_needed(900, Some(u64::MAX / 2), 300, caps(1000, 0)),
+            200
+        );
         // Free space: 500 free, must keep 400, download 300 -> free 200.
         assert_eq!(bytes_needed(0, Some(500), 300, caps(1_000_000, 400)), 200);
         // Both limits: the larger need wins.
@@ -252,28 +303,50 @@ mod tests {
         assert!(p.shortfall > 0);
         let mut expired = cand("expired", 5, 0);
         expired.expires_at = Some(NOW - 1);
-        let p = plan(&[entries[0].clone(), expired], NOW, 25, Some(0), 0, caps(100, 100));
+        let p = plan(
+            &[entries[0].clone(), expired],
+            NOW,
+            25,
+            Some(0),
+            0,
+            caps(100, 100),
+        );
         assert_eq!(p.evict, vec!["expired"]);
     }
 
     #[test]
     fn free_deficit_boundary_is_coverable_only_at_total() {
         let entries = vec![cand("a", 10, 1), cand("b", 10, 2)];
-        assert_eq!(plan(&entries, NOW, 20, Some(0), 0, caps(100, 20)).evict, vec!["a", "b"]);
-        assert!(plan(&entries, NOW, 20, Some(0), 0, caps(100, 21)).evict.is_empty());
+        assert_eq!(
+            plan(&entries, NOW, 20, Some(0), 0, caps(100, 20)).evict,
+            vec!["a", "b"]
+        );
+        assert!(plan(&entries, NOW, 20, Some(0), 0, caps(100, 21))
+            .evict
+            .is_empty());
     }
 
     #[test]
     fn cap_is_enforced_even_if_free_deficit_is_uncurable() {
         let entries = vec![cand("a", 10, 1), cand("b", 10, 2)];
-        assert_eq!(plan(&entries, NOW, 30, Some(0), 0, caps(20, 100)).evict, vec!["a"]);
+        assert_eq!(
+            plan(&entries, NOW, 30, Some(0), 0, caps(20, 100)).evict,
+            vec!["a"]
+        );
     }
 
     #[test]
     fn protected_bytes_do_not_make_free_deficit_coverable() {
         let mut protected = cand("protected", 100, 0);
         protected.protected = true;
-        let p = plan(&[cand("free", 10, 1), protected], NOW, 110, Some(0), 0, caps(200, 20));
+        let p = plan(
+            &[cand("free", 10, 1), protected],
+            NOW,
+            110,
+            Some(0),
+            0,
+            caps(200, 20),
+        );
         assert!(p.evict.is_empty());
         assert!(p.shortfall > 0);
     }
@@ -304,7 +377,10 @@ mod tests {
     #[test]
     fn deficits_do_not_overflow_u64() {
         // u64::MAX + 10 - u64::MAX must be 10, not 0 (and must not panic with overflow checks).
-        assert_eq!(bytes_needed(0, Some(u64::MAX), 10, caps(u64::MAX, u64::MAX)), 10);
+        assert_eq!(
+            bytes_needed(0, Some(u64::MAX), 10, caps(u64::MAX, u64::MAX)),
+            10
+        );
         assert_eq!(bytes_needed(u64::MAX, None, 10, caps(u64::MAX, 0)), 10);
         let p = plan(&[], NOW, 0, Some(0), 1, caps(u64::MAX, u64::MAX));
         assert!(p.evict.is_empty());

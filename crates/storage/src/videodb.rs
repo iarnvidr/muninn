@@ -2,10 +2,10 @@
 //! their state. Also holds rules and settings.
 //! The bytes themselves live as files under `cache/` and `library/`.
 
-use muninn_domain::error::{Error, Result};
 use crate::migrations::{open_db, open_memory, VIDEO_MIGRATIONS};
-use muninn_policy::rules::{seed_rules, Rule};
+use muninn_domain::error::{Error, Result};
 use muninn_domain::settings::Settings;
+use muninn_policy::rules::{seed_rules, Rule};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 use std::sync::Mutex;
@@ -100,9 +100,9 @@ pub fn entry_id(video_id: &str, variant: &str) -> String {
 pub fn split_entry_id(id: &str) -> Option<(&str, Option<&str>)> {
     match id.split_once('.') {
         None => muninn_domain::util::valid_video_id(id).then_some((id, None)),
-        Some((video, variant)) => {
-            (muninn_domain::util::valid_video_id(video) && matches!(variant, "audio" | "360" | "480" | "720" | "1080")).then_some((video, Some(variant)))
-        }
+        Some((video, variant)) => (muninn_domain::util::valid_video_id(video)
+            && matches!(variant, "audio" | "360" | "480" | "720" | "1080"))
+        .then_some((video, Some(variant))),
     }
 }
 
@@ -171,13 +171,17 @@ fn entry_candidates_after(conn: &Connection, after: Option<(i64, &str)>) -> Resu
 
 impl VideoDb {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = VideoDb { conn: Mutex::new(open_db(path, VIDEO_MIGRATIONS)?) };
+        let db = VideoDb {
+            conn: Mutex::new(open_db(path, VIDEO_MIGRATIONS)?),
+        };
         db.seed()?;
         Ok(db)
     }
 
     pub fn in_memory() -> Result<Self> {
-        let db = VideoDb { conn: Mutex::new(open_memory(VIDEO_MIGRATIONS)?) };
+        let db = VideoDb {
+            conn: Mutex::new(open_memory(VIDEO_MIGRATIONS)?),
+        };
         db.seed()?;
         Ok(db)
     }
@@ -207,7 +211,10 @@ impl VideoDb {
     // --- kv: settings, rules ---------------------------------------------------------
 
     pub fn kv_get(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.lock().query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        Ok(self
+            .lock()
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
     }
 
     pub fn kv_put(&self, key: &str, value: &str) -> Result<()> {
@@ -242,11 +249,18 @@ impl VideoDb {
     }
 
     pub fn put_settings(&self, settings: &Settings) -> Result<()> {
-        self.kv_put("settings", &serde_json::to_string(&settings.clone().sanitized())?)
+        self.kv_put(
+            "settings",
+            &serde_json::to_string(&settings.clone().sanitized())?,
+        )
     }
 
     pub fn rules(&self) -> Vec<Rule> {
-        self.kv_get("rules").ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(seed_rules)
+        self.kv_get("rules")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(seed_rules)
     }
 
     pub fn put_rules(&self, rules: &[Rule]) -> Result<()> {
@@ -262,12 +276,21 @@ impl VideoDb {
 
     /// Insert an entry, replacing an observed incumbent only if its state still matches.
     /// A complete incumbent is eligible only when its file is missing.
-    pub fn insert_or_replace_entry(&self, e: &EntryRow, incumbent: Option<&EntryRow>) -> Result<()> {
+    pub fn insert_or_replace_entry(
+        &self,
+        e: &EntryRow,
+        incumbent: Option<&EntryRow>,
+    ) -> Result<()> {
         let mut db = self.lock();
         let tx = db.transaction()?;
         let mut row = e.clone();
         if let Some(old) = incumbent {
-            if old.is_complete() && old.file_path.as_deref().is_some_and(|p| Path::new(p).exists()) {
+            if old.is_complete()
+                && old
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).exists())
+            {
                 return Err(Error::Conflict("this video is already cached".into()));
             }
             // Compare against the observed state so a newly completed download is not replaced.
@@ -277,8 +300,14 @@ impl VideoDb {
             ).optional()?;
             if let Some(protected) = protected {
                 row.protected = protected;
-            } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)", [e.id.as_str()], |r| r.get::<_, bool>(0))? {
-                return Err(Error::Conflict("the cache entry changed while starting playback; try again".into()));
+            } else if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)",
+                [e.id.as_str()],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Conflict(
+                    "the cache entry changed while starting playback; try again".into(),
+                ));
             }
         }
         if Self::insert_row(&tx, &row)? != 1 {
@@ -303,13 +332,19 @@ impl VideoDb {
     pub fn get_entry(&self, id: &str) -> Result<Option<EntryRow>> {
         Ok(self
             .lock()
-            .query_row(&format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"), [id], entry_from)
+            .query_row(
+                &format!("SELECT {ENTRY_COLS} FROM entries WHERE id = ?1"),
+                [id],
+                entry_from,
+            )
             .optional()?)
     }
 
     pub fn list_entries(&self) -> Result<Vec<EntryRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries ORDER BY last_access_at DESC, id"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries ORDER BY last_access_at DESC, id"
+        ))?;
         let rows = stmt.query_map([], entry_from)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -375,7 +410,9 @@ impl VideoDb {
 
     pub fn entries_for_video(&self, video_id: &str) -> Result<Vec<EntryRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE video_id = ?1 ORDER BY id"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE video_id = ?1 ORDER BY id"
+        ))?;
         let rows = stmt.query_map([video_id], entry_from)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
@@ -400,13 +437,16 @@ impl VideoDb {
 
     pub fn entries_with_status(&self, status: &str) -> Result<Vec<EntryRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(&format!("SELECT {ENTRY_COLS} FROM entries WHERE status = ?1 ORDER BY created_at, id"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE status = ?1 ORDER BY created_at, id"
+        ))?;
         let rows = stmt.query_map([status], entry_from)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn delete_entry(&self, id: &str) -> Result<()> {
-        self.lock().execute("DELETE FROM entries WHERE id = ?1", [id])?;
+        self.lock()
+            .execute("DELETE FROM entries WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -421,7 +461,11 @@ impl VideoDb {
     }
 
     pub fn set_status(&self, id: &str, status: &str, error: Option<&str>, now: i64) -> Result<()> {
-        let started = if status == STATUS_DOWNLOADING { Some(now) } else { None };
+        let started = if status == STATUS_DOWNLOADING {
+            Some(now)
+        } else {
+            None
+        };
         self.lock().execute(
             "UPDATE entries SET status = ?2, error = ?3, started_at = COALESCE(?4, started_at),
                speed_bps = CASE WHEN ?2 = 'downloading' THEN speed_bps ELSE NULL END WHERE id = ?1",
@@ -430,7 +474,14 @@ impl VideoDb {
         Ok(())
     }
 
-    pub fn set_progress(&self, id: &str, size: u64, expected: Option<u64>, progress: f64, speed: Option<u64>) -> Result<()> {
+    pub fn set_progress(
+        &self,
+        id: &str,
+        size: u64,
+        expected: Option<u64>,
+        progress: f64,
+        speed: Option<u64>,
+    ) -> Result<()> {
         self.lock().execute(
             "UPDATE entries SET size_bytes = ?2, expected_bytes = COALESCE(?3, expected_bytes), progress = ?4, speed_bps = ?5 WHERE id = ?1",
             params![id, size as i64, expected.map(|v| v as i64), progress, speed.map(|v| v as i64)],
@@ -439,7 +490,15 @@ impl VideoDb {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn set_file(&self, id: &str, path: &str, ext: &str, expected: Option<u64>, actual_height: Option<u32>, progressive: bool) -> Result<()> {
+    pub fn set_file(
+        &self,
+        id: &str,
+        path: &str,
+        ext: &str,
+        expected: Option<u64>,
+        actual_height: Option<u32>,
+        progressive: bool,
+    ) -> Result<()> {
         self.lock().execute(
             "UPDATE entries SET file_path = ?2, ext = ?3, expected_bytes = COALESCE(?4, expected_bytes),
                actual_height = COALESCE(?5, actual_height), progressive = ?6 WHERE id = ?1",
@@ -458,11 +517,20 @@ impl VideoDb {
     }
 
     pub fn touch(&self, id: &str, now: i64) -> Result<()> {
-        self.lock().execute("UPDATE entries SET last_access_at = ?2 WHERE id = ?1", params![id, now])?;
+        self.lock().execute(
+            "UPDATE entries SET last_access_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
         Ok(())
     }
 
-    pub fn set_expiry(&self, id: &str, expires_at: Option<i64>, retention_days: Option<u32>, rule: Option<&str>) -> Result<()> {
+    pub fn set_expiry(
+        &self,
+        id: &str,
+        expires_at: Option<i64>,
+        retention_days: Option<u32>,
+        rule: Option<&str>,
+    ) -> Result<()> {
         self.lock().execute(
             "UPDATE entries SET expires_at = ?2, retention_days = ?3, rule = COALESCE(?4, rule) WHERE id = ?1",
             params![id, expires_at, retention_days, rule],
@@ -478,7 +546,12 @@ impl VideoDb {
         Ok(())
     }
 
-    pub fn set_unprotected(&self, id: &str, file_path: Option<&str>, expires_at: Option<i64>) -> Result<()> {
+    pub fn set_unprotected(
+        &self,
+        id: &str,
+        file_path: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Result<()> {
         self.lock().execute(
             "UPDATE entries SET protected = 0, expires_at = ?3, file_path = COALESCE(?2, file_path) WHERE id = ?1",
             params![id, file_path, expires_at],
@@ -488,7 +561,10 @@ impl VideoDb {
 
     /// After a restart nothing is running: downloads that were mid-flight go back to the queue.
     pub fn requeue_interrupted(&self) -> Result<usize> {
-        Ok(self.lock().execute("UPDATE entries SET status = 'queued', speed_bps = NULL WHERE status = 'downloading'", [])?)
+        Ok(self.lock().execute(
+            "UPDATE entries SET status = 'queued', speed_bps = NULL WHERE status = 'downloading'",
+            [],
+        )?)
     }
 
     pub fn cache_bytes(&self) -> u64 {
@@ -501,13 +577,20 @@ impl VideoDb {
 
     fn sum_size(&self, protected: bool) -> u64 {
         self.lock()
-            .query_row("SELECT COALESCE(SUM(size_bytes), 0) FROM entries WHERE protected = ?1", [protected as i64], |r| r.get::<_, i64>(0))
+            .query_row(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM entries WHERE protected = ?1",
+                [protected as i64],
+                |r| r.get::<_, i64>(0),
+            )
             .unwrap_or(0)
             .max(0) as u64
     }
 
     pub fn ensure_open(&self) -> Result<()> {
-        self.lock().query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).map(|_| ()).map_err(Error::from)
+        self.lock()
+            .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map(|_| ())
+            .map_err(Error::from)
     }
 }
 
@@ -530,9 +613,15 @@ mod tests {
 
     #[test]
     fn entry_ids_parse() {
-        assert_eq!(split_entry_id("dQw4w9WgXcQ.360"), Some(("dQw4w9WgXcQ", Some("360"))));
+        assert_eq!(
+            split_entry_id("dQw4w9WgXcQ.360"),
+            Some(("dQw4w9WgXcQ", Some("360")))
+        );
         assert_eq!(split_entry_id("dQw4w9WgXcQ"), Some(("dQw4w9WgXcQ", None)));
-        assert_eq!(split_entry_id("dQw4w9WgXcQ.1080"), Some(("dQw4w9WgXcQ",Some("1080"))));
+        assert_eq!(
+            split_entry_id("dQw4w9WgXcQ.1080"),
+            Some(("dQw4w9WgXcQ", Some("1080")))
+        );
         assert_eq!(split_entry_id("dQw4w9WgXcQ.2160"), None);
         assert_eq!(split_entry_id("../x.360"), None);
         assert_eq!(split_entry_id("dQw4w9WgXcQ.360/../../x"), None);
@@ -547,22 +636,34 @@ mod tests {
         s.download_concurrency = 3;
         db.put_settings(&s).unwrap();
         db.seed().unwrap();
-        assert_eq!(db.settings().download_concurrency, 3, "re-seeding must not reset user edits");
+        assert_eq!(
+            db.settings().download_concurrency,
+            3,
+            "re-seeding must not reset user edits"
+        );
     }
 
     #[test]
     fn batched_tab_media_query_is_scoped_and_parameterized() {
         let db = VideoDb::in_memory().unwrap();
-        for (video, variant) in [("aaaaaaaaaaa", "360"), ("aaaaaaaaaaa", "720"),
-                                  ("bbbbbbbbbbb", "audio"), ("ccccccccccc", "480")] {
-            db.insert_entry(&EntryRow::new(video, variant, variant, "test", 1)).unwrap();
+        for (video, variant) in [
+            ("aaaaaaaaaaa", "360"),
+            ("aaaaaaaaaaa", "720"),
+            ("bbbbbbbbbbb", "audio"),
+            ("ccccccccccc", "480"),
+        ] {
+            db.insert_entry(&EntryRow::new(video, variant, variant, "test", 1))
+                .unwrap();
         }
         assert!(db.entries_for_videos(&[]).unwrap().is_empty());
         let ids = vec!["aaaaaaaaaaa".to_string(), "bbbbbbbbbbb".to_string()];
         let rows = db.entries_for_videos(&ids).unwrap();
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|r| r.video_id != "ccccccccccc"));
-        assert!(db.entries_for_videos(&["a') OR 1=1 --".into()]).unwrap().is_empty());
+        assert!(db
+            .entries_for_videos(&["a') OR 1=1 --".into()])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -572,10 +673,19 @@ mod tests {
         e.title = Some("Title".into());
         db.insert_entry(&e).unwrap();
         db.set_status(&e.id, STATUS_DOWNLOADING, None, 110).unwrap();
-        db.set_file(&e.id, "/tmp/x.mp4", "mp4", Some(1000), Some(360), true).unwrap();
+        db.set_file(&e.id, "/tmp/x.mp4", "mp4", Some(1000), Some(360), true)
+            .unwrap();
         db.set_progress(&e.id, 500, None, 0.5, Some(100)).unwrap();
         let got = db.get_entry(&e.id).unwrap().unwrap();
-        assert_eq!((got.status.as_str(), got.size_bytes, got.expected_bytes, got.progressive), ("downloading", 500, Some(1000), true));
+        assert_eq!(
+            (
+                got.status.as_str(),
+                got.size_bytes,
+                got.expected_bytes,
+                got.progressive
+            ),
+            ("downloading", 500, Some(1000), true)
+        );
         assert_eq!(db.cache_bytes(), 500);
         db.complete_entry(&e.id, 1000, None).unwrap();
         assert!(db.get_entry(&e.id).unwrap().unwrap().is_complete());
@@ -612,6 +722,9 @@ mod tests {
 
     #[test]
     fn range_merging() {
-        assert_eq!(merge_ranges(vec![(5, 9), (0, 4), (20, 30), (25, 26)]), vec![(0, 9), (20, 30)]);
+        assert_eq!(
+            merge_ranges(vec![(5, 9), (0, 4), (20, 30), (25, 26)]),
+            vec![(0, 9), (20, 30)]
+        );
     }
 }

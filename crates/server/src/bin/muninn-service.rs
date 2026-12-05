@@ -29,10 +29,18 @@ fn main() {
         }
     }
     let data_dir = data_dir.unwrap_or_else(|| {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         home.join(".local/share/io.github.iarnvidr.muninn")
     });
-    let service = match Service::start(CoreConfig { data_dir: data_dir.clone(), ..CoreConfig::default() }, port) {
+    let service = match Service::start(
+        CoreConfig {
+            data_dir: data_dir.clone(),
+            ..CoreConfig::default()
+        },
+        port,
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("muninn-service: could not start: {e}");

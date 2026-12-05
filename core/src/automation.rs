@@ -54,18 +54,27 @@ impl Automation {
 impl Core {
     /// Upgrade only the old shipped defaults; leave user-authored rules intact.
     pub(crate) fn migrate_watch_retention(&self) -> Result<()> {
-        if self.video.kv_get("watch-retention-v1")?.is_some() { return Ok(()); }
+        if self.video.kv_get("watch-retention-v1")?.is_some() {
+            return Ok(());
+        }
         let mut rules = self.video.rules();
         for seed in crate::rules::seed_rules() {
             let old_days = match seed.id.as_str() {
-                "seed-talking-head" => 7, "seed-podcasts"|"seed-favorite-channels" => 14,
-                "seed-music" => 30, "seed-everything-else" => 3, _ => continue,
+                "seed-talking-head" => 7,
+                "seed-podcasts" | "seed-favorite-channels" => 14,
+                "seed-music" => 30,
+                "seed-everything-else" => 3,
+                _ => continue,
             };
-            let mut old = seed.clone(); old.retention_days = old_days;
+            let mut old = seed.clone();
+            old.retention_days = old_days;
             if let Some(rule) = rules.iter_mut().find(|r| **r == old) {
                 *rule = seed.clone();
                 for entry in self.video.list_entries()? {
-                    if !entry.protected && entry.rule.as_deref() == Some(seed.name.as_str()) && entry.retention_days == Some(old_days) {
+                    if !entry.protected
+                        && entry.rule.as_deref() == Some(seed.name.as_str())
+                        && entry.retention_days == Some(old_days)
+                    {
                         self.video.set_expiry(&entry.id, None, Some(0), None)?;
                     }
                 }
@@ -74,14 +83,16 @@ impl Core {
         self.video.put_rules(&rules)?;
         if let Some(raw) = self.video.kv_get("automation")? {
             if let Ok(mut value) = serde_json::from_str::<Value>(&raw) {
-                if value == json!({"cleanup_completed":true,"cleanup_delay_seconds":60,"completion_rules":[]}) {
+                if value
+                    == json!({"cleanup_completed":true,"cleanup_delay_seconds":60,"completion_rules":[]})
+                {
                     value["cleanup_delay_seconds"] = json!(86400);
                     value["completion_percent"] = json!(95);
                     self.video.kv_put("automation", &value.to_string())?;
                 }
             }
         }
-        self.video.kv_put("watch-retention-v1","1")
+        self.video.kv_put("watch-retention-v1", "1")
     }
     pub fn playback_active(&self, video_id: &str) -> bool {
         self.playback_leases
@@ -108,7 +119,10 @@ impl Core {
         })
     }
     pub fn put_automation(&self, config: &Automation) -> Result<()> {
-        if config.cleanup_delay_seconds > 30 * 86400 || !(50..=100).contains(&config.completion_percent) || config.completion_rules.len() > 200 {
+        if config.cleanup_delay_seconds > 30 * 86400
+            || !(50..=100).contains(&config.completion_percent)
+            || config.completion_rules.len() > 200
+        {
             return Err(Error::bad(
                 "cleanup delay must be <= 30 days, completion 50..100 percent, and at most 200 completion rules are allowed",
             ));
@@ -146,7 +160,9 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut pending = self.completions();
-        if pending.contains_key(video_id) { return Ok(()); }
+        if pending.contains_key(video_id) {
+            return Ok(());
+        }
         pending.insert(video_id.into(), self.now());
         self.video
             .kv_put("completed", &serde_json::to_string(&pending)?)?;

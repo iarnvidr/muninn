@@ -124,14 +124,29 @@ pub struct WindowState {
 }
 
 pub fn window_state(playlist: &str, offset: f64, target: f64) -> WindowState {
-    let segments = playlist.lines().filter(|line| line.ends_with(".m4s")).count();
+    let segments = playlist
+        .lines()
+        .filter(|line| line.ends_with(".m4s"))
+        .count();
     let finished = playlist.contains("#EXT-X-ENDLIST");
     let prepared_seconds = playlist
         .lines()
-        .filter_map(|line| line.strip_prefix("#EXTINF:")?.split(',').next()?.parse::<f64>().ok())
+        .filter_map(|line| {
+            line.strip_prefix("#EXTINF:")?
+                .split(',')
+                .next()?
+                .parse::<f64>()
+                .ok()
+        })
         .sum::<f64>();
-    let ready = segments > 0 && (finished || offset + prepared_seconds >= target + READY_MARGIN_SECONDS);
-    WindowState { segments, prepared_seconds, finished, ready }
+    let ready =
+        segments > 0 && (finished || offset + prepared_seconds >= target + READY_MARGIN_SECONDS);
+    WindowState {
+        segments,
+        prepared_seconds,
+        finished,
+        ready,
+    }
 }
 
 /// Window start for a target: a segment boundary a little before it. Remux
@@ -156,7 +171,11 @@ pub fn resume_position(position: f64, duration: Option<f64>) -> f64 {
 }
 
 fn local_manifest(dir: &std::path::Path, web: bool) -> std::io::Result<String> {
-    if web { crate::stream::read_hls_manifest(dir) } else { std::fs::read_to_string(dir.join("index.m3u8")) }
+    if web {
+        crate::stream::read_hls_manifest(dir)
+    } else {
+        std::fs::read_to_string(dir.join("index.m3u8"))
+    }
 }
 
 impl LocalPlayback {
@@ -180,7 +199,8 @@ impl LocalPlayback {
         if self.done.load(Ordering::SeqCst) {
             return false;
         }
-        self.mode == Mode::Remux || target <= self.offset + state.prepared_seconds + REUSE_AHEAD_SECONDS
+        self.mode == Mode::Remux
+            || target <= self.offset + state.prepared_seconds + REUSE_AHEAD_SECONDS
     }
 }
 
@@ -192,7 +212,11 @@ impl Core {
 
     /// Prepares (or reuses) a window near `position` (original time, seconds).
     /// `None` means the saved resume position. Returns the status.
-    pub fn prepare_local_playback_at(self: &Arc<Self>, id: &str, position: Option<f64>) -> Result<Value> {
+    pub fn prepare_local_playback_at(
+        self: &Arc<Self>,
+        id: &str,
+        position: Option<f64>,
+    ) -> Result<Value> {
         self.prepare_local_playback_for(id, position, None)
     }
 
@@ -201,7 +225,12 @@ impl Core {
     /// handled out of order; one older than the newest already seen for the same entry
     /// and client is refused without touching any session, so it cannot hand the UI
     /// a stale generation or cancel the newer request's window.
-    pub fn prepare_local_playback_for(self: &Arc<Self>, id: &str, position: Option<f64>, request: Option<(&str, u64)>) -> Result<Value> {
+    pub fn prepare_local_playback_for(
+        self: &Arc<Self>,
+        id: &str,
+        position: Option<f64>,
+        request: Option<(&str, u64)>,
+    ) -> Result<Value> {
         self.prepare_local_playback_inner(id, position, request, false)
     }
 
@@ -209,36 +238,52 @@ impl Core {
         self.prepare_local_playback_inner(id, None, None, true)
     }
 
-    fn prepare_local_playback_inner(self: &Arc<Self>, id: &str, position: Option<f64>, request: Option<(&str, u64)>, web: bool) -> Result<Value> {
+    fn prepare_local_playback_inner(
+        self: &Arc<Self>,
+        id: &str,
+        position: Option<f64>,
+        request: Option<(&str, u64)>,
+        web: bool,
+    ) -> Result<Value> {
         let entry = self.resolve_media_entry(id)?;
         if !entry.is_complete() {
             return Err(Error::bad("finish importing this copy first"));
         }
-        let source = entry.file_path.clone().ok_or_else(|| Error::bad("copy has no local file"))?;
-        let ffmpeg = self
-            .tools()
-            .ffmpeg
-            .path
-            .ok_or_else(|| Error::other("ffmpeg is not ready for local compatibility playback"))?;
+        let source = entry
+            .file_path
+            .clone()
+            .ok_or_else(|| Error::bad("copy has no local file"))?;
+        let ffmpeg =
+            self.tools().ffmpeg.path.ok_or_else(|| {
+                Error::other("ffmpeg is not ready for local compatibility playback")
+            })?;
         // One preparation at a time: probing and spawning must not interleave.
         // Web callers retry rather than queue behind another preparation.
         let _gate = if web {
             match self.local_playback_gate.try_lock() {
                 Ok(guard) => guard,
                 Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Err(Error::Conflict("playback preparation is busy".into())),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(Error::Conflict("playback preparation is busy".into()))
+                }
             }
         } else {
-            self.local_playback_gate.lock().unwrap_or_else(|e| e.into_inner())
+            self.local_playback_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
         };
         if let Some((client, seq)) = request {
-            let mut set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut set = self
+                .local_playbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             match set.last_request.get(id) {
                 Some((c, last)) if c == client && seq < *last => {
                     return Err(Error::bad("superseded by a newer playback request"));
                 }
                 _ => {
-                    set.last_request.insert(id.to_string(), (client.to_string(), seq));
+                    set.last_request
+                        .insert(id.to_string(), (client.to_string(), seq));
                 }
             }
         }
@@ -246,17 +291,29 @@ impl Core {
         let requested = match position {
             Some(p) => p,
             None => resume_position(
-                self.content.get_progress(&entry.video_id).ok().flatten().map_or(0.0, |p| p.position_seconds),
+                self.content
+                    .get_progress(&entry.video_id)
+                    .ok()
+                    .flatten()
+                    .map_or(0.0, |p| p.position_seconds),
                 known_duration,
             ),
         };
-        let mut target = if requested.is_finite() && requested > 0.0 { requested } else { 0.0 };
+        let mut target = if requested.is_finite() && requested > 0.0 {
+            requested
+        } else {
+            0.0
+        };
         if let Some(d) = known_duration {
             target = target.min((d - 1.0).max(0.0));
         }
 
-        let mut set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
-        set.jobs.retain(|job| !(job.done.load(Ordering::SeqCst) && !job.alive()));
+        let mut set = self
+            .local_playbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.jobs
+            .retain(|job| !(job.done.load(Ordering::SeqCst) && !job.alive()));
         let reusable = set
             .jobs
             .iter()
@@ -268,13 +325,21 @@ impl Core {
             self.evict_outputs(&mut set, &job);
             return Ok(self.job_status(&job, web));
         }
-        let probe = set.jobs.iter().find(|job| job.entry_id == id).map(|job| job.probe.clone());
+        let probe = set
+            .jobs
+            .iter()
+            .find(|job| job.entry_id == id)
+            .map(|job| job.probe.clone());
         drop(set);
         let probe = probe.unwrap_or_else(|| {
-            if !web { return probe_media(&ffmpeg, &source); }
+            if !web {
+                return probe_media(&ffmpeg, &source);
+            }
             let mut cmd = Command::new(&ffmpeg);
             cmd.args(["-nostdin", "-hide_banner", "-i", &source]);
-            run_web_probe(&mut cmd, PROBE_TIMEOUT).map(|(output, _)| parse_probe(&output)).unwrap_or_default()
+            run_web_probe(&mut cmd, PROBE_TIMEOUT)
+                .map(|(output, _)| parse_probe(&output))
+                .unwrap_or_default()
         });
         let mode = probe.mode();
         if mode == Mode::Encode {
@@ -288,8 +353,15 @@ impl Core {
 
         // Only one ffmpeg at a time: cancel whatever runs and wait until it is gone.
         let stopping: Vec<_> = {
-            let set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
-            set.jobs.iter().filter(|job| !job.done.load(Ordering::SeqCst)).cloned().collect()
+            let set = self
+                .local_playbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.jobs
+                .iter()
+                .filter(|job| !job.done.load(Ordering::SeqCst))
+                .cloned()
+                .collect()
         };
         for job in &stopping {
             job.cancel.store(true, Ordering::SeqCst);
@@ -298,7 +370,10 @@ impl Core {
             Self::wait_local_playback(job)?;
         }
 
-        let mut set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self
+            .local_playbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         set.next_job += 1;
         set.next_generation += 1;
         let job_id = set.next_job;
@@ -418,7 +493,10 @@ impl Core {
 
     fn local_playback_status_inner(&self, id: &str, web: bool) -> Option<Value> {
         let job = {
-            let set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
+            let set = self
+                .local_playbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             // Cancellation belongs to the previous viewing session. Never offer its
             // unfinished playlist (or its eventual "stopped" error) to a later one.
             set.jobs
@@ -432,11 +510,19 @@ impl Core {
 
     /// Resolve a registered window by video and job without opening its manifest.
     pub fn local_playback_directory(&self, video_id: &str, job_id: u64) -> Option<String> {
-        let set = self.local_playbacks.lock().unwrap_or_else(|e| e.into_inner());
-        set.jobs.iter().find(|job| {
-            job.id == job_id && job.alive() && crate::videodb::split_entry_id(&job.entry_id)
-                .is_some_and(|(video, variant)| video == video_id && variant.is_some())
-        }).map(|job| job.dir_name.clone())
+        let set = self
+            .local_playbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.jobs
+            .iter()
+            .find(|job| {
+                job.id == job_id
+                    && job.alive()
+                    && crate::videodb::split_entry_id(&job.entry_id)
+                        .is_some_and(|(video, variant)| video == video_id && variant.is_some())
+            })
+            .map(|job| job.dir_name.clone())
     }
 
     fn job_status(&self, job: &LocalPlayback, web: bool) -> Value {
@@ -495,7 +581,13 @@ impl Core {
 
     fn run_local_playback(&self, ffmpeg: &str, source: &str, job: &LocalPlayback) -> Result<()> {
         let mut child = Command::new(ffmpeg)
-            .args(local_playback_args(source, &job.dir, PLATFORM_ENCODER, job.offset, job.mode))
+            .args(local_playback_args(
+                source,
+                &job.dir,
+                PLATFORM_ENCODER,
+                job.offset,
+                job.mode,
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -516,7 +608,9 @@ impl Core {
                 }
                 if self.shutdown.load(Ordering::SeqCst) || job.cancel.load(Ordering::SeqCst) {
                     stopped = Some("local playback stopped");
-                } else if crate::util::free_space(&self.paths.data_dir).is_some_and(|n| n < settings.min_free_bytes) {
+                } else if crate::util::free_space(&self.paths.data_dir)
+                    .is_some_and(|n| n < settings.min_free_bytes)
+                {
                     stopped = Some("not enough free disk space for compatible playback");
                 } else if dir_size(&job.dir) > settings.max_disk_bytes / 4 {
                     stopped = Some("compatible playback reached its temporary disk limit");
@@ -546,7 +640,12 @@ impl Core {
 
 fn dir_size(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir)
-        .map(|entries| entries.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok()?.metadata().ok())
+                .map(|m| m.len())
+                .sum()
+        })
         .unwrap_or(0)
 }
 
@@ -574,7 +673,9 @@ fn probe_media(ffmpeg: &str, source: &str) -> MediaProbe {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < PROBE_TIMEOUT => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -586,8 +687,13 @@ fn probe_media(ffmpeg: &str, source: &str) -> MediaProbe {
 }
 
 const CACHED_INPUT_OPTIONS: &[&str] = &[
-    "-xerror", "-abort_on", "empty_output_stream", "-protocol_whitelist", "file",
-    "-format_whitelist", "mov,matroska,webm,mp3,ogg,wav,aac,flac",
+    "-xerror",
+    "-abort_on",
+    "empty_output_stream",
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mov,matroska,webm,mp3,ogg,wav,aac,flac",
 ];
 
 /// Web-only cached-media header, obtained while testing the opening.
@@ -599,9 +705,17 @@ pub struct CachedMedia {
 }
 
 pub fn probe_cached_media(ffmpeg: &str, source: &str) -> Option<CachedMedia> {
-    let (probe, _) = decode_cached_sample(ffmpeg, source, 0.0, "1",
-        &["-map", "0:V:0?", "-map", "0:a:0?"])?;
-    Some(CachedMedia { duration: probe.duration?, has_video: probe.video.is_some() })
+    let (probe, _) = decode_cached_sample(
+        ffmpeg,
+        source,
+        0.0,
+        "1",
+        &["-map", "0:V:0?", "-map", "0:a:0?"],
+    )?;
+    Some(CachedMedia {
+        duration: probe.duration?,
+        has_video: probe.video.is_some(),
+    })
 }
 
 impl CachedMedia {
@@ -609,11 +723,20 @@ impl CachedMedia {
     /// Read progress from the video alone (or audio alone for audio-only files),
     /// so a longer audio track cannot extend the verified video timeline.
     pub fn probe_extent(self, ffmpeg: &str, source: &str, target: f64) -> Option<f64> {
-        if !target.is_finite() || target < 0.0 { return None; }
+        if !target.is_finite() || target < 0.0 {
+            return None;
+        }
         let start = (target - 0.5).max(0.0);
         let track: &[&str] = if self.has_video {
             // Do not synthesize frames or round PTS to a constant frame rate.
-            &["-map", "0:V:0", "-fps_mode:v", "passthrough", "-enc_time_base:v", "-1"]
+            &[
+                "-map",
+                "0:V:0",
+                "-fps_mode:v",
+                "passthrough",
+                "-enc_time_base:v",
+                "-1",
+            ]
         } else {
             &["-map", "0:a:0"]
         };
@@ -622,18 +745,39 @@ impl CachedMedia {
     }
 }
 
-fn decode_cached_sample(ffmpeg: &str, source: &str, start: f64, length: &str, tracks: &[&str]) -> Option<(MediaProbe, f64)> {
+fn decode_cached_sample(
+    ffmpeg: &str,
+    source: &str,
+    start: f64,
+    length: &str,
+    tracks: &[&str],
+) -> Option<(MediaProbe, f64)> {
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats", "-progress", "pipe:2"])
-        .args(CACHED_INPUT_OPTIONS)
-        .args(["-threads", "2", "-ss", &format!("{start:.6}"), "-i", source])
-        .args(tracks)
-        .args(["-t", length, "-f", "null", "-"]);
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-nostats",
+        "-progress",
+        "pipe:2",
+    ])
+    .args(CACHED_INPUT_OPTIONS)
+    .args(["-threads", "2", "-ss", &format!("{start:.6}"), "-i", source])
+    .args(tracks)
+    .args(["-t", length, "-f", "null", "-"]);
     let (output, success) = run_web_probe(&mut cmd, PROBE_TIMEOUT)?;
-    if !success { return None; }
+    if !success {
+        return None;
+    }
     let probe = parse_probe(&output);
-    if probe.video.is_none() && probe.audio.is_none() { return None; }
-    let micros = output.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")?.parse::<u64>().ok())?;
+    if probe.video.is_none() && probe.audio.is_none() {
+        return None;
+    }
+    let micros = output
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("out_time_us=")?.parse::<u64>().ok())?;
     (micros > 0).then_some((probe, micros as f64 / 1_000_000.0))
 }
 
@@ -643,56 +787,76 @@ fn run_web_probe(cmd: &mut Command, timeout: Duration) -> Option<(String, bool)>
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
 
     let deadline = Instant::now() + timeout;
-    let mut child = cmd.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
     let mut stderr = child.stderr.take().expect("piped stderr");
     let fd = stderr.as_raw_fd();
     // Only the read end is nonblocking. No background reader can get stuck
     // if a wrapper exits while a descendant keeps its write end open.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    let result = if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        None
-    } else {
-        let mut bytes = Vec::new();
-        let mut buf = [0; 8192];
-        let mut eof = false;
-        let mut status = None;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { break None; }
-            if !eof {
-                match stderr.read(&mut buf) {
-                    Ok(0) => eof = true,
-                    Ok(n) => {
-                        if bytes.len() + n > 65_536 { break None; }
-                        bytes.extend_from_slice(&buf[..n]);
-                        continue;
+    let result =
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            None
+        } else {
+            let mut bytes = Vec::new();
+            let mut buf = [0; 8192];
+            let mut eof = false;
+            let mut status = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break None;
+                }
+                if !eof {
+                    match stderr.read(&mut buf) {
+                        Ok(0) => eof = true,
+                        Ok(n) => {
+                            if bytes.len() + n > 65_536 {
+                                break None;
+                            }
+                            bytes.extend_from_slice(&buf[..n]);
+                            continue;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => (),
+                        Err(_) => break None,
                     }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => (),
-                    Err(_) => break None,
                 }
-            }
-            if status.is_none() {
-                match child.try_wait() {
-                    Ok(s) => status = s,
-                    Err(_) => break None,
+                if status.is_none() {
+                    match child.try_wait() {
+                        Ok(s) => status = s,
+                        Err(_) => break None,
+                    }
                 }
+                if let Some(status) = status.filter(|_| eof) {
+                    break Some((
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                        status.success(),
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
             }
-            if let Some(status) = status.filter(|_| eof) {
-                break Some((String::from_utf8_lossy(&bytes).into_owned(), status.success()));
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(5)));
-        }
-    };
+        };
     if result.is_none() {
         // Negative PID addresses the process group created at spawn, even if
         // the wrapper already exited. Closing our pipe also handles descendants
         // which moved to a different group; there is no read or join left over.
-        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL); }
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
         drop(stderr);
         if !matches!(child.try_wait(), Ok(Some(_))) {
             // Reap without extending the request deadline.
-            let _ = std::thread::Builder::new().name("muninn-probe-reaper".into()).spawn(move || { let _ = child.wait(); });
+            let _ = std::thread::Builder::new()
+                .name("muninn-probe-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
         }
     }
     result
@@ -720,17 +884,28 @@ pub fn parse_probe(text: &str) -> MediaProbe {
         }
         if probe.video.is_none() && !line.contains("(attached pic)") {
             if let Some(rest) = line.split(" Video: ").nth(1) {
-                probe.video = rest.split(|c: char| c == ' ' || c == ',').next().map(str::to_string);
+                probe.video = rest
+                    .split(|c: char| c == ' ' || c == ',')
+                    .next()
+                    .map(str::to_string);
                 probe.video_420_8bit = rest
                     .split(',')
-                    .map(|part| part.trim().split(|c: char| c == '(' || c == ' ').next().unwrap_or(""))
+                    .map(|part| {
+                        part.trim()
+                            .split(|c: char| c == '(' || c == ' ')
+                            .next()
+                            .unwrap_or("")
+                    })
                     .any(|pix| pix == "yuv420p" || pix == "yuvj420p");
                 continue;
             }
         }
         if probe.audio.is_none() {
             if let Some(rest) = line.split(" Audio: ").nth(1) {
-                probe.audio = rest.split(|c: char| c == ' ' || c == ',').next().map(str::to_string);
+                probe.audio = rest
+                    .split(|c: char| c == ' ' || c == ',')
+                    .next()
+                    .map(str::to_string);
             }
         }
     }
@@ -740,7 +915,8 @@ pub fn parse_probe(text: &str) -> MediaProbe {
 fn parse_clock(text: &str) -> Option<f64> {
     let mut parts = text.split(':');
     let (h, m, s) = (parts.next()?, parts.next()?, parts.next()?);
-    let seconds = h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?;
+    let seconds =
+        h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?;
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
@@ -766,10 +942,18 @@ const VIDEOTOOLBOX_QUALITY: &str = "65";
 fn encoder_args(encoder: Encoder) -> Vec<&'static str> {
     match encoder {
         Encoder::VideoToolbox => vec![
-            "-c:v", VIDEOTOOLBOX_ENCODER, "-q:v", VIDEOTOOLBOX_QUALITY, "-profile:v", "high",
-            "-allow_sw", "1",
+            "-c:v",
+            VIDEOTOOLBOX_ENCODER,
+            "-q:v",
+            VIDEOTOOLBOX_QUALITY,
+            "-profile:v",
+            "high",
+            "-allow_sw",
+            "1",
         ],
-        Encoder::X264 => vec!["-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "22"],
+        Encoder::X264 => vec![
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "22",
+        ],
     }
 }
 
@@ -777,28 +961,64 @@ fn encoder_args(encoder: Encoder) -> Vec<&'static str> {
 /// stream in `dir`. `-ss` is an input option (before `-i`): ffmpeg seeks the
 /// source, decodes from the preceding keyframe and drops frames before `offset`,
 /// so playlist time 0 is exactly original time `offset` (see the module docs).
-fn local_playback_args(source: &str, dir: &std::path::Path, encoder: Encoder, offset: f64, mode: Mode) -> Vec<String> {
-    let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"].iter().map(|a| a.to_string()).collect();
+fn local_playback_args(
+    source: &str,
+    dir: &std::path::Path,
+    encoder: Encoder,
+    offset: f64,
+    mode: Mode,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
     if mode == Mode::Encode && offset > 0.0 {
         args.extend(["-ss".to_string(), format!("{offset:.3}")]);
     }
-    args.extend(["-i", source, "-map", "0:v:0?", "-map", "0:a:0?"].iter().map(|a| a.to_string()));
+    args.extend(
+        ["-i", source, "-map", "0:v:0?", "-map", "0:a:0?"]
+            .iter()
+            .map(|a| a.to_string()),
+    );
     match mode {
         Mode::Remux => args.extend(["-c", "copy"].iter().map(|a| a.to_string())),
         Mode::Encode => {
             args.extend(encoder_args(encoder).into_iter().map(String::from));
             args.extend(
-                ["-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-force_key_frames",
-                    "expr:gte(t,n_forced*3)", "-c:a", "aac", "-b:a", "160k", "-ac", "2"]
-                    .iter()
-                    .map(|arg| arg.to_string()),
+                [
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-force_key_frames",
+                    "expr:gte(t,n_forced*3)",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "160k",
+                    "-ac",
+                    "2",
+                ]
+                .iter()
+                .map(|arg| arg.to_string()),
             );
         }
     }
     args.extend(
         [
-            "-f", "hls", "-hls_time", "3", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4",
-            "-hls_fmp4_init_filename", "init.mp4", "-hls_flags", "independent_segments", "-hls_segment_filename",
+            "-f",
+            "hls",
+            "-hls_time",
+            "3",
+            "-hls_playlist_type",
+            "event",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+            "-hls_flags",
+            "independent_segments",
+            "-hls_segment_filename",
         ]
         .iter()
         .map(|arg| arg.to_string()),
@@ -855,26 +1075,49 @@ mod tests {
         wrapper.args(["-c", "sleep 8 >&2 & echo wrapper >&2; exit 0"]);
         let started = Instant::now();
         assert!(run_web_probe(&mut wrapper, Duration::from_millis(150)).is_none());
-        assert!(started.elapsed() < Duration::from_secs(3), "an inherited stderr pipe extended the probe deadline");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "an inherited stderr pipe extended the probe deadline"
+        );
     }
 
     fn pairs(args: &[String], flag: &str) -> Vec<String> {
-        args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .collect()
     }
 
     #[test]
     fn macos_encodes_with_videotoolbox_and_never_uses_x264() {
-        let args = local_playback_args("/in/video.mkv", std::path::Path::new("/hls"), Encoder::VideoToolbox, 0.0, Mode::Encode);
+        let args = local_playback_args(
+            "/in/video.mkv",
+            std::path::Path::new("/hls"),
+            Encoder::VideoToolbox,
+            0.0,
+            Mode::Encode,
+        );
         assert_eq!(pairs(&args, "-c:v"), ["h264_videotoolbox"]);
         assert_eq!(pairs(&args, "-q:v"), ["65"]);
         assert_eq!(pairs(&args, "-profile:v"), ["high"]);
-        assert!(!args.iter().any(|a| a.contains("x264") || a == "-crf" || a == "-preset"));
-        assert_eq!(PLATFORM_ENCODER == Encoder::VideoToolbox, cfg!(target_os = "macos"));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("x264") || a == "-crf" || a == "-preset"));
+        assert_eq!(
+            PLATFORM_ENCODER == Encoder::VideoToolbox,
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
     fn development_builds_keep_the_system_x264_arguments() {
-        let args = local_playback_args("/in/video.mkv", std::path::Path::new("/hls"), Encoder::X264, 0.0, Mode::Encode);
+        let args = local_playback_args(
+            "/in/video.mkv",
+            std::path::Path::new("/hls"),
+            Encoder::X264,
+            0.0,
+            Mode::Encode,
+        );
         assert_eq!(pairs(&args, "-c:v"), ["libx264"]);
         assert_eq!(pairs(&args, "-preset"), ["veryfast"]);
         assert_eq!(pairs(&args, "-crf"), ["22"]);
@@ -883,10 +1126,19 @@ mod tests {
     #[test]
     fn keeps_pixel_format_scale_keyframes_and_aac_for_every_encoder() {
         for encoder in [Encoder::VideoToolbox, Encoder::X264] {
-            let args = local_playback_args("/in/video.mkv", std::path::Path::new("/hls"), encoder, 0.0, Mode::Encode);
+            let args = local_playback_args(
+                "/in/video.mkv",
+                std::path::Path::new("/hls"),
+                encoder,
+                0.0,
+                Mode::Encode,
+            );
             assert_eq!(pairs(&args, "-pix_fmt"), ["yuv420p"]);
             assert_eq!(pairs(&args, "-vf"), ["scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
-            assert_eq!(pairs(&args, "-force_key_frames"), ["expr:gte(t,n_forced*3)"]);
+            assert_eq!(
+                pairs(&args, "-force_key_frames"),
+                ["expr:gte(t,n_forced*3)"]
+            );
             assert_eq!(pairs(&args, "-c:a"), ["aac"]);
             assert_eq!(pairs(&args, "-b:a"), ["160k"]);
             assert_eq!(pairs(&args, "-hls_segment_type"), ["fmp4"]);
@@ -898,18 +1150,48 @@ mod tests {
 
     #[test]
     fn input_seek_precedes_the_input_and_remux_copies_from_the_start() {
-        let args = local_playback_args("/in/video.webm", std::path::Path::new("/hls"), Encoder::X264, 45.0, Mode::Encode);
+        let args = local_playback_args(
+            "/in/video.webm",
+            std::path::Path::new("/hls"),
+            Encoder::X264,
+            45.0,
+            Mode::Encode,
+        );
         let ss = args.iter().position(|a| a == "-ss").unwrap();
         let input = args.iter().position(|a| a == "-i").unwrap();
         assert!(ss < input, "-ss must be an input option: {args:?}");
         assert_eq!(args[ss + 1], "45.000");
-        assert!(!args.iter().any(|a| a == "-output_ts_offset" || a == "-copyts"), "window-relative timeline");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "-output_ts_offset" || a == "-copyts"),
+            "window-relative timeline"
+        );
         // The start of a window is not a seek.
-        let from_zero = local_playback_args("/in/video.webm", std::path::Path::new("/hls"), Encoder::X264, 0.0, Mode::Encode);
+        let from_zero = local_playback_args(
+            "/in/video.webm",
+            std::path::Path::new("/hls"),
+            Encoder::X264,
+            0.0,
+            Mode::Encode,
+        );
         assert!(!from_zero.iter().any(|a| a == "-ss"));
-        let remux = local_playback_args("/in/video.mkv", std::path::Path::new("/hls"), Encoder::VideoToolbox, 0.0, Mode::Remux);
+        let remux = local_playback_args(
+            "/in/video.mkv",
+            std::path::Path::new("/hls"),
+            Encoder::VideoToolbox,
+            0.0,
+            Mode::Remux,
+        );
         assert_eq!(pairs(&remux, "-c"), ["copy"]);
-        assert!(!remux.iter().any(|a| a == "-c:v" || a == "-c:a" || a == "-ss" || a.contains("x264") || a.contains("videotoolbox")), "{remux:?}");
+        assert!(
+            !remux.iter().any(|a| a == "-c:v"
+                || a == "-c:a"
+                || a == "-ss"
+                || a.contains("x264")
+                || a.contains("videotoolbox")),
+            "{remux:?}"
+        );
         assert_eq!(pairs(&remux, "-hls_segment_type"), ["fmp4"]);
     }
 
@@ -923,7 +1205,10 @@ mod tests {
         assert_eq!(window_start(353.0, Mode::Remux), 0.0);
         for t in [4.0, 7.9, 50.0, 353.4, 7200.0] {
             let start = window_start(t, Mode::Encode);
-            assert!(start <= t - 3.0 + 1e-9 && t - start < 6.0 + 1e-9, "{t} -> {start}");
+            assert!(
+                start <= t - 3.0 + 1e-9 && t - start < 6.0 + 1e-9,
+                "{t} -> {start}"
+            );
             assert_eq!(start % SEGMENT_SECONDS, 0.0);
         }
     }
@@ -933,13 +1218,30 @@ mod tests {
         let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:3.0,\nseg_00000.m4s\n#EXTINF:3.0,\nseg_00001.m4s\n";
         // Window starts at 350 s, so 6 s prepared reaches 356 s.
         let at_353 = window_state(playlist, 350.0, 353.0);
-        assert_eq!((at_353.segments, at_353.prepared_seconds, at_353.finished, at_353.ready), (2, 6.0, false, true));
-        assert!(!window_state(playlist, 350.0, 356.0).ready, "needs a margin past the target");
+        assert_eq!(
+            (
+                at_353.segments,
+                at_353.prepared_seconds,
+                at_353.finished,
+                at_353.ready
+            ),
+            (2, 6.0, false, true)
+        );
+        assert!(
+            !window_state(playlist, 350.0, 356.0).ready,
+            "needs a margin past the target"
+        );
         // The same 6 s of media would be far too little for a target the window has not reached.
-        assert!(!window_state(playlist, 0.0, 353.0).ready, "a prefix from 0 does not cover 353 s");
+        assert!(
+            !window_state(playlist, 0.0, 353.0).ready,
+            "a prefix from 0 does not cover 353 s"
+        );
         assert!(!window_state("#EXTM3U\n", 0.0, 0.0).ready);
         let finished = format!("{playlist}#EXT-X-ENDLIST\n");
-        assert!(window_state(&finished, 0.0, 500.0).ready, "a finished window is playable");
+        assert!(
+            window_state(&finished, 0.0, 500.0).ready,
+            "a finished window is playable"
+        );
     }
 
     #[test]
@@ -955,36 +1257,62 @@ mod tests {
         let h264 = "Input #0, matroska,webm, from 'x.webm':\n  Duration: 00:01:30.04, start: 0.000000, bitrate: 900 kb/s\n  Stream #0:0: Video: h264 (High), yuv420p(tv, bt709, progressive), 320x180, 30 fps, 30 tbr, 1k tbn\n  Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo, fltp\n";
         let probe = parse_probe(h264);
         assert!((probe.duration.unwrap() - 90.04).abs() < 1e-6);
-        assert_eq!((probe.video.as_deref(), probe.audio.as_deref(), probe.video_420_8bit), (Some("h264"), Some("aac"), true));
+        assert_eq!(
+            (
+                probe.video.as_deref(),
+                probe.audio.as_deref(),
+                probe.video_420_8bit
+            ),
+            (Some("h264"), Some("aac"), true)
+        );
         assert_eq!(probe.mode(), Mode::Remux);
         let av1 = "  Duration: 00:00:04.00, start: 0.0\n  Stream #0:0: Video: av1 (Main), yuv420p(tv), 160x90\n  Stream #0:1: Audio: opus, 48000 Hz, stereo, fltp\n";
         assert_eq!(parse_probe(av1).mode(), Mode::Encode);
         let vp9 = "  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 160x90\n";
         assert_eq!(parse_probe(vp9).mode(), Mode::Encode);
         let opus = "  Stream #0:0: Video: h264 (High), yuv420p, 160x90\n  Stream #0:1: Audio: opus, 48000 Hz\n";
-        assert_eq!(parse_probe(opus).mode(), Mode::Encode, "h264 with opus still needs an audio encode");
+        assert_eq!(
+            parse_probe(opus).mode(),
+            Mode::Encode,
+            "h264 with opus still needs an audio encode"
+        );
         let ten_bit = "  Stream #0:0: Video: h264 (High 10), yuv420p10le(tv), 160x90\n  Stream #0:1: Audio: aac (LC), 48000 Hz\n";
-        assert_eq!(parse_probe(ten_bit).mode(), Mode::Encode, "10-bit H.264 is not hardware/WebKit friendly");
-        let silent = parse_probe("  Stream #0:0: Video: h264 (Main), yuv420p(progressive), 160x90\n");
+        assert_eq!(
+            parse_probe(ten_bit).mode(),
+            Mode::Encode,
+            "10-bit H.264 is not hardware/WebKit friendly"
+        );
+        let silent =
+            parse_probe("  Stream #0:0: Video: h264 (Main), yuv420p(progressive), 160x90\n");
         assert_eq!(silent.mode(), Mode::Remux);
         assert_eq!(parse_probe("garbage").mode(), Mode::Encode);
-        assert_eq!(parse_probe("  Duration: N/A, bitrate: N/A\n").duration, None);
+        assert_eq!(
+            parse_probe("  Duration: N/A, bitrate: N/A\n").duration,
+            None
+        );
     }
 
     #[test]
     fn detects_the_videotoolbox_encoder_in_the_encoder_list() {
         let list = "Encoders:\n V..... libopenh264 OpenH264\n V..... h264_videotoolbox VideoToolbox H.264 Encoder\n A....D aac AAC\n";
         assert!(encoder_list_has_videotoolbox(list));
-        assert!(!encoder_list_has_videotoolbox("Encoders:\n V....D mpeg4 MPEG-4 part 2\n"));
+        assert!(!encoder_list_has_videotoolbox(
+            "Encoders:\n V....D mpeg4 MPEG-4 part 2\n"
+        ));
         // The name must be the encoder column, not a word inside a description.
-        assert!(!encoder_list_has_videotoolbox("Encoders:\n V..... other uses h264_videotoolbox internally\n"));
+        assert!(!encoder_list_has_videotoolbox(
+            "Encoders:\n V..... other uses h264_videotoolbox internally\n"
+        ));
     }
 
     #[test]
     fn videotoolbox_failures_get_a_clear_message() {
-        let message = explain_conversion_failure("[h264_videotoolbox @ 0x1] cannot create compression session: -12908");
+        let message = explain_conversion_failure(
+            "[h264_videotoolbox @ 0x1] cannot create compression session: -12908",
+        );
         assert!(message.starts_with("VideoToolbox H.264 encoding is not available on this Mac"));
         assert!(message.contains("-12908"));
-        assert!(explain_conversion_failure("Invalid data found").starts_with("local compatibility conversion failed"));
+        assert!(explain_conversion_failure("Invalid data found")
+            .starts_with("local compatibility conversion failed"));
     }
 }
