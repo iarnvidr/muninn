@@ -575,6 +575,7 @@ table.rules { min-width: 1220px; }
 .update-card select { width:min(100%,340px); min-height:36px; }
 .update-card p { max-width:80ch; overflow-wrap:anywhere; white-space:pre-line; }
 .update-progress { display:block; width: min(100%, 420px); height: 8px; accent-color: var(--accent); margin: 12px 0; }
+.update-notes { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16em; overflow: auto; font-size: 13px; color: var(--muted); }
 .update-card [aria-live] { min-height: 1.4em; }
 .page .card { max-width: 1000px; }
 
