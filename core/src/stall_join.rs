@@ -31,11 +31,20 @@ pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<Rang
         if event.get("event").and_then(Value::as_str) != Some("ui.playback.state") {
             continue;
         }
-        let Some(message) = event.get("data").and_then(|d| d.get("message")).and_then(Value::as_str) else {
+        let Some(message) = event
+            .get("data")
+            .and_then(|d| d.get("message"))
+            .and_then(Value::as_str)
+        else {
             continue;
         };
-        let Ok(message) = serde_json::from_str::<Value>(message) else { continue };
-        if !matches!(message.get("reason").and_then(Value::as_str), Some("stalled" | "waiting")) {
+        let Ok(message) = serde_json::from_str::<Value>(message) else {
+            continue;
+        };
+        if !matches!(
+            message.get("reason").and_then(Value::as_str),
+            Some("stalled" | "waiting")
+        ) {
             continue;
         }
         let Some(entry) = message.get("entry_id").and_then(Value::as_str) else {
@@ -60,9 +69,16 @@ pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<Rang
             RangeCandidate {
                 age_ms: age,
                 method: "GET".to_owned(),
-                status: data.get("status").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(0),
+                status: data
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(0),
                 range: data.get("range").and_then(Value::as_str).map(str::to_owned),
-                advertised_length: data.get("content_length").and_then(Value::as_str).and_then(|v| v.parse().ok()),
+                advertised_length: data
+                    .get("content_length")
+                    .and_then(Value::as_str)
+                    .and_then(|v| v.parse().ok()),
             }
         });
         result.push((stall_index, range));
@@ -92,7 +108,12 @@ mod tests {
 
     #[test]
     fn join_rejects_other_entry_head_stale_and_future() {
-        let events = vec![served(0, "a", "GET"), served(2, "b", "GET"), served(3, "a", "HEAD"), stall(60_001, "a")];
+        let events = vec![
+            served(0, "a", "GET"),
+            served(2, "b", "GET"),
+            served(3, "a", "HEAD"),
+            stall(60_001, "a"),
+        ];
         assert!(join_stalls_to_ranges(&events)[0].1.is_none());
         let events = vec![served(4, "a", "GET"), stall(3, "a")];
         assert!(join_stalls_to_ranges(&events)[0].1.is_none());
@@ -107,7 +128,10 @@ mod tests {
     #[test]
     fn equal_timestamps_keep_log_order() {
         let events = vec![served(1, "a", "GET"), served(1, "a", "GET"), stall(1, "a")];
-        assert_eq!(join_stalls_to_ranges(&events)[0].1.as_ref().unwrap().age_ms, 0);
+        assert_eq!(
+            join_stalls_to_ranges(&events)[0].1.as_ref().unwrap().age_ms,
+            0
+        );
     }
 
     #[test]
