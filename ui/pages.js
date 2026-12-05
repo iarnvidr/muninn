@@ -639,6 +639,7 @@
     const updateOptions = () => ({ includePreviews: updateChannel.value === 'preview', includePrBuilds: updateChannel.value === 'pr' });
     const updateStatus = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' });
     const updateDetails = h('p', { class: 'muted' });
+    const updateNotes = h('pre', { class: 'update-notes', hidden: true });
     const updateProgress = h('progress', { max: 100, value: 0, class: 'update-progress', hidden: true, 'aria-label': 'Update download progress' });
     const checkUpdate = h('button', { type: 'button', text: 'Check for updates', onclick: async () => {
       if (['checking','downloading','installing'].includes(updateState.value.state)) return;
@@ -698,7 +699,9 @@
           ? 'Preview releases may contain unfinished changes and may not be notarized.'
           : 'Stable channel: only stable releases are offered.';
       const buildNote = v.canOpenPrBuild ? `PR #${v.prNumber}, source ${v.sourceSha.slice(0, 8)}, CI run ${v.runId}.` : '';
-      updateDetails.replaceChildren(document.createTextNode([installed ? 'Installed version ' + installed : '', provenance, v.availableVersion ? 'Available version ' + v.availableVersion : '', buildNote, channelNote, v.notes].filter(Boolean).join('\n')));
+      updateDetails.replaceChildren(document.createTextNode([installed ? 'Installed version ' + installed : '', provenance, v.availableVersion ? 'Available version ' + v.availableVersion : '', buildNote, channelNote].filter(Boolean).join('\n')));
+      updateNotes.textContent = v.notes;
+      updateNotes.hidden = !v.notes;
       updateChannel.disabled = ['checking','downloading','installing'].includes(v.state);
       updateProgress.hidden = v.state !== 'downloading';
       if (v.progress != null) updateProgress.value = v.progress;
@@ -845,7 +848,7 @@
             h('h2', { class: 'h2', id: 'updates-h', text: 'Muninn updates' }),
             h('p', { class: 'muted', text: 'Check for a trusted Muninn release. Updates are never installed automatically.' }),
             h('div', { class: 'field' }, h('label', { for: 'update-channel', text: 'Update channel' }), updateChannel),
-            updateStatus, updateDetails, updateProgress,
+            updateStatus, updateDetails, updateNotes, updateProgress,
             h('div', { class: 'actions' }, checkUpdate, downloadUpdate, openPrBuild, installUpdate, cancelUpdate)),
 
           h('section', { class: 'card', 'aria-labelledby': 'setup-h' },
