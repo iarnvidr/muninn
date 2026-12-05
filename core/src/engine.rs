@@ -212,16 +212,8 @@ impl Core {
         core.migrate_watch_retention()?;
         core.video.requeue_interrupted()?;
         core.reconcile()?;
-<<<<<<< HEAD
         core.log_event("info", "app.started", serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}));
         before_workers(&core);
-=======
-        core.log_event(
-            "info",
-            "app.started",
-            serde_json::json!({"version":VERSION,"platform":std::env::consts::OS}),
-        );
->>>>>>> origin/main
         if config.spawn_workers {
             core.clone().spawn_workers();
             core.bootstrap_tools();

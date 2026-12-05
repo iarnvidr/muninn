@@ -36,7 +36,6 @@ fn entry_state(protected: bool, complete: bool, origin: &str, played: bool) -> &
     }
 }
 
-<<<<<<< HEAD
 struct EntryMetadata {
     facts: VideoFacts,
     progress: Option<Progress>,
@@ -74,20 +73,6 @@ impl PageEntry {
 impl EntryMetadata {
     fn render(self, e: &EntryRow, streamable: impl Fn() -> bool) -> Value {
         let Self { facts, progress, completed_at, cleanup_due } = self;
-=======
-impl Core {
-    pub fn entry_view(&self, e: &EntryRow) -> Value {
-        let facts = self.facts_for(&e.video_id);
-        let progress = self.content.get_progress(&e.video_id).ok().flatten();
-        let completed_at = self.completions().get(&e.video_id).copied();
-        let cleanup_due = if e.protected
-            || self.automation().action(&facts) != Some(crate::automation::CompletionAction::Delete)
-        {
-            None
-        } else {
-            completed_at.map(|at| at + self.automation().cleanup_delay_seconds as i64 * 1000)
-        };
->>>>>>> origin/main
         let watch_height = progress.as_ref().and_then(|p| p.watch_height);
         let cache_quality = Quality::parse(&e.variant).unwrap_or(Quality::None);
         let serve = if e.is_complete() || streamable() {
@@ -221,7 +206,6 @@ impl Core {
 
     pub fn feed_view(&self, snapshot: Snapshot) -> Value {
         let by_video = self.entries_by_video();
-<<<<<<< HEAD
         let stale = self.feed_stale_in(&self.video, &self.content, &snapshot);
         let items: Vec<_> = snapshot.items.iter().map(|i| self.item_view(i, &by_video)).collect();
         feed_json(snapshot.meta, stale, items)
@@ -232,14 +216,6 @@ impl Core {
         let ids = snapshot.items.iter().map(|item| item.video_id.clone()).collect::<Vec<_>>();
         let by_video = group_entries(db.video.entries_for_videos(&ids)?);
         let settings = db.video.lookup_settings(true)?;
-=======
-        let settings = self.video.settings();
-        let stale = self.content.feed_is_stale(
-            &snapshot.meta.kind,
-            self.now(),
-            settings.feed_refresh_minutes,
-        );
->>>>>>> origin/main
         // "stale" describes the feed, not this particular (possibly old) snapshot.
         let stale = db.content.bridge_feed_is_stale(&snapshot.meta.kind, self.now(), settings.feed_refresh_minutes)?;
         let items = snapshot.items.iter().map(|i| {

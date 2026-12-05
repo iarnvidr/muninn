@@ -127,19 +127,8 @@ impl Core {
             }
             None => item.clone(),
         };
-<<<<<<< HEAD
         self.content.put_json(KIND_ITEM, &item.video_id, &serde_json::to_value(&merged)?, ttl, now)?;
         queue_thumb(self, &item.video_id);
-=======
-        self.content.put_json(
-            KIND_ITEM,
-            &item.video_id,
-            &serde_json::to_value(&merged)?,
-            ttl,
-            now,
-        )?;
-        self.queue_thumb(&item.video_id);
->>>>>>> origin/main
         Ok(())
     }
 
@@ -429,37 +418,17 @@ impl Core {
         if decision.quality == Quality::None && !req.protect {
             return Ok((None, decision));
         }
-<<<<<<< HEAD
         let quality = if decision.quality == Quality::None { Quality::P360 } else { decision.quality };
         let entry = self.create_entry_with_queue(&facts, quality, &decision, "manual", req.protect, queue_thumb)?;
-=======
-        let quality = if decision.quality == Quality::None {
-            Quality::P360
-        } else {
-            decision.quality
-        };
-        let entry = self.create_entry(&facts, quality, &decision, "manual", req.protect)?;
->>>>>>> origin/main
         Ok((Some(entry), decision))
     }
 
     /// Creates (or revives) the entry for a video at a quality and queues it.
-<<<<<<< HEAD
     pub fn create_entry(&self, facts: &VideoFacts, quality: Quality, decision: &Decision, origin: &str, protect: bool) -> Result<EntryRow> {
         self.create_entry_with_queue(facts, quality, decision, origin, protect, Self::queue_thumb)
     }
 
     fn create_entry_with_queue(&self, facts: &VideoFacts, quality: Quality, decision: &Decision, origin: &str, protect: bool, queue_thumb: fn(&Self, &str)) -> Result<EntryRow> {
-=======
-    pub fn create_entry(
-        &self,
-        facts: &VideoFacts,
-        quality: Quality,
-        decision: &Decision,
-        origin: &str,
-        protect: bool,
-    ) -> Result<EntryRow> {
->>>>>>> origin/main
         let now = self.now();
         let has_ffmpeg = self.tools().ffmpeg.found;
         let plan = plan_format_source(quality, has_ffmpeg, &facts.video_id)

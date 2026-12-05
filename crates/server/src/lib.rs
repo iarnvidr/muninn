@@ -11,7 +11,6 @@ pub mod web;
 pub use backend::EmbeddedBackend;
 use muninn_protocol::{WatchBackend, WatchRequest};
 
-<<<<<<< HEAD
 #[cfg(any(target_os = "macos", all(test, unix)))]
 use muninn_core::bridge::{self, BridgeReads, PageDatabases, PageRead};
 use muninn_core::engine::{Core, CoreConfig, DEFAULT_PORT};
@@ -21,26 +20,13 @@ use muninn_core::rules::{normalize, Rule};
 use muninn_core::settings::Settings;
 use muninn_ui_assets as ui_assets;
 use muninn_core::ytdlp;
-=======
->>>>>>> origin/main
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-<<<<<<< HEAD
 use axum::{Extension, Json, Router};
-=======
-use axum::{Json, Router};
-use muninn_core::engine::{Core, CoreConfig, DEFAULT_PORT};
-use muninn_core::error::Error;
-use muninn_core::range;
-use muninn_core::rules::{normalize, Rule};
-use muninn_core::settings::Settings;
-use muninn_core::ytdlp;
-use muninn_ui_assets as ui_assets;
->>>>>>> origin/main
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
@@ -581,7 +567,6 @@ async fn import_media(State(core): S, body: Bytes) -> ApiResult {
         .map_err(|e| ApiError(Error::other(e.to_string())))??;
     Ok(Json(value))
 }
-<<<<<<< HEAD
 async fn import_tabs(State(core): S, body:Bytes) -> ApiResult {Ok(Json(core.import_tabs(parse(&body)?)?))}
 async fn import_links(State(core):S,body:Bytes)->ApiResult {Ok(Json(core.import_links(parse(&body)?)?))}
 async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
@@ -596,20 +581,6 @@ async fn library(State(core): S, req: Request) -> Result<Response, ApiError> {
     Ok(Json(json!(core.library_view()?)).into_response())
 }
 async fn remove_library_link(State(core):S,Path(id):Path<String>)->ApiResult {Ok(Json(core.remove_library_link(&id)?))}
-=======
-async fn import_tabs(State(core): S, body: Bytes) -> ApiResult {
-    Ok(Json(core.import_tabs(parse(&body)?)?))
-}
-async fn import_links(State(core): S, body: Bytes) -> ApiResult {
-    Ok(Json(core.import_links(parse(&body)?)?))
-}
-async fn library(State(core): S) -> ApiResult {
-    Ok(Json(json!(core.library_view()?)))
-}
-async fn remove_library_link(State(core): S, Path(id): Path<String>) -> ApiResult {
-    Ok(Json(core.remove_library_link(&id)?))
-}
->>>>>>> origin/main
 
 fn ui_response(name: &str) -> Response {
     if name == "raven.png" {
@@ -676,7 +647,6 @@ async fn status(State(core): S) -> Json<Value> {
     Json(core.status_view())
 }
 
-<<<<<<< HEAD
 async fn cache_request(State(core): S, bridge: Option<Extension<DesktopBridgeRequest>>, body: Bytes) -> ApiResult {
     let req = parse(&body)?;
     let (entry, decision) = if bridge.is_some() {
@@ -685,13 +655,6 @@ async fn cache_request(State(core): S, bridge: Option<Extension<DesktopBridgeReq
         core.request_cache(req)?
     };
     Ok(Json(json!({"ok": true, "entry": entry.map(|e| core.entry_view(&e)), "decision": decision})))
-=======
-async fn cache_request(State(core): S, body: Bytes) -> ApiResult {
-    let (entry, decision) = core.request_cache(parse(&body)?)?;
-    Ok(Json(
-        json!({"ok": true, "entry": entry.map(|e| core.entry_view(&e)), "decision": decision}),
-    ))
->>>>>>> origin/main
 }
 
 async fn open(State(core): S, body: Bytes) -> ApiResult {
@@ -716,7 +679,6 @@ async fn open_pending(State(core): S, Query(q): Query<HashMap<String, String>>) 
 
 // --- handlers: query / control ------------------------------------------------------------------------
 
-<<<<<<< HEAD
 async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
     let state = q.get("state").map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -728,12 +690,6 @@ async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>, req: 
     }
     let _ = req;
     Ok(Json(Value::Array(core.entries_view(state)?)).into_response())
-=======
-async fn entries(State(core): S, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    Ok(Json(Value::Array(
-        core.entries_view(q.get("state").map(|s| s.as_str()))?,
-    )))
->>>>>>> origin/main
 }
 
 async fn entry(State(core): S, Path(id): Path<String>) -> ApiResult {
@@ -794,7 +750,6 @@ async fn cancel(State(core): S, Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({"ok": true})))
 }
 
-<<<<<<< HEAD
 async fn feeds(State(core): S, Query(q): Query<HashMap<String, String>>, req: Request) -> Result<Response, ApiError> {
     let kind = q.get("kind").filter(|k| !k.is_empty()).map(String::as_str);
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -843,35 +798,6 @@ async fn feed(State(core): S, Path(id): Path<i64>, req: Request) -> Result<Respo
 fn bridge_feed(core: &Core, page: BridgePage, db: &PageDatabases<'_>, snap: muninn_core::content::Snapshot) -> muninn_core::Result<Response> {
     let has_more = snap.meta.count > (page.offset + page.limit) as i64;
     Ok(page.view(core.feed_page_view(db, snap)?, has_more))
-=======
-async fn feeds(State(core): S, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let limit = q
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50)
-        .clamp(1, 500);
-    let kind = q.get("kind").filter(|k| !k.is_empty()).map(|k| k.as_str());
-    Ok(Json(
-        serde_json::to_value(core.content.list_snapshots(kind, limit)?).map_err(Error::from)?,
-    ))
-}
-
-async fn feed_latest(State(core): S, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let kind = q.get("kind").cloned().unwrap_or_else(|| "home".into());
-    let snap = core
-        .content
-        .latest_snapshot(&kind)?
-        .ok_or_else(|| Error::not_found(format!("no {kind} snapshot captured yet")))?;
-    Ok(Json(core.feed_view(snap)))
-}
-
-async fn feed(State(core): S, Path(id): Path<i64>) -> ApiResult {
-    let snap = core
-        .content
-        .get_snapshot(id)?
-        .ok_or_else(|| Error::not_found("no such snapshot"))?;
-    Ok(Json(core.feed_view(snap)))
->>>>>>> origin/main
 }
 
 async fn video(State(core): S, Path(id): Path<String>) -> ApiResult {
@@ -1213,7 +1139,6 @@ async fn hls_file(
 
 // --- handlers: media and thumbnails --------------------------------------------------------------
 
-<<<<<<< HEAD
 // Do not log request header text, even when malformed. Only record typed range metadata.
 fn range_metadata(headers: &HeaderMap) -> Value {
     match headers.get(header::RANGE).and_then(|h| h.to_str().ok()).and_then(range::parse_range) {
@@ -1225,15 +1150,6 @@ fn range_metadata(headers: &HeaderMap) -> Value {
 
 async fn media(State(core): S, Path(id): Path<String>, method: Method, headers: HeaderMap, bridge: Option<Extension<DesktopBridgeRequest>>) -> Response {
     let response=match core.media_file(&id) {
-=======
-async fn media(
-    State(core): S,
-    Path(id): Path<String>,
-    method: Method,
-    headers: HeaderMap,
-) -> Response {
-    let response = match core.media_file(&id) {
->>>>>>> origin/main
         Ok(file) => range::serve(&method, &headers, file).await,
         Err(e) => ApiError(e).into_response(),
     };

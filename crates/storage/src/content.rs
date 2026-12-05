@@ -7,26 +7,14 @@
 //! snapshot is kept (pruned only by age/count) and the feed is reported stale
 //! after the refresh interval.
 
-<<<<<<< HEAD
 use crate::bridge::{lookup_or_missing, page_interrupted};
 use muninn_domain::error::{Error, Result};
-=======
->>>>>>> origin/main
 use crate::migrations::{open_db, open_memory, CONTENT_MIGRATIONS};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-<<<<<<< HEAD
 use rusqlite::{blob::Blob, params, Connection, DatabaseName, OptionalExtension, Statement};
 use serde::{de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor}, Deserializer, Serialize};
-=======
-use muninn_domain::error::Result;
-use muninn_domain::model::Item;
-use muninn_domain::settings::Settings;
-use muninn_domain::util::{DAY_MS, HOUR_MS, MINUTE_MS};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
->>>>>>> origin/main
 use serde_json::Value;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;

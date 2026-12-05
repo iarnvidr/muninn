@@ -85,16 +85,7 @@ impl Config {
         if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("token file must contain a random 32–256 character ASCII secret".into());
         }
-<<<<<<< HEAD
         Ok(Self { origin, authority, secure, secret: Some(secret.to_owned()), authelia: None,
-=======
-        Ok(Self {
-            origin,
-            authority,
-            secure,
-            secret: Some(secret.to_owned()),
-            authelia: None,
->>>>>>> origin/main
         })
     }
     pub fn authelia(origin: &str, proxy_ips: Vec<IpAddr>) -> Result<Self, String> {
@@ -271,7 +262,6 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
     let authelia_ok = req.uri().path() == "/health"
         || state.config.authelia.is_none()
         || authelia_authorized(&req, &state.config);
-<<<<<<< HEAD
     let response = if !valid || !authelia_ok {
         error(StatusCode::FORBIDDEN, "request origin or trusted identity not allowed")
     } else { next.run(req).await };
@@ -279,16 +269,6 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
 }
 
 fn harden(mut response: Response) -> Response {
-=======
-    let mut response = if !valid || !authelia_ok {
-        error(
-            StatusCode::FORBIDDEN,
-            "request origin or trusted identity not allowed",
-        )
-    } else {
-        next.run(req).await
-    };
->>>>>>> origin/main
     let headers = response.headers_mut();
     for name in [
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -310,22 +290,9 @@ fn harden(mut response: Response) -> Response {
 }
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
-<<<<<<< HEAD
     let state = Arc::new(WebState { inner: crate::router(core.clone()), core, config,
         sessions: Mutex::new(Sessions { active: HashMap::new(), attempts: Vec::new() }),
         cached_durations: Default::default() });
-=======
-    let state = Arc::new(WebState {
-        inner: muninn_server::router(core.clone()),
-        core,
-        config,
-        sessions: Mutex::new(Sessions {
-            active: HashMap::new(),
-            attempts: Vec::new(),
-        }),
-        cached_durations: Default::default(),
-    });
->>>>>>> origin/main
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/app/") }))
         .route(
@@ -585,23 +552,8 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
     {
         return error(StatusCode::BAD_REQUEST, "URL credentials are not accepted");
     }
-<<<<<<< HEAD
     if let Some(rejection) = incomplete_media(&state.core, req.uri().path()) {
         return rejection;
-=======
-    if let Some(id) = req.uri().path().strip_prefix("/media/") {
-        match state.core.video.get_entry(id) {
-            Ok(Some(entry)) if entry.is_complete() => (),
-            Ok(Some(_)) => {
-                return error(
-                    StatusCode::CONFLICT,
-                    "wait for the server download to complete",
-                )
-            }
-            Ok(None) => return error(StatusCode::NOT_FOUND, "entry not found"),
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not read entry"),
-        }
->>>>>>> origin/main
     }
     if req.method() == Method::POST {
         let (parts, body) = req.into_parts();

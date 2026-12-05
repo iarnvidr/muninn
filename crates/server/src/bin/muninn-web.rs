@@ -4,15 +4,8 @@ mod browser_capture;
 #[path = "../web/mod.rs"]
 mod web;
 use muninn_core::{Core, CoreConfig};
-<<<<<<< HEAD
 use muninn_server::web;
 use std::{net::{SocketAddr, ToSocketAddrs}, path::PathBuf};
-=======
-use std::{
-    net::{SocketAddr, ToSocketAddrs},
-    path::PathBuf,
-};
->>>>>>> origin/main
 
 fn main() {
     if let Err(error) = run() {

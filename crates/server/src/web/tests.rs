@@ -718,7 +718,6 @@ esac
 
 #[test]
 fn route_allowlist_is_narrow() {
-<<<<<<< HEAD
     for path in ["/api/entries","/api/feeds/1","/media/aaaaaaaaaaa.720","/thumb/aaaaaaaaaaa"] { assert!(allowed(&Method::GET,path)); }
     for path in ["/api/entries/../settings","//api/entries","/media/%2fetc","/api/settings","/api/feeds/1/extra","/media/..","/media/."] { assert!(!allowed(&Method::GET,path),"{path}"); }
     assert!(!allowed(&Method::DELETE,"/api/entries/abc"));
@@ -730,28 +729,6 @@ fn route_allowlist_is_narrow() {
     ] {
         assert!(allowed(&method, path), "{method} {path}");
     }
-=======
-    for path in [
-        "/api/entries",
-        "/api/feeds/1",
-        "/media/aaaaaaaaaaa.720",
-        "/thumb/aaaaaaaaaaa",
-    ] {
-        assert!(allowed(&Method::GET, path));
-    }
-    for path in [
-        "/api/entries/../settings",
-        "//api/entries",
-        "/media/%2fetc",
-        "/api/settings",
-        "/api/feeds/1/extra",
-        "/media/..",
-        "/media/.",
-    ] {
-        assert!(!allowed(&Method::GET, path), "{path}");
-    }
-    assert!(!allowed(&Method::DELETE, "/api/entries/abc"));
->>>>>>> origin/main
 }
 
 #[tokio::test]
