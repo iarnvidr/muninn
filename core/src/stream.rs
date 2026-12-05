@@ -3004,7 +3004,11 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(request.contains("cookie: sid=fixture"), "{request}");
-        let first_hop = redirect_seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        let first_hop = redirect_seen
+            .lock()
+            .unwrap()
+            .join("\n")
+            .to_ascii_lowercase();
         assert!(!first_hop.contains("cookie:"), "{first_hop}");
     }
 
