@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[allow(dead_code)]
 pub(crate) struct RangeCandidate {
@@ -12,7 +13,21 @@ pub(crate) struct RangeCandidate {
 #[allow(dead_code)]
 pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<RangeCandidate>)> {
     let mut result = Vec::new();
+    let mut served_by_entry: HashMap<&str, Vec<(i64, &Value)>> = HashMap::new();
     for (stall_index, event) in events.iter().enumerate() {
+        if event.get("event").and_then(Value::as_str) == Some("media.served") {
+            if let Some(data) = event.get("data") {
+                if data.get("method").and_then(Value::as_str) == Some("GET") {
+                    if let (Some(entry), Some(ts)) = (
+                        data.get("entry_id").and_then(Value::as_str),
+                        event.get("ts").and_then(Value::as_i64),
+                    ) {
+                        served_by_entry.entry(entry).or_default().push((ts, event));
+                    }
+                }
+            }
+            continue;
+        }
         if event.get("event").and_then(Value::as_str) != Some("ui.playback.state") {
             continue;
         }
@@ -23,7 +38,7 @@ pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<Rang
         if !matches!(message.get("reason").and_then(Value::as_str), Some("stalled" | "waiting")) {
             continue;
         }
-        let Some(entry) = message.get("entry_id").or_else(|| message.get("video_id")).and_then(Value::as_str) else {
+        let Some(entry) = message.get("entry_id").and_then(Value::as_str) else {
             result.push((stall_index, None));
             continue;
         };
@@ -31,21 +46,24 @@ pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<Rang
             result.push((stall_index, None));
             continue;
         };
-        let candidate = events[..stall_index].iter().enumerate().filter_map(|(index, served)| {
-            if served.get("event").and_then(Value::as_str) != Some("media.served") { return None; }
-            let data = served.get("data")?;
-            if data.get("method")?.as_str()? != "GET" || data.get("entry_id")?.as_str()? != entry { return None; }
-            let ts = served.get("ts")?.as_i64()?;
-            let age = stall_ts.checked_sub(ts)?;
-            if !(0..=60_000).contains(&age) { return None; }
-            Some((index, age, data))
-        }).max_by_key(|(index, _, _)| *index);
-        let range = candidate.map(|(_, age, data)| RangeCandidate {
-            age_ms: age,
-            method: "GET".to_owned(),
-            status: data.get("status").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(0),
-            range: data.get("range").and_then(Value::as_str).map(str::to_owned),
-            advertised_length: data.get("content_length").and_then(Value::as_str).and_then(|v| v.parse().ok()),
+        let candidate = served_by_entry.get(entry).and_then(|candidates| {
+            candidates.iter().rev().find_map(|(ts, served)| {
+                let age = stall_ts.checked_sub(*ts)?;
+                if !(0..=60_000).contains(&age) {
+                    return None;
+                }
+                Some((age, served))
+            })
+        });
+        let range = candidate.map(|(age, served)| {
+            let data = &served["data"];
+            RangeCandidate {
+                age_ms: age,
+                method: "GET".to_owned(),
+                status: data.get("status").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(0),
+                range: data.get("range").and_then(Value::as_str).map(str::to_owned),
+                advertised_length: data.get("content_length").and_then(Value::as_str).and_then(|v| v.parse().ok()),
+            }
         });
         result.push((stall_index, range));
     }
@@ -90,5 +108,14 @@ mod tests {
     fn equal_timestamps_keep_log_order() {
         let events = vec![served(1, "a", "GET"), served(1, "a", "GET"), stall(1, "a")];
         assert_eq!(join_stalls_to_ranges(&events)[0].1.as_ref().unwrap().age_ms, 0);
+    }
+
+    #[test]
+    fn join_requires_entry_id_never_video_id() {
+        let events = vec![
+            served(1, "video.720", "GET"),
+            json!({"ts":2,"event":"ui.playback.state","data":{"message":r#"{"reason":"stalled","video_id":"video"}"#}}),
+        ];
+        assert!(join_stalls_to_ranges(&events)[0].1.is_none());
     }
 }
