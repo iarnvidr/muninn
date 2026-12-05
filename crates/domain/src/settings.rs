@@ -92,6 +92,8 @@ pub struct Settings {
     /// Shows technical panels (Diagnostics, raw status, logs) and the manual
     /// diagnostics export. Presentation only: breadcrumbs are recorded either way.
     pub developer_mode: bool,
+    /// Enables browser-like YouTube request headers for yt-dlp.
+    pub ytdlp_request_context: bool,
 }
 
 impl Default for Settings {
@@ -131,6 +133,7 @@ impl Default for Settings {
             warm_tabs: 3,
             hibernate_after_secs: 120,
             developer_mode: false,
+            ytdlp_request_context: false,
         }
     }
 }
@@ -186,6 +189,7 @@ mod tests {
         assert!(!s.background_playback);
         assert!(s.pip_return_to_inline && s.pause_when_pip_closes);
         assert!(!s.developer_mode);
+        assert!(!s.ytdlp_request_context);
     }
 
     #[test]
@@ -205,6 +209,16 @@ mod tests {
             serde_json::to_value(Settings::default()).unwrap()["developer_mode"],
             false
         );
+    }
+
+    #[test]
+    fn ytdlp_request_context_defaults_migrates_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"developer_mode":true}"#).unwrap();
+        assert!(!old.ytdlp_request_context);
+        let configured: Settings = serde_json::from_str(r#"{"ytdlp_request_context":true}"#).unwrap();
+        assert!(configured.ytdlp_request_context);
+        let text = serde_json::to_string(&configured).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), configured);
     }
 
     #[test]
