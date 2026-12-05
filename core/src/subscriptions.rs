@@ -42,15 +42,24 @@ const FETCH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_milli
 
 fn sanitize_diagnostic(message: &str) -> String {
     let (status, reason, _) = classify_fetch_error(message);
-    let diagnostic = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
+    let diagnostic = status.map_or_else(
+        || reason.to_owned(),
+        |code| format!("HTTP {code}: {reason}"),
+    );
     diagnostic.chars().take(200).collect()
 }
 
 fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     let status = message.split_once("status code ").and_then(|(_, rest)| {
         let digits = rest.as_bytes().get(..3)?;
-        if !digits.iter().all(u8::is_ascii_digit) || rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit) { return None; }
-        let code = ((digits[0] - b'0') as u16) * 100 + ((digits[1] - b'0') as u16) * 10 + (digits[2] - b'0') as u16;
+        if !digits.iter().all(u8::is_ascii_digit)
+            || rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let code = ((digits[0] - b'0') as u16) * 100
+            + ((digits[1] - b'0') as u16) * 10
+            + (digits[2] - b'0') as u16;
         (100..=599).contains(&code).then_some(code)
     });
     let mut end = message.len().min(4096);
@@ -59,9 +68,17 @@ fn classify_fetch_error(message: &str) -> (Option<u16>, &'static str, bool) {
     }
     let bounded = &message[..end];
     let body = if let Some(url) = bounded.find("http") {
-        bounded[url..].find(": ").map_or("", |n| &bounded[url + n + 2..])
-    } else { bounded };
-    let contains = |needle: &str| body.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+        bounded[url..]
+            .find(": ")
+            .map_or("", |n| &bounded[url + n + 2..])
+    } else {
+        bounded
+    };
+    let contains = |needle: &str| {
+        body.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    };
     let reason = if contains("timed out") || contains("timeout") {
         "timeout"
     } else if contains("connection") || contains("dns") {
@@ -87,9 +104,16 @@ mod tests {
         let (dir, core) = crate::engine::testutil::test_core(None, Some(fetcher));
         core.set_now_for_tests(Some(10_000_000));
         core.put_subscriptions(&[Channel {
-            channel_id: POLL_ID.into(), name: "Creator".into(), quality: Quality::P1080,
-            retention_days: 0, keep: false, enabled: true, poll_minutes: 60, max_per_poll: 3,
-        }]).unwrap();
+            channel_id: POLL_ID.into(),
+            name: "Creator".into(),
+            quality: Quality::P1080,
+            retention_days: 0,
+            keep: false,
+            enabled: true,
+            poll_minutes: 60,
+            max_per_poll: 3,
+        }])
+        .unwrap();
         (dir, core)
     }
 
@@ -109,7 +133,14 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
-        assert_eq!(core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap()["queued"], 1);
+        assert_eq!(
+            core.video
+                .kv_get(&format!("channel-result:{POLL_ID}"))
+                .unwrap()
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .unwrap()["queued"],
+            1
+        );
     }
 
     #[test]
@@ -125,7 +156,14 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
-        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        let result: Value = serde_json::from_str(
+            &core
+                .video
+                .kv_get(&format!("channel-result:{POLL_ID}"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(result["error"].as_str().is_some());
         assert!(result["reason"].as_str().unwrap().contains("404"));
         assert_eq!(result["diagnostic"], "HTTP 404: request failed");
@@ -144,7 +182,14 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
-        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        let result: Value = serde_json::from_str(
+            &core
+                .video
+                .kv_get(&format!("channel-result:{POLL_ID}"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(result["error"].as_str().is_some());
         assert_eq!(result["reason"], "timeout");
     }
@@ -165,8 +210,18 @@ mod tests {
         core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
-        let result: Value = serde_json::from_str(&core.video.kv_get("channel-result:UCDNSaaaaaaaaaaaaaaaaaaa").unwrap().unwrap()).unwrap();
-        assert!(result["diagnostic"].as_str().unwrap().contains("request failed"));
+        let result: Value = serde_json::from_str(
+            &core
+                .video
+                .kv_get("channel-result:UCDNSaaaaaaaaaaaaaaaaaaa")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(result["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("request failed"));
     }
 
     #[test]
@@ -182,7 +237,14 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
-        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        let result: Value = serde_json::from_str(
+            &core
+                .video
+                .kv_get(&format!("channel-result:{POLL_ID}"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(result["reason"].as_str().unwrap().contains("501"));
     }
 
@@ -202,7 +264,14 @@ mod tests {
         let (_dir, core) = poll_core(fetcher.clone());
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
-        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        let result: Value = serde_json::from_str(
+            &core
+                .video
+                .kv_get(&format!("channel-result:{POLL_ID}"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(result["queued"], 1);
     }
 
@@ -225,7 +294,10 @@ mod tests {
         }
         core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
-        assert_eq!(fetcher.0.load(Ordering::SeqCst), channels.len() + POLL_RETRIES);
+        assert_eq!(
+            fetcher.0.load(Ordering::SeqCst),
+            channels.len() + POLL_RETRIES
+        );
     }
 
     #[test]
@@ -254,7 +326,9 @@ mod tests {
         impl crate::ytdlp::Fetcher for Recover {
             fn get(&self, url: &str, _: u64) -> Result<Vec<u8>> {
                 let n = self.0.fetch_add(1, Ordering::SeqCst);
-                if url.contains(POLL_ID) && n == 0 { return Err(crate::Error::bad("status code 503")); }
+                if url.contains(POLL_ID) && n == 0 {
+                    return Err(crate::Error::bad("status code 503"));
+                }
                 Ok(b"<feed><entry><yt:videoId>aaaaaaaaaaa</yt:videoId><title>Upload</title></entry></feed>".to_vec())
             }
         }
@@ -267,8 +341,21 @@ mod tests {
         core.put_subscriptions(&channels).unwrap();
         core.poll_channels().unwrap();
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 3);
-        assert_eq!(core.video.kv_get("channel-result:UCbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap().contains("provider cooldown"), false);
-        assert_eq!(core.video.kv_get("channel-check:UCbbbbbbbbbbbbbbbbbbbbbb").unwrap().unwrap(), "10000000");
+        assert_eq!(
+            core.video
+                .kv_get("channel-result:UCbbbbbbbbbbbbbbbbbbbbbb")
+                .unwrap()
+                .unwrap()
+                .contains("provider cooldown"),
+            false
+        );
+        assert_eq!(
+            core.video
+                .kv_get("channel-check:UCbbbbbbbbbbbbbbbbbbbbbb")
+                .unwrap()
+                .unwrap(),
+            "10000000"
+        );
     }
 
     #[test]
@@ -285,38 +372,95 @@ mod tests {
         core.poll_channels().unwrap();
         std::thread::sleep(FETCH_RETRY_BACKOFF);
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1 + FETCH_RETRIES);
-        let result: Value = serde_json::from_str(&core.video.kv_get(&format!("channel-result:{POLL_ID}")).unwrap().unwrap()).unwrap();
+        let result: Value = serde_json::from_str(
+            &core
+                .video
+                .kv_get(&format!("channel-result:{POLL_ID}"))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(result["reason"].as_str().unwrap().contains("429"));
     }
 
     #[test]
     fn fetch_error_classification_ignores_numbers_in_urls() {
-        assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC404abcdefghijklmnopqrstuv: ok"), (None, "request failed", false));
+        assert_eq!(
+            classify_fetch_error(
+                "GET https://youtube.test/feeds?channel_id=UC404abcdefghijklmnopqrstuv: ok"
+            ),
+            (None, "request failed", false)
+        );
         assert_eq!(classify_fetch_error("GET https://youtube.test/feeds?channel_id=UC500abcdefghijklmnopqrstuv: status code 404"), (Some(404), "request failed", false));
-        assert_eq!(classify_fetch_error("Connection Failed"), (None, "connection error", true));
-        assert_eq!(classify_fetch_error("Network Error: timed out reading response"), (None, "timeout", true));
-        assert_eq!(classify_fetch_error("status code 503"), (Some(503), "request failed", true));
+        assert_eq!(
+            classify_fetch_error("Connection Failed"),
+            (None, "connection error", true)
+        );
+        assert_eq!(
+            classify_fetch_error("Network Error: timed out reading response"),
+            (None, "timeout", true)
+        );
+        assert_eq!(
+            classify_fetch_error("status code 503"),
+            (Some(503), "request failed", true)
+        );
         assert!(classify_fetch_error("status code 501").2);
         assert!(classify_fetch_error("status code 505").2);
         assert!(classify_fetch_error("status code 408").2);
-        assert_eq!(classify_fetch_error("status code 429"), (Some(429), "request failed", true));
+        assert_eq!(
+            classify_fetch_error("status code 429"),
+            (Some(429), "request failed", true)
+        );
         assert!(!classify_fetch_error("response was too large").2);
-        assert!(!classify_fetch_error("GET https://youtube.test/?channel_id=UCDNSabc: response larger than limit").2);
-        assert_eq!(classify_fetch_error("status code 99"), (None, "request failed", false));
+        assert!(
+            !classify_fetch_error(
+                "GET https://youtube.test/?channel_id=UCDNSabc: response larger than limit"
+            )
+            .2
+        );
+        assert_eq!(
+            classify_fetch_error("status code 99"),
+            (None, "request failed", false)
+        );
     }
 
     #[test]
     fn diagnostic_is_sanitized_and_bounded() {
-        assert_eq!(sanitize_diagnostic("GET https://user:secret@example.test/private/secret-token: timed out"), "timeout");
-        assert_eq!(sanitize_diagnostic("Authorization: Bearer secret-token"), "request failed");
-        assert_eq!(sanitize_diagnostic("https://example.test/feed?token=abc@secret"), "request failed");
+        assert_eq!(
+            sanitize_diagnostic(
+                "GET https://user:secret@example.test/private/secret-token: timed out"
+            ),
+            "timeout"
+        );
+        assert_eq!(
+            sanitize_diagnostic("Authorization: Bearer secret-token"),
+            "request failed"
+        );
+        assert_eq!(
+            sanitize_diagnostic("https://example.test/feed?token=abc@secret"),
+            "request failed"
+        );
         assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("abc"));
-        assert!(!sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("secret"));
-        assert_eq!(sanitize_diagnostic("https://user:pw@example.test/feed"), "request failed");
-        assert_eq!(sanitize_diagnostic("https://example.test/feed"), "request failed");
-        assert_eq!(sanitize_diagnostic(&"x".repeat(3_000_000)), "request failed");
+        assert!(
+            !sanitize_diagnostic("https://example.test/feed?token=abc@secret").contains("secret")
+        );
+        assert_eq!(
+            sanitize_diagnostic("https://user:pw@example.test/feed"),
+            "request failed"
+        );
+        assert_eq!(
+            sanitize_diagnostic("https://example.test/feed"),
+            "request failed"
+        );
+        assert_eq!(
+            sanitize_diagnostic(&"x".repeat(3_000_000)),
+            "request failed"
+        );
         let multibyte = "界".repeat(100_000);
-        assert_eq!(classify_fetch_error(&multibyte), (None, "request failed", false));
+        assert_eq!(
+            classify_fetch_error(&multibyte),
+            (None, "request failed", false)
+        );
         assert_eq!(sanitize_diagnostic(&multibyte), "request failed");
     }
     #[test]
@@ -390,19 +534,27 @@ impl Core {
             return Err(Error::bad("invalid discovery report"));
         }
         let _guard = self.channel_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let account=self.account.read().unwrap_or_else(|e|e.into_inner());
-        if expected_account.is_some_and(|key|account.signed_in!=Some(true)||account.key.as_deref()!=Some(key)) {
-            return Err(Error::Conflict("YouTube account changed during subscription discovery".into()));
+        let account = self.account.read().unwrap_or_else(|e| e.into_inner());
+        if expected_account.is_some_and(|key| {
+            account.signed_in != Some(true) || account.key.as_deref() != Some(key)
+        }) {
+            return Err(Error::Conflict(
+                "YouTube account changed during subscription discovery".into(),
+            ));
         }
         let mut known: BTreeMap<String, Value> = self
             .video
             .kv_get("known-channels")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        if matches!(phase,"ready"|"empty") {
-            if let Some(key)=expected_account {
-                for (id,value) in &mut known {
-                    if value["subscription_account"].as_str()==Some(key)&&!channels.iter().any(|c|&c.channel_id==id){value["subscription_account"]=Value::Null;}
+        if matches!(phase, "ready" | "empty") {
+            if let Some(key) = expected_account {
+                for (id, value) in &mut known {
+                    if value["subscription_account"].as_str() == Some(key)
+                        && !channels.iter().any(|c| &c.channel_id == id)
+                    {
+                        value["subscription_account"] = Value::Null;
+                    }
                 }
             }
         }
@@ -418,11 +570,16 @@ impl Core {
                 return Err(Error::bad("invalid discovered channel"));
             }
             // Signed-out pages can contain channel suggestions: never call those subscriptions.
-            if phase!="needs_sign_in" {
-                if let Some(key)=expected_account {
-                    let marker=format!("unsubscribed:{key}:{}",channel.channel_id);
-                    let unsubscribed_at=self.video.kv_get(&marker)?.and_then(|v|v.parse::<i64>().ok());
-                    if unsubscribed_at.is_some_and(|at|account.changed_at>at){self.video.kv_put(&marker,"")?;}
+            if phase != "needs_sign_in" {
+                if let Some(key) = expected_account {
+                    let marker = format!("unsubscribed:{key}:{}", channel.channel_id);
+                    let unsubscribed_at = self
+                        .video
+                        .kv_get(&marker)?
+                        .and_then(|v| v.parse::<i64>().ok());
+                    if unsubscribed_at.is_some_and(|at| account.changed_at > at) {
+                        self.video.kv_put(&marker, "")?;
+                    }
                 }
                 known.insert(channel.channel_id.clone(),json!({"channel_id":channel.channel_id,"name":channel.name,"source":"subscriptions","last_seen_at":self.now(),"subscription_account":expected_account}));
             }
@@ -444,16 +601,26 @@ impl Core {
         Ok(())
     }
     pub fn channel_discovery(&self) -> Value {
-        let mut result:Value=self.video
+        let mut result: Value = self
+            .video
             .kv_get("channel-discovery")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({"phase":"idle"}));
-        result["account"]=self.youtube_account();
-        result["subscriptions_current"]=json!(self.youtube_account_key().as_deref().is_some_and(|key|result["subscription_account"].as_str()==Some(key))&&!self.is_offline());
-        result.as_object_mut().map(|v|v.remove("subscription_account"));
-        if result["account"]["state"]=="signed_out" {result["phase"]=json!("needs_sign_in");}
+        result["account"] = self.youtube_account();
+        result["subscriptions_current"] = json!(
+            self.youtube_account_key()
+                .as_deref()
+                .is_some_and(|key| result["subscription_account"].as_str() == Some(key))
+                && !self.is_offline()
+        );
+        result
+            .as_object_mut()
+            .map(|v| v.remove("subscription_account"));
+        if result["account"]["state"] == "signed_out" {
+            result["phase"] = json!("needs_sign_in");
+        }
         result
     }
     pub fn known_channels(&self) -> Value {
@@ -481,13 +648,32 @@ impl Core {
                 json!({"channel_id":config.channel_id,"name":config.name,"source":"configured"}),
             );
         }
-        let account=self.youtube_account_key();
+        let account = self.youtube_account_key();
         for (id, channel) in channels.iter_mut() {
-            let same_account=account.as_deref().is_some_and(|key|channel["subscription_account"].as_str()==Some(key));
-            let unsubscribed=account.as_ref().is_some_and(|key|self.video.kv_get(&format!("unsubscribed:{key}:{id}")).ok().flatten().and_then(|v|v.parse::<i64>().ok()).is_some());
-            channel["unsubscribed"]=json!(unsubscribed);
-            channel["youtube_subscription"]=json!(if unsubscribed{"unsubscribed"}else if same_account&&!self.is_offline(){"current"}else if channel["source"]=="subscriptions"{"cached"}else{"unknown"});
-            channel.as_object_mut().map(|c|c.remove("subscription_account"));
+            let same_account = account
+                .as_deref()
+                .is_some_and(|key| channel["subscription_account"].as_str() == Some(key));
+            let unsubscribed = account.as_ref().is_some_and(|key| {
+                self.video
+                    .kv_get(&format!("unsubscribed:{key}:{id}"))
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .is_some()
+            });
+            channel["unsubscribed"] = json!(unsubscribed);
+            channel["youtube_subscription"] = json!(if unsubscribed {
+                "unsubscribed"
+            } else if same_account && !self.is_offline() {
+                "current"
+            } else if channel["source"] == "subscriptions" {
+                "cached"
+            } else {
+                "unknown"
+            });
+            channel
+                .as_object_mut()
+                .map(|c| c.remove("subscription_account"));
             channel["last_checked_at"] = json!(self
                 .video
                 .kv_get(&format!("channel-check:{id}"))
@@ -508,17 +694,39 @@ impl Core {
     /// Called only after the signed-in YouTube page confirms removal. Existing
     /// videos stay in the library; automatic channel following stops.
     pub fn confirm_channel_unsubscribed(&self, id: &str, expected_account: &str) -> Result<()> {
-        if id.len()!=24||!id.starts_with("UC")||!id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')) {return Err(Error::bad("Invalid channel ID"));}
-        let _lock=self.channel_lock.lock().unwrap_or_else(|e|e.into_inner());
-        let account=self.account.read().unwrap_or_else(|e|e.into_inner());
-        if account.signed_in!=Some(true)||account.key.as_deref()!=Some(expected_account) {return Err(Error::Conflict("YouTube account changed. Reload subscriptions before retrying.".into()));}
-        let configs:Vec<Channel>=self.subscriptions().into_iter().filter(|c|c.channel_id!=id).collect();
-        let mut groups=self.channel_groups();
-        for g in &mut groups {g.channel_ids.retain(|c|c!=id);}
-        self.video.kv_put("subscriptions", &serde_json::to_string(&configs)?)?;
-        self.video.kv_put("channel-groups", &serde_json::to_string(&groups)?)?;
-        self.video.kv_put(&format!("unsubscribed:{expected_account}:{id}"), &self.now().to_string())?;
-        self.log_event("info","channel.unsubscribed",json!({"channel_id":id}));
+        if id.len() != 24
+            || !id.starts_with("UC")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(Error::bad("Invalid channel ID"));
+        }
+        let _lock = self.channel_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let account = self.account.read().unwrap_or_else(|e| e.into_inner());
+        if account.signed_in != Some(true) || account.key.as_deref() != Some(expected_account) {
+            return Err(Error::Conflict(
+                "YouTube account changed. Reload subscriptions before retrying.".into(),
+            ));
+        }
+        let configs: Vec<Channel> = self
+            .subscriptions()
+            .into_iter()
+            .filter(|c| c.channel_id != id)
+            .collect();
+        let mut groups = self.channel_groups();
+        for g in &mut groups {
+            g.channel_ids.retain(|c| c != id);
+        }
+        self.video
+            .kv_put("subscriptions", &serde_json::to_string(&configs)?)?;
+        self.video
+            .kv_put("channel-groups", &serde_json::to_string(&groups)?)?;
+        self.video.kv_put(
+            &format!("unsubscribed:{expected_account}:{id}"),
+            &self.now().to_string(),
+        )?;
+        self.log_event("info", "channel.unsubscribed", json!({"channel_id":id}));
         Ok(())
     }
 
@@ -574,7 +782,9 @@ impl Core {
             .unwrap_or_default();
         for (id, mut value) in found {
             if subscribed || !known.contains_key(&id) {
-                if let Some(key)=known.get(&id).and_then(|v|v.get("subscription_account")){value["subscription_account"]=key.clone();}
+                if let Some(key) = known.get(&id).and_then(|v| v.get("subscription_account")) {
+                    value["subscription_account"] = key.clone();
+                }
                 known.insert(id, value);
             }
         }
@@ -635,7 +845,8 @@ impl Core {
         Ok(())
     }
     pub fn poll_subscriptions(self: &Arc<Self>) {
-        if self.is_offline() || (!self.video.settings().auto_prefetch && !self.video.settings().favourite_carousel)
+        if self.is_offline()
+            || (!self.video.settings().auto_prefetch && !self.video.settings().favourite_carousel)
             || self.effective_subscriptions().is_empty()
             || self.subscription_polling.swap(true, Ordering::SeqCst)
         {
@@ -656,13 +867,20 @@ impl Core {
         }
     }
     pub fn poll_channels(&self) -> Result<()> {
-        if self.is_offline() { return Ok(()); }
-        let settings=self.video.settings();
-        let favourites=self.favourite_channels();
+        if self.is_offline() {
+            return Ok(());
+        }
+        let settings = self.video.settings();
+        let favourites = self.favourite_channels();
         let mut provider_cooldown: Option<u16> = None;
         let mut poll_retries = 0;
-        for c in self.effective_subscriptions().into_iter().filter(|c| (c.enabled&&settings.auto_prefetch) || (settings.favourite_carousel&&favourites.contains(&c.channel_id))) {
-            if self.is_offline() {break;}
+        for c in self.effective_subscriptions().into_iter().filter(|c| {
+            (c.enabled && settings.auto_prefetch)
+                || (settings.favourite_carousel && favourites.contains(&c.channel_id))
+        }) {
+            if self.is_offline() {
+                break;
+            }
             let key = format!("channel-check:{}", c.channel_id);
             let last = self
                 .video
@@ -697,8 +915,13 @@ impl Core {
                             continue;
                         }
                         let diagnostic = sanitize_diagnostic(&error.to_string());
-                        let reason = status.map_or_else(|| reason.to_owned(), |code| format!("HTTP {code}: {reason}"));
-                        if matches!(status, Some(429 | 503)) { provider_cooldown = status; }
+                        let reason = status.map_or_else(
+                            || reason.to_owned(),
+                            |code| format!("HTTP {code}: {reason}"),
+                        );
+                        if matches!(status, Some(429 | 503)) {
+                            provider_cooldown = status;
+                        }
                         break (None, Some((reason, status, diagnostic)));
                     }
                 }
@@ -706,7 +929,9 @@ impl Core {
             let data = match data {
                 Some(data) => data,
                 None => {
-                    let (reason, status, diagnostic) = failure.unwrap_or_else(|| ("request failed".into(), None, "request failed".into()));
+                    let (reason, status, diagnostic) = failure.unwrap_or_else(|| {
+                        ("request failed".into(), None, "request failed".into())
+                    });
                     self.video.kv_put(
                         &format!("channel-result:{}", c.channel_id),
                         &json!({"error":"Could not fetch channel uploads", "reason":reason, "diagnostic":diagnostic}).to_string(),
@@ -745,7 +970,9 @@ impl Core {
                 }
                 if queued < c.max_per_poll {
                     self.ingest_video(item.clone())?;
-                    if favourites.contains(&c.channel_id) && settings.favourite_carousel { self.feature_upload(item)?; }
+                    if favourites.contains(&c.channel_id) && settings.favourite_carousel {
+                        self.feature_upload(item)?;
+                    }
                     let facts = self.facts_for(&item.video_id);
                     let decision = Decision {
                         rule_id: None,
@@ -753,7 +980,9 @@ impl Core {
                         quality: c.quality,
                         retention_days: c.retention_days,
                     };
-                    if c.enabled&&settings.auto_prefetch {self.create_entry(&facts, c.quality, &decision, "subscription", c.keep)?;}
+                    if c.enabled && settings.auto_prefetch {
+                        self.create_entry(&facts, c.quality, &decision, "subscription", c.keep)?;
+                    }
                     queued += 1;
                 }
                 // Do not drain the entire historical feed over successive polls.

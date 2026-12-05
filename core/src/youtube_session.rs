@@ -1,7 +1,10 @@
 //! Native browser credentials, never serialized into IPC, settings or diagnostics.
 use crate::{Core, Result};
-use std::{io::Write, path::{Path, PathBuf}};
 use serde::Deserialize;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 pub type CookieReader = std::sync::Arc<dyn Fn() -> Result<Vec<YoutubeCookie>> + Send + Sync>;
 
@@ -17,22 +20,45 @@ pub struct YoutubeCookie {
 }
 
 #[allow(dead_code)] // wired in a follow-up PR
-pub(crate) fn cookie_header_for(cookies: &[YoutubeCookie], url: &str, now_seconds: i64) -> Option<String> {
+pub(crate) fn cookie_header_for(
+    cookies: &[YoutubeCookie],
+    url: &str,
+    now_seconds: i64,
+) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority)
-        .split(':').next()?.trim_end_matches('.').to_ascii_lowercase();
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority)
+        .split(':')
+        .next()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let secure = scheme.eq_ignore_ascii_case("https");
-    let path = rest.find('/').map(|i| rest[i..].split(['?', '#']).next().unwrap_or("/")) .unwrap_or("/");
-    let values: Vec<String> = cookies.iter().filter(|c| {
-        let domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
-        let domain_match = host == domain || host.ends_with(&format!(".{domain}"));
-        let path_match = path == c.path || path.strip_prefix(&c.path).is_some_and(|s| c.path.ends_with('/') || s.starts_with('/'));
-        domain_match && path_match && (!c.secure || secure)
-            && c.expires.map_or(true, |e| e <= 0 || e > now_seconds)
-            && !c.name.is_empty() && !c.name.chars().any(char::is_control)
-            && !c.value.chars().any(char::is_control)
-    }).map(|c| format!("{}={}", c.name, c.value)).collect();
+    let path = rest
+        .find('/')
+        .map(|i| rest[i..].split(['?', '#']).next().unwrap_or("/"))
+        .unwrap_or("/");
+    let values: Vec<String> = cookies
+        .iter()
+        .filter(|c| {
+            let domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
+            let domain_match = host == domain || host.ends_with(&format!(".{domain}"));
+            let path_match = path == c.path
+                || path
+                    .strip_prefix(&c.path)
+                    .is_some_and(|s| c.path.ends_with('/') || s.starts_with('/'));
+            domain_match
+                && path_match
+                && (!c.secure || secure)
+                && c.expires.map_or(true, |e| e <= 0 || e > now_seconds)
+                && !c.name.is_empty()
+                && !c.name.chars().any(char::is_control)
+                && !c.value.chars().any(char::is_control)
+        })
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect();
     (!values.is_empty()).then(|| values.join("; "))
 }
 
@@ -43,44 +69,78 @@ pub fn youtube_domain(domain: &str) -> bool {
 
 /// Presence only: this never proves server acceptance or an account identity.
 pub fn youtube_login_present(cookies: &[YoutubeCookie]) -> bool {
-    cookies.iter().any(|c| !c.value.is_empty() && cookie_line(c).is_some()
-        && matches!(c.name.as_str(), "SID" | "SAPISID" | "__Secure-1PSID" | "__Secure-3PSID"))
+    cookies.iter().any(|c| {
+        !c.value.is_empty()
+            && cookie_line(c).is_some()
+            && matches!(
+                c.name.as_str(),
+                "SID" | "SAPISID" | "__Secure-1PSID" | "__Secure-3PSID"
+            )
+    })
 }
 
 fn cookie_line_for(cookie: &YoutubeCookie, domain: &str) -> Option<String> {
     let host = cookie.domain.trim_start_matches('.');
-    if !(host == domain || host.ends_with(&format!(".{domain}"))) || cookie.name.is_empty() || !cookie.path.starts_with('/')
-        || [&cookie.domain, &cookie.path, &cookie.name, &cookie.value].iter()
-            .any(|s| s.chars().any(char::is_control)) {
+    if !(host == domain || host.ends_with(&format!(".{domain}")))
+        || cookie.name.is_empty()
+        || !cookie.path.starts_with('/')
+        || [&cookie.domain, &cookie.path, &cookie.name, &cookie.value]
+            .iter()
+            .any(|s| s.chars().any(char::is_control))
+    {
         return None;
     }
-    Some(format!("{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-        if cookie.http_only { "#HttpOnly_" } else { "" }, cookie.domain,
-        if cookie.domain.starts_with('.') { "TRUE" } else { "FALSE" }, cookie.path,
-        if cookie.secure { "TRUE" } else { "FALSE" }, cookie.expires.unwrap_or(0),
-        cookie.name, cookie.value))
+    Some(format!(
+        "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        if cookie.http_only { "#HttpOnly_" } else { "" },
+        cookie.domain,
+        if cookie.domain.starts_with('.') {
+            "TRUE"
+        } else {
+            "FALSE"
+        },
+        cookie.path,
+        if cookie.secure { "TRUE" } else { "FALSE" },
+        cookie.expires.unwrap_or(0),
+        cookie.name,
+        cookie.value
+    ))
 }
 
-fn cookie_line(cookie: &YoutubeCookie) -> Option<String> { cookie_line_for(cookie, "youtube.com") }
+fn cookie_line(cookie: &YoutubeCookie) -> Option<String> {
+    cookie_line_for(cookie, "youtube.com")
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrowserCookie {
-    domain: String, path: String, name: String, value: String,
-    secure: bool, http_only: bool, expires: Option<i64>,
+    domain: String,
+    path: String,
+    name: String,
+    value: String,
+    secure: bool,
+    http_only: bool,
+    expires: Option<i64>,
 }
 
 /// A separate private jar for each helper. yt-dlp can rewrite its jar on exit;
 /// sharing one between concurrent jobs would race. Drop removes it on all exits.
-pub(crate) struct CookieFile { directory: PathBuf, path: PathBuf }
+pub(crate) struct CookieFile {
+    directory: PathBuf,
+    path: PathBuf,
+}
 impl CookieFile {
-    pub(crate) fn path(&self) -> &Path { &self.path }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
     pub(crate) fn args(&self) -> [String; 2] {
         ["--cookies".into(), self.path.display().to_string()]
     }
 }
 impl Drop for CookieFile {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.directory); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 impl Core {
@@ -88,7 +148,10 @@ impl Core {
     /// TikTok cookies to a YouTube download (or vice versa). This path is set by
     /// the server launcher and is deliberately absent from public APIs.
     pub(crate) fn tiktok_cookie_file(&self) -> Result<Option<CookieFile>> {
-        let Some(path) = std::env::var_os("MUNINN_BROWSER_TIKTOK_COOKIE_FILE").map(PathBuf::from) else { return Ok(None); };
+        let Some(path) = std::env::var_os("MUNINN_BROWSER_TIKTOK_COOKIE_FILE").map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -97,50 +160,119 @@ impl Core {
         if !meta.file_type().is_file() || meta.len() > 65536 {
             return Err(crate::Error::other("TikTok browser session invalid"));
         }
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 { return Err(crate::Error::other("TikTok browser session is not private")); }
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(crate::Error::other("TikTok browser session is not private"));
+            }
         }
-        let data = std::fs::read(&path).map_err(|_| crate::Error::other("TikTok browser session unavailable"))?;
-        let rows: Vec<BrowserCookie> = serde_json::from_slice(&data).map_err(|_| crate::Error::other("TikTok browser session invalid"))?;
-        if rows.len() > 512 { return Err(crate::Error::other("Too many TikTok browser cookies")); }
-        let text: String = rows.into_iter().filter_map(|c| cookie_line_for(&YoutubeCookie {
-            domain:c.domain, path:c.path, name:c.name, value:c.value,
-            secure:c.secure, http_only:c.http_only, expires:c.expires,
-        }, "tiktok.com")).collect();
+        let data = std::fs::read(&path)
+            .map_err(|_| crate::Error::other("TikTok browser session unavailable"))?;
+        let rows: Vec<BrowserCookie> = serde_json::from_slice(&data)
+            .map_err(|_| crate::Error::other("TikTok browser session invalid"))?;
+        if rows.len() > 512 {
+            return Err(crate::Error::other("Too many TikTok browser cookies"));
+        }
+        let text: String = rows
+            .into_iter()
+            .filter_map(|c| {
+                cookie_line_for(
+                    &YoutubeCookie {
+                        domain: c.domain,
+                        path: c.path,
+                        name: c.name,
+                        value: c.value,
+                        secure: c.secure,
+                        http_only: c.http_only,
+                        expires: c.expires,
+                    },
+                    "tiktok.com",
+                )
+            })
+            .collect();
         write_cookie_file(&text)
     }
 
     /// Only native code calls this; a delayed cookie read cannot restore a
     /// signed-out or replaced account's credentials.
-    pub fn observe_youtube_cookies(&self, key: &str, changed_at: i64, cookies: Vec<YoutubeCookie>) -> bool {
+    pub fn observe_youtube_cookies(
+        &self,
+        key: &str,
+        changed_at: i64,
+        cookies: Vec<YoutubeCookie>,
+    ) -> bool {
         let mut account = self.account.write().unwrap_or_else(|e| e.into_inner());
-        if account.signed_in != Some(true) || account.key.as_deref() != Some(key)
-            || account.changed_at != changed_at { return false; }
-        account.cookies = cookies.into_iter().filter(|c| cookie_line(c).is_some()).collect();
+        if account.signed_in != Some(true)
+            || account.key.as_deref() != Some(key)
+            || account.changed_at != changed_at
+        {
+            return false;
+        }
+        account.cookies = cookies
+            .into_iter()
+            .filter(|c| cookie_line(c).is_some())
+            .collect();
         true
     }
 
     pub(crate) fn youtube_cookie_file(&self) -> Result<Option<CookieFile>> {
         // Browser credentials are authoritative. Page account IDs are only for
         // account-bound subscription actions, and may not exist at startup.
-        let reader = self.youtube_cookie_reader.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let reader = self
+            .youtube_cookie_reader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let now_seconds = self.now().div_euclid(1000);
-        let current = |c: &YoutubeCookie| c.expires.map_or(true, |expiry| expiry <= 0 || expiry > now_seconds);
+        let current = |c: &YoutubeCookie| {
+            c.expires
+                .map_or(true, |expiry| expiry <= 0 || expiry > now_seconds)
+        };
         let (text, login_cookies, source, diagnostics) = if let Some(reader) = reader {
             let cookies = reader().map_err(|_| {
-                self.log_event("warn", "youtube.session", serde_json::json!({"source":"native_browser","state":"unavailable"}));
-                crate::Error::other("Could not read the YouTube browser session. Retry the download.")
+                self.log_event(
+                    "warn",
+                    "youtube.session",
+                    serde_json::json!({"source":"native_browser","state":"unavailable"}),
+                );
+                crate::Error::other(
+                    "Could not read the YouTube browser session. Retry the download.",
+                )
             })?;
-            let cookies: Vec<_> = cookies.into_iter().filter(|c| current(c) && cookie_line(c).is_some()).collect();
+            let cookies: Vec<_> = cookies
+                .into_iter()
+                .filter(|c| current(c) && cookie_line(c).is_some())
+                .collect();
             let login = youtube_login_present(&cookies);
-            let diagnostics = cookies.iter().map(|c| serde_json::json!({"name":c.name,"expires":c.expires})).collect::<Vec<_>>();
-            (cookies.iter().filter_map(cookie_line).collect::<String>(), login, "native_browser", diagnostics)
+            let diagnostics = cookies
+                .iter()
+                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires}))
+                .collect::<Vec<_>>();
+            (
+                cookies.iter().filter_map(cookie_line).collect::<String>(),
+                login,
+                "native_browser",
+                diagnostics,
+            )
         } else {
             let account = self.account.read().unwrap_or_else(|e| e.into_inner());
-            let text = if account.signed_in == Some(true) { account.cookies.iter().filter(|c| current(c)).filter_map(cookie_line).collect::<String>() } else { String::new() };
-            let diagnostics = account.cookies.iter().filter(|c| current(c) && cookie_line(c).is_some())
-                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires})).collect();
+            let text = if account.signed_in == Some(true) {
+                account
+                    .cookies
+                    .iter()
+                    .filter(|c| current(c))
+                    .filter_map(cookie_line)
+                    .collect::<String>()
+            } else {
+                String::new()
+            };
+            let diagnostics = account
+                .cookies
+                .iter()
+                .filter(|c| current(c) && cookie_line(c).is_some())
+                .map(|c| serde_json::json!({"name":c.name,"expires":c.expires}))
+                .collect();
             (text, false, "observation", diagnostics)
         };
         // Names and expiry are useful for diagnosis; values and cookie paths are credentials.
@@ -150,25 +282,32 @@ impl Core {
 }
 
 fn write_cookie_file(text: &str) -> Result<Option<CookieFile>> {
-        if text.is_empty() { return Ok(None); }
-        let directory = std::env::temp_dir().join(format!("muninn-session-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)] {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&directory)?;
-        let jar = CookieFile { path: directory.join("cookies.txt"), directory };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(jar.path())?;
-        file.write_all(b"# Netscape HTTP Cookie File\n")?;
-        file.write_all(text.as_bytes())?;
-        Ok(Some(jar))
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let directory = std::env::temp_dir().join(format!("muninn-session-{}", uuid::Uuid::new_v4()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&directory)?;
+    let jar = CookieFile {
+        path: directory.join("cookies.txt"),
+        directory,
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(jar.path())?;
+    file.write_all(b"# Netscape HTTP Cookie File\n")?;
+    file.write_all(text.as_bytes())?;
+    Ok(Some(jar))
 }
 
 #[cfg(test)]
@@ -176,36 +315,67 @@ mod tests {
     use super::*;
     use crate::engine::testutil::test_core;
     fn cookie(domain: &str) -> YoutubeCookie {
-        YoutubeCookie { domain: domain.into(), path: "/".into(), name: "SID".into(),
-            value: "synthetic-secret".into(), secure: true, http_only: true, expires: None }
+        YoutubeCookie {
+            domain: domain.into(),
+            path: "/".into(),
+            name: "SID".into(),
+            value: "synthetic-secret".into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+        }
     }
     #[test]
     fn cookie_header_obeys_domain_path_secure_and_expiry_rules() {
-        let mut c = cookie(".example.com"); c.secure = false;
-        assert_eq!(cookie_header_for(&[c], "http://example.com/", 10).as_deref(), Some("SID=synthetic-secret"));
-        let mut c = cookie("example.com"); c.secure = false;
-        assert_eq!(cookie_header_for(&[c], "https://sub.example.com/", 10).as_deref(), Some("SID=synthetic-secret"));
-        let mut c = cookie("example.com"); c.secure = false;
+        let mut c = cookie(".example.com");
+        c.secure = false;
+        assert_eq!(
+            cookie_header_for(&[c], "http://example.com/", 10).as_deref(),
+            Some("SID=synthetic-secret")
+        );
+        let mut c = cookie("example.com");
+        c.secure = false;
+        assert_eq!(
+            cookie_header_for(&[c], "https://sub.example.com/", 10).as_deref(),
+            Some("SID=synthetic-secret")
+        );
+        let mut c = cookie("example.com");
+        c.secure = false;
         assert_eq!(cookie_header_for(&[c], "https://notexample.com/", 10), None);
-        let mut c = cookie("example.com"); c.secure = false; c.path = "/watch".into();
-        assert_eq!(cookie_header_for(&[c], "https://example.com/other", 10), None);
+        let mut c = cookie("example.com");
+        c.secure = false;
+        c.path = "/watch".into();
+        assert_eq!(
+            cookie_header_for(&[c], "https://example.com/other", 10),
+            None
+        );
         let c = cookie("example.com");
         assert_eq!(cookie_header_for(&[c], "http://example.com/", 10), None);
-        let mut c = cookie("example.com"); c.secure = false; c.expires = Some(10);
+        let mut c = cookie("example.com");
+        c.secure = false;
+        c.expires = Some(10);
         assert_eq!(cookie_header_for(&[c], "http://example.com/", 10), None);
-        let mut c = cookie("example.com"); c.secure = false; c.expires = Some(0);
-        assert_eq!(cookie_header_for(&[c], "http://example.com/", 10).as_deref(), Some("SID=synthetic-secret"));
+        let mut c = cookie("example.com");
+        c.secure = false;
+        c.expires = Some(0);
+        assert_eq!(
+            cookie_header_for(&[c], "http://example.com/", 10).as_deref(),
+            Some("SID=synthetic-secret")
+        );
     }
 
     #[test]
     fn login_presence_requires_a_valid_youtube_login_cookie() {
         assert!(youtube_login_present(&[cookie(".youtube.com")]));
         assert!(!youtube_login_present(&[cookie(".example.com")]));
-        let mut invalid = cookie(".youtube.com"); invalid.value = "bad\nvalue".into();
+        let mut invalid = cookie(".youtube.com");
+        invalid.value = "bad\nvalue".into();
         assert!(!youtube_login_present(&[invalid]));
-        let mut anonymous = cookie(".youtube.com"); anonymous.name = "PREF".into();
+        let mut anonymous = cookie(".youtube.com");
+        anonymous.name = "PREF".into();
         assert!(!youtube_login_present(&[anonymous]));
-        let mut empty = cookie(".youtube.com"); empty.value.clear();
+        let mut empty = cookie(".youtube.com");
+        empty.value.clear();
         assert!(!youtube_login_present(&[empty]));
         assert!(!youtube_login_present(&[]));
     }
@@ -214,15 +384,21 @@ mod tests {
         let (_d, core) = test_core(None, None);
         let future = core.now().div_euclid(1000) + 86_400;
         *core.youtube_cookie_reader.write().unwrap() = Some(std::sync::Arc::new(move || {
-            let mut c = cookie(".youtube.com"); c.expires = Some(future);
-            let mut expired = cookie(".youtube.com"); expired.name = "EXPIRED".into();
+            let mut c = cookie(".youtube.com");
+            c.expires = Some(future);
+            let mut expired = cookie(".youtube.com");
+            expired.name = "EXPIRED".into();
             expired.expires = Some(1);
             Ok(vec![c, expired])
         }));
         let _jar = core.youtube_cookie_file().unwrap();
         let events = core.logs(100);
-        let session = events["events"].as_array().unwrap().iter()
-            .find(|event| event["event"] == "youtube.session").unwrap();
+        let session = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["event"] == "youtube.session")
+            .unwrap();
         let entries = session["data"]["jar_entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["name"], "SID");
@@ -238,34 +414,54 @@ mod tests {
 
     #[test]
     fn live_reader_works_before_page_observation_and_refreshes_each_helper() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
         let (_d, core) = test_core(None, None);
         assert_eq!(core.youtube_account()["state"], "unknown");
         let generation = Arc::new(AtomicUsize::new(0));
         let state = generation.clone();
         *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || {
             let n = state.load(Ordering::SeqCst);
-            if n == 2 { return Ok(vec![]); }
-            let mut c = cookie(".youtube.com"); c.value = format!("fixture-generation-{n}");
+            if n == 2 {
+                return Ok(vec![]);
+            }
+            let mut c = cookie(".youtube.com");
+            c.value = format!("fixture-generation-{n}");
             Ok(vec![c])
         }));
         let first = core.youtube_cookie_file().unwrap().unwrap();
-        assert!(std::fs::read_to_string(first.path()).unwrap().contains("fixture-generation-0"));
+        assert!(std::fs::read_to_string(first.path())
+            .unwrap()
+            .contains("fixture-generation-0"));
         generation.store(1, Ordering::SeqCst);
         let second = core.youtube_cookie_file().unwrap().unwrap();
-        assert!(std::fs::read_to_string(second.path()).unwrap().contains("fixture-generation-1"));
+        assert!(std::fs::read_to_string(second.path())
+            .unwrap()
+            .contains("fixture-generation-1"));
         generation.store(2, Ordering::SeqCst);
         assert!(core.youtube_cookie_file().unwrap().is_none());
         assert!(!core.logs(100).to_string().contains("fixture-generation"));
         assert!(!core.logs(100).to_string().contains("synthetic-secret"));
         let events = core.logs(100);
-        let session = events["events"].as_array().unwrap().iter().find(|e| e["event"] == "youtube.session").unwrap();
+        let session = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"] == "youtube.session")
+            .unwrap();
         assert_eq!(session["data"]["source"], "native_browser");
         assert_eq!(session["data"]["jar_supplied"], true);
         assert_eq!(session["data"]["login_present"], true);
         assert!(!events.to_string().contains("fixture-generation-0"));
-        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(|| Err(crate::Error::other("fixture-private-error"))));
-        assert!(core.youtube_cookie_file().is_err(), "a failed native read must not silently start anonymously");
+        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(|| {
+            Err(crate::Error::other("fixture-private-error"))
+        }));
+        assert!(
+            core.youtube_cookie_file().is_err(),
+            "a failed native read must not silently start anonymously"
+        );
         assert!(!core.logs(100).to_string().contains("fixture-private-error"));
     }
     #[test]
@@ -273,16 +469,34 @@ mod tests {
         use std::sync::Arc;
         let (_d, core) = test_core(None, None);
         core.set_now_for_tests(Some(1_000_000));
-        let mut zero = cookie("youtube.com"); zero.name = "ZERO".into(); zero.expires = Some(0);
-        let mut negative = cookie("youtube.com"); negative.name = "NEGATIVE".into(); negative.expires = Some(-1);
-        let mut one = cookie("youtube.com"); one.name = "ONE".into(); one.expires = Some(1);
-        let mut now = cookie("youtube.com"); now.name = "NOW".into(); now.expires = Some(1_000);
+        let mut zero = cookie("youtube.com");
+        zero.name = "ZERO".into();
+        zero.expires = Some(0);
+        let mut negative = cookie("youtube.com");
+        negative.name = "NEGATIVE".into();
+        negative.expires = Some(-1);
+        let mut one = cookie("youtube.com");
+        one.name = "ONE".into();
+        one.expires = Some(1);
+        let mut now = cookie("youtube.com");
+        now.name = "NOW".into();
+        now.expires = Some(1_000);
         let rows = Arc::new(vec![zero, negative, one, now]);
         let copy = rows.clone();
-        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || Ok(copy.iter().map(|c| YoutubeCookie {
-            domain:c.domain.clone(), path:c.path.clone(), name:c.name.clone(), value:c.value.clone(),
-            secure:c.secure, http_only:c.http_only, expires:c.expires,
-        }).collect())));
+        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || {
+            Ok(copy
+                .iter()
+                .map(|c| YoutubeCookie {
+                    domain: c.domain.clone(),
+                    path: c.path.clone(),
+                    name: c.name.clone(),
+                    value: c.value.clone(),
+                    secure: c.secure,
+                    http_only: c.http_only,
+                    expires: c.expires,
+                })
+                .collect())
+        }));
         let jar = core.youtube_cookie_file().unwrap().unwrap();
         let text = std::fs::read_to_string(jar.path()).unwrap();
         assert!(text.contains("\t0\tZERO\t") && text.contains("\t-1\tNEGATIVE\t"));
@@ -294,24 +508,45 @@ mod tests {
         use std::sync::Arc;
         let (_d, core) = test_core(None, None);
         core.set_now_for_tests(Some(1_000_000));
-        let mut expired = cookie(".youtube.com"); expired.expires = Some(999);
-        let mut exactly_now = cookie("youtube.com"); exactly_now.expires = Some(1000);
-        let mut future = cookie("youtube.com"); future.name = "FUTURE".into(); future.expires = Some(1001);
-        let mut session = cookie("youtube.com"); session.expires = None;
+        let mut expired = cookie(".youtube.com");
+        expired.expires = Some(999);
+        let mut exactly_now = cookie("youtube.com");
+        exactly_now.expires = Some(1000);
+        let mut future = cookie("youtube.com");
+        future.name = "FUTURE".into();
+        future.expires = Some(1001);
+        let mut session = cookie("youtube.com");
+        session.expires = None;
         let rows = vec![expired, exactly_now, session, future];
         // Install the fixture rows through the native reader.
         let rows = std::sync::Arc::new(rows);
         let copy = rows.clone();
-        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || Ok(copy.iter().map(|c| YoutubeCookie {
-            domain:c.domain.clone(), path:c.path.clone(), name:c.name.clone(), value:c.value.clone(),
-            secure:c.secure, http_only:c.http_only, expires:c.expires,
-        }).collect())));
+        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(move || {
+            Ok(copy
+                .iter()
+                .map(|c| YoutubeCookie {
+                    domain: c.domain.clone(),
+                    path: c.path.clone(),
+                    name: c.name.clone(),
+                    value: c.value.clone(),
+                    secure: c.secure,
+                    http_only: c.http_only,
+                    expires: c.expires,
+                })
+                .collect())
+        }));
         let jar = core.youtube_cookie_file().unwrap().unwrap();
         let text = std::fs::read_to_string(jar.path()).unwrap();
         assert!(!text.contains("999") && !text.contains("1000"));
         assert!(text.contains("\t0\tSID\t") && text.contains("\t1001\tFUTURE\t"));
         drop(jar);
-        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(|| Ok(vec![{ let mut c = cookie(".youtube.com"); c.expires = Some(1000); c }])));
+        *core.youtube_cookie_reader.write().unwrap() = Some(Arc::new(|| {
+            Ok(vec![{
+                let mut c = cookie(".youtube.com");
+                c.expires = Some(1000);
+                c
+            }])
+        }));
         assert!(core.youtube_cookie_file().unwrap().is_none());
     }
 
@@ -321,26 +556,52 @@ mod tests {
         core.set_now_for_tests(Some(1000));
         let key = "a".repeat(64);
         core.observe_youtube_account(true, Some(&key), 100).unwrap();
-        let mut injected = cookie(".youtube.com"); injected.value = "bad\n.youtube.com\tTRUE".into();
-        assert!(core.observe_youtube_cookies(&key, 100, vec![cookie(".youtube.com"), cookie("youtube.com.attacker.test"), cookie("accounts.google.com"), injected]));
+        let mut injected = cookie(".youtube.com");
+        injected.value = "bad\n.youtube.com\tTRUE".into();
+        assert!(core.observe_youtube_cookies(
+            &key,
+            100,
+            vec![
+                cookie(".youtube.com"),
+                cookie("youtube.com.attacker.test"),
+                cookie("accounts.google.com"),
+                injected
+            ]
+        ));
         let jar = core.youtube_cookie_file().unwrap().unwrap();
         let path = jar.path().to_owned();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsynthetic-secret\n");
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(path.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
         let other = core.youtube_cookie_file().unwrap().unwrap();
         assert_ne!(jar.path(), other.path());
-        assert!(!core.youtube_account().to_string().contains("synthetic-secret"));
-        drop(jar); assert!(!path.exists());
+        assert!(!core
+            .youtube_account()
+            .to_string()
+            .contains("synthetic-secret"));
+        drop(jar);
+        assert!(!path.exists());
         core.observe_youtube_account(false, None, 200).unwrap();
         assert!(!core.observe_youtube_cookies(&key, 100, vec![cookie(".youtube.com")]));
         assert!(core.youtube_cookie_file().unwrap().is_none());
         core.observe_youtube_account(true, Some(&key), 300).unwrap();
         core.observe_youtube_cookies(&key, 300, vec![cookie(".youtube.com")]);
-        core.observe_youtube_account(true, Some(&"b".repeat(64)), 400).unwrap();
+        core.observe_youtube_account(true, Some(&"b".repeat(64)), 400)
+            .unwrap();
         assert!(core.youtube_cookie_file().unwrap().is_none());
         assert!(!core.observe_youtube_cookies(&key, 300, vec![cookie(".youtube.com")]));
         core.invalidate_youtube_account();

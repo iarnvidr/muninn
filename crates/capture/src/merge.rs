@@ -45,7 +45,11 @@ pub struct CommentMerger {
 impl CommentMerger {
     /// `max_videos == 0` means the default of 30.
     pub fn new(max_per_video: usize, max_videos: usize) -> Self {
-        Self { max_per_video, max_videos: if max_videos == 0 { 30 } else { max_videos }, videos: Vec::new() }
+        Self {
+            max_per_video,
+            max_videos: if max_videos == 0 { 30 } else { max_videos },
+            videos: Vec::new(),
+        }
     }
 
     /// Move (or create) the state of `video_id` to the most recently used slot.
@@ -54,7 +58,12 @@ impl CommentMerger {
             let st = self.videos.remove(pos);
             self.videos.push(st);
         } else {
-            self.videos.push(VideoState { id: video_id.to_string(), seen: HashSet::new(), list: Vec::new(), total: None });
+            self.videos.push(VideoState {
+                id: video_id.to_string(),
+                seen: HashSet::new(),
+                list: Vec::new(),
+                total: None,
+            });
             while self.videos.len() > self.max_videos {
                 self.videos.remove(0);
             }
@@ -83,7 +92,11 @@ impl CommentMerger {
                 changed = true;
             }
         }
-        MergeResult { comments: st.list.clone(), total: st.total, changed }
+        MergeResult {
+            comments: st.list.clone(),
+            total: st.total,
+            changed,
+        }
     }
 
     /// Number of comments collected for a video (0 when unknown).
@@ -128,7 +141,11 @@ pub fn merge_video_meta(a: &VideoIngest, b: Option<&VideoIngest>) -> VideoIngest
         view_count: a.view_count.or(b.view_count),
         published_text: fill_opt_string(&a.published_text, &b.published_text),
         is_live: a.is_live.or(b.is_live),
-        related: if a.related.is_empty() { b.related.clone() } else { a.related.clone() },
+        related: if a.related.is_empty() {
+            b.related.clone()
+        } else {
+            a.related.clone()
+        },
         captured_at: a.captured_at.or(b.captured_at),
     }
 }
@@ -148,7 +165,12 @@ mod tests {
     use muninn_domain::model::Item;
 
     fn c(id: &str) -> Comment {
-        Comment { id: Some(id.into()), author: "a".into(), text: id.into(), ..Comment::default() }
+        Comment {
+            id: Some(id.into()),
+            author: "a".into(),
+            text: id.into(),
+            ..Comment::default()
+        }
     }
 
     fn ids(list: &[Comment]) -> Vec<&str> {
@@ -184,7 +206,11 @@ mod tests {
     #[test]
     fn comment_merger_dedupes_comments_without_ids_by_author_and_text() {
         let mut m = CommentMerger::new(10, 5);
-        let anon = |t: &str| Comment { author: "a".into(), text: t.into(), ..Comment::default() };
+        let anon = |t: &str| Comment {
+            author: "a".into(),
+            text: t.into(),
+            ..Comment::default()
+        };
         let r = m.add("v", &[anon("x"), anon("x"), anon("y")], None);
         assert_eq!(r.comments.len(), 2);
     }
@@ -203,23 +229,55 @@ mod tests {
 
     #[test]
     fn merge_video_meta_fills_gaps_and_prefers_non_empty_new_values() {
-        let a = VideoIngest { video_id: "a".into(), title: "T".into(), description: Some(String::new()), ..VideoIngest::default() };
-        let b = VideoIngest { video_id: "a".into(), title: "old".into(), description: Some("d".into()), channel: Some("c".into()), ..VideoIngest::default() };
+        let a = VideoIngest {
+            video_id: "a".into(),
+            title: "T".into(),
+            description: Some(String::new()),
+            ..VideoIngest::default()
+        };
+        let b = VideoIngest {
+            video_id: "a".into(),
+            title: "old".into(),
+            description: Some("d".into()),
+            channel: Some("c".into()),
+            ..VideoIngest::default()
+        };
         let m = merge_video_meta(&a, Some(&b));
         assert_eq!(m.video_id, "a");
         assert_eq!(m.title, "T");
         assert_eq!(m.description.as_deref(), Some("d"));
         assert_eq!(m.channel.as_deref(), Some("c"));
-        let only = VideoIngest { video_id: "z".into(), view_count: Some(5), ..VideoIngest::default() };
+        let only = VideoIngest {
+            video_id: "z".into(),
+            view_count: Some(5),
+            ..VideoIngest::default()
+        };
         let m = merge_video_meta(&only, None);
         assert_eq!((m.video_id.as_str(), m.view_count), ("z", Some(5)));
     }
 
     #[test]
     fn merge_video_meta_related_numbers_and_flags() {
-        let item = |id: &str| Item { video_id: id.into(), title: id.into(), ..Item::default() };
-        let with_related = VideoIngest { video_id: "a".into(), title: "T".into(), related: vec![item("r1")], ..VideoIngest::default() };
-        let player = VideoIngest { video_id: "a".into(), title: "T".into(), duration_seconds: Some(212), view_count: Some(0), is_live: Some(false), related: vec![], ..VideoIngest::default() };
+        let item = |id: &str| Item {
+            video_id: id.into(),
+            title: id.into(),
+            ..Item::default()
+        };
+        let with_related = VideoIngest {
+            video_id: "a".into(),
+            title: "T".into(),
+            related: vec![item("r1")],
+            ..VideoIngest::default()
+        };
+        let player = VideoIngest {
+            video_id: "a".into(),
+            title: "T".into(),
+            duration_seconds: Some(212),
+            view_count: Some(0),
+            is_live: Some(false),
+            related: vec![],
+            ..VideoIngest::default()
+        };
         let m = merge_video_meta(&player, Some(&with_related));
         assert_eq!(m.related.len(), 1);
         assert_eq!(m.duration_seconds, Some(212));
