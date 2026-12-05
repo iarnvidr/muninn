@@ -228,7 +228,7 @@ fn main() {
         .setup(|app| {
             // ~/Library/Application Support/io.github.iarnvidr.muninn (follows the bundle id)
             let data_dir = app.path().app_data_dir()?;
-            let service = Arc::new(Service::start(
+            let service = Arc::new(Service::start_desktop(
                 CoreConfig {
                     data_dir,
                     bundled_bin: bundled_bin(app),
@@ -268,7 +268,10 @@ fn main() {
             trust::start_monitor(&shell);
             e2e::start(&shell);
             #[cfg(target_os = "macos")]
-            install_menu(app.handle())?;
+            {
+                install_menu(app.handle())?;
+                shell.service.start_desktop_remote_from_env();
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

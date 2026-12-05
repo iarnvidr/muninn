@@ -1,44 +1,93 @@
 //! JSON views for the UI and extension, built from the stores.
 
+use crate::automation::{Automation, CompletionAction};
+use crate::bridge::{lookup_or_missing, PageDatabases, PageRead};
 use crate::content::*;
 use crate::engine::Core;
 use crate::error::{Error, Result};
 use crate::model::Item;
 use crate::quality::{serves, Quality};
+use crate::rules::VideoFacts;
 use crate::util::valid_video_id;
-use crate::videodb::EntryRow;
+use crate::videodb::{EntryRow, VideoDb, STATUS_COMPLETE};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// The state shown in the UI: protected, partial (incomplete), speculative
 /// (prefetched, never played) or complete.
 pub fn display_state(e: &EntryRow, played: bool) -> &'static str {
-    if e.protected {
+    entry_state(e.protected, e.is_complete(), &e.origin, played)
+}
+
+fn speculative_origin(origin: &str) -> bool {
+    matches!(origin, "rule" | "prefetch" | "capture")
+}
+
+fn entry_state(protected: bool, complete: bool, origin: &str, played: bool) -> &'static str {
+    if protected {
         "protected"
-    } else if !e.is_complete() {
+    } else if !complete {
         "partial"
-    } else if !played && matches!(e.origin.as_str(), "rule" | "prefetch" | "capture") {
+    } else if !played && speculative_origin(origin) {
         "speculative"
     } else {
         "complete"
     }
 }
 
-impl Core {
-    pub fn entry_view(&self, e: &EntryRow) -> Value {
-        let facts = self.facts_for(&e.video_id);
-        let progress = self.content.get_progress(&e.video_id).ok().flatten();
-        let completed_at = self.completions().get(&e.video_id).copied();
-        let cleanup_due = if e.protected
-            || self.automation().action(&facts) != Some(crate::automation::CompletionAction::Delete)
-        {
-            None
-        } else {
-            completed_at.map(|at| at + self.automation().cleanup_delay_seconds as i64 * 1000)
+struct EntryMetadata {
+    facts: VideoFacts,
+    progress: Option<Progress>,
+    completed_at: Option<i64>,
+    cleanup_due: Option<i64>,
+}
+
+/// The row and compressed metadata leave the bridge reader together.
+pub(crate) struct PageEntry {
+    row: EntryRow,
+    item: Option<PageItemBlob>,
+    progress: Option<Progress>,
+    completed_at: Option<i64>,
+    automation: Option<Arc<Automation>>,
+}
+
+impl PageEntry {
+    pub(crate) fn video_id(&self) -> &str {
+        &self.row.video_id
+    }
+
+    pub(crate) fn render(self, core: &Core, page: &PageRead<'_>) -> Result<Value> {
+        let facts = Core::page_facts(&self.row.video_id, self.item, page)?;
+        let cleanup_due = self
+            .completed_at
+            .zip(self.automation)
+            .filter(|(_, config)| config.action(&facts) == Some(CompletionAction::Delete))
+            .map(|(at, config)| at + config.cleanup_delay_seconds as i64 * 1000);
+        page.check_budget()?;
+        let streamable = core.streamable(&self.row);
+        page.check_budget()?;
+        let metadata = EntryMetadata {
+            facts,
+            progress: self.progress,
+            completed_at: self.completed_at,
+            cleanup_due,
         };
+        Ok(metadata.render(&self.row, || streamable))
+    }
+}
+
+impl EntryMetadata {
+    fn render(self, e: &EntryRow, streamable: impl Fn() -> bool) -> Value {
+        let Self {
+            facts,
+            progress,
+            completed_at,
+            cleanup_due,
+        } = self;
         let watch_height = progress.as_ref().and_then(|p| p.watch_height);
         let cache_quality = Quality::parse(&e.variant).unwrap_or(Quality::None);
-        let serve = if e.is_complete() || self.streamable(e) {
+        let serve = if e.is_complete() || streamable() {
             serves(Some((cache_quality, e.actual_height)), watch_height)
         } else {
             serves(None, watch_height)
@@ -51,12 +100,85 @@ impl Core {
             "size_bytes": e.size_bytes, "expected_bytes": e.expected_bytes, "progress": e.progress, "speed_bps": e.speed_bps,
             "created_at": e.created_at, "last_access_at": e.last_access_at, "expires_at": e.expires_at,
             "completed_at":completed_at,"cleanup_due_at":cleanup_due,"retention_days":e.retention_days,
-            "streamable": self.streamable(e), "media_url": format!("/media/{}", e.id),
+            "streamable": streamable(), "media_url": format!("/media/{}", e.id),
             "title": facts.title.or(e.title.clone()), "channel": facts.channel.or(e.channel.clone()), "duration_seconds": facts.duration_seconds.or(e.duration_seconds),
             "thumb_url": format!("/thumb/{}", e.video_id),
             "position_seconds": progress.as_ref().map(|p| p.position_seconds), "watch_height": watch_height,
             "serves": serve, "rule": e.rule, "ext": e.ext,
         })
+    }
+}
+
+impl Core {
+    pub fn entry_view(&self, e: &EntryRow) -> Value {
+        let completions = self.completions();
+        let metadata = self
+            .entry_metadata(&self.video, &self.content, e, &completions, false)
+            .expect("non-strict entry metadata uses local fallbacks");
+        metadata.render(e, || self.streamable(e))
+    }
+
+    fn entry_metadata(
+        &self,
+        video: &VideoDb,
+        content: &ContentCache,
+        e: &EntryRow,
+        completions: &BTreeMap<String, i64>,
+        strict: bool,
+    ) -> Result<EntryMetadata> {
+        let facts = self.lookup_facts(content, &e.video_id, strict)?;
+        let progress = lookup_or_missing(content.get_progress(&e.video_id), strict)?;
+        let completed_at = completions.get(&e.video_id).copied();
+        let cleanup_due = if !e.protected
+            && Self::automation_in(video, strict)?.action(&facts) == Some(CompletionAction::Delete)
+        {
+            match completed_at {
+                Some(at) => Some(
+                    at + Self::automation_in(video, strict)?.cleanup_delay_seconds as i64 * 1000,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok(EntryMetadata {
+            facts,
+            progress,
+            completed_at,
+            cleanup_due,
+        })
+    }
+
+    pub(crate) fn page_entries(
+        &self,
+        db: &PageDatabases<'_>,
+        rows: Vec<EntryRow>,
+    ) -> Result<Vec<PageEntry>> {
+        let completions = Self::completions_in(db.video, true)?;
+        let mut automation = None;
+        rows.into_iter()
+            .map(|row| {
+                db.check_budget()?;
+                let item = db.item_blob(&row.video_id, self.now())?;
+                let progress = lookup_or_missing(db.content.get_progress(&row.video_id), true)?;
+                let completed_at = completions.get(&row.video_id).copied();
+                let policy = if row.protected {
+                    None
+                } else {
+                    if automation.is_none() {
+                        automation = Some(Arc::new(Self::automation_in(db.video, true)?));
+                    }
+                    automation.clone()
+                };
+                Ok(PageEntry {
+                    row,
+                    item,
+                    progress,
+                    completed_at,
+                    automation: policy,
+                })
+            })
+            .collect()
     }
 
     pub fn entries_view(&self, state: Option<&str>) -> Result<Vec<Value>> {
@@ -69,7 +191,48 @@ impl Core {
             .collect())
     }
 
+    pub fn entries_page_view(
+        &self,
+        page: &PageRead<'_>,
+        state: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool)> {
+        let (entries, has_more) = page.read(|db| {
+            let (rows, has_more) = match state.filter(|s| !s.is_empty()) {
+                None => db.video.bridge_entries_page(limit, offset)?,
+                // State selection needs only ordering, state fields, and
+                // whether a progress row exists, not its playback metadata.
+                Some(state) => db.video.bridge_entries_page_where(limit, offset, |entry| {
+                    db.check_budget()?;
+                    let complete = entry.status == STATUS_COMPLETE;
+                    let played = complete
+                        && !entry.protected
+                        && speculative_origin(&entry.origin)
+                        && db.content.has_progress(&entry.video_id)?;
+                    Ok(entry_state(entry.protected, complete, &entry.origin, played) == state)
+                })?,
+            };
+            Ok((self.page_entries(db, rows)?, has_more))
+        })?;
+        let rows = entries
+            .into_iter()
+            .map(|entry| entry.render(self, page))
+            .collect::<Result<_>>()?;
+        Ok((rows, has_more))
+    }
+
     fn item_view(&self, item: &Item, by_video: &HashMap<String, Vec<EntryRow>>) -> Value {
+        Self::item_view_in(&self.content, item, by_video, false)
+            .expect("non-strict feed metadata uses local fallbacks")
+    }
+
+    fn item_view_in(
+        content: &ContentCache,
+        item: &Item,
+        by_video: &HashMap<String, Vec<EntryRow>>,
+        strict: bool,
+    ) -> Result<Value> {
         let best = by_video.get(&item.video_id).and_then(|entries| {
             entries
                 .iter()
@@ -81,7 +244,7 @@ impl Core {
                     )
                 })
         });
-        let progress = self.content.get_progress(&item.video_id).ok().flatten();
+        let progress = lookup_or_missing(content.get_progress(&item.video_id), strict)?;
         let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
         v["thumb_url"] = json!(format!("/thumb/{}", item.video_id));
         v["cached"] = match best {
@@ -91,31 +254,58 @@ impl Core {
             None => Value::Null,
         };
         v["position_seconds"] = json!(progress.map(|p| p.position_seconds));
-        v
+        Ok(v)
     }
 
     fn entries_by_video(&self) -> HashMap<String, Vec<EntryRow>> {
-        let mut map: HashMap<String, Vec<EntryRow>> = HashMap::new();
-        for e in self.video.list_entries().unwrap_or_default() {
-            map.entry(e.video_id.clone()).or_default().push(e);
-        }
-        map
+        group_entries(self.video.list_entries().unwrap_or_default())
     }
 
     pub fn feed_view(&self, snapshot: Snapshot) -> Value {
         let by_video = self.entries_by_video();
-        let settings = self.video.settings();
-        let stale = self.content.feed_is_stale(
+        let stale = self.feed_stale_in(&self.video, &self.content, &snapshot);
+        let items: Vec<_> = snapshot
+            .items
+            .iter()
+            .map(|i| self.item_view(i, &by_video))
+            .collect();
+        feed_json(snapshot.meta, stale, items)
+    }
+
+    pub fn feed_page_view(&self, db: &PageDatabases<'_>, snapshot: Snapshot) -> Result<Value> {
+        db.check_budget()?;
+        let ids = snapshot
+            .items
+            .iter()
+            .map(|item| item.video_id.clone())
+            .collect::<Vec<_>>();
+        let by_video = group_entries(db.video.entries_for_videos(&ids)?);
+        let settings = db.video.lookup_settings(true)?;
+        // "stale" describes the feed, not this particular (possibly old) snapshot.
+        let stale = db.content.bridge_feed_is_stale(
             &snapshot.meta.kind,
             self.now(),
             settings.feed_refresh_minutes,
-        );
+        )?;
+        let items = snapshot
+            .items
+            .iter()
+            .map(|i| {
+                db.check_budget()?;
+                Self::item_view_in(db.content, i, &by_video, true)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(feed_json(snapshot.meta, stale, items))
+    }
+
+    fn feed_stale_in(&self, video: &VideoDb, content: &ContentCache, snapshot: &Snapshot) -> bool {
+        let settings = video.settings();
         // "stale" describes the feed, not this particular (possibly old) snapshot.
-        json!({
-            "id": snapshot.meta.id, "kind": snapshot.meta.kind, "captured_at": snapshot.meta.captured_at,
-            "source_url": snapshot.meta.source_url, "query": snapshot.meta.query, "stale": stale,
-            "items": snapshot.items.iter().map(|i| self.item_view(i, &by_video)).collect::<Vec<_>>(),
-        })
+        content.feed_is_stale(
+            &snapshot.meta.kind,
+            self.now(),
+            settings.feed_refresh_minutes,
+        )
     }
 
     pub fn video_detail(&self, video_id: &str) -> Result<Value> {
@@ -171,15 +361,49 @@ impl Core {
         })
     }
 
+    pub fn jobs_page_view(
+        &self,
+        db: &PageDatabases<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>> {
+        Ok(db
+            .video
+            .jobs_page(limit as i64, offset as i64)?
+            .iter()
+            .map(job_view)
+            .collect())
+    }
+
     pub fn jobs_view(&self) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         for status in ["downloading", "queued", "failed"] {
             for e in self.video.entries_with_status(status)? {
-                out.push(json!({"entry_id": e.id, "status": e.status, "progress": e.progress, "speed_bps": e.speed_bps, "error": e.error, "started_at": e.started_at}));
+                out.push(job_view(&e));
             }
         }
         Ok(out)
     }
+}
+
+fn feed_json(meta: SnapshotMeta, stale: bool, items: Vec<Value>) -> Value {
+    json!({
+        "id": meta.id, "kind": meta.kind, "captured_at": meta.captured_at,
+        "source_url": meta.source_url, "query": meta.query, "stale": stale,
+        "items": items,
+    })
+}
+
+fn group_entries(entries: Vec<EntryRow>) -> HashMap<String, Vec<EntryRow>> {
+    let mut map: HashMap<String, Vec<EntryRow>> = HashMap::new();
+    for entry in entries {
+        map.entry(entry.video_id.clone()).or_default().push(entry);
+    }
+    map
+}
+
+fn job_view(e: &EntryRow) -> Value {
+    json!({"entry_id": e.id, "status": e.status, "progress": e.progress, "speed_bps": e.speed_bps, "error": e.error, "started_at": e.started_at})
 }
 
 #[cfg(test)]
