@@ -35,6 +35,7 @@ packaging. Each Rust check invokes `cargo test --locked -p` for one package;
 | `packaging` | Python packaging, architecture and release/provenance tests, plus updater protocol tests. Workflow and build-script inputs are intentional; those tests inspect them. |
 | `taplo` | Lints repo-owned TOML and checks formatting only for the selected TOML baseline; `Cargo.lock` and generated/cache inputs are excluded. |
 | `typos` | Checks selected repository text/config/source inputs with the tracked `_typos.toml`; generated, vendored, cache and lock inputs are excluded. |
+| `lint` | Runs blocking `cargo fmt --all --check` over the full desktop Rust source closure. |
 
 The Cargo commands use `--locked`, stable `/cache/worktree` and `/cache/target`
 paths, a pinned Rust toolchain/container base, and the shared compiled-artifact
@@ -45,7 +46,8 @@ crates remain reusable across that change. All thirteen Cargo
 checks lock that volume for the entire source synchronization and Cargo invocation;
 each uses at most two compiler jobs. JavaScript and
 packaging checks can run alongside them. Checks fail normally on nonzero exit;
-there is no changed-path script that can silently omit a required check. The
+the formatting check fails on any formatting difference. There is no changed-path
+script that can silently omit a required check. The
 selected packages cover every workspace package and must be updated when adding
 a crate. Each source scope includes real workspace metadata/entrypoints and the
 crate's transitive path dependencies; changing `capture` doesn't invalidate
