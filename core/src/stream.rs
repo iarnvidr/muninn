@@ -2922,7 +2922,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
             1000
         );
 
-        let (target, _) = target_server("", "");
+        let (target, _) = target_server("", "", false);
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let source = Source {
             url: format!("{base}/start"),
@@ -2938,7 +2938,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         .unwrap();
         assert_eq!(bytes, b"x");
 
-        let (target, _) = target_server("", "");
+        let (target, _) = target_server("", "", false);
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let error = probe_len_detail(&format!("{base}/start"), &[]).unwrap_err();
         assert_eq!(error.status, Some(403));
@@ -2947,7 +2947,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn redirect_hop_resends_user_agent_and_range() {
-        let (target, _) = target_server("", "");
+        let (target, _) = target_server("", "", false);
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let (response, final_url) = get_following_redirects(
             &format!("{base}/start"),
@@ -2978,8 +2978,9 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         )
         .unwrap();
         assert_eq!(response.status(), 206);
-        assert!(seen.lock().unwrap().join("\\n").to_ascii_lowercase().contains("cookie: sid=fixture"));
-        assert!(!format!("{base}/start SID=fixture").contains("SID=fixture"));
+        let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(request.contains("cookie: sid=fixture"), "{request}");
+        assert!(!request.contains("cookie:"), "first-hop request unexpectedly contained a cookie: {request}");
     }
 
     #[test]
@@ -3060,7 +3061,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
     #[test]
     fn authorization_is_not_forwarded_to_a_different_host() {
-        let (target, seen) = target_server("", "");
+        let (target, seen) = target_server("", "", false);
         let target_port = target.split(':').last().unwrap().split('/').next().unwrap();
         let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
         let headers = vec![
@@ -3083,7 +3084,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     }
     #[test]
     fn redirect_same_host_different_port_drops_credentials() {
-        let (target, seen) = target_server("", "");
+        let (target, seen) = target_server("", "", false);
         let host_port = target
             .strip_prefix("http://127.0.0.1:")
             .unwrap()
@@ -3192,7 +3193,7 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
 
     #[test]
     fn without_the_headers_the_target_answers_403() {
-        let (target, _) = target_server("", "");
+        let (target, _) = target_server("", "", false);
         match get_following_redirects(&target, &[], "bytes=0-0", 0, None) {
             Err(ureq::Error::Status(403, _)) => {}
             other => panic!("expected HTTP 403, got {other:?}"),
