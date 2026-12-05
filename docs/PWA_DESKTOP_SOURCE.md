@@ -53,17 +53,23 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
      <key>Label</key><string>io.muninn.desktop-remote-env</string>
      <key>ProgramArguments</key>
      <array>
-       <string>/bin/sh</string>
-       <string>-c</string>
-       <string>launchctl setenv MUNINN_DESKTOP_REMOTE bridge; launchctl setenv MUNINN_DESKTOP_REMOTE_BIND &lt;desktop-tailnet-IP&gt;:47875; launchctl setenv MUNINN_DESKTOP_REMOTE_HOST &lt;desktop-tailnet-IP&gt;:47875; launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE /Users/&lt;you&gt;/Library/Application Support/Muninn/desktop-remote-token</string>
+       <string>/bin/launchctl</string>
+       <string>setenv</string>
+       <string>MUNINN_DESKTOP_REMOTE</string>
+       <string>bridge</string>
      </array>
      <key>RunAtLoad</key><true/>
    </dict>
    </plist>
    ```
 
-   This plist only runs `launchctl setenv`; it sets the user launchd environment
-   and does not launch or restart Muninn. Load the agent with
+   Create one plist per variable, using the corresponding variable name and
+   value as the final two `<string>` arguments after `setenv`. For example, the
+   token-file plist uses `MUNINN_DESKTOP_REMOTE_TOKEN_FILE` followed by
+   `/Users/<you>/Library/Application Support/Muninn/desktop-remote-token`.
+   This avoids shell parsing of paths containing spaces. These plists only run
+   `launchctl setenv`; they set the user launchd environment and do not launch
+   or restart Muninn. Load each agent with
    `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
    Verify each setting with `launchctl getenv NAME`, substituting the variable
    name (for example, `launchctl getenv MUNINN_DESKTOP_REMOTE`). Then quit Muninn
@@ -90,9 +96,11 @@ there is no separate public status endpoint.
 
 ## What you see
 
-- If no Home or Subscriptions snapshot exists, the PWA displays exactly:
-  “No <Home|Subscriptions> capture is available. Open Muninn on your Mac to
-  refresh <Home|Subscriptions>.”
+- If no Home snapshot exists, the PWA displays exactly: “No Home capture is
+  available. Open Muninn on your Mac to refresh Home.”
+- If no Subscriptions snapshot exists, the PWA displays exactly: “No
+  Subscriptions capture is available. Open Muninn on your Mac to refresh
+  Subscriptions.”
 - If a snapshot exists but contains no items, it displays exactly: “No items in
   this capture. Open Muninn on your Mac to refresh <Home|Subscriptions>.” This
   empty-capture message is distinct from the missing-snapshot message.
