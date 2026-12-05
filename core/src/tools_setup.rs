@@ -89,12 +89,30 @@ impl Core {
         // OS): replace it with the official binary, verified against the release checksums.
         let t = self.tools();
         if t.ytdlp.installed && t.ytdlp.version.is_none() {
-            self.set_setup("installing", "yt-dlp would not start; downloading a fresh copy (verified)", Some(0.1));
+            self.set_setup(
+                "installing",
+                "yt-dlp would not start; downloading a fresh copy (verified)",
+                Some(0.1),
+            );
             let _ = std::fs::remove_file(ytdlp_path(&self.paths.bin_dir));
-            match ytdlp::install_ytdlp(self.fetcher.as_ref(), &self.paths.bin_dir, ytdlp::ytdlp_asset_name(), ytdlp::RELEASE_BASE) {
-                Ok(log) => self.setup.lock().unwrap_or_else(|e| e.into_inner()).last_update_log = Some(log),
+            match ytdlp::install_ytdlp(
+                self.fetcher.as_ref(),
+                &self.paths.bin_dir,
+                ytdlp::ytdlp_asset_name(),
+                ytdlp::RELEASE_BASE,
+            ) {
+                Ok(log) => {
+                    self.setup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_update_log = Some(log)
+                }
                 Err(e) => {
-                    self.set_setup("error", &format!("Could not get a working yt-dlp: {e}"), None);
+                    self.set_setup(
+                        "error",
+                        &format!("Could not get a working yt-dlp: {e}"),
+                        None,
+                    );
                     self.refresh_tools();
                     return;
                 }
@@ -118,7 +136,10 @@ impl Core {
             return Ok(());
         }
         std::fs::create_dir_all(&self.paths.bin_dir)?;
-        if let Some(bundled) = ytdlp::bundled_dir().map(|d| d.join("yt-dlp")).filter(|p| p.is_file()) {
+        if let Some(bundled) = ytdlp::bundled_dir()
+            .map(|d| d.join("yt-dlp"))
+            .filter(|p| p.is_file())
+        {
             self.set_setup("installing", "Setting up yt-dlp", None);
             copy_executable(&bundled, &own)?;
             clear_quarantine(&self.paths.bin_dir);
@@ -128,22 +149,42 @@ impl Core {
         if ytdlp::find_in(&self.tool_dirs, "yt-dlp").is_some() {
             return Ok(());
         }
-        self.set_setup("installing", "Downloading yt-dlp (one time, verified)", Some(0.1));
-        let log = ytdlp::install_ytdlp(self.fetcher.as_ref(), &self.paths.bin_dir, ytdlp::ytdlp_asset_name(), ytdlp::RELEASE_BASE)?;
-        self.setup.lock().unwrap_or_else(|e| e.into_inner()).last_update_log = Some(log);
+        self.set_setup(
+            "installing",
+            "Downloading yt-dlp (one time, verified)",
+            Some(0.1),
+        );
+        let log = ytdlp::install_ytdlp(
+            self.fetcher.as_ref(),
+            &self.paths.bin_dir,
+            ytdlp::ytdlp_asset_name(),
+            ytdlp::RELEASE_BASE,
+        )?;
+        self.setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_update_log = Some(log);
         clear_quarantine(&self.paths.bin_dir);
         Ok(())
     }
 
     /// `yt-dlp -U` on our own copy, at most once a day, never fatal.
     pub fn update_ytdlp_if_due(&self) {
-        if self.is_offline() { return; }
+        if self.is_offline() {
+            return;
+        }
         let own = ytdlp_path(&self.paths.bin_dir);
         if !own.exists() {
             return;
         }
         let now = self.now();
-        let last = self.video.kv_get(KV_LAST_UPDATE).ok().flatten().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let last = self
+            .video
+            .kv_get(KV_LAST_UPDATE)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
         if now - last < UPDATE_EVERY_MS {
             return;
         }
@@ -157,7 +198,11 @@ impl Core {
                 Ok(t) => t.trim().chars().take(400).collect(),
                 Err(e) => format!("update failed: {e}"),
             });
-            s.phase = if prev.phase == "error" { "error".into() } else { "ready".into() };
+            s.phase = if prev.phase == "error" {
+                "error".into()
+            } else {
+                "ready".into()
+            };
             s.message = prev.message;
         }
         self.refresh_tools();
@@ -181,7 +226,10 @@ fn copy_executable(from: &Path, to: &Path) -> Result<()> {
 pub fn clear_quarantine(dir: &Path) {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(dir).output();
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(dir)
+            .output();
     }
     let _ = dir;
 }
@@ -204,9 +252,16 @@ mod tests {
         core.ensure_ytdlp().unwrap();
         let own = ytdlp_path(&core.paths.bin_dir);
         assert!(own.exists());
-        assert_ne!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o111, 0);
+        assert_ne!(
+            std::fs::metadata(&own).unwrap().permissions().mode() & 0o111,
+            0
+        );
         std::fs::write(&own, "#!/bin/sh\necho newer\n").unwrap();
         core.ensure_ytdlp().unwrap();
-        assert_eq!(std::fs::read_to_string(&own).unwrap(), "#!/bin/sh\necho newer\n", "an updated copy is never overwritten by the bundled one");
+        assert_eq!(
+            std::fs::read_to_string(&own).unwrap(),
+            "#!/bin/sh\necho newer\n",
+            "an updated copy is never overwritten by the bundled one"
+        );
     }
 }
