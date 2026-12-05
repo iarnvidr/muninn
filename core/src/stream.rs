@@ -328,7 +328,10 @@ pub struct Resolved {
 impl std::fmt::Debug for Resolved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Resolved")
-            .field("cookie_count", &self.cookie_snapshot.as_ref().map_or(0, |c| c.len()))
+            .field(
+                "cookie_count",
+                &self.cookie_snapshot.as_ref().map_or(0, |c| c.len()),
+            )
             .field("is_live", &self.is_live)
             .field("duration", &self.duration)
             .field("height", &self.height)
@@ -596,7 +599,9 @@ pub fn probe_len_detail_with_cookies(
     now_seconds: i64,
 ) -> std::result::Result<u64, ProbeError> {
     let provider = |hop: &str| {
-        cookies.and_then(|cookies| crate::youtube_session::cookie_header_for(cookies, hop, now_seconds))
+        cookies.and_then(|cookies| {
+            crate::youtube_session::cookie_header_for(cookies, hop, now_seconds)
+        })
     };
     let resp = get_following_redirects(url, headers, "bytes=0-0", 5, Some(&provider))
         .map(|(response, _)| response)
@@ -675,7 +680,7 @@ pub fn pump_range(
             5,
             Some(&cookie_provider),
         )
-            .map(|(response, _)| response)
+        .map(|(response, _)| response)
         {
             Ok(r) => r,
             Err(e) => {
@@ -1428,13 +1433,12 @@ impl Core {
         let (cookies, cookie_snapshot) = if video_id.starts_with("tt_") {
             (self.tiktok_cookie_file(), None)
         } else {
-            self.youtube_cookie_snapshot_and_file()
-                .map_err(|_| {
-                    Failure::new(
-                        FailureReason::HelperExit,
-                        "Could not prepare the provider session",
-                    )
-                })?
+            self.youtube_cookie_snapshot_and_file().map_err(|_| {
+                Failure::new(
+                    FailureReason::HelperExit,
+                    "Could not prepare the provider session",
+                )
+            })?
         };
         let request_context = self.video.settings().ytdlp_request_context
             || std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1");
@@ -1594,7 +1598,7 @@ impl Core {
             match probe_len_detail_with_cookies(
                 &current.url,
                 &current.headers,
-                cookie_snapshot.map(AsRef::as_ref),
+                cookie_snapshot.map(|v| v.as_slice()),
                 self.now().div_euclid(1000),
             ) {
                 Ok(len) => return Ok(len),
@@ -1604,7 +1608,7 @@ impl Core {
                         n,
                         false,
                         &current,
-                        cookie_snapshot.map(AsRef::as_ref),
+                        cookie_snapshot.map(|v| v.as_slice()),
                     );
                     if refreshed.is_none() {
                         let fresh = self
