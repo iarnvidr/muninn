@@ -642,7 +642,7 @@
   function logPlaybackState(c,event,reason) {
     const entry=c.detail?.entries?.find(e=>e.id===c.playbackEntry);
     const fields={video_id:c.videoId,entry_id:c.playbackEntry,container:entry?.ext,kind:c.kind,source_instance:c.sourceInstance,
-      window_offset:c.win?c.win.offset:0,original_time:mediaPos(),local_compatibility:!!c.localEntry,reason,version:M.boot?.version,
+      window_offset:c.win?c.win.offset:0,original_time:()=>mediaPos(),local_compatibility:!!c.localEntry,reason,version:M.boot?.version,
       resume_target:c.resumeTarget,resume_pending:c.resumePending?.target,resume_done:c.resumeDone};
     const sample=L.playbackStallSample(video,fields);
     M.api('POST','/api/logs',{event:'ui.playback.'+event,message:JSON.stringify(sample)}).catch(()=>{});

@@ -24,6 +24,13 @@ test('Settings readiness separates tools, trust, and observed playback health', 
   });
 });
 
+test('playback stall sample safely evaluates lazy diagnostic fields', () => {
+  const video = { readyState: 0 };
+  const sample = L.playbackStallSample(video, { original_time: () => { throw Error('hostile currentTime getter'); } });
+  assert.equal(sample.original_time, null);
+  assert.equal(sample.time, null);
+});
+
 test('playback stall samples are bounded and source scoped', () => {
   const video = { readyState: 0 };
   for (const name of ['currentTime', 'duration', 'buffered', 'seekable', 'getVideoPlaybackQuality']) Object.defineProperty(video, name, { configurable: true, get() { throw Error('early getter'); } });

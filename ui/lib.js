@@ -982,7 +982,8 @@
     const numeric = new Set(['window_offset', 'original_time', 'resume_target']);
     const boolean = new Set(['resume_pending', 'resume_done']);
     const sample = Object.fromEntries(allowed.filter(key => fields && Object.hasOwn(fields, key)).map(key => {
-      const value = fields[key];
+      let value = fields[key];
+      if (typeof value === 'function') { try { value = value(); } catch (_) { value = null; } }
       if (numeric.has(key)) return [key, typeof value === 'number' && Number.isFinite(value) ? value : null];
       if (boolean.has(key)) return [key, typeof value === 'boolean' ? value : null];
       if (key === 'local_compatibility') return [key, typeof value === 'boolean' ? value : null];
