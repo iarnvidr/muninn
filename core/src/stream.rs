@@ -1431,7 +1431,15 @@ impl Core {
         .map(|s| s.to_string())
         .collect();
         let (cookies, cookie_snapshot) = if video_id.starts_with("tt_") {
-            (self.tiktok_cookie_file(), None)
+            (
+                self.tiktok_cookie_file().map_err(|_| {
+                    Failure::new(
+                        FailureReason::HelperExit,
+                        "Could not prepare the provider session",
+                    )
+                })?,
+                None,
+            )
         } else {
             self.youtube_cookie_snapshot_and_file().map_err(|_| {
                 Failure::new(
@@ -1641,7 +1649,7 @@ impl Core {
                     match probe_len_detail_with_cookies(
                         &current.url,
                         &current.headers,
-                        cookie_snapshot.map(AsRef::as_ref),
+                        cookie_snapshot.map(|v| v.as_slice()),
                         self.now().div_euclid(1000),
                     ) {
                         Ok(len) => return Ok(len),
@@ -1652,7 +1660,7 @@ impl Core {
                                     n,
                                     true,
                                     &current,
-                                    cookie_snapshot.map(AsRef::as_ref),
+                                    cookie_snapshot.map(|v| v.as_slice()),
                                 );
                             }
                             return Err(Failure::new(
