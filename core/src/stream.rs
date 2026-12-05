@@ -352,8 +352,9 @@ fn get_following_redirects(
     max_hops: usize,
 ) -> std::result::Result<(ureq::Response, String), ureq::Error> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let first_host = url::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    let origin = url::Url::parse(url).ok();
     let mut cur = url.to_owned();
+    let mut visited = std::collections::HashSet::new();
     for hop in 0..=max_hops {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return Err(redirect_error("redirect request deadline exhausted")); }
@@ -362,11 +363,18 @@ fn get_following_redirects(
             .timeout_read(remaining.min(Duration::from_secs(30)))
             .redirects(0).build();
         let parsed = url::Url::parse(&cur).map_err(|_| redirect_error("unsupported redirect URL"))?;
-        let host = parsed.host_str().map(str::to_ascii_lowercase);
+        let normalized = parsed.to_string();
+        if !visited.insert(normalized) { return Err(redirect_error("redirect loop")); }
+        let same_origin = origin.as_ref().map(|origin| {
+            origin.scheme() == parsed.scheme()
+                && origin.host_str().map(str::to_ascii_lowercase) == parsed.host_str().map(str::to_ascii_lowercase)
+                && origin.port_or_known_default() == parsed.port_or_known_default()
+        }).unwrap_or(false);
         let filtered: Vec<(String, String)> = headers.iter().filter(|(k, _)| {
-            !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length")
-                || k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")) && host != first_host)
+            !((k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length"))
+                || (!same_origin && (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))))
         }).cloned().collect();
+        // ureq 2.12.1 Request::timeout is an overall deadline including reading the response body.
         let result = with_headers(agent.get(&cur).timeout(remaining), &filtered).set("Range", range).call();
         let response = match result {
             Ok(response) => response,
@@ -375,9 +383,13 @@ fn get_following_redirects(
         };
         let code = response.status();
         if !matches!(code, 301 | 302 | 303 | 307 | 308) { return Ok((response, cur)); }
-        if hop == max_hops { break; }
         let location = match response.header("Location") { Some(value) => value, None => return Err(redirect_error("redirect response missing Location")) };
-        cur = resolve_redirect(&cur, location).ok_or_else(|| redirect_error("unsupported redirect URL"))?;
+        let next = resolve_redirect(&cur, location).ok_or_else(|| redirect_error("unsupported redirect URL"))?;
+        if visited.contains(&url::Url::parse(&next).map_err(|_| redirect_error("unsupported redirect URL"))?.to_string()) {
+            return Err(redirect_error("redirect loop"));
+        }
+        if hop == max_hops { break; }
+        cur = next;
     }
     Err(redirect_error("maximum redirect hops exceeded"))
 }
@@ -1954,6 +1966,41 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert!(!request.contains("cookie:"), "{request}");
     }
     #[test]
+    fn redirect_same_host_different_port_drops_credentials() {
+        let (target, seen) = target_server("", "");
+        let host_port = target.strip_prefix("http://127.0.0.1:").unwrap().split('/').next().unwrap();
+        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{host_port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let headers = vec![("Authorization".into(), "secret".into()), ("Cookie".into(), "a=b".into()), ("User-Agent".into(), "fixture-agent".into())];
+        let _ = get_following_redirects(&format!("{base}/start"), &headers, "bytes=0-0", 5).unwrap();
+        let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(!request.contains("authorization:"), "{request}");
+        assert!(!request.contains("cookie:"), "{request}");
+        assert!(request.contains("user-agent: fixture-agent"), "{request}");
+        assert!(request.contains("range: bytes=0-0"), "{request}");
+    }
+
+    #[test]
+    fn redirect_to_self_is_detected_before_hop_limit() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0)); let server_hits = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0; 4096]; let _ = stream.read(&mut buf);
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let path = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                let destination = if path == "/start" { "/self" } else { "/self" };
+                let reply = format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}{destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let error = get_following_redirects(&format!("http://{addr}/start"), &[], "bytes=0-0", 5).unwrap_err();
+        assert!(format!("{error}").contains("redirect loop"));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn without_the_headers_the_target_answers_403() {
         let (target, _) = target_server("", "");
         match get_following_redirects(&target, &[], "bytes=0-0", 0) {
@@ -2134,7 +2181,7 @@ EOF"#);
         r.core.streams.tuning.lock().unwrap().max_attempts = 1;
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(job.state.lock().unwrap().reason.as_deref(), Some("length_probe_failed"));
     }
 
