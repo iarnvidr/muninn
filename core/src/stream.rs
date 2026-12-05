@@ -2878,6 +2878,26 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         format!("http://{addr}")
     }
 
+    fn redirect_server_recording(reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saved = seen.clone();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *saved.lock().unwrap() = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
     fn target_server(
         expected_host: &str,
         expected_path: &str,
@@ -2964,14 +2984,13 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
     #[test]
     fn redirect_cookie_provider_sets_cookie_only_on_target_hop() {
         let (target, seen) = target_server("", "", true);
-        let base = redirect_server(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
-        let target_host = url::Url::parse(&target)
-            .unwrap()
-            .host_str()
-            .unwrap()
-            .to_owned();
+        let (base, redirect_seen) = redirect_server_recording(format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let target_url = url::Url::parse(&target).unwrap();
+        let target_host = target_url.host_str().unwrap().to_owned();
+        let target_port = target_url.port_or_known_default().unwrap();
         let provider = |url: &str| {
-            (url::Url::parse(url).ok()?.host_str()? == target_host)
+            let url = url::Url::parse(url).ok()?;
+            (url.host_str()? == target_host && url.port_or_known_default()? == target_port)
                 .then(|| "SID=fixture".to_owned())
         };
         let (response, _) = get_following_redirects(
@@ -2985,10 +3004,8 @@ printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000
         assert_eq!(response.status(), 206);
         let request = seen.lock().unwrap().join("\n").to_ascii_lowercase();
         assert!(request.contains("cookie: sid=fixture"), "{request}");
-        assert!(
-            !request.contains("cookie:"),
-            "first-hop request unexpectedly contained a cookie: {request}"
-        );
+        let first_hop = redirect_seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(!first_hop.contains("cookie:"), "{first_hop}");
     }
 
     #[test]
