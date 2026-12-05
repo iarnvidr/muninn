@@ -26,25 +26,23 @@ internet.
    mkdir -p "$HOME/Library/Application Support/Muninn" && umask 077 && openssl rand -hex 32 > "$HOME/Library/Application Support/Muninn/desktop-remote-token"
    ```
 
-2. Configure the desktop app's persistent launch agent environment (not just
-a temporary shell export) with these keys. Substitute the current Tailscale
-IPv4 address for `<desktop-tailnet-IP>`; the listener requires a nonzero port
-and a Tailscale bind address. Port 47875 is an example fixed port.
+2. Set the desktop app's launch environment in Terminal. Substitute the
+current Tailscale IPv4 address for `<desktop-tailnet-IP>`; the listener requires
+a nonzero port and a Tailscale bind address. Port 47875 is an example fixed
+port. Quote the token path, replacing `<you>` with your macOS username:
 
-   ```text
-   MUNINN_DESKTOP_REMOTE=bridge
-   MUNINN_DESKTOP_REMOTE_BIND=<desktop-tailnet-IP>:47875
-   MUNINN_DESKTOP_REMOTE_HOST=<desktop-tailnet-IP>:47875
-   MUNINN_DESKTOP_REMOTE_TOKEN_FILE=/Users/<you>/Library/Application Support/Muninn/desktop-remote-token
+   ```sh
+   launchctl setenv MUNINN_DESKTOP_REMOTE bridge
+   launchctl setenv MUNINN_DESKTOP_REMOTE_BIND <desktop-tailnet-IP>:47875
+   launchctl setenv MUNINN_DESKTOP_REMOTE_HOST <desktop-tailnet-IP>:47875
+   launchctl setenv MUNINN_DESKTOP_REMOTE_TOKEN_FILE "/Users/<you>/Library/Application Support/Muninn/desktop-remote-token"
    ```
 
-   The token-file setting must be the absolute path shown above, with `<you>`
-   replaced by your macOS username.
-
-   Save the following as `~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
+   These settings last until logout or reboot. To persist them across logins,
+   use this LaunchAgent option instead; it runs the same commands at each login
+   (`RunAtLoad`). Save as `~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
    Replace the address and username placeholders with your values; these settings
-   contain no secrets. This single agent sets all four variables. Quoting preserves
-   spaces in the token path.
+   contain no secrets.
 
    ```xml
    <?xml version="1.0" encoding="UTF-8"?>
@@ -64,9 +62,7 @@ and a Tailscale bind address. Port 47875 is an example fixed port.
 
    Load it with `launchctl load ~/Library/LaunchAgents/io.muninn.desktop-remote-env.plist`.
    Verify each setting with `launchctl getenv NAME`, substituting each variable
-   name. This agent sets the user launchd environment; it does not launch or
-   restart Muninn. Quit Muninn completely and reopen it from the Dock or Finder
-   (not from a shell), so it inherits that environment.
+   name. Quit Muninn completely, then reopen it from Finder or the Dock.
 
 3. Configure the gateway deployment with:
 
@@ -132,7 +128,9 @@ Use an authorized account and capture evidence for each step:
 2. Open **Home**. Screenshot the feed and enough visible items to identify it.
 3. Open **Subscriptions**. Screenshot the feed and its visible items.
 4. Search for a known title. Screenshot the query and matching result.
-5. Tap a video and confirm it plays through the gateway. Screenshot the player
-   playing, without exposing session or secret data.
-6. Confirm that video appears in **Library**. Screenshot the Library entry and
-   completion/status indicator.
+5. To add the video to **Library**, use **Search Muninn** to find its title,
+   then enter its YouTube or TikTok URL in **Add a video** and press **Download**.
+   Wait for the download to complete; playing a video from Home or Subscriptions
+   alone does not add it to Library.
+6. Open **Library** and confirm the video appears with its completion/status
+   indicator. Screenshot the Library entry.
