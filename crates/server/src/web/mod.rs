@@ -24,8 +24,13 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod desktop;
 mod playback;
 mod projection;
+
+#[cfg(target_os = "macos")]
+pub(crate) use desktop::DesktopRemote;
 
 const SESSION_TTL: Duration = Duration::from_secs(86_400);
 const MAX_SESSIONS: usize = 32;
@@ -262,7 +267,7 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
     let authelia_ok = req.uri().path() == "/health"
         || state.config.authelia.is_none()
         || authelia_authorized(&req, &state.config);
-    let mut response = if !valid || !authelia_ok {
+    let response = if !valid || !authelia_ok {
         error(
             StatusCode::FORBIDDEN,
             "request origin or trusted identity not allowed",
@@ -270,6 +275,10 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
     } else {
         next.run(req).await
     };
+    harden(response)
+}
+
+fn harden(mut response: Response) -> Response {
     let headers = response.headers_mut();
     for name in [
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -292,7 +301,7 @@ async fn boundary(State(state): State<App>, req: Request, next: Next) -> Respons
 
 pub fn router(core: Arc<Core>, config: Config) -> Router {
     let state = Arc::new(WebState {
-        inner: muninn_server::router(core.clone()),
+        inner: crate::router(core.clone()),
         core,
         config,
         sessions: Mutex::new(Sessions {
@@ -507,6 +516,22 @@ async fn logout(State(state): State<App>, req: Request) -> Response {
 }
 
 fn allowed(method: &Method, path: &str) -> bool {
+    match path {
+        "/api/library" => matches!(*method, Method::GET | Method::HEAD),
+        "/api/search" | "/api/ingest/playback" => *method == Method::POST,
+        _ if path.starts_with("/api/watch/") => playback::route(method, path).is_some(),
+        _ if path.starts_with("/api/video/") => {
+            matches!(*method, Method::GET | Method::HEAD)
+                && path
+                    .strip_prefix("/api/video/")
+                    .is_some_and(muninn_core::util::valid_video_id)
+        }
+        _ => common_allowed(method, path),
+    }
+}
+
+// Only the routes intentionally shared with the desktop bridge belong here.
+fn common_allowed(method: &Method, path: &str) -> bool {
     let read = matches!(*method, Method::GET | Method::HEAD);
     if !path.starts_with('/') || path.starts_with("//") {
         return false;
@@ -518,11 +543,7 @@ fn allowed(method: &Method, path: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
     };
     match parts.as_slice() {
-        ["api", "entries" | "feeds" | "jobs" | "tools" | "library"] => read,
-        ["api", "search"] => *method == Method::POST,
-        ["api", "video", video] => read && muninn_core::util::valid_video_id(video),
-        ["api", "watch", ..] => playback::route(method, path).is_some(),
-        ["api", "ingest", "playback"] => *method == Method::POST,
+        ["api", "entries" | "feeds" | "jobs" | "tools"] => read,
         ["api", "entries" | "feeds", entry] => read && id(entry),
         ["api", "cache"] => *method == Method::POST,
         ["api", "entries", entry, "retry" | "cancel" | "promote"] => {
@@ -552,18 +573,8 @@ async fn bridge(State(state): State<App>, mut req: Request) -> Response {
     {
         return error(StatusCode::BAD_REQUEST, "URL credentials are not accepted");
     }
-    if let Some(id) = req.uri().path().strip_prefix("/media/") {
-        match state.core.video.get_entry(id) {
-            Ok(Some(entry)) if entry.is_complete() => (),
-            Ok(Some(_)) => {
-                return error(
-                    StatusCode::CONFLICT,
-                    "wait for the server download to complete",
-                )
-            }
-            Ok(None) => return error(StatusCode::NOT_FOUND, "entry not found"),
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "could not read entry"),
-        }
+    if let Some(rejection) = incomplete_media(&state.core, req.uri().path()) {
+        return rejection;
     }
     if req.method() == Method::POST {
         let (parts, body) = req.into_parts();
@@ -608,6 +619,23 @@ async fn forward(state: &WebState, mut req: Request) -> Response {
         .oneshot(req)
         .await
         .unwrap_or_else(|never| match never {})
+}
+
+// Both remote adapters serve only complete downloads, not local HLS or feeder URLs.
+fn incomplete_media(core: &Core, path: &str) -> Option<Response> {
+    let id = path.strip_prefix("/media/")?;
+    match core.video.get_entry(id) {
+        Ok(Some(entry)) if entry.is_complete() => None,
+        Ok(Some(_)) => Some(error(
+            StatusCode::CONFLICT,
+            "wait for the server download to complete",
+        )),
+        Ok(None) => Some(error(StatusCode::NOT_FOUND, "entry not found")),
+        Err(_) => Some(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read entry",
+        )),
+    }
 }
 
 #[cfg(test)]

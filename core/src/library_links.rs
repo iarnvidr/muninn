@@ -1,4 +1,9 @@
 //! Durable library references, independent of media files and browser tabs.
+use crate::bridge::{PageDatabases, PageRead};
+use crate::content::PageItemBlob;
+use crate::rules::VideoFacts;
+use crate::videodb::VideoDb;
+use crate::views::PageEntry;
 use crate::{Core, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,9 +29,25 @@ pub struct LibraryLink {
     pub title: Option<String>,
     pub added_at: i64,
 }
+struct PageLibraryLink {
+    id: String,
+    link: LibraryLink,
+    item: Option<PageItemBlob>,
+}
+
+struct LibraryPageData {
+    entries: Vec<(PageEntry, bool)>,
+    links: Vec<PageLibraryLink>,
+    has_more: bool,
+}
+
 impl Core {
     fn library_links(&self) -> Result<BTreeMap<String, LibraryLink>> {
-        self.video
+        Self::library_links_in(&self.video)
+    }
+
+    fn library_links_in(video: &VideoDb) -> Result<BTreeMap<String, LibraryLink>> {
+        video
             .kv_get("library-links")?
             .map(|s| serde_json::from_str(&s).map_err(Error::from))
             .unwrap_or_else(|| Ok(BTreeMap::new()))
@@ -118,6 +139,85 @@ impl Core {
         Ok(json!({"ok":true,"video_id":id}))
     }
 
+    pub fn library_page_view(
+        &self,
+        page: &PageRead<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool)> {
+        let LibraryPageData {
+            entries,
+            links,
+            has_more,
+        } = page.read(|db| self.library_page_data(db, limit, offset))?;
+        let mut result = Vec::with_capacity(entries.len() + links.len());
+        for (entry, saved) in entries {
+            let mut view = entry.render(self, page)?;
+            view["saved_link"] = json!(saved);
+            result.push(view);
+        }
+        for PageLibraryLink { id, link, item } in links {
+            let facts = Self::page_facts(&id, item, page)?;
+            result.push(Self::library_link_view(&id, link, facts));
+        }
+        Ok((result, has_more))
+    }
+
+    fn library_page_data(
+        &self,
+        db: &PageDatabases<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<LibraryPageData> {
+        let links = Self::library_links_in(db.video)?;
+        let (rows, mut has_more) = db.video.bridge_entries_page(limit, offset)?;
+        let entries: Vec<_> = self
+            .page_entries(db, rows)?
+            .into_iter()
+            .map(|entry| {
+                let saved = links.contains_key(entry.video_id());
+                (entry, saved)
+            })
+            .collect();
+        let mut saved_links = Vec::new();
+        if !has_more && !links.is_empty() {
+            let mut skip = if entries.is_empty() && offset > 0 {
+                offset.saturating_sub(db.video.entry_count()? as usize)
+            } else {
+                0
+            };
+            // Saved-only links follow cached entries. The first eligible link
+            // past the page establishes has_more without any item lookup.
+            for (id, link) in links {
+                db.check_budget()?;
+                if db.video.has_video_entry(&id)? {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if entries.len() + saved_links.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                let item = db.item_blob(&id, self.now())?;
+                saved_links.push(PageLibraryLink { id, link, item });
+            }
+        }
+        Ok(LibraryPageData {
+            entries,
+            links: saved_links,
+            has_more,
+        })
+    }
+
+    fn library_link_view(id: &str, link: LibraryLink, facts: VideoFacts) -> Value {
+        json!({"id":format!("link:{id}"),"video_id":id,"title":facts.title.or(link.title),"channel":facts.channel,"duration_seconds":facts.duration_seconds,
+            "state":"link","status":"link","origin":"link","protected":false,"saved_link":true,"size_bytes":0,"progress":0,"variant":null,
+            "created_at":link.added_at,"last_access_at":link.added_at,"thumb_url":format!("/thumb/{id}")})
+    }
+
     pub fn library_view(&self) -> Result<Vec<Value>> {
         let mut entries = self.entries_view(None)?;
         let links = self.library_links()?;
@@ -137,9 +237,7 @@ impl Core {
                 continue;
             }
             let facts = self.facts_for(&id);
-            entries.push(json!({"id":format!("link:{id}"),"video_id":id,"title":facts.title.or(link.title),"channel":facts.channel,"duration_seconds":facts.duration_seconds,
-                "state":"link","status":"link","origin":"link","protected":false,"saved_link":true,"size_bytes":0,"progress":0,"variant":null,
-                "created_at":link.added_at,"last_access_at":link.added_at,"thumb_url":format!("/thumb/{id}")}));
+            entries.push(Self::library_link_view(&id, link, facts));
         }
         Ok(entries)
     }
