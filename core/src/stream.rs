@@ -574,18 +574,15 @@ pub fn probe_len_detail(
     url: &str,
     headers: &[(String, String)],
 ) -> std::result::Result<u64, ProbeError> {
-    probe_len_detail_with_cookies(url, headers, None)
+    probe_len_detail_with_cookies(url, headers, None, system_now_seconds())
 }
 
 pub fn probe_len_detail_with_cookies(
     url: &str,
     headers: &[(String, String)],
     cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
+    now_seconds: i64,
 ) -> std::result::Result<u64, ProbeError> {
-    let now_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
     let provider = |hop: &str| {
         cookies.and_then(|cookies| crate::youtube_session::cookie_header_for(cookies, hop, now_seconds))
     };
@@ -625,6 +622,13 @@ pub fn probe_len_detail_with_cookies(
         })
 }
 
+fn system_now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 fn is_stale_probe_url(error: &ProbeError) -> bool {
     error.status == Some(403)
 }
@@ -643,10 +647,22 @@ pub fn pump_range(
 ) -> std::result::Result<(), String> {
     let mut pos = start;
     let mut failures = 0;
+    let now_seconds = system_now_seconds();
+    let cookie_provider = |hop: &str| {
+        source.cookies.as_deref().and_then(|cookies| {
+            crate::youtube_session::cookie_header_for(cookies, hop, now_seconds)
+        })
+    };
     while pos <= end {
         let chunk_end = (pos + CHUNK - 1).min(end);
         let range = format!("bytes={pos}-{chunk_end}");
-        let resp = match get_following_redirects(&source.url, &source.headers, &range, 5, None)
+        let resp = match get_following_redirects(
+            &source.url,
+            &source.headers,
+            &range,
+            5,
+            Some(&cookie_provider),
+        )
             .map(|(response, _)| response)
         {
             Ok(r) => r,
@@ -1563,10 +1579,15 @@ impl Core {
         let mut current = st.clone();
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
-            match probe_len_detail_with_cookies(&current.url, &current.headers, None) {
+            match probe_len_detail_with_cookies(
+                &current.url,
+                &current.headers,
+                current.cookies.as_deref(),
+                self.now().div_euclid(1000),
+            ) {
                 Ok(len) => return Ok(len),
                 Err(e) if is_stale_probe_url(&e) => {
-                    self.record_probe_403(job, n, false, &current);
+                    self.record_probe_403(job, n, false, &current, current.cookies.as_deref());
                     if refreshed.is_none() {
                         let fresh = self
                             .resolve_streams(job, selector, cancel, tuning)
@@ -1595,11 +1616,16 @@ impl Core {
                                 "stream URL refresh returned no matching stream after HTTP 403",
                             )
                         })?;
-                    match probe_len_detail_with_cookies(&current.url, &current.headers, None) {
+                    match probe_len_detail_with_cookies(
+                        &current.url,
+                        &current.headers,
+                        current.cookies.as_deref(),
+                        self.now().div_euclid(1000),
+                    ) {
                         Ok(len) => return Ok(len),
                         Err(e) => {
                             if is_stale_probe_url(&e) {
-                                self.record_probe_403(job, n, true, &current);
+                                self.record_probe_403(job, n, true, &current, current.cookies.as_deref());
                             }
                             return Err(Failure::new(
                                 FailureReason::LengthProbeFailed,
@@ -1638,6 +1664,7 @@ impl Core {
         probe_index: u32,
         refreshed: bool,
         stream: &ResolvedStream,
+        cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
     ) {
         let host = stream
             .url
@@ -1646,6 +1673,15 @@ impl Core {
             .unwrap_or("");
         let host = host.rsplit_once('@').map(|(_, host)| host).unwrap_or(host);
         let host = host.split(':').next().unwrap_or(host);
+        let sent_jar_header = cookies
+            .and_then(|jar| {
+                crate::youtube_session::cookie_header_for(
+                    jar,
+                    &stream.url,
+                    self.now().div_euclid(1000),
+                )
+            })
+            .is_some();
         let headers: Vec<String> = stream
             .headers
             .iter()
@@ -1653,7 +1689,7 @@ impl Core {
             .collect();
         self.stream_event("warn", "source.probe_403", job, json!({
             "probe_index":probe_index, "refreshed":refreshed, "header_names":headers,
-            "range_present":true, "sent_jar_header":stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
+            "range_present":true, "sent_jar_header":sent_jar_header || stream.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("cookie")),
             "request_host":host, "protocol":stream.protocol, "ext":null,
             "format_id":stream.format_id, "has_clen":stream.has_clen
         }));
