@@ -238,15 +238,19 @@ async fn complete_mp4_tail_first_and_late_seek_match_disk() {
             )
             .await
             .unwrap();
-        let (head, initial) = tokio::time::timeout(
-            Duration::from_secs(30),
-            read_response(&mut stream, false),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(head.starts_with(if range == "bytes=" { "HTTP/1.1 200" } else { "HTTP/1.1 206" }));
-        assert!(head.to_ascii_lowercase().contains(&format!("content-length: {}", end - start)));
+        let (head, initial) =
+            tokio::time::timeout(Duration::from_secs(30), read_response(&mut stream, false))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(head.starts_with(if range == "bytes=" {
+            "HTTP/1.1 200"
+        } else {
+            "HTTP/1.1 206"
+        }));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains(&format!("content-length: {}", end - start)));
         let length = end - start;
         let mut body = initial;
         while body.len() < length {
