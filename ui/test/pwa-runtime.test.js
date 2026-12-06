@@ -18,7 +18,7 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,sourceResponse=new Response('',{status:404})}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,watchRequest=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,sourceResponse=new Response('',{status:404})}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const picker=get('#source-picker');
@@ -86,7 +86,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       }
       if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
       if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
-      if(url.startsWith('/api/watch/')){const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
+      if(url.startsWith('/api/watch/')){if(watchRequest)return watchRequest(url,options);const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
       if(url==='/api/ingest/playback'&&options.method==='POST')return Response.json({ok:true});
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
       if(url.startsWith('/desktop/api/feeds/')){
@@ -226,6 +226,18 @@ test('watch polling assigns the HLS source only once ready',async()=>{
   await h.flush();
   assert.equal(h.hlsInstances[0].url,'/api/watch/aBcD_efg-12/playlist.m3u8');
   assert.equal(h.requests.filter(r=>r.url==='/api/watch/aBcD_efg-12').length,4);
+});
+test('cancelled watch request errors are silent while current watch failures are visible',async()=>{
+  let rejectFirst;
+  const h=await app({watchRequest:(url,options)=>options.method==='POST'?new Promise((resolve,reject)=>{rejectFirst=reject;}):Response.json({playback:{ready:true,url:'/media/aBcD_efg-12'}})});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  await h.get('#close-player').emit('click');
+  const aborted=Object.assign(new Error('aborted'),{name:'AbortError'});rejectFirst(aborted);
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  const current=await app({watchRequest:()=>Promise.reject(new Error('current watch failed'))});
+  await current.find('Watch').emit('click');await current.flush();
+  assert.match(current.get('#notice').textContent,/current watch failed/);
 });
 test('terminal watch failure is visible and never assigns its URL',async()=>{
   const h=await app({watchResponses:[{playback:{state:'failed',url:'/media/aBcD_efg-12'}}]});

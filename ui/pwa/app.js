@@ -168,7 +168,10 @@
     stopPlayer();
     const controller=new AbortController();state.watchController=controller;
     const player=$('#player'), id=encodeURIComponent(videoId);
-    const status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
+    let status;
+    try{status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});}
+    catch(error){if(controller.signal.aborted||state.watchController!==controller)return;throw error;}
+    if(controller.signal.aborted||state.watchController!==controller)return;
     let playback=status.playback||status;
     const readWatchMetadata=value=>{
       const details=value.playback||value;
