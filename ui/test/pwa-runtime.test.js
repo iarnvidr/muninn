@@ -189,6 +189,24 @@ test('late More failure cannot replace a newer capture or its notice',async()=>{
   assert.ok(!h.get('#content').textContent?.includes('old More failure'));
   assert.ok(!h.get('#notice').textContent.includes('old More failure'));
 });
+test('flat latest feed captures render for Home and Subscriptions with empty and 404 states',async()=>{
+  const h=await app({snapshots:{home:{id:41,kind:'home',captured_at:'2025-03-04T05:06:07Z',source_title:'Real Home',stale:true,items:[{video_id:'aBcD_efg-12',title:'Flat Home'}]},subscriptions:{id:42,kind:'subscriptions',captured_at:1741064767,source_title:'Real Subs',stale:false,items:[{video_id:'B_video-1234',title:'Flat Subs'}]}}});
+  await view(h,'home');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='Flat Home'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Source: Real Home'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Stale capture'));
+  assert.ok(rendered(h).some(e=>e.textContent.includes('2025-03-04')));
+  await view(h,'subscriptions');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='Flat Subs'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Captured: 1741064767'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Latest capture'));
+  const empty=await app({snapshots:{home:{id:43,kind:'home',items:[]}}});
+  await view(empty,'home');await empty.flush();
+  assert.ok(rendered(empty).some(e=>e.textContent.startsWith('No items in this capture.')));
+  const missing=await app({snapshots:{home:new Response('',{status:404})}});
+  await view(missing,'home');await missing.flush();
+  assert.ok(rendered(missing).some(e=>e.textContent.startsWith('No Home capture is available.')));
+});
 test('snapshot no-capture is distinct from unreachable source',async()=>{
   const empty=await app({snapshots:{home:{snapshot:null}}});
   await empty.tabs.find(t=>t.dataset.view==='home').emit('click');await empty.flush();
