@@ -5,6 +5,25 @@ const M=require('../pwa/model.js');
 const dir=path.join(__dirname,'../pwa');
 const file=name=>fs.readFileSync(path.join(dir,name),'utf8');
 const ID='aBcD_efg-12';
+test('desktop read builders allow only operation-specific paths and query parameters',()=>{
+  assert.deepEqual([M.desktopFeedsURL({limit:10,offset:2,kind:'search',source:'desktop'}),
+    M.desktopLatestFeedURL({limit:5,offset:0,kind:'home'}),M.desktopFeedURL('12',{limit:3,offset:1,kind:'home'}),
+    M.desktopLibraryURL({limit:8,offset:4,kind:'home'}),M.desktopSearchURL({limit:9,offset:2,kind:'search'})],
+  ['/desktop/feeds?limit=10&offset=2','/desktop/feeds/latest?limit=5&offset=0',
+    '/desktop/feeds/12?limit=3&offset=1&kind=home','/desktop/library?limit=8&offset=4',
+    '/desktop/search?limit=9&offset=2&kind=search']);
+  for(const id of ['0','-1','1.2','01','../1','/api/session'])assert.equal(M.desktopFeedURL(id),null);
+  assert.equal(M.desktopFeedsURL({limit:'x',offset:-1,kind:'home',snapshot_id:4}),'/desktop/feeds');
+  assert.equal(M.desktopFeedsURL({limit:'0',offset:'12'}),'/desktop/feeds?limit=0&offset=12');
+  assert.equal(M.desktopLatestFeedURL({limit:'10',offset:'2'}),'/desktop/feeds/latest?limit=10&offset=2');
+  assert.equal(M.desktopCaptureTimestamp(1234),1234);assert.equal(M.desktopCaptureTimestamp('1234'),null);
+  assert.equal(M.desktopOffset(12),12);assert.equal(M.desktopOffset(-1),null);
+  assert.deepEqual(M.desktopSnapshot({id:1,video_id:ID,title:'x',captured_at:1234,offset:2,source:'evil',media:'/media/x'}),
+    {id:1,video_id:ID,title:'x',captured_at:1234,offset:2});
+  assert.equal(M.desktopArtwork({video_id:ID,artwork:'/desktop/thumb/'+ID}),'/desktop/thumb/'+ID);
+  for(const artwork of ['/desktop/thumb/tt_7668090902816017671','/desktop/thumb/wrongwrong1','https://evil.test/x','/thumb/'+ID,undefined])
+    assert.equal(M.desktopArtwork({video_id:ID,artwork}),null);
+});
 test('PWA accepts known YouTube video URL forms and strips tracking',()=>{
   for(const value of [ID,'https://www.youtube.com/watch?v='+ID+'&list=x','https://youtu.be/'+ID+'?si=secret',
     'https://m.youtube.com/shorts/'+ID,'https://www.youtube.com/live/'+ID])assert.equal(M.videoId(value),ID);

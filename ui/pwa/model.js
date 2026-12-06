@@ -85,7 +85,40 @@
     if (expected !== actual) throw new Error('Incomplete transfer. Nothing was saved; try again.');
     if (!/^(video|audio)\//i.test(type)) throw new Error('The server did not return a media file.');
   }
-  const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy};
+  // Desktop reads intentionally expose only the projected read-only snapshot surface.
+  const desktopQuery = (values, allowed = ['limit', 'offset']) => {
+    const query = new URLSearchParams();
+    for (const key of allowed) {
+      const value = values && values[key];
+      if (value !== undefined && (key === 'kind' ? /^[A-Za-z0-9_-]+$/.test(String(value)) : /^(0|[1-9]\d*)$/.test(String(value)))) query.set(key, String(value));
+    }
+    return query.toString();
+  };
+  const desktopURL = (path, values, allowed) => {
+    const query = desktopQuery(values, allowed);
+    return path + (query ? '?' + query : '');
+  };
+  const desktopFeedsURL = values => desktopURL('/desktop/feeds', values);
+  const desktopLatestFeedURL = values => desktopURL('/desktop/feeds/latest', values);
+  const desktopFeedURL = (id, values) => Number.isSafeInteger(Number(id)) && Number(id) > 0 && String(Number(id)) === String(id)
+    ? desktopURL('/desktop/feeds/' + id, values, ['limit', 'offset', 'kind']) : null;
+  const desktopLibraryURL = values => desktopURL('/desktop/library', values);
+  const desktopSearchURL = values => desktopURL('/desktop/search', values, ['limit', 'offset', 'kind']);
+  const desktopCaptureTimestamp = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const desktopOffset = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  function desktopSnapshot(entry) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    return {id: entry.id, video_id: validId(entry.video_id) ? entry.video_id : null,
+      title: typeof entry.title === 'string' ? entry.title : '',
+      captured_at: desktopCaptureTimestamp(entry.captured_at), offset: desktopOffset(entry.offset)};
+  }
+  function desktopArtwork(entry) {
+    if (!entry || !youtubeId(entry.video_id) || typeof entry.artwork !== 'string') return null;
+    return entry.artwork === '/desktop/thumb/' + entry.video_id ? entry.artwork : null;
+  }
+  const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy,
+    desktopFeedsURL,desktopLatestFeedURL,desktopFeedURL,desktopLibraryURL,desktopSearchURL,
+    desktopSnapshot,desktopCaptureTimestamp,desktopOffset,desktopArtwork};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.MuninnWebModel = api;
 })(typeof window === 'undefined' ? null : window);
