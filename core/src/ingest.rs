@@ -82,10 +82,10 @@ pub fn channel_snapshot_title(source_url: Option<&str>, items: &[Item]) -> Optio
     if let Some(id) = channel_id {
         if !id.starts_with("UC")
             || id.len() != 24
-            || items.iter().any(|item| {
+            || !items.iter().all(|item| {
                 item.channel_id
                     .as_deref()
-                    .is_some_and(|recorded| recorded != id)
+                    .is_some_and(|recorded| recorded == id)
             })
         {
             return None;
@@ -783,10 +783,15 @@ mod tests {
         );
         let mut no_ids = same_channel.clone();
         no_ids[0].channel_id = None;
-        assert_eq!(
-            channel_snapshot_title(Some(source), &no_ids).as_deref(),
-            Some("Example Studio")
-        );
+        assert!(channel_snapshot_title(Some(source), &no_ids).is_none());
+        let mut mixed = same_channel.clone();
+        mixed.push(Item {
+            video_id: "bbbbbbbbbbb".into(),
+            title: "Another upload".into(),
+            channel: Some("Example Studio".into()),
+            ..Item::default()
+        });
+        assert!(channel_snapshot_title(Some(source), &mixed).is_none());
         assert!(channel_snapshot_title(
             Some("https://example.test/channel/UCabcdefghijklmnopqrstuv"),
             &same_channel
