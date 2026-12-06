@@ -17,9 +17,11 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,sourceResponse=new Response('',{status:404})}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
+  const picker=get('#source-picker');
+  picker.children=[...['server','desktop'].map(source=>{const b=new Element('button');b.dataset.sourceChoice=source;b.textContent=source==='server'?'This server':'Desktop';return b;})];
   const siteButton=get('#pwa-toolbar-websites');
   siteButton.setAttribute('aria-pressed','false');
   siteButton.click=()=>{siteButton.clickCount=(siteButton.clickCount||0)+1;siteButton.setAttribute('aria-pressed','true');};
@@ -71,6 +73,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       if(!navigator.onLine)throw new Error('offline');
       if(url==='/browser/state')return browseProbe?
         Response.json({running:false,tabs:[],width:1280,height:800}):new Response('',{status:404});
+      if(url==='/api/sources')return typeof sourceResponse==='function'?sourceResponse():sourceResponse;
       if(url==='/api/session'){
         if(options.method==='DELETE')authed=false;
         if(options.method==='POST')authed=true;
@@ -383,4 +386,28 @@ test('normal tracked URL opens websites, explicit captured URL and offline start
     assert.equal(h.get('#pwa-toolbar-websites').clickCount||0,expected);
     if(!online)assert.equal(h.get('#browser-host').hidden,true);
   }
+});
+
+test('Desktop source picker requires an exact available response and resets unavailable choices',async()=>{
+  for(const response of [new Response('',{status:404}),new Response('',{status:401}),Response.json({source:'desktop',status:'other'})]) {
+    const h=await app({sourceResponse:response});
+    await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+    assert.equal(h.get('#source-picker').hidden,true);
+  }
+  const h=await app({sourceResponse:Response.json({source:'desktop',status:'available'})});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const picker=h.get('#source-picker'),desktop=picker.children.find(b=>b.dataset.sourceChoice==='desktop');
+  assert.equal(picker.hidden,false);
+  await desktop.emit('click');
+  assert.equal(desktop.getAttribute('aria-pressed'),'true');
+});
+test('Desktop source choice resets to This server when the source becomes unavailable',async()=>{
+  let available=true;
+  const h=await app({sourceResponse:()=>available?Response.json({source:'desktop',status:'available'}):Response.json({source:'desktop',status:'unavailable'})});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const desktop=h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='desktop');
+  await desktop.emit('click');
+  available=false;await h.get('#refresh').emit('click');await h.flush();
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='server').getAttribute('aria-pressed'),'true');
 });

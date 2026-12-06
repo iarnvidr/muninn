@@ -13,8 +13,9 @@
   // already supports Browse. Recover through a real protected capability probe.
   const clientProxy = document.querySelector('meta[name="muninn-client-proxy"]')?.content === 'enabled';
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
-  const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,snapshotKind:null,snapshotSource:null,snapshotError:null,
+  const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,snapshotKind:null,snapshotSource:null,snapshotError:null,sourceChoice:'server',
     transfer:null,playerURL:null,playing:null,watchController:null,epoch:0,refreshing:false};
+  let sourceProbeSequence=0, sourceProbePromise=null;
   let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, watchOffsetSeconds = null, watchSourceDuration = null, snapshotPageSequence = 0;
   function revealBrowse() {
     if(!$('#browser-host')) return false;
@@ -206,6 +207,21 @@
     const results=$('#search-results');results.replaceChildren();
     for(const item of result.items||[])results.append(button(item.title||item.id,()=>playWatch(item.id,item.title)));
   }
+  function updateSourcePicker() {
+    const group=$('#source-picker');
+    if(!group)return;
+    group.hidden=!(state.sourceAvailable&&['home','subscriptions'].includes(state.view));
+    for(const button of group.children){const selected=button.dataset.sourceChoice===state.sourceChoice;button.setAttribute('aria-pressed',String(selected));}
+  }
+  async function probeSource() {
+    if(sourceProbePromise)return sourceProbePromise;
+    const sequence=++sourceProbeSequence;
+    if(!navigator.onLine){state.sourceAvailable=false;state.sourceChoice='server';updateSourcePicker();return;}
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);
+    sourceProbePromise=(async()=>{let available=false;try{const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});if(response.status===200&&response.headers.get('content-type')?.includes('application/json')){const data=await response.json();available=Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';}}catch{}finally{clearTimeout(timer);if(sequence===sourceProbeSequence){state.sourceAvailable=available;if(!available)state.sourceChoice='server';updateSourcePicker();}sourceProbePromise=null;}})();
+    return sourceProbePromise;
+  }
+  for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{state.sourceChoice=button.dataset.sourceChoice;updateSourcePicker();});
   function render() {
     for(const tab of document.querySelectorAll('[data-view]')){
       const selected=tab.dataset.view===state.view;
@@ -215,6 +231,7 @@
       }
     }
     const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds',snapshotView=['home','subscriptions'].includes(state.view);
+    updateSourcePicker();
     $('#view-title').textContent=browsing?'Browse':device?'On this device':feeds?'Feeds':snapshotView?(state.view==='home'?'YouTube Home':'YouTube Subscriptions'):'Library';
     $('#view-hint').textContent=browsing?
       (clientProxy?'Browse the real providers on your device. Muninn captures through your configured private proxy.':'Explore YouTube and TikTok through Muninn’s private server browser, not an embedded video player.'):
@@ -318,6 +335,7 @@
         await api('/api/session');
         setConnection(true);
         const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
+        await probeSource();
         if(epoch!==state.epoch)return;
         state.entries=entries;state.feeds=feeds;setConnection(true);
       }else setConnection(false);
