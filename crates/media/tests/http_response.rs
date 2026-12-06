@@ -4,7 +4,7 @@ use tokio::{io::AsyncReadExt, net::TcpStream};
 pub async fn read_response(
     stream: &mut TcpStream,
     head_only: bool,
-) -> io::Result<(String, Vec<u8>)> {
+) -> io::Result<(String, Vec<u8>, Vec<u8>)> {
     let mut response = Vec::new();
     while !response.windows(4).any(|window| window == b"\r\n\r\n") {
         let mut buffer = [0; 4096];
@@ -43,6 +43,6 @@ pub async fn read_response(
         }
         body.extend_from_slice(&buffer[..count]);
     }
-    body.truncate(length);
-    Ok((head, body))
+    let surplus = body.split_off(length);
+    Ok((head, body, surplus))
 }

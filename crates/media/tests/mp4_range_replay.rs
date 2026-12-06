@@ -238,7 +238,7 @@ async fn complete_mp4_tail_first_and_late_seek_match_disk() {
             )
             .await
             .unwrap();
-        let (head, initial) =
+        let (head, initial, surplus) =
             tokio::time::timeout(Duration::from_secs(30), read_response(&mut stream, false))
                 .await
                 .unwrap()
@@ -253,6 +253,7 @@ async fn complete_mp4_tail_first_and_late_seek_match_disk() {
             .contains(&format!("content-length: {}", end - start)));
         let length = end - start;
         let mut body = initial;
+        body.extend_from_slice(&surplus);
         while body.len() < length {
             let mut chunk = [0; 4096];
             let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk))
@@ -281,15 +282,23 @@ async fn complete_mp4_head_does_not_poison_reused_connection() {
         axum::serve(listener, app).await.unwrap();
     });
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(format!("HEAD /media HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /media HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let (head, head_body) =
+    stream
+        .write_all(b"HEAD /media HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, head_body, head_surplus) =
         tokio::time::timeout(Duration::from_secs(30), read_response(&mut stream, true))
             .await
             .unwrap()
             .unwrap();
     assert!(head.starts_with("HTTP/1.1 200"));
     assert!(head_body.is_empty());
-    let (get_head, get_body) =
+    assert!(head_surplus.is_empty());
+    stream
+        .write_all(b"GET /media HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let (get_head, get_body, get_surplus) =
         tokio::time::timeout(Duration::from_secs(30), read_response(&mut stream, false))
             .await
             .unwrap()
@@ -299,4 +308,5 @@ async fn complete_mp4_head_does_not_poison_reused_connection() {
         .to_ascii_lowercase()
         .contains(&format!("content-length: {}", bytes.len())));
     assert_eq!(get_body, bytes);
+    assert!(get_surplus.is_empty());
 }

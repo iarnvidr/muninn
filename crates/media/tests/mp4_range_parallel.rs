@@ -130,12 +130,13 @@ async fn parallel_ranges_complete_while_another_body_is_unread() {
     );
 
     fast.write_all(b"GET /media HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-199\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
-    let (head, initial_body) = tokio::time::timeout(DEADLINE, read_response(&mut fast, false))
+    let (head, initial_body, surplus) = tokio::time::timeout(DEADLINE, read_response(&mut fast, false))
         .await
         .unwrap()
         .unwrap();
     assert_range(&head, 100, 199, bytes.len());
     assert_eq!(initial_body, bytes[100..200]);
+    assert!(surplus.is_empty());
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(received, bytes[..received.len()]);
