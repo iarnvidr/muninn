@@ -13,8 +13,8 @@
   // already supports Browse. Recover through a real protected capability probe.
   const clientProxy = document.querySelector('meta[name="muninn-client-proxy"]')?.content === 'enabled';
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
-  const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,snapshotKind:null,snapshotSource:null,snapshotError:null,sourceChoice:'server',
-    transfer:null,playerURL:null,playing:null,watchController:null,epoch:0,refreshing:false};
+  const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,sourceChoice:'server',
+    transfer:null,playerURL:null,playingDeviceId:null,watchController:null,epoch:0,refreshing:null};
   let sourceProbeSequence=0, sourceProbePromise=null;
   let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, watchOffsetSeconds = null, watchSourceDuration = null, snapshotPageSequence = 0;
   function revealBrowse() {
@@ -66,12 +66,12 @@
   const notice = (text, bad=false) => { $('#notice').textContent=text; $('#notice').classList.toggle('error',bad); };
   const el = (tag, text, className) => { const n=document.createElement(tag); if(text!==undefined)n.textContent=text; if(className)n.className=className; return n; };
   const button = (text, action) => { const n=el('button',text); n.type='button'; n.addEventListener('click',()=>Promise.resolve().then(action).catch(e=>notice(e.message,true))); return n; };
-  async function api(path, {method='GET',body,signal}={}) {
+  async function api(path, {method='GET',body,signal,isCurrent=()=>true}={}) {
     const response=await fetch(path,{method,credentials:'same-origin',cache:'no-store',signal,
       headers:{'X-Muninn-Client':'pwa',...(body?{'Content-Type':'application/json'}:{})},
       body:body?JSON.stringify(body):undefined});
     const value=await response.json();
-    if(!response.ok){if(response.status===401&&path==='/api/session')setConnection(false);throw new Error(value.error||'Server request failed.');}
+    if(!response.ok){if(response.status===401&&path==='/api/session'&&isCurrent())setConnection(false);throw new Error(value.error||'Server request failed.');}
     return value;
   }
   function setConnection(signedIn) {
@@ -82,16 +82,17 @@
     $('#queue-panel').hidden=!signedIn||state.view!=='server';
   }
   function stopPlayer() {
-    const player=$('#player');player.pause();player.removeAttribute('src');player.load();
+    state.playingDeviceId=null;watchVideoId=null;
+    const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
     if(state.playerURL)URL.revokeObjectURL(state.playerURL);
-    state.playerURL=null;state.playing=null;watchVideoId=null;watchOffsetSeconds=null;watchSourceDuration=null;state.watchController?.abort();state.watchController=null;$('#player-panel').hidden=true;
+    state.playerURL=null;watchOffsetSeconds=null;watchSourceDuration=null;state.watchController?.abort();state.watchController=null;$('#player-panel').hidden=true;
   }
   async function play(record) {
     const epoch=state.epoch,blob=await DB.get(record.id);
     if(epoch!==state.epoch)return;
     if(!blob){await loadDevice();throw new Error('This device copy is no longer available. Save it again from the server.');}
-    stopPlayer();state.playerURL=URL.createObjectURL(blob);state.playing=record.id;
+    stopPlayer();state.playerURL=URL.createObjectURL(blob);state.playingDeviceId=record.id;
     const player=$('#player');player.src=state.playerURL;$('#playing-title').textContent=record.title||record.video_id;
     $('#player-panel').hidden=false;
     player.onloadedmetadata=()=>{if(record.position_seconds>0&&record.position_seconds<player.duration)player.currentTime=record.position_seconds;};
@@ -106,9 +107,7 @@
       throw new Error('A completed server video and an active session are required.');
     stopPlayer();
     const player=$('#player');
-    player.onloadedmetadata=null;
     player.src='/media/'+encodeURIComponent(record.id);
-    state.playing=null;
     $('#playing-title').textContent=record.title||record.video_id;
     $('#player-panel').hidden=false;
     try{await player.play();}catch{notice('Video ready. Press Play to start streaming from your server.');}
@@ -124,11 +123,13 @@
   }
   // The PWA uses the same library-card structure and CSS classes as the desktop.
   // Only PWA-safe actions are exposed; no native shell or provider iframe.
-  function card(record, device=false) {
+  function card(record, device=false, desktop=false) {
     const article=el('article',undefined,'library-video-card');
     const cover=el('div',undefined,'library-card-image');
-    if(!device&&M.validId(record.video_id)) {
-      const img=el('img');img.src='/thumb/'+record.video_id;img.alt='';
+    const validVideo=M.validId(record.video_id);
+    const artwork=!device&&validVideo?(desktop?M.desktopArtwork(record):'/thumb/'+record.video_id):null;
+    if(artwork) {
+      const img=el('img');img.src=artwork;img.alt='';
       img.loading='lazy';img.addEventListener('error',()=>img.replaceWith(el('span','Video','pwa-empty-art')));
       cover.append(img);
     } else {
@@ -145,13 +146,13 @@
     if(record.error)info.append(el('p',record.error,'error'));
     const actions=el('div',undefined,'pwa-card-actions');
     const saved=state.device.find(d=>d.id===record.id);
-    if(!device&&M.validId(record.video_id))actions.append(button('Watch',()=>playWatch(record.video_id,record.title)));
+    if(!device&&validVideo)actions.append(button('Watch',()=>playWatch(record.video_id,record.title)));
     if(!device&&M.complete(record)&&!clientProxy)actions.append(button('Play from server',()=>playWatch(record.video_id,record.title)));
     if(!device&&M.complete(record)&&clientProxy&&!saved)actions.append(button('Save and play locally',()=>saveAndPlay(record)));
     if(device||saved)actions.append(button('Play local copy',()=>play(device?record:saved)));
     else if(M.complete(record))actions.append(button('Save to device',()=>saveDevice(record)));
     if(device)actions.append(button('Remove copy',async()=>{
-      if(state.playing===record.id)stopPlayer();await DB.remove(record.id);await loadDevice();render();
+      if(state.playingDeviceId===record.id)stopPlayer();await DB.remove(record.id);await loadDevice();render();
     }));
     if(!device&&['failed','canceled'].includes(record.status))actions.append(button('Retry download',async()=>{
       await api('/api/entries/'+encodeURIComponent(record.id)+'/retry',{method:'POST'});await refresh();
@@ -159,70 +160,111 @@
     if(!device&&['queued','downloading'].includes(record.status))actions.append(button('Cancel server download',async()=>{
       await api('/api/entries/'+encodeURIComponent(record.id)+'/cancel',{method:'POST'});await refresh();
     }));
-    if(!device&&!record.id)actions.append(button('Download on server',()=>queue(record.video_id,record.title)));
-    actions.append(button('Copy video URL',()=>copy(M.sourceURL(record.source_url)||M.videoURL(record.video_id))));
+    if(!device&&!record.id&&(!desktop||validVideo))actions.append(button('Download on server',()=>queue(record.video_id,desktop?undefined:record.title)));
+    if(!desktop||validVideo)actions.append(button('Copy video URL',()=>copy((!desktop&&M.sourceURL(record.source_url))||M.videoURL(record.video_id))));
     info.append(actions);article.append(info);return article;
+  }
+  function isCurrentWatch(controller) {
+    return state.watchController===controller&&!controller.signal.aborted;
   }
   async function playWatch(videoId,title) {
     stopPlayer();
     const controller=new AbortController();state.watchController=controller;
     const player=$('#player'), id=encodeURIComponent(videoId);
-    const status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
-    let playback=status.playback||status;
-    const readWatchMetadata=value=>{
-      const details=value.playback||value;
-      const offset=details.offset_seconds;
-      if(typeof offset==='number'&&Number.isFinite(offset)&&offset>=0)watchOffsetSeconds=offset;
-      const duration=details.duration_seconds??details.duration;
-      if(typeof duration==='number'&&Number.isFinite(duration)&&duration>=0)watchSourceDuration=duration;
-    };
-    readWatchMetadata(status);
-    const deadline=Date.now()+120000;
-    while(!controller.signal.aborted) {
-      const phase=playback.state||playback.phase;
-      if(playback.ready===true||phase==='ready')break;
-      if(['failed','error','canceled','cancelled'].includes(phase)||playback.error)throw new Error(playback.error||'Playback failed.');
-      if(Date.now()>=deadline)throw new Error('Playback is taking too long to become ready.');
-      await new Promise(resolve=>{const timer=setTimeout(resolve,1000);controller.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve();},{once:true});});
-      if(controller.signal.aborted)return;
-      const current=await api('/api/watch/'+id,{signal:controller.signal});playback=current.playback||current;readWatchMetadata(current);
-    }
-    if(controller.signal.aborted)return;
-    const url=playback.url||playback.url_path||status.playback_url;
-    if(!url)throw new Error('Playback is not ready yet.');
-    $('#playing-title').textContent=title||videoId;
-    $('#player-panel').hidden=false;state.playing=videoId;watchVideoId=videoId;
-    if(url.startsWith('/media/'))player.src=url;
-    else if(/\.m3u8(?:$|\?)/i.test(url)) {
-      if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
-      else if(window.Hls?.isSupported?.()) {const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;}
-      else throw new Error('This browser does not support HLS playback.');
-    } else player.src=url;
-    try{await player.play();}catch{notice('Video ready. Press Play to start playback.');}
-    if(!state.watchProgressListener){state.watchProgressListener=()=>{if(!watchVideoId)return;api('/api/ingest/playback',{method:'POST',body:{video_id:watchVideoId,position_seconds:Math.floor((watchOffsetSeconds||0)+(player.currentTime||0)),duration_seconds:watchSourceDuration??(Number.isFinite(player.duration)?Math.round(player.duration):null),paused:player.paused}}).catch(()=>{});};player.addEventListener('timeupdate',state.watchProgressListener);}
-    await refresh();
+    try{
+      const status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
+      if(!isCurrentWatch(controller))return;
+      let playback=status.playback||status;
+      const readWatchMetadata=value=>{
+        const details=value.playback||value;
+        const offset=details.offset_seconds;
+        if(typeof offset==='number'&&Number.isFinite(offset)&&offset>=0)watchOffsetSeconds=offset;
+        const duration=details.duration_seconds??details.duration;
+        if(typeof duration==='number'&&Number.isFinite(duration)&&duration>=0)watchSourceDuration=duration;
+      };
+      readWatchMetadata(status);
+      const deadline=Date.now()+120000;
+      while(true) {
+        const phase=playback.state||playback.phase;
+        if(playback.ready===true||phase==='ready')break;
+        if(['failed','error','canceled','cancelled'].includes(phase)||playback.error)throw new Error(playback.error||'Playback failed.');
+        if(Date.now()>=deadline)throw new Error('Playback is taking too long to become ready.');
+        await new Promise(resolve=>{const timer=setTimeout(resolve,1000);controller.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve();},{once:true});});
+        if(!isCurrentWatch(controller))return;
+        const current=await api('/api/watch/'+id,{signal:controller.signal});
+        if(!isCurrentWatch(controller))return;
+        playback=current.playback||current;readWatchMetadata(current);
+      }
+      const url=playback.url||playback.url_path||status.playback_url;
+      if(!url)throw new Error('Playback is not ready yet.');
+      $('#playing-title').textContent=title||videoId;
+      $('#player-panel').hidden=false;watchVideoId=videoId;
+      if(url.startsWith('/media/'))player.src=url;
+      else if(/\.m3u8(?:$|\?)/i.test(url)) {
+        if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
+        else if(window.Hls?.isSupported?.()) {const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;}
+        else throw new Error('This browser does not support HLS playback.');
+      } else player.src=url;
+      let autoplayBlocked=false;
+      try{await player.play();}catch{autoplayBlocked=true;}
+      if(!isCurrentWatch(controller))return;
+      if(autoplayBlocked)notice('Video ready. Press Play to start playback.');
+      if(!state.watchProgressListener){state.watchProgressListener=()=>{if(!watchVideoId)return;api('/api/ingest/playback',{method:'POST',body:{video_id:watchVideoId,position_seconds:Math.floor((watchOffsetSeconds||0)+(player.currentTime||0)),duration_seconds:watchSourceDuration??(Number.isFinite(player.duration)?Math.round(player.duration):null),paused:player.paused}}).catch(()=>{});};player.addEventListener('timeupdate',state.watchProgressListener);}
+      // Watch refreshes the server library without opening device storage.
+      await refresh({readDevice:false,watchController:controller});
+      if(!isCurrentWatch(controller))return;
+    }catch(error){if(isCurrentWatch(controller))notice(error.message,true);}
   }
   async function search(query) {
     const result=await api('/api/search',{method:'POST',body:{query,category:'videos'}});
     const results=$('#search-results');results.replaceChildren();
     for(const item of result.items||[])results.append(button(item.title||item.id,()=>playWatch(item.id,item.title)));
   }
+  const isSnapshotView = () => ['home','subscriptions'].includes(state.view);
   function updateSourcePicker() {
     const group=$('#source-picker');
     if(!group)return;
-    group.hidden=!(state.sourceAvailable&&['home','subscriptions'].includes(state.view));
+    group.hidden=!(state.sourceAvailable&&isSnapshotView());
     for(const button of group.children){const selected=button.dataset.sourceChoice===state.sourceChoice;button.setAttribute('aria-pressed',String(selected));}
   }
-  async function probeSource() {
-    if(!navigator.onLine){++sourceProbeSequence;state.sourceAvailable=false;state.sourceChoice='server';updateSourcePicker();return;}
-    if(sourceProbePromise)return sourceProbePromise;
-    const sequence=++sourceProbeSequence;
-    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);
-    sourceProbePromise=(async()=>{let available=false;try{const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});if(response.status===200&&response.headers.get('content-type')?.includes('application/json')){const data=await response.json();available=Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';}}catch{}finally{clearTimeout(timer);if(sequence===sourceProbeSequence){state.sourceAvailable=available;if(!available){++sourceProbeSequence;state.sourceChoice='server';}updateSourcePicker();}sourceProbePromise=null;}})();
-    return sourceProbePromise;
+  function setSourceAvailability(available) {
+    const fellBack=!available&&state.sourceChoice==='desktop';
+    state.sourceAvailable=available;
+    if(fellBack){state.sourceChoice='server';state.snapshot=null;}
+    updateSourcePicker();
+    // Clear the displayed capture now and load the server capture independently of Watch.
+    if(fellBack&&isSnapshotView())renderSnapshot();
   }
-  for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{state.sourceChoice=button.dataset.sourceChoice;updateSourcePicker();});
-  function render() {
+  async function probeSource(isCurrent=()=>true) {
+    if(!navigator.onLine){
+      ++sourceProbeSequence;sourceProbePromise=null;setSourceAvailability(false);return;
+    }
+    if(!sourceProbePromise){
+      const sequence=++sourceProbeSequence;
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);
+      sourceProbePromise=(async()=>{
+        try{
+          const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});
+          if(response.status!==200||!response.headers.get('content-type')?.includes('application/json'))return false;
+          const data=await response.json();
+          return Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';
+        }catch{return false;}
+      })().finally(()=>{
+        clearTimeout(timer);
+        if(sequence===sourceProbeSequence)sourceProbePromise=null;
+      });
+    }
+    const sequence=sourceProbeSequence,available=await sourceProbePromise;
+    if(sequence===sourceProbeSequence&&isCurrent())setSourceAvailability(available);
+  }
+  for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{
+    const choice=button.dataset.sourceChoice;
+    if(!isSnapshotView()||$('#source-picker').hidden||choice===state.sourceChoice)return;
+    state.sourceChoice=choice;
+    updateSourcePicker();
+    renderSnapshot();
+  });
+  function render(watchController,reloadSnapshot=true) {
     for(const tab of document.querySelectorAll('[data-view]')){
       const selected=tab.dataset.view===state.view;
       tab.setAttribute('aria-pressed',String(selected));
@@ -230,7 +272,7 @@
         if(selected)tab.setAttribute('aria-current','page');else tab.removeAttribute('aria-current');
       }
     }
-    const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds',snapshotView=['home','subscriptions'].includes(state.view);
+    const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds',snapshotView=isSnapshotView();
     updateSourcePicker();
     $('#view-title').textContent=browsing?'Browse':device?'On this device':feeds?'Feeds':snapshotView?(state.view==='home'?'YouTube Home':'YouTube Subscriptions'):'Library';
     $('#view-hint').textContent=browsing?
@@ -247,52 +289,152 @@
       document.querySelector('.pwa-library-actions').hidden=browsing;
       document.dispatchEvent(new CustomEvent('muninn:view-change',{detail:{visible:browsing}}));
     }
-    const content=$('#content');content.hidden=browsing;content.replaceChildren();
+    const content=$('#content');content.hidden=browsing;
+    if(!snapshotView)content.replaceChildren();
     if(browsing)return;
     if(feeds){renderFeeds();return;}
-    if(snapshotView){renderSnapshot();return;}
+    if(snapshotView){if(reloadSnapshot)renderSnapshot(watchController);return;}
     const records=device?state.device:state.entries;
     for(const item of records)content.append(card(item,device));
     if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
   }
-  async function renderSnapshot() {
-    const sequence=++snapshotPageSequence;
-    const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'';
-    if(state.snapshotKind!==kind||state.snapshotSource!==source){state.snapshot=null;state.snapshotKind=kind;state.snapshotSource=source;}
+  function serverNextOffset(headers) {
+    const value=headers.get('X-Next-Offset');
+    return value!==null&&/^[0-9]+$/.test(value)&&Number(value)<=1000000?Number(value):null;
+  }
+  function normalizeCapture(data) {
+    if(data?.snapshot&&Array.isArray(data.snapshot.items))return {...data.snapshot,stale:typeof data.snapshot.stale==='boolean'?data.snapshot.stale:data.stale};
+    if(Array.isArray(data?.items))return data;
+    return null;
+  }
+
+  async function renderSnapshot(watchController) {
+    if(watchController&&!isCurrentWatch(watchController))return;
+    let sequence=watchController?snapshotPageSequence:++snapshotPageSequence;
+    const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'',sourceChoice=state.sourceChoice;
+    const desktop=sourceChoice==='desktop';
     const title=kind==='home'?'Home':'Subscriptions';
-    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&state.snapshotKind===kind&&state.snapshotSource===source;
-    content.append(el('p','Checking captured '+title+'…','pwa-empty'));
+    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&($('#source-select')?.value||'')===source&&state.sourceChoice===sourceChoice;
+    const isLoadCurrent=()=>isCurrent()&&(!watchController||isCurrentWatch(watchController));
+    const showMessage=message=>{
+      if(watchController)sequence=++snapshotPageSequence;
+      state.snapshot=null;content.replaceChildren(el('p',message,'pwa-empty'));
+    };
+    const refreshHint='Open Muninn on your Mac to refresh '+title+'.';
+    const noCapture='No '+title+' capture is available. '+refreshHint;
+    const desktopRetry='Desktop capture is temporarily unavailable. Please retry.';
+    const readOptions={credentials:'same-origin',cache:'no-store'};
+    // A background Watch refresh should not clear the visible capture while it waits.
+    if(!watchController)showMessage('Checking captured '+title+'…');
+
+    async function readDesktop(url,requestIsCurrent) {
+      const response=await fetch(url,{...readOptions,redirect:'error'});
+      if(!requestIsCurrent())return null;
+      if(response.status===503){
+        // A feed error can also occur while the Mac is still reachable.
+        await probeSource(requestIsCurrent);
+      }
+      return requestIsCurrent()?response:null;
+    }
+
     try {
       const query=new URLSearchParams({kind});if(source)query.set('source',source);
-      const response=await fetch('/api/feeds/latest?'+query.toString(),{credentials:'same-origin',cache:'no-store'});
+      const response=desktop?await readDesktop(M.desktopLatestFeedURL({kind}),isLoadCurrent):
+        await fetch('/api/feeds/latest?'+query.toString(),readOptions);
+      if(!response||!isLoadCurrent())return;
+      if(response.status===404){showMessage(noCapture);return;}
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
-      if(!isCurrent())return;
-      if(!data||!data.snapshot){state.snapshot=null;content.replaceChildren(el('p','No '+title+' capture is available. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));return;}
-      state.snapshot=data.snapshot;
+      if(!isLoadCurrent())return;
+      const snapshot=normalizeCapture(data);
+      if(!snapshot){showMessage(noCapture);return;}
+      const items=snapshot.items||[];
+      if(desktop&&!Array.isArray(items))throw new Error('Invalid capture.');
+      if(watchController)sequence=++snapshotPageSequence;
+      state.snapshot=snapshot;
       content.replaceChildren();
+      const captureSource=desktop?'Desktop':snapshot.source_title||snapshot.source||snapshot.source_id||'Muninn';
+      const capturedAt=(desktop?M.desktopCaptureTimestamp(snapshot.captured_at):snapshot.captured_at||null)??'time not recorded';
       const meta=el('section',undefined,'feed-context');meta.append(el('h3',title+' capture'));
-      meta.append(el('p','Source: '+(data.snapshot.source||data.snapshot.source_id||'Muninn')));
-      meta.append(el('p','Captured: '+(data.snapshot.captured_at||'time not recorded')));
-      meta.append(el('p',data.stale?'Stale capture':'Latest capture'));
+      meta.append(el('p','Source: '+captureSource));
+      meta.append(el('p','Captured: '+capturedAt));
+      meta.append(el('p',snapshot.stale?'Stale capture':'Latest capture'));
       content.append(meta);
-      const items=data.items||data.snapshot.items||[];
-      const captureContext=(data.snapshot.source||data.snapshot.source_id||'Muninn')+' · captured '+(data.snapshot.captured_at||'time not recorded');
-      for(const item of items){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
-      if(!items.length)content.append(el('p','No items in this capture. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));
-      if(data.next_offset!=null){const next=button('More captured videos',async()=>{const snapshotId=String(data.snapshot.id),pageSequence=sequence;
-        const token={kind,source,snapshotId,sequence:pageSequence};
-        const page=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(data.next_offset)});if(source)page.set('source',source);
-        try {
-          const result=await api('/api/feeds/latest?'+page.toString());
-          if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
-          for(const item of result.items||[]){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
-        } catch(error) {
-          if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
-          notice('Could not read the '+title+' capture: '+error.message,true);
+      const captureContext=captureSource+' · captured '+capturedAt;
+      function appendItems(items) {
+        for(const item of items){
+          // Desktop capture rows are not server library entries. Do not mix in
+          // entry IDs, download status, or URLs from the capture.
+          const record=desktop?M.desktopSnapshot(item):item;
+          if(!record)continue;
+          const video=card(desktop?{video_id:record.video_id,title:record.title,
+            channel:typeof item.channel==='string'?item.channel:undefined,artwork:item.thumbnail}:record,false,desktop);
+          video.append(el('p',captureContext,'pwa-card-status'));content.append(video);
         }
-      });content.append(next);}
-    } catch(error) {if(!isCurrent())return;content.replaceChildren(el('p',navigator.onLine?'Could not read the '+title+' capture: '+error.message:'Muninn is unreachable. Connect to Muninn on your Mac to check the '+title+' capture.','pwa-empty'));}
+      }
+      appendItems(items);
+      if(!items.length)content.append(el('p','No items in this capture. '+refreshHint,'pwa-empty'));
+      const snapshotId=snapshot.id;
+      const isPageCurrent=()=>isCurrent()&&state.snapshot===snapshot;
+      if(desktop){
+        function addDesktopMore(offset,previousOffset) {
+          if(offset===null||offset<=previousOffset||!Number.isSafeInteger(snapshotId))return;
+          const url=M.desktopFeedURL(snapshotId,{offset});
+          if(!url)return;
+          const next=button('More captured videos',async()=>{
+            if(next.disabled||!isPageCurrent())return;
+            next.disabled=true;
+            try {
+              const response=await readDesktop(url,isPageCurrent);
+              if(!response||!isPageCurrent())return;
+              if(!response.ok)throw new Error('Page request failed.');
+              const page=await response.json();
+              if(!isPageCurrent())return;
+              if(page?.id!==snapshotId||!Array.isArray(page.items))throw new Error('Invalid capture page.');
+              next.remove();
+              appendItems(page.items);
+              addDesktopMore(M.desktopNextOffset(response.headers),offset);
+            } catch {
+              if(isPageCurrent()){next.disabled=false;notice(desktopRetry,true);}
+            }
+          });
+          content.append(next);
+        }
+        addDesktopMore(M.desktopNextOffset(response.headers),0);
+      } else if(data.next_offset!=null){
+        const next=button('More captured videos',async()=>{
+          const page=new URLSearchParams({kind,snapshot_id:String(snapshotId),offset:String(data.next_offset)});if(source)page.set('source',source);
+          try {
+            const result=await api('/api/feeds/latest?'+page.toString());
+            if(isPageCurrent())appendItems(result.items||[]);
+          } catch(error) {
+            if(isPageCurrent())notice('Could not read the '+title+' capture: '+error.message,true);
+          }
+        });
+        content.append(next);
+      } else if(!desktop){
+        const offset=serverNextOffset(response.headers);
+        if(offset!==null){
+          const next=button('More captured videos',async()=>{
+            if(next.disabled||!isPageCurrent())return;
+            next.disabled=true;
+            const page=new URLSearchParams({kind,snapshot_id:String(snapshotId),offset:String(offset)});if(source)page.set('source',source);
+            try {
+              const result=await api('/api/feeds/latest?'+page.toString());
+              if(!isPageCurrent())return;
+              appendItems(result.items||[]);next.remove();
+            } catch(error) {
+              if(isPageCurrent()){next.disabled=false;notice('Could not read the '+title+' capture: '+error.message,true);}
+            }
+          });
+          content.append(next);
+        }
+      }
+    } catch(error) {
+      if(!isLoadCurrent())return;
+      showMessage(!navigator.onLine?'Muninn is unreachable. Connect to Muninn on your Mac to check the '+title+' capture.':
+        desktop?desktopRetry:'Could not read the '+title+' capture: '+error.message);
+    }
   }
   function renderFeeds() {
     const filters=$('#feed-filters');filters.replaceChildren();
@@ -326,21 +468,43 @@
     notice(result.entry?'Queued on the server. It will keep downloading when you close this page.':'The server did not queue this video. Check its download rules.');
     await refresh();
   }
-  async function refresh() {
-    if(state.refreshing)return;state.refreshing=true;
+  async function refresh({readDevice=true,watchController}={}) {
     const epoch=state.epoch;
+    const isCurrent=()=>epoch===state.epoch&&(!watchController||isCurrentWatch(watchController));
+    if(state.refreshing?.()||!isCurrent())return;
+    state.refreshing=isCurrent;
+    let reloadSnapshot=true;
     try{
-      await loadDevice();
+      if(readDevice)await loadDevice();
+      if(!isCurrent())return;
       if(navigator.onLine){
-        await api('/api/session');
-        setConnection(true);
-        const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
-        await probeSource();
-        if(epoch!==state.epoch)return;
-        state.entries=entries;state.feeds=feeds;setConnection(true);
+        let data;
+        if(watchController){
+          // Defer connection updates until the Watch's server reads are still current.
+          const options={signal:watchController.signal,isCurrent};
+          await api('/api/session',options);
+          if(!isCurrent())return;
+          data=await Promise.all([api('/api/library',options),api('/api/feeds?limit=100',options)]);
+        }else{
+          await api('/api/session');
+          setConnection(true);
+          const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
+          data=[entries,feeds];
+        }
+        if(!isCurrent())return;
+        const sourceChoice=state.sourceChoice;
+        await probeSource(isCurrent);
+        // A switch to server during the probe already started its own snapshot load.
+        reloadSnapshot=!(sourceChoice==='desktop'&&state.sourceChoice==='server');
+        if(!isCurrent())return;
+        [state.entries,state.feeds]=data;setConnection(true);
       }else setConnection(false);
-    }catch(error){if(epoch===state.epoch){notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);}}
-    finally{state.refreshing=false;if(epoch===state.epoch)render();}
+    }catch(error){
+      if(isCurrent())notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);
+    }finally{
+      if(state.refreshing===isCurrent)state.refreshing=null;
+      if(isCurrent())render(watchController,reloadSnapshot);
+    }
   }
   async function saveDevice(entry) {
     if(state.transfer)throw new Error('Finish or cancel the current device transfer first.');
@@ -439,8 +603,17 @@
     catch(error){notice('Could not finish signing out: '+error.message+'. Retry when the server is reachable.',true);}
   });
   $('#player').addEventListener('error',()=>notice('This browser cannot play this codec or the video is unavailable. Try another quality or download a device copy.',true));
-  $('#player').addEventListener('timeupdate',()=>{if(state.playing&&Date.now()-progressWrite>5000){progressWrite=Date.now();const saved=state.device.find(d=>d.id===state.playing);if(saved)saved.position_seconds=$('#player').currentTime;DB.position(state.playing,$('#player').currentTime).catch(()=>{});}});
-  addEventListener('offline',()=>{probeSource();setConnection(false);notice('Offline. Device copies remain available.');});
+  $('#player').addEventListener('timeupdate',()=>{
+    const id=state.playingDeviceId;
+    if(id===null||Date.now()-progressWrite<=5000)return;
+    progressWrite=Date.now();
+    const seconds=$('#player').currentTime,saved=state.device.find(d=>d.id===id);
+    if(saved)saved.position_seconds=seconds;
+    DB.position(id,seconds).catch(()=>{});
+  });
+  addEventListener('offline',()=>{
+    probeSource();setConnection(false);notice('Offline. Device copies remain available.');
+  });
   addEventListener('online',()=>{refresh();recoverBrowse();openRequestedWebsites();});
   addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;$('#install').hidden=false;});
   $('#install').addEventListener('click',async()=>{await installPrompt?.prompt();installPrompt=null;$('#install').hidden=true;});
