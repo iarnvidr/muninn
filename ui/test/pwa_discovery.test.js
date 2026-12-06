@@ -172,6 +172,7 @@ test('real provider captures are rendered as native Muninn cards, while site con
     JSON.parse(x.options.body).url==='https://www.tiktok.com/foryou'),
     'source navigation asks Chromium for a new capture rather than displaying its pixels');
   assert.ok(requests.every(x=>!x.url.startsWith('/browser/frame')));
+  assert.ok(requests.every(x=>!x.url.startsWith('/desktop/')),'Browse and provider discovery never use the Desktop metadata gateway');
   const tikCreator=all(refs['#browser-host']).find(e=>e.tag==='button'&&e.textContent==='Creator · @maker');
   assert.ok(tikCreator,'creator link uses captured handle rather than opaque ID');
   tikCreator.click();await flush();

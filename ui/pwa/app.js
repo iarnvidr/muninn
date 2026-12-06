@@ -141,7 +141,7 @@
     heading.append(el('span',record.title||'Video '+record.video_id,'library-card-title'));
     info.append(heading);
     info.append(el('p',record.channel||'Channel not recorded','pwa-card-info'));
-    info.append(el('p',device?'Saved on this device · '+M.bytes(record.size_bytes):
+    info.append(el('p',device?'Saved on this device · '+M.bytes(record.size_bytes):desktop?'Desktop Library · read-only metadata':
       (M.complete(record)?'Ready on server':record.status||'Not downloaded')+' · '+M.bytes(record.size_bytes),'pwa-card-status'));
     if(record.error)info.append(el('p',record.error,'error'));
     const actions=el('div',undefined,'pwa-card-actions');
@@ -150,14 +150,14 @@
     if(!device&&M.complete(record)&&!clientProxy)actions.append(button('Play from server',()=>playWatch(record.video_id,record.title)));
     if(!device&&M.complete(record)&&clientProxy&&!saved)actions.append(button('Save and play locally',()=>saveAndPlay(record)));
     if(device||saved)actions.append(button('Play local copy',()=>play(device?record:saved)));
-    else if(M.complete(record))actions.append(button('Save to device',()=>saveDevice(record)));
+    else if(!desktop&&M.complete(record))actions.append(button('Save to device',()=>saveDevice(record)));
     if(device)actions.append(button('Remove copy',async()=>{
       if(state.playingDeviceId===record.id)stopPlayer();await DB.remove(record.id);await loadDevice();render();
     }));
-    if(!device&&['failed','canceled'].includes(record.status))actions.append(button('Retry download',async()=>{
+    if(!device&&!desktop&&['failed','canceled'].includes(record.status))actions.append(button('Retry download',async()=>{
       await api('/api/entries/'+encodeURIComponent(record.id)+'/retry',{method:'POST'});await refresh();
     }));
-    if(!device&&['queued','downloading'].includes(record.status))actions.append(button('Cancel server download',async()=>{
+    if(!device&&!desktop&&['queued','downloading'].includes(record.status))actions.append(button('Cancel server download',async()=>{
       await api('/api/entries/'+encodeURIComponent(record.id)+'/cancel',{method:'POST'});await refresh();
     }));
     if(!device&&!record.id&&(!desktop||validVideo))actions.append(button('Download on server',()=>queue(record.video_id,desktop?undefined:record.title)));
@@ -215,16 +215,22 @@
       if(!isCurrentWatch(controller))return;
     }catch(error){if(isCurrentWatch(controller))notice(error.message,true);}
   }
+  let searchSequence=0;
   async function search(query) {
-    const result=await api('/api/search',{method:'POST',body:{query,category:'videos'}});
+    const choice=state.sourceChoice,sequence=++searchSequence;
+    const path=choice==='desktop'?sourceURLFor(M.desktopSearchURL({})): '/api/search';
+    const result=await api(path,{method:'POST',body:{query,category:'videos'}});
+    if(sequence!==searchSequence||choice!==state.sourceChoice)return;
     const results=$('#search-results');results.replaceChildren();
     for(const item of result.items||[])results.append(button(item.title||item.id,()=>playWatch(item.id,item.title)));
   }
   const isSnapshotView = () => ['home','subscriptions'].includes(state.view);
+  const sourceMetadataView = () => isSnapshotView() || ['feeds','server'].includes(state.view);
+  const sourceURLFor = url => url.replace('/desktop/feeds','/desktop/api/feeds').replace('/desktop/library','/desktop/api/library').replace('/desktop/search','/desktop/api/search');
   function updateSourcePicker() {
     const group=$('#source-picker');
     if(!group)return;
-    group.hidden=!(state.sourceAvailable&&isSnapshotView());
+    group.hidden=!(state.sourceAvailable&&sourceMetadataView());
     for(const button of group.children){const selected=button.dataset.sourceChoice===state.sourceChoice;button.setAttribute('aria-pressed',String(selected));}
   }
   function setSourceAvailability(available) {
@@ -234,6 +240,7 @@
     updateSourcePicker();
     // Clear the displayed capture now and load the server capture independently of Watch.
     if(fellBack&&isSnapshotView())renderSnapshot();
+    if(fellBack&&['feeds','server'].includes(state.view))refresh();
   }
   async function probeSource(isCurrent=()=>true) {
     if(!navigator.onLine){
@@ -259,10 +266,13 @@
   }
   for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{
     const choice=button.dataset.sourceChoice;
-    if(!isSnapshotView()||$('#source-picker').hidden||choice===state.sourceChoice)return;
+    if(!sourceMetadataView()||$('#source-picker').hidden||choice===state.sourceChoice)return;
     state.sourceChoice=choice;
+    state.epoch++;
+    snapshotPageSequence++;
+    state.snapshot=null;state.feeds=[];state.feed=null;state.entries=[];
     updateSourcePicker();
-    renderSnapshot();
+    if(isSnapshotView())renderSnapshot();else refresh();
   });
   function render(watchController,reloadSnapshot=true) {
     for(const tab of document.querySelectorAll('[data-view]')){
@@ -272,7 +282,7 @@
         if(selected)tab.setAttribute('aria-current','page');else tab.removeAttribute('aria-current');
       }
     }
-    const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds',snapshotView=isSnapshotView();
+    const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds',snapshotView=isSnapshotView(),desktop=state.sourceChoice==='desktop'&&sourceMetadataView();
     updateSourcePicker();
     $('#view-title').textContent=browsing?'Browse':device?'On this device':feeds?'Feeds':snapshotView?(state.view==='home'?'YouTube Home':'YouTube Subscriptions'):'Library';
     $('#view-hint').textContent=browsing?
@@ -295,7 +305,7 @@
     if(feeds){renderFeeds();return;}
     if(snapshotView){if(reloadSnapshot)renderSnapshot(watchController);return;}
     const records=device?state.device:state.entries;
-    for(const item of records)content.append(card(item,device));
+    for(const item of records)content.append(card(item,device,desktop));
     if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
   }
   function serverNextOffset(headers) {
@@ -445,19 +455,22 @@
     const list=$('#feed-list');list.replaceChildren();
     for(const feed of state.feeds.filter(f=>!state.kind||state.kind===f.kind)){
       const b=button(M.feedTitle(feed)+' · '+new Date(feed.captured_at).toLocaleString(),async()=>{
-        state.feed=await api('/api/feeds/'+feed.id);render();
+        const choice=state.sourceChoice,sequence=state.epoch;
+        const detail=await api(choice==='desktop'?sourceURLFor(M.desktopFeedURL(feed.id)): '/api/feeds/'+feed.id);
+        if(sequence!==state.epoch||choice!==state.sourceChoice)return;
+        state.feed=detail;render();
       });b.className='feed-row';b.setAttribute('aria-pressed',String(state.feed?.id===feed.id));list.append(b);
     }
     const content=$('#content');
     if(state.feed){
       const info=el('section',undefined,'feed-context');info.append(el('h3',M.feedTitle(state.feed)));
-      const url=M.sourceURL(state.feed.source_url);
+      const url=state.sourceChoice==='desktop'?null:M.sourceURL(state.feed.source_url);
       if(url){info.append(el('p',url,'source-url'),button('Copy source URL',()=>copy(url)));}
       else info.append(el('p','Original source URL was not recorded.'));
       content.append(info);
       for(const item of state.feed.items||[]){
-        const entry=state.entries.find(e=>e.id===item.cached?.id);
-        content.append(card(entry||{...item,id:null,status:'Not downloaded'}));
+        const entry=state.sourceChoice==='desktop'?null:state.entries.find(e=>e.id===item.cached?.id);
+        content.append(card(entry||{...item,id:null,status:'Not downloaded'},false,state.sourceChoice==='desktop'));
       }
     }else content.append(el('p',state.feeds.length?'Choose a captured source above.':'No feed captures on this server yet. You can still add videos by URL.','empty'));
   }
@@ -479,28 +492,29 @@
       if(!isCurrent())return;
       if(navigator.onLine){
         let data;
+        const choice=state.sourceChoice, desktop=choice==='desktop';
+        const scoped=()=>isCurrent()&&choice===state.sourceChoice;
         if(watchController){
-          // Defer connection updates until the Watch's server reads are still current.
-          const options={signal:watchController.signal,isCurrent};
+          const options={signal:watchController.signal,isCurrent:scoped};
           await api('/api/session',options);
-          if(!isCurrent())return;
-          data=await Promise.all([api('/api/library',options),api('/api/feeds?limit=100',options)]);
+          if(!scoped())return;
+          data=await Promise.all([api(desktop?sourceURLFor(M.desktopLibraryURL({})):'/api/library',options),api(desktop?sourceURLFor(M.desktopFeedsURL({limit:100})):'/api/feeds?limit=100',options)]);
         }else{
-          await api('/api/session');
-          setConnection(true);
-          const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
+          if(!desktop){await api('/api/session');setConnection(true);}
+          const [entries,feeds]=await Promise.all([api(desktop?sourceURLFor(M.desktopLibraryURL({})):'/api/library'),api(desktop?sourceURLFor(M.desktopFeedsURL({limit:100})):'/api/feeds?limit=100')]);
           data=[entries,feeds];
         }
         if(!isCurrent())return;
         const sourceChoice=state.sourceChoice;
+        if(sourceChoice!==choice)return;
         await probeSource(isCurrent);
         // A switch to server during the probe already started its own snapshot load.
         reloadSnapshot=!(sourceChoice==='desktop'&&state.sourceChoice==='server');
         if(!isCurrent())return;
-        [state.entries,state.feeds]=data;setConnection(true);
+        [state.entries,state.feeds]=data; if(!desktop)setConnection(true);
       }else setConnection(false);
     }catch(error){
-      if(isCurrent())notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);
+      if(isCurrent()&&state.sourceChoice!=='desktop')notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);
     }finally{
       if(state.refreshing===isCurrent)state.refreshing=null;
       if(isCurrent())render(watchController,reloadSnapshot);

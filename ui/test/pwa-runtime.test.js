@@ -830,6 +830,20 @@ test('offline reprobe invalidates a deferred available source probe',async()=>{
   assert.equal(h.get('#source-picker').hidden,true);
   assert.equal(h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='server').getAttribute('aria-pressed'),'true');
 });
+test('Desktop selection scopes Feeds, Library and Search Muninn metadata while server actions remain unprefixed',async()=>{
+  const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+    if(route.pathname==='/desktop/api/feeds/latest')return desktopCapture('home',{items:[]});
+    if(route.pathname==='/desktop/api/feeds/7')return Response.json({id:7,kind:'home',items:[{video_id:'aBcD_efg-12',title:'Feed item',cached:{id:'shared'}}]});
+    throw new Error('Unexpected desktop route '+route.pathname);
+  }});
+  await view(h,'feeds');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/library'));
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/feeds?limit=100'));
+  h.get('#search-query').value='term';await h.get('#search-form').emit('submit');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/search'&&r.options.method==='POST'&&JSON.parse(r.options.body).query==='term'));
+  assert.ok(!h.requests.some(r=>r.url.startsWith('/desktop/api/session')||r.url.startsWith('/desktop/api/cache')||r.url.startsWith('/desktop/api/watch')));
+});
 test('Desktop source choice resets to This server when the source becomes unavailable',async()=>{
   let available=true;
   const h=await app({sourceResponse:()=>available?Response.json({source:'desktop',status:'available'}):Response.json({source:'desktop',status:'unavailable'})});
