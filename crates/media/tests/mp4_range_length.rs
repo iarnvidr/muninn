@@ -126,7 +126,8 @@ async fn complete_response_snapshot_reports_external_truncate_during_body() {
         .unwrap()
         .into_data()
         .unwrap();
-    assert_eq!(first.as_ref(), &original[..]);
+    assert!(first.len() < original.len());
+    assert_eq!(first.as_ref(), &original[..first.len()]);
     std::fs::write(path, mp4_bytes(100_000)).unwrap();
     // The next pull observes that the snapshotted response can no longer be fulfilled.
     let result = response.into_body().collect().await;

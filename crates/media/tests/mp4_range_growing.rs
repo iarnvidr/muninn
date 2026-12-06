@@ -104,7 +104,11 @@ async fn known_size_tail_waits_and_finished_requests_use_disk_length() {
     writer.await.unwrap();
 
     let stale_alive = Arc::new(AtomicBool::new(true));
-    let stale = media(path.clone(), stale_alive.clone(), Some(bytes.len() as u64 + 9));
+    let stale = media(
+        path.clone(),
+        stale_alive.clone(),
+        Some(bytes.len() as u64 + 9),
+    );
     let short = range::serve(
         &Method::GET,
         &ranged(&format!("bytes={}-", bytes.len() - 4)),
@@ -164,9 +168,10 @@ async fn unknown_size_get_waits_without_holding_head() {
     std::fs::write(&path, &bytes[..16]).unwrap();
     let alive = Arc::new(AtomicBool::new(true));
     let get_media = media(path.clone(), alive.clone(), None);
-    let get = tokio::spawn(
-        async move { range::serve(&Method::GET, &ranged("bytes=32-47"), get_media).await },
-    );
+    let get =
+        tokio::spawn(
+            async move { range::serve(&Method::GET, &ranged("bytes=32-47"), get_media).await },
+        );
     // The GET is expected to be waiting for bytes; the test cannot observe the waiter directly.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut get = get;
