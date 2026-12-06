@@ -99,13 +99,18 @@
     return path + (query ? '?' + query : '');
   };
   const desktopFeedsURL = values => desktopURL('/desktop/feeds', values);
-  const desktopLatestFeedURL = values => desktopURL('/desktop/feeds/latest', values);
+  const desktopLatestFeedURL = values => desktopURL('/desktop/api/feeds/latest', values, ['limit', 'offset', 'kind']);
   const desktopFeedURL = (id, values) => Number.isSafeInteger(Number(id)) && Number(id) > 0 && String(Number(id)) === String(id)
-    ? desktopURL('/desktop/feeds/' + id, values, ['limit', 'offset', 'kind']) : null;
+    ? desktopURL('/desktop/api/feeds/' + id, values) : null;
   const desktopLibraryURL = values => desktopURL('/desktop/library', values);
   const desktopSearchURL = values => desktopURL('/desktop/search', values, ['limit', 'offset', 'kind']);
   const desktopCaptureTimestamp = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
   const desktopOffset = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  function desktopNextOffset(headers) {
+    const value = headers.get('X-Next-Offset');
+    return value !== null && /^[1-9][0-9]{0,6}$/.test(value) && Number(value) <= 1_000_000
+      ? desktopOffset(Number(value)) : null;
+  }
   function desktopSnapshot(entry) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
     return {id: entry.id, video_id: validId(entry.video_id) ? entry.video_id : null,
@@ -118,7 +123,7 @@
   }
   const api = {MAX_DEVICE_BYTES,validId,videoId,youtubeURL,videoURL,sourceURL,feedTitle,bytes,complete,validateCopy,
     desktopFeedsURL,desktopLatestFeedURL,desktopFeedURL,desktopLibraryURL,desktopSearchURL,
-    desktopSnapshot,desktopCaptureTimestamp,desktopOffset,desktopArtwork};
+    desktopSnapshot,desktopCaptureTimestamp,desktopOffset,desktopNextOffset,desktopArtwork};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.MuninnWebModel = api;
 })(typeof window === 'undefined' ? null : window);

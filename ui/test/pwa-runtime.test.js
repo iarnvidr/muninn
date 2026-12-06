@@ -6,8 +6,9 @@ const source=fs.readFileSync(path.join(__dirname,'../pwa/app.js'),'utf8');
 // Unit harness for the real application logic. This is not browser/PWA acceptance.
 class Element {
   constructor(tag='div'){this.tag=tag;this.children=[];this.listeners={};this.attrs={};this.dataset={};this.hidden=false;this.value='';this.textContent='';this.classList={toggle(){}};this.currentTime=0;this.duration=12;}
-  append(...nodes){this.children.push(...nodes);}
-  replaceChildren(...nodes){this.children=nodes;}
+  append(...nodes){for(const node of nodes)node.parent=this;this.children.push(...nodes);}
+  replaceChildren(...nodes){for(const child of this.children)child.parent=null;this.children=[];this.append(...nodes);}
+  remove(){if(this.parent)this.parent.children=this.parent.children.filter(child=>child!==this);this.parent=null;}
   setAttribute(k,v){this.attrs[k]=String(v);}
   getAttribute(k){return this.attrs[k]??null;}
   removeAttribute(k){delete this.attrs[k];if(k==='src')this.src=undefined;}
@@ -17,7 +18,12 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,sourceResponse=new Response('',{status:404})}={}){
+function deferred(){
+  let resolve,reject;
+  const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
+  return {promise,resolve,reject};
+}
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,watchRequest=null,libraryRequest=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,sourceResponse=new Response('',{status:404})}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const picker=get('#source-picker');
@@ -39,7 +45,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   };
   const bytes=new Uint8Array(64).fill(5);
   const entry={id:'test-entry',video_id:'aBcD_efg-12',title:'A saved video',channel:'A channel',status:complete?'complete':'downloading',size_bytes:64};
-  const stored=new Map(),requests=[],events={},copied=[],saved=[];
+  const stored=new Map(),requests=[],events={},copied=[],saved=[],deviceCalls=[];
   let resolvePage,rejectPage,resolveSnapshot,rejectSnapshot,latestRequests=0;
   const pendingPage=new Promise((resolve,reject)=>{resolvePage=resolve;rejectPage=reject;});
   const pendingSnapshot=new Promise((resolve,reject)=>{resolveSnapshot=resolve;rejectSnapshot=reject;});
@@ -48,6 +54,10 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
     list:async()=>[...stored.values()].map(x=>x.meta),get:async id=>stored.get(id)?.blob,
     save:async(e,blob)=>{saved.push(e.id);stored.set(e.id,{meta:{...e},blob});},
     clear:async()=>stored.clear(),remove:async id=>stored.delete(id),position:async()=>{}
+  };
+  for(const [method,run] of Object.entries(DB))DB[method]=(...args)=>{
+    deviceCalls.push([method,...args]);
+    return run(...args);
   };
   const navigator={onLine:online,storage:{estimate:async()=>({quota:1000000000,usage:0}),persist:async()=>true},clipboard:{writeText:async url=>copied.push(url)}};
   const hlsInstances=[];
@@ -79,10 +89,18 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         if(options.method==='POST')authed=true;
         return new Response(JSON.stringify(authed||options.method==='DELETE'?{ok:true}:{error:'unauthorized'}),{status:authed||options.method==='DELETE'?200:401});
       }
+      if(url==='/api/library'&&libraryRequest){const response=libraryRequest(options);if(response)return response;}
       if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
       if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
-      if(url.startsWith('/api/watch/')){const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
+      if(url.startsWith('/api/watch/')){if(watchRequest)return watchRequest(url,options);const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
+      if(url==='/api/ingest/playback'&&options.method==='POST')return Response.json({ok:true});
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
+      if(url.startsWith('/desktop/api/feeds/')){
+        const route=new URL(url,'https://muninn.test');
+        if(desktopResponse)return desktopResponse(route,options);
+        assert.equal(route.pathname,'/desktop/api/feeds/latest');
+        return desktopCapture(route.searchParams.get('kind'));
+      }
       if(url.startsWith('/api/feeds/latest?')){
         latestRequests++;
         const query=new URLSearchParams(url.split('?')[1]),kind=query.get('kind');
@@ -104,7 +122,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
-  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances,resolvePage,rejectPage,resolveSnapshot,rejectSnapshot};
+  return {get,tabs,requests,stored,events,navigator,copied,saved,deviceCalls,entry,flush,find,head,hlsInstances,resolvePage,rejectPage,resolveSnapshot,rejectSnapshot};
 }
 test('YouTube snapshot views use distinct captures, labels, no-snapshot and unreachable states, and shared Desktop watch',async()=>{
   const home={snapshot:{id:'home-1',source:'Desktop account',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video',channel:'Home creator',source_url:'https://youtube.com/feed/home'}]},stale:true};
@@ -215,6 +233,119 @@ test('watch polling assigns the HLS source only once ready',async()=>{
   assert.equal(h.hlsInstances[0].url,'/api/watch/aBcD_efg-12/playlist.m3u8');
   assert.equal(h.requests.filter(r=>r.url==='/api/watch/aBcD_efg-12').length,4);
 });
+test('cancelled watch request errors are silent while current watch failures are visible',async()=>{
+  let rejectFirst;
+  const h=await app({watchRequest:(url,options)=>options.method==='POST'?new Promise((resolve,reject)=>{rejectFirst=reject;}):Response.json({playback:{ready:true,url:'/media/aBcD_efg-12'}})});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  await h.get('#close-player').emit('click');
+  const aborted=Object.assign(new Error('aborted'),{name:'AbortError'});rejectFirst(aborted);
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  const current=await app({watchRequest:()=>Promise.reject(new Error('current watch failed'))});
+  await current.find('Watch').emit('click');await current.flush();
+  assert.match(current.get('#notice').textContent,/current watch failed/);
+});
+test('a rejected poll after closing Watch cannot show an error',async()=>{
+  const poll=deferred();
+  const h=await app({watchRequest:(url,{method})=>method==='POST'?Response.json({playback:{state:'pending'}}):poll.promise});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  const pollRequest=h.requests.find(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='GET');
+  assert.ok(pollRequest);
+  await h.get('#close-player').emit('click');
+  assert.equal(pollRequest.options.signal.aborted,true);
+  poll.reject(new Error('late poll failure'));
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  assert.equal(h.get('#player-panel').hidden,true);
+});
+test('a late poll cannot overwrite the newer Watch offset or duration',async()=>{
+  const poll=deferred();
+  const h=await app({watchRequest:(url,{method})=>{
+    if(method==='GET')return poll.promise;
+    if(url.endsWith('/aBcD_efg-12'))return Response.json({playback:{state:'pending'}});
+    return Response.json({playback:{ready:true,url:'/media/second',offset_seconds:200,duration_seconds:900}});
+  }});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  const pollRequest=h.requests.find(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='GET');
+  assert.ok(pollRequest);
+  await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');
+  assert.equal(pollRequest.options.signal.aborted,true);
+  poll.resolve(Response.json({playback:{ready:true,url:'/media/first',offset_seconds:600,duration_seconds:3600}}));
+  await watching;await h.flush();
+  const player=h.get('#player');assert.equal(player.src,'/media/second');
+  player.currentTime=8;await player.emit('timeupdate');await h.flush();
+  const report=h.requests.find(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(JSON.parse(report.options.body),{video_id:'B_video-1234',position_seconds:208,duration_seconds:900});
+});
+test('a superseded player.play rejection cannot show Video ready or start a refresh',async()=>{
+  const playing=deferred();
+  const h=await app({watchResponses:[{playback:{ready:true,url:'/media/first'}},{playback:{ready:true,url:'/media/second'}}]});
+  const player=h.get('#player');
+  player.play=()=>player.src==='/media/first'?playing.promise:Promise.resolve();
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(player.src,'/media/first');
+  await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');
+  assert.equal(player.src,'/media/second');
+  const requestCount=h.requests.length;
+  playing.reject(new Error('first play interrupted'));
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  assert.equal(h.requests.length,requestCount);
+});
+test('a Watch refresh failure after closing the player cannot show Server unavailable',async()=>{
+  const library=deferred();let refreshStarted=false,watchRead=false;
+  const h=await app({libraryRequest:()=>{
+    if(refreshStarted){watchRead=true;return library.promise;}
+  }});
+  refreshStarted=true;
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(watchRead,true);
+  await h.get('#close-player').emit('click');
+  library.reject(new Error('late library failure'));
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  assert.equal(h.get('#player-panel').hidden,true);
+});
+test('a failed poll for the current Watch still shows its server error',async()=>{
+  const h=await app({watchRequest:(url,{method})=>method==='POST'?Response.json({playback:{state:'pending'}}):
+    Response.json({error:'current poll failed'},{status:503})});
+  await h.find('Watch').emit('click');await h.flush();
+  assert.equal(h.get('#notice').textContent,'current poll failed');
+  assert.equal(h.get('#player').src,undefined);
+});
+test('a superseded Watch refresh cannot overwrite the newer Library',async()=>{
+  const library=deferred();let reads=0;
+  const h=await app({libraryRequest:()=>{
+    ++reads;
+    if(reads===2)return library.promise;
+    if(reads===3)return Response.json([]);
+  }});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(reads,2);
+  await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');
+  assert.equal(reads,3);
+  assert.equal(h.get('#server-count').textContent,0);
+  library.resolve(Response.json([h.entry]));
+  await watching;await h.flush();
+  assert.equal(h.get('#server-count').textContent,0);
+  assert.equal(h.get('#notice').textContent,'');
+});
+test('closing Watch leaves the displayed capture intact if its background reload fails',async()=>{
+  const home={snapshot:{id:'home-1',items:[{video_id:'aBcD_efg-12',title:'Current capture'}]}};
+  const h=await app({snapshots:{home},deferSnapshot:true});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const content=()=>flatten(h.get('#content')).map(e=>e.textContent);
+  const current=content();assert.ok(current.includes('Current capture'));
+  await h.find('Watch').emit('click');await h.flush();
+  assert.equal(h.requests.filter(r=>r.url==='/api/feeds/latest?kind=home').length,2);
+  await h.get('#close-player').emit('click');
+  h.rejectSnapshot(new Error('late Watch capture failure'));await h.flush();
+  assert.deepEqual(content(),current);
+  assert.equal(h.get('#notice').textContent,'');
+});
 test('terminal watch failure is visible and never assigns its URL',async()=>{
   const h=await app({watchResponses:[{playback:{state:'failed',url:'/media/aBcD_efg-12'}}]});
   await h.find('Watch').emit('click');await h.flush();
@@ -320,6 +451,8 @@ test('PWA saves a complete server file, then plays only its persisted device blo
   await h.find('Play local copy').emit('click');
   assert.equal(h.requests.length,before,'offline playback must not fetch any media or session');
   assert.equal(h.get('#player').src,'blob:device-copy');
+  h.get('#player').currentTime=4;await h.get('#player').emit('timeupdate');
+  assert.deepEqual(h.deviceCalls.filter(([method])=>method==='position'),[['position','test-entry',4]]);
 });
 test('PWA never offers partial server videos as playable or downloadable device copies',async()=>{
   const h=await app({complete:false});
@@ -388,6 +521,249 @@ test('normal tracked URL opens websites, explicit captured URL and offline start
   }
 });
 
+const availableSource=()=>Response.json({source:'desktop',status:'available'});
+function desktopCapture(kind,fields={},headers={}) {
+  return Response.json({id:12,kind,captured_at:1234,stale:false,items:[],...fields},{headers});
+}
+const view=(h,kind)=>h.tabs.find(tab=>tab.dataset.view===kind).emit('click');
+const pickSource=(h,choice)=>h.get('#source-picker').children.find(b=>b.dataset.sourceChoice===choice).emit('click');
+const rendered=h=>flatten(h.get('#content'));
+const desktopURLs=h=>h.requests.map(r=>r.url).filter(url=>url.startsWith('/desktop/'));
+
+test('Desktop snapshots use distinct flat captures, numeric timestamps, and shared server Watch',async()=>{
+  const id='aBcD_efg-12',otherId='B_video-123',title='<b>Desktop home</b>';
+  const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+    const kind=route.searchParams.get('kind');
+    return kind==='home'?desktopCapture(kind,{stale:true,items:[{id:7,video_id:id,title,
+      thumbnail:'/desktop/thumb/'+id,source_url:'https://youtu.be/'+otherId,status:'complete',url:'/media/untrusted'}]}):
+      desktopCapture(kind,{id:13,captured_at:0,items:[{video_id:otherId,title:'Desktop subs',thumbnail:'https://example.test/cover'}]});
+  }});
+  await view(h,'home');await h.flush();
+  assert.equal(h.get('#source-picker').hidden,false);
+  await pickSource(h,'desktop');await h.flush();
+  assert.deepEqual(desktopURLs(h),['/desktop/api/feeds/latest?kind=home']);
+  assert.ok(rendered(h).some(e=>e.textContent===title));
+  assert.ok(rendered(h).some(e=>e.textContent==='Captured: 1234'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Stale capture'));
+  assert.equal(rendered(h).find(e=>e.tag==='img').src,'/desktop/thumb/'+id);
+  assert.equal(h.find('Save to device'),undefined);
+  await h.find('Copy video URL').emit('click');assert.deepEqual(h.copied,['https://www.youtube.com/watch?v='+id]);
+  await h.find('Watch').emit('click');await h.flush();
+  assert.deepEqual(h.requests.filter(r=>r.url.startsWith('/api/watch/')).map(r=>[r.url,r.options.method,r.options.body]),
+    [['/api/watch/'+id,'POST',undefined]]);
+  await view(h,'subscriptions');await h.flush();
+  assert.equal(desktopURLs(h).at(-1),'/desktop/api/feeds/latest?kind=subscriptions');
+  assert.ok(rendered(h).some(e=>e.textContent==='Desktop subs'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Captured: 0'));
+  assert.ok(!rendered(h).some(e=>e.tag==='img'));
+  assert.ok(rendered(h).some(e=>e.className==='pwa-empty-art'));
+  await h.find('Download on server').emit('click');await h.flush();
+  const queue=h.requests.find(r=>r.url==='/api/cache');
+  assert.deepEqual(JSON.parse(queue.options.body),{video_id:otherId,quality:'720',protect:true});
+  await view(h,'server');
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(rendered(h).find(e=>e.tag==='img').src,'/thumb/'+id);
+});
+test('Desktop Watch reports server progress without touching device storage',async()=>{
+  const id='aBcD_efg-12';
+  const h=await app({sourceResponse:availableSource,
+    desktopResponse:()=>desktopCapture('home',{items:[{video_id:id,title:'Desktop video'}]})});
+  // Switching from a local copy with the same ID must still end local playback.
+  h.stored.set(id,{meta:{...h.entry,id,position_seconds:0},blob:new Blob()});
+  await h.get('#refresh').emit('click');await h.flush();
+  await view(h,'device');await h.find('Play local copy').emit('click');
+  assert.equal(h.get('#player').src,'blob:device-copy');
+  await view(h,'home');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  const before=h.deviceCalls.length;
+  await h.find('Watch').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/watch/'+id&&r.options.method==='POST'));
+  const player=h.get('#player');player.currentTime=4.5;player.paused=false;
+  await player.emit('timeupdate');await h.flush();
+  const reports=h.requests.filter(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(reports.map(r=>[r.options.method,JSON.parse(r.options.body)]),
+    [['POST',{video_id:id,position_seconds:4,duration_seconds:12,paused:false}]]);
+  assert.deepEqual(h.deviceCalls.slice(before),[],'Desktop Watch must not call DB.position or any device store method');
+  assert.equal(h.stored.get(id).meta.position_seconds,0);
+});
+test('Desktop freshness labels come from the capture, not its envelope',async()=>{
+  for(const wrapped of [false,true]){
+    const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+      const kind=route.searchParams.get('kind'),stale=kind==='home';
+      const fields={id:12,kind,captured_at:1234,stale,items:[]};
+      return wrapped?Response.json({snapshot:fields,stale:!stale}):desktopCapture(kind,{stale});
+    }});
+    await view(h,'home');await h.flush();
+    await pickSource(h,'desktop');await h.flush();
+    const labels=()=>rendered(h).map(e=>e.textContent).filter(text=>text==='Stale capture'||text==='Latest capture');
+    assert.deepEqual(labels(),['Stale capture']);
+    await view(h,'subscriptions');await h.flush();
+    assert.deepEqual(labels(),['Latest capture']);
+  }
+});
+test('Desktop latest distinguishes missing, empty, and retryable captures',async()=>{
+  for(const [kind,response,expected] of [
+    ['home',new Response('',{status:404}),'No Home capture is available. Open Muninn on your Mac to refresh Home.'],
+    ['subscriptions',desktopCapture('subscriptions'),'No items in this capture. Open Muninn on your Mac to refresh Subscriptions.'],
+    ['home',new Response('private upstream text',{status:503}),'Desktop capture is temporarily unavailable. Please retry.']
+  ]){
+    const h=await app({sourceResponse:availableSource,desktopResponse:()=>response});
+    await view(h,kind);await h.flush();
+    await pickSource(h,'desktop');await h.flush();
+    assert.deepEqual(desktopURLs(h),['/desktop/api/feeds/latest?kind='+kind]);
+    assert.ok(rendered(h).some(e=>e.textContent===expected));
+    assert.ok(!rendered(h).some(e=>e.textContent.includes('private upstream text')));
+    assert.equal(h.get('#notice').textContent,'');
+    assert.equal(h.find('More captured videos'),undefined);
+    assert.equal(h.get('#source-picker').hidden,false);
+  }
+});
+test('Desktop paging pins numeric capture ID and uses each header cursor, not the body offset',async()=>{
+  const h=await app({sourceResponse:availableSource,desktopResponse:(route,options)=>{
+    assert.equal(options.cache,'no-store');
+    const offset=route.searchParams.get('offset');
+    return desktopCapture('home',{next_offset:999,items:[{video_id:'aBcD_efg-12',title:offset?'Page '+offset:'First page'}]},
+      !offset?{'X-Next-Offset':'21'}:offset==='21'?{'X-Next-Offset':'41'}:{});
+  }});
+  h.get('#source-select').value='legacy filter';
+  await view(h,'home');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  const more=h.find('More captured videos');assert.ok(more);
+  await Promise.all([more.emit('click'),more.emit('click')]);
+  await h.find('More captured videos').emit('click');await h.flush();
+  assert.deepEqual(desktopURLs(h),['/desktop/api/feeds/latest?kind=home','/desktop/api/feeds/12?offset=21','/desktop/api/feeds/12?offset=41']);
+  assert.deepEqual(rendered(h).filter(e=>e.className==='library-card-title').map(e=>e.textContent),['First page','Page 21','Page 41']);
+  assert.equal(h.find('More captured videos'),undefined);
+});
+test('Desktop 503 silently falls back to the server if the re-probe no longer finds Desktop',async()=>{
+  for(const paging of [false,true]){
+    let available=true;
+    const h=await app({sourceResponse:()=>available?availableSource():new Response('',{status:404}),
+      snapshots:{home:{snapshot:{id:'server-home',items:[{video_id:'aBcD_efg-12',title:'Server capture'}]}}},
+      desktopResponse:route=>{
+        if(paging&&!route.searchParams.has('offset'))return desktopCapture('home',{}, {'X-Next-Offset':'21'});
+        available=false;
+        return new Response('private upstream text',{status:503});
+      }});
+    await view(h,'home');await h.flush();
+    await pickSource(h,'desktop');await h.flush();
+    if(paging)await h.find('More captured videos').emit('click');
+    await h.flush();
+    assert.equal(h.get('#source-picker').hidden,true);
+    assert.equal(h.get('#source-picker').children[0].getAttribute('aria-pressed'),'true');
+    assert.deepEqual(h.requests.slice(-2).map(r=>r.url),['/api/sources','/api/feeds/latest?kind=home']);
+    assert.ok(rendered(h).some(e=>e.textContent==='Server capture'));
+    assert.ok(!rendered(h).some(e=>e.textContent.includes('Please retry')));
+    assert.equal(h.get('#notice').textContent,'');
+  }
+});
+test('an unavailable Desktop probe clears its capture and the server fallback survives closing Watch',async()=>{
+  const probe=deferred();let probes=0;
+  const h=await app({sourceResponse:()=>++probes===1?availableSource():probe.promise,
+    deferSnapshot:true,
+    desktopResponse:()=>desktopCapture('home',{items:[{video_id:'aBcD_efg-12',title:'Desktop capture'}]})});
+  await view(h,'home');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  const titles=()=>rendered(h).filter(e=>e.className==='library-card-title').map(e=>e.textContent);
+  assert.deepEqual(titles(),['Desktop capture']);
+
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(probes,2);
+  assert.equal(h.get('#player-panel').hidden,false);
+  assert.deepEqual(titles(),['Desktop capture']);
+  probe.resolve(Response.json({source:'desktop',status:'unavailable'}));
+  await watching;await h.flush();
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(h.get('#source-picker').children[0].getAttribute('aria-pressed'),'true');
+  assert.equal(h.requests.filter(r=>r.url==='/api/feeds/latest?kind=home').length,2);
+  assert.deepEqual(titles(),[],'Desktop cards must be cleared while the server response is pending');
+  assert.ok(!rendered(h).some(e=>e.textContent==='Source: Desktop'));
+
+  await h.get('#close-player').emit('click');
+  assert.deepEqual(titles(),[]);
+  h.resolveSnapshot(Response.json({snapshot:{id:'server-home',source:'Muninn',
+    items:[{video_id:'B_video-123',title:'Server capture'}]}}));
+  await h.flush();
+  assert.deepEqual(titles(),['Server capture']);
+  assert.equal(h.get('#player-panel').hidden,true);
+  assert.equal(h.get('#source-picker').hidden,true);
+});
+test('Desktop latest and page successes and failures are discarded after switching to server',async()=>{
+  for(const paging of [false,true])for(const fail of [false,true]){
+    let resolveRead,rejectRead;
+    const h=await app({sourceResponse:availableSource,
+      snapshots:{home:{snapshot:{id:'server-home',items:[{video_id:'aBcD_efg-12',title:'Server capture'}]}}},
+      desktopResponse:route=>paging&&!route.searchParams.has('offset')?desktopCapture('home',{}, {'X-Next-Offset':'21'}):
+        new Promise((resolve,reject)=>{resolveRead=resolve;rejectRead=reject;})});
+    await view(h,'home');await h.flush();
+    await pickSource(h,'desktop');await h.flush();
+    const pendingPage=paging?h.find('More captured videos').emit('click'):null;
+    await h.flush();
+    assert.equal(typeof resolveRead,'function');
+    await pickSource(h,'server');await h.flush();
+    const content=rendered(h).map(e=>e.textContent),requests=h.requests.length;
+    assert.ok(content.includes('Server capture'));
+    if(fail)rejectRead(new Error('late desktop failure'));
+    else resolveRead(desktopCapture('home',{items:[{video_id:'aBcD_efg-12',title:'Late desktop capture'}]}));
+    await pendingPage;await h.flush();
+    assert.deepEqual(rendered(h).map(e=>e.textContent),content);
+    assert.equal(h.get('#notice').textContent,'');
+    assert.equal(h.requests.length,requests);
+  }
+});
+test('A 503 re-probe from an old Desktop selection cannot hide the picker',async()=>{
+  let probes=0,resolveProbe;
+  const h=await app({sourceResponse:()=>++probes===1?availableSource():new Promise(resolve=>{resolveProbe=resolve;}),
+    desktopResponse:()=>new Response('',{status:503})});
+  await view(h,'home');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  assert.equal(typeof resolveProbe,'function');
+  await pickSource(h,'server');await h.flush();
+  const requests=h.requests.length;
+  resolveProbe(new Response('',{status:404}));await h.flush();
+  assert.equal(h.get('#source-picker').hidden,false);
+  assert.equal(h.requests.length,requests);
+  assert.ok(rendered(h).some(e=>e.textContent.startsWith('No Home capture is available.')));
+});
+test('Desktop page is discarded after navigation or a newer capture of the same kind',async()=>{
+  for(const nextView of ['subscriptions','home']){
+    let resolvePage,homeReads=0;
+    const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+      if(route.searchParams.has('offset'))return new Promise(resolve=>{resolvePage=resolve;});
+      const kind=route.searchParams.get('kind');
+      if(kind==='home'&&++homeReads===1)return desktopCapture(kind,{}, {'X-Next-Offset':'21'});
+      return desktopCapture(kind,{id:13,items:[{video_id:'aBcD_efg-12',title:'New capture'}]});
+    }});
+    await view(h,'home');await h.flush();
+    await pickSource(h,'desktop');await h.flush();
+    const pendingPage=h.find('More captured videos').emit('click');await h.flush();
+    await view(h,nextView);await h.flush();
+    assert.ok(rendered(h).some(e=>e.textContent==='New capture'));
+    resolvePage(desktopCapture('home',{items:[{video_id:'aBcD_efg-12',title:'Old page'}]}));
+    await pendingPage;
+    assert.ok(!rendered(h).some(e=>e.textContent==='Old page'));
+    assert.equal(h.get('#notice').textContent,'');
+  }
+});
+test('This server keeps the same latest and paging URLs whether the picker is available or hidden',async()=>{
+  for(const available of [false,true]){
+    const snapshots={home:{snapshot:{id:'home/1',items:[{video_id:'aBcD_efg-12',title:'Server home'}]},next_offset:10},
+      subscriptions:{snapshot:{id:'subs',items:[]}}};
+    const h=await app({snapshots,sourceResponse:()=>available?availableSource():new Response('',{status:404})});
+    h.get('#source-select').value='source &+ filter';
+    const start=h.requests.length;
+    await view(h,'home');await h.flush();
+    assert.equal(h.get('#source-picker').hidden,!available);
+    assert.equal(rendered(h).find(e=>e.tag==='img').src,'/thumb/aBcD_efg-12');
+    await h.find('More captured videos').emit('click');await h.flush();
+    await view(h,'subscriptions');await h.flush();
+    assert.deepEqual(h.requests.slice(start).map(r=>r.url),[
+      '/api/feeds/latest?kind=home&source=source+%26%2B+filter',
+      '/api/feeds/latest?kind=home&snapshot_id=home%2F1&offset=10&source=source+%26%2B+filter',
+      '/api/feeds/latest?kind=subscriptions&source=source+%26%2B+filter'
+    ]);
+  }
+});
 test('Desktop source picker requires an exact available response and resets unavailable choices',async()=>{
   for(const response of [new Response('',{status:404}),new Response('',{status:401}),Response.json({source:'desktop',status:'other'})]) {
     const h=await app({sourceResponse:response});
