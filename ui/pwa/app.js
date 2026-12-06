@@ -178,6 +178,10 @@
   function isCurrentWatch(controller) {
     return state.watchController===controller&&!controller.signal.aborted;
   }
+  function cancelWatchStartup() {
+    // Once media is attached, navigation should leave playback alone.
+    if(state.watchController&&watchVideoId===null)stopPlayer();
+  }
   async function playWatch(videoId,title) {
     stopPlayer();
     const controller=new AbortController();state.watchController=controller;
@@ -208,14 +212,14 @@
       }
       const url=playback.url||playback.url_path||status.playback_url;
       if(!url)throw new Error('Playback is not ready yet.');
-      $('#playing-title').textContent=title||videoId;
-      $('#player-panel').hidden=false;watchVideoId=videoId;
       if(url.startsWith('/media/'))player.src=url;
       else if(/\.m3u8(?:$|\?)/i.test(url)) {
         if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
         else if(window.Hls?.isSupported?.()) {const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;}
         else throw new Error('This browser does not support HLS playback.');
       } else player.src=url;
+      $('#playing-title').textContent=title||videoId;
+      $('#player-panel').hidden=false;watchVideoId=videoId;
       let autoplayBlocked=false;
       try{await player.play();}catch{autoplayBlocked=true;}
       if(!isCurrentWatch(controller))return;
@@ -275,6 +279,7 @@
     }
   }
   function changeSource(choice) {
+    cancelWatchStartup();
     state.sourceChoice=choice;
     ++sourceSequence;++feedSequence;++searchSequence;
     state.snapshot=null;state.feed=null;state.desktopFeedError=false;
@@ -510,8 +515,11 @@
         try {
           const detail=desktop?await desktopJSON(path,isCurrent):await api(path);
           if(!isCurrent())return;
-          if(desktop&&(!Array.isArray(detail?.items)||M.desktopFeedURL(detail.id)!==path))throw new Error(desktopRetryMessage);
-          state.feed=detail;state.desktopFeedError=false;render();
+          if(desktop){
+            if(!Array.isArray(detail?.items)||M.desktopFeedURL(detail.id)!==path)throw new Error(desktopRetryMessage);
+            state.feed={id:detail.id,items:detail.items,title:desktopFeedTitle(detail)};
+          }else state.feed=detail;
+          state.desktopFeedError=false;render();
         } catch(error) {
           if(!isCurrent())return;
           if(desktop){state.desktopFeedError=true;render();}else notice(error.message,true);
@@ -521,7 +529,7 @@
     const content=$('#content');
     if(desktop&&state.desktopFeedError)content.append(el('p',desktopRetryMessage,'error'));
     if(state.feed){
-      const info=el('section',undefined,'feed-context');info.append(el('h3',desktop?desktopFeedTitle(state.feed):M.feedTitle(state.feed)));
+      const info=el('section',undefined,'feed-context');info.append(el('h3',desktop?state.feed.title:M.feedTitle(state.feed)));
       if(desktop)info.append(el('p','Source: Desktop'));
       else {
         const url=M.sourceURL(state.feed.source_url);
@@ -692,7 +700,7 @@
   for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
     workspaceChosen=true;
     if(b.dataset.view!=='browse' && requestedBrowse!=='websites')websitesLinkPending=false;
-    if(state.view!==b.dataset.view)++feedSequence;
+    if(state.view!==b.dataset.view){++feedSequence;cancelWatchStartup();}
     state.view=b.dataset.view;snapshotPageSequence++;render();
     refreshDesktopLists({onlyMissing:true});
   });

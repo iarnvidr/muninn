@@ -947,6 +947,37 @@ test('Desktop feed detail and Library do not join cached or matching IDs to serv
   assert.ok(!h.requests.slice(afterDesktop).some(r=>r.url.startsWith('/desktop/')));
 });
 
+const malformedFeedKinds=[42,{toString:null},['home'],null,'__proto__','tiktok-unknown'];
+
+test('Desktop feed list uses fixed fallback titles for malformed kinds and still renders valid rows',async()=>{
+  const h=await app({sourceResponse:availableSource,desktopResponse:route=>Response.json(route.pathname==='/desktop/api/feeds'?
+    [...malformedFeedKinds,'home'].map((kind,index)=>({id:index+1,kind,captured_at:null,source_title:'Not the fallback'})):[])});
+  await view(h,'feeds');await pickSource(h,'desktop');await h.flush();
+  assert.deepEqual(h.get('#feed-list').children.map(row=>row.textContent),[
+    ...malformedFeedKinds.map(()=> 'Captured feed · time not recorded'),'Home · time not recorded'
+  ]);
+});
+
+test('Desktop feed detail uses a fixed fallback for malformed kinds without losing the items',async()=>{
+  const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+    if(route.pathname==='/desktop/api/library')return Response.json([]);
+    if(route.pathname==='/desktop/api/feeds')return Response.json(malformedFeedKinds.map((_,index)=>({id:index+1,kind:'home'})));
+    const id=Number(route.pathname.split('/').at(-1));
+    return desktopCapture(malformedFeedKinds[id-1],{id,source_title:'Not the fallback',
+      items:[{video_id:'aBcD_efg-12',title:'Captured video '+id}]});
+  }});
+  await view(h,'feeds');await pickSource(h,'desktop');await h.flush();
+  const list=h.get('#feed-list');
+  for(let i=0;i<malformedFeedKinds.length;i++){
+    await list.children[i].emit('click');await h.flush();
+    assert.equal(list.children[i].getAttribute('aria-pressed'),'true');
+    assert.deepEqual(rendered(h).filter(e=>e.tag==='h3'&&e.className!=='pwa-card-title').map(e=>e.textContent),['Captured feed']);
+    assert.ok(rendered(h).some(e=>e.textContent==='Captured video '+(i+1)));
+    assert.ok(!rendered(h).some(e=>e.className==='error'));
+    assert.equal(h.get('#notice').textContent,'');
+  }
+});
+
 test('Desktop availability loss restores server feeds and cancels pending metadata and search',async()=>{
   const detail=deferred(),search=deferred(),library=deferred();let available=true,desktopReads=0;
   const h=await app({sourceResponse:()=>available?availableSource():Response.json({source:'desktop',status:'unavailable'}),
@@ -1020,6 +1051,60 @@ test('late search successes and failures cannot repopulate results after switchi
     assert.equal(h.get('#notice').textContent,'');
   }
 });
+test('switching to This server aborts pending Desktop search Watch startup and discards a late ready response',async()=>{
+  const id='aBcD_efg-12',pending=deferred();
+  const h=await app({sourceResponse:availableSource,watchRequest:()=>pending.promise,
+    desktopResponse:route=>Response.json(route.pathname==='/desktop/api/search'?{items:[{id,title:'Desktop result'}]}:[])});
+  await pickSource(h,'desktop');
+  h.get('#search-query').value='example';await h.get('#search-form').emit('submit');await h.flush();
+  const watching=h.get('#search-results').children[0].emit('click');await h.flush();
+  const request=h.requests.find(r=>r.url==='/api/watch/'+id&&r.options.method==='POST');
+  assert.ok(request);
+  assert.equal(request.options.signal.aborted,false);
+  await pickSource(h,'server');
+  assert.equal(request.options.signal.aborted,true);
+  pending.resolve(Response.json({playback:{ready:true,url:'/media/'+id}}));
+  await watching;await h.flush();
+  assert.equal(h.get('#player-panel').hidden,true);
+  assert.equal(h.get('#player').src,undefined);
+  assert.equal(h.get('#playing-title').textContent,'');
+  assert.equal(h.get('#notice').textContent,'');
+});
+
+test('leaving the Desktop Library aborts Watch polling before a late ready response can open the player',async()=>{
+  const id='aBcD_efg-12',pending=deferred();
+  const h=await app({sourceResponse:availableSource,
+    desktopResponse:route=>Response.json(route.pathname==='/desktop/api/library'?[{video_id:id,title:'Desktop video'}]:[]),
+    watchRequest:(_,options)=>options.method==='POST'?Response.json({playback:{state:'pending'}}):pending.promise});
+  await pickSource(h,'desktop');await h.flush();
+  const watching=h.find('Watch').emit('click');await h.flush();
+  const poll=h.requests.find(r=>r.url==='/api/watch/'+id&&r.options.method==='GET');
+  assert.ok(poll);
+  await view(h,'device');
+  assert.equal(poll.options.signal.aborted,true);
+  pending.resolve(Response.json({playback:{ready:true,url:'/media/'+id}}));
+  await watching;await h.flush();
+  assert.equal(h.get('#player-panel').hidden,true);
+  assert.equal(h.get('#player').src,undefined);
+});
+
+test('established Desktop Watch keeps playing across source and view changes',async()=>{
+  const id='aBcD_efg-12',url='/media/'+id;
+  const h=await app({sourceResponse:availableSource,watchResponses:[{playback:{ready:true,url}}],
+    desktopResponse:route=>Response.json(route.pathname==='/desktop/api/library'?[{video_id:id,title:'Desktop video'}]:[])});
+  await pickSource(h,'desktop');await h.flush();
+  await h.find('Watch').emit('click');await h.flush();
+  const request=h.requests.find(r=>r.url==='/api/watch/'+id&&r.options.method==='POST');
+  assert.ok(request);
+  for(const change of [()=>pickSource(h,'server'),()=>view(h,'device')]){
+    await change();
+    assert.equal(request.options.signal.aborted,false);
+    assert.equal(h.get('#player-panel').hidden,false);
+    assert.equal(h.get('#player').src,url);
+    assert.equal(h.get('#playing-title').textContent,'Desktop video');
+  }
+});
+
 test('Desktop source choice resets to This server when the source becomes unavailable',async()=>{
   let available=true;
   const h=await app({sourceResponse:()=>available?Response.json({source:'desktop',status:'available'}):Response.json({source:'desktop',status:'unavailable'})});
