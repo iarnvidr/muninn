@@ -90,6 +90,18 @@ pub fn channel_snapshot_title(source_url: Option<&str>, items: &[Item]) -> Optio
         {
             return None;
         }
+    } else {
+        let id = first.channel_id.as_deref()?;
+        if !id.starts_with("UC")
+            || id.len() != 24
+            || !items.iter().all(|item| {
+                item.channel_id
+                    .as_deref()
+                    .is_some_and(|recorded| recorded == id)
+            })
+        {
+            return None;
+        }
     }
     Some(crate::extract::clip(name, 120))
 }
@@ -800,6 +812,29 @@ mod tests {
         let mut wrong = same_channel.clone();
         wrong[0].channel_id = Some("UCxxxxxxxxxxxxxxxxxxxxxx".into());
         assert!(channel_snapshot_title(Some(source), &wrong).is_none());
+
+        let handle = "https://www.youtube.com/@example";
+        let mut handle_items = same_channel.clone();
+        assert_eq!(
+            channel_snapshot_title(Some(handle), &handle_items).as_deref(),
+            Some("Example Studio")
+        );
+        let mut different_id = handle_items[0].clone();
+        different_id.video_id = "bbbbbbbbbbb".into();
+        different_id.channel_id = Some("UCxxxxxxxxxxxxxxxxxxxxxx".into());
+        handle_items.push(different_id);
+        assert!(channel_snapshot_title(Some(handle), &handle_items).is_none());
+        let mut missing_id = same_channel.clone();
+        missing_id[0].channel_id = None;
+        assert!(channel_snapshot_title(Some(handle), &missing_id).is_none());
+        let mut mixed_titles = same_channel.clone();
+        mixed_titles.push(same_channel[0].clone());
+        mixed_titles[0].channel = Some("Different title".into());
+        assert!(channel_snapshot_title(Some(handle), &mixed_titles).is_none());
+        assert_eq!(
+            channel_snapshot_title(Some(handle), &same_channel).as_deref(),
+            Some("Example Studio")
+        );
 
         let (_dir, core) = test_core(None, None);
         core.ingest_feed(FeedIngest {
