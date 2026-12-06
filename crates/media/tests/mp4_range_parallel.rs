@@ -1,5 +1,4 @@
 use axum::{
-    body::Body,
     extract::State,
     http::{HeaderMap, Method},
     response::Response,
@@ -112,14 +111,15 @@ fn assert_range(head: &str, start: usize, end: usize, total: usize) {
 }
 
 #[tokio::test]
-async fn slow_reader_does_not_block_parallel_ranges() {
+async fn parallel_ranges_complete_while_another_body_is_unread() {
     let (addr, _dir, bytes) = server().await;
     let (mut slow, initial) = request(addr, "bytes=0-").await;
     let (head, initial_body) = split(&initial);
-    assert!(head.starts_with("HTTP/1.1 200 OK"));
+    assert_range(head, 0, bytes.len() - 1, bytes.len());
     let mut received = initial_body.to_vec();
     received = read_body(&mut slow, received, 64 * 1024).await;
 
+    // Leave the rest of this response unread while completing independent ranges.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (mut fast, response) = request(addr, "bytes=7000000-7004095").await;
     let (head, initial_body) = split(&response);
@@ -149,7 +149,7 @@ async fn aborted_range_releases_body_and_allows_followup() {
     let (addr, _dir, bytes) = server().await;
     let (mut abandoned, response) = request(addr, "bytes=0-").await;
     let (head, initial_body) = split(&response);
-    assert!(head.starts_with("HTTP/1.1 200 OK"));
+    assert_range(head, 0, bytes.len() - 1, bytes.len());
     let prefix = read_body(&mut abandoned, initial_body.to_vec(), 64 * 1024).await;
     assert_eq!(prefix, bytes[..64 * 1024]);
     drop(abandoned);

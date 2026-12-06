@@ -5,7 +5,7 @@ use axum::{
     Router,
 };
 use muninn_media::range::{self, MediaFile};
-use std::{io, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 mod http_response;
 use http_response::read_response;
 use tokio::{
