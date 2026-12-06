@@ -604,7 +604,7 @@ test('Desktop Watch reports server progress without touching device storage',asy
   assert.deepEqual(h.deviceCalls.slice(before),[],'Desktop Watch must not call DB.position or any device store method');
   assert.equal(h.stored.get(id).meta.position_seconds,0);
 });
-test('Desktop freshness labels come from the capture, not its envelope',async()=>{
+test('Desktop freshness labels prefer the capture over a conflicting envelope',async()=>{
   for(const wrapped of [false,true]){
     const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
       const kind=route.searchParams.get('kind'),stale=kind==='home';
