@@ -228,9 +228,12 @@
     for(const button of group.children){const selected=button.dataset.sourceChoice===state.sourceChoice;button.setAttribute('aria-pressed',String(selected));}
   }
   function setSourceAvailability(available) {
+    const fellBack=!available&&state.sourceChoice==='desktop';
     state.sourceAvailable=available;
-    if(!available)state.sourceChoice='server';
+    if(fellBack){state.sourceChoice='server';state.snapshot=null;}
     updateSourcePicker();
+    // Clear the displayed capture now and load the server capture independently of Watch.
+    if(fellBack&&isSnapshotView())renderSnapshot();
   }
   async function probeSource(isCurrent=()=>true) {
     if(!navigator.onLine){
@@ -261,7 +264,7 @@
     updateSourcePicker();
     renderSnapshot();
   });
-  function render(watchController) {
+  function render(watchController,reloadSnapshot=true) {
     for(const tab of document.querySelectorAll('[data-view]')){
       const selected=tab.dataset.view===state.view;
       tab.setAttribute('aria-pressed',String(selected));
@@ -290,7 +293,7 @@
     if(!snapshotView)content.replaceChildren();
     if(browsing)return;
     if(feeds){renderFeeds();return;}
-    if(snapshotView){renderSnapshot(watchController);return;}
+    if(snapshotView){if(reloadSnapshot)renderSnapshot(watchController);return;}
     const records=device?state.device:state.entries;
     for(const item of records)content.append(card(item,device));
     if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
@@ -301,8 +304,7 @@
     const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'',sourceChoice=state.sourceChoice;
     const desktop=sourceChoice==='desktop';
     const title=kind==='home'?'Home':'Subscriptions';
-    const isViewCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&($('#source-select')?.value||'')===source;
-    const isCurrent=()=>isViewCurrent()&&state.sourceChoice===sourceChoice;
+    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&($('#source-select')?.value||'')===source&&state.sourceChoice===sourceChoice;
     const isLoadCurrent=()=>isCurrent()&&(!watchController||isCurrentWatch(watchController));
     const showMessage=message=>{
       if(watchController)sequence=++snapshotPageSequence;
@@ -315,25 +317,19 @@
     // A background Watch refresh should not clear the visible capture while it waits.
     if(!watchController)showMessage('Checking captured '+title+'…');
 
-    async function readDesktop(url,requestIsCurrent,controller) {
+    async function readDesktop(url,requestIsCurrent) {
       const response=await fetch(url,{...readOptions,redirect:'error'});
       if(!requestIsCurrent())return null;
       if(response.status===503){
         // A feed error can also occur while the Mac is still reachable.
         await probeSource(requestIsCurrent);
-        if(!isViewCurrent()||(controller&&!isCurrentWatch(controller)))return null;
-        if(!state.sourceAvailable){
-          // Refresh already renders with the current source when it completes.
-          if(!state.refreshing?.())renderSnapshot(controller);
-          return null;
-        }
       }
       return requestIsCurrent()?response:null;
     }
 
     try {
       const query=new URLSearchParams({kind});if(source)query.set('source',source);
-      const response=desktop?await readDesktop(M.desktopLatestFeedURL({kind}),isLoadCurrent,watchController):
+      const response=desktop?await readDesktop(M.desktopLatestFeedURL({kind}),isLoadCurrent):
         await fetch('/api/feeds/latest?'+query.toString(),readOptions);
       if(!response||!isLoadCurrent())return;
       if(desktop&&response.status===404){showMessage(noCapture);return;}
@@ -450,6 +446,7 @@
     const isCurrent=()=>epoch===state.epoch&&(!watchController||isCurrentWatch(watchController));
     if(state.refreshing?.()||!isCurrent())return;
     state.refreshing=isCurrent;
+    let reloadSnapshot=true;
     try{
       if(readDevice)await loadDevice();
       if(!isCurrent())return;
@@ -468,7 +465,10 @@
           data=[entries,feeds];
         }
         if(!isCurrent())return;
+        const sourceChoice=state.sourceChoice;
         await probeSource(isCurrent);
+        // A switch to server during the probe already started its own snapshot load.
+        reloadSnapshot=!(sourceChoice==='desktop'&&state.sourceChoice==='server');
         if(!isCurrent())return;
         [state.entries,state.feeds]=data;setConnection(true);
       }else setConnection(false);
@@ -476,7 +476,7 @@
       if(isCurrent())notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);
     }finally{
       if(state.refreshing===isCurrent)state.refreshing=null;
-      if(isCurrent())render(watchController);
+      if(isCurrent())render(watchController,reloadSnapshot);
     }
   }
   async function saveDevice(entry) {
@@ -585,9 +585,7 @@
     DB.position(id,seconds).catch(()=>{});
   });
   addEventListener('offline',()=>{
-    const rerender=state.sourceChoice==='desktop'&&isSnapshotView();
     probeSource();setConnection(false);notice('Offline. Device copies remain available.');
-    if(rerender)renderSnapshot();
   });
   addEventListener('online',()=>{refresh();recoverBrowse();openRequestedWebsites();});
   addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;$('#install').hidden=false;});

@@ -657,6 +657,37 @@ test('Desktop 503 silently falls back to the server if the re-probe no longer fi
     assert.equal(h.get('#notice').textContent,'');
   }
 });
+test('an unavailable Desktop probe clears its capture and the server fallback survives closing Watch',async()=>{
+  const probe=deferred();let probes=0;
+  const h=await app({sourceResponse:()=>++probes===1?availableSource():probe.promise,
+    deferSnapshot:true,
+    desktopResponse:()=>desktopCapture('home',{items:[{video_id:'aBcD_efg-12',title:'Desktop capture'}]})});
+  await view(h,'home');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  const titles=()=>rendered(h).filter(e=>e.className==='library-card-title').map(e=>e.textContent);
+  assert.deepEqual(titles(),['Desktop capture']);
+
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(probes,2);
+  assert.equal(h.get('#player-panel').hidden,false);
+  assert.deepEqual(titles(),['Desktop capture']);
+  probe.resolve(Response.json({source:'desktop',status:'unavailable'}));
+  await watching;await h.flush();
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(h.get('#source-picker').children[0].getAttribute('aria-pressed'),'true');
+  assert.equal(h.requests.filter(r=>r.url==='/api/feeds/latest?kind=home').length,2);
+  assert.deepEqual(titles(),[],'Desktop cards must be cleared while the server response is pending');
+  assert.ok(!rendered(h).some(e=>e.textContent==='Source: Desktop'));
+
+  await h.get('#close-player').emit('click');
+  assert.deepEqual(titles(),[]);
+  h.resolveSnapshot(Response.json({snapshot:{id:'server-home',source:'Muninn',
+    items:[{video_id:'B_video-123',title:'Server capture'}]}}));
+  await h.flush();
+  assert.deepEqual(titles(),['Server capture']);
+  assert.equal(h.get('#player-panel').hidden,true);
+  assert.equal(h.get('#source-picker').hidden,true);
+});
 test('Desktop latest and page successes and failures are discarded after switching to server',async()=>{
   for(const paging of [false,true])for(const fail of [false,true]){
     let resolveRead,rejectRead;
