@@ -108,7 +108,9 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         if(deferPage&&query.has('offset'))return pendingPage;
         if(deferFirstSnapshot&&latestRequests===1)return pendingSnapshot;
         if(deferSnapshot&&latestRequests>1)return pendingSnapshot;
-        return snapshots[kind] instanceof Error?Promise.reject(snapshots[kind]):Response.json(snapshots[kind]||{snapshot:null});
+        const snapshot=typeof snapshots[kind]==='function'?snapshots[kind](query):snapshots[kind];
+        if(snapshot instanceof Error)return Promise.reject(snapshot);
+        return snapshot instanceof Response?snapshot:Response.json(snapshot||{snapshot:null});
       }
       if(url.startsWith('/api/feeds'))return Response.json([]);
       if(url==='/api/cache')return Response.json({entry:{...entry,status:'queued'}});
@@ -188,6 +190,24 @@ test('late More failure cannot replace a newer capture or its notice',async()=>{
   assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Snapshot B'));
   assert.ok(!h.get('#content').textContent?.includes('old More failure'));
   assert.ok(!h.get('#notice').textContent.includes('old More failure'));
+});
+test('flat latest feed captures render for Home and Subscriptions with empty and 404 states',async()=>{
+  const h=await app({snapshots:{home:{id:41,kind:'home',captured_at:'2025-03-04T05:06:07Z',source_title:'Real Home',stale:true,items:[{video_id:'aBcD_efg-12',title:'Flat Home'}]},subscriptions:{id:42,kind:'subscriptions',captured_at:1741064767,source_title:'Real Subs',stale:false,items:[{video_id:'B_video-1234',title:'Flat Subs'}]}}});
+  await view(h,'home');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='Flat Home'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Source: Real Home'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Stale capture'));
+  assert.ok(rendered(h).some(e=>e.textContent.includes('2025-03-04')));
+  await view(h,'subscriptions');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='Flat Subs'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Captured: 1741064767'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Latest capture'));
+  const empty=await app({snapshots:{home:{id:43,kind:'home',items:[]}}});
+  await view(empty,'home');await empty.flush();
+  assert.ok(rendered(empty).some(e=>e.textContent.startsWith('No items in this capture.')));
+  const missing=await app({snapshots:{home:new Response('',{status:404})}});
+  await view(missing,'home');await missing.flush();
+  assert.ok(rendered(missing).some(e=>e.textContent.startsWith('No Home capture is available.')));
 });
 test('snapshot no-capture is distinct from unreachable source',async()=>{
   const empty=await app({snapshots:{home:{snapshot:null}}});
@@ -586,7 +606,7 @@ test('Desktop Watch reports server progress without touching device storage',asy
   assert.deepEqual(h.deviceCalls.slice(before),[],'Desktop Watch must not call DB.position or any device store method');
   assert.equal(h.stored.get(id).meta.position_seconds,0);
 });
-test('Desktop freshness labels come from the capture, not its envelope',async()=>{
+test('Desktop freshness labels prefer the capture over a conflicting envelope',async()=>{
   for(const wrapped of [false,true]){
     const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
       const kind=route.searchParams.get('kind'),stale=kind==='home';
@@ -763,6 +783,28 @@ test('This server keeps the same latest and paging URLs whether the picker is av
       '/api/feeds/latest?kind=subscriptions&source=source+%26%2B+filter'
     ]);
   }
+});
+test('This server flat feed pages from validated X-Next-Offset and keeps envelope paging',async()=>{
+  const h=await app({snapshots:{home:query=>{
+    const offset=query.get('offset');
+    if(offset==='21')return Response.json({id:12,kind:'home',items:[{video_id:'B_video-1234',title:'Server page'}]});
+    if(offset==='10')return Response.json({snapshot:{id:12,kind:'home',items:[{video_id:'B_video-1234',title:'Envelope page'}]}});
+    if(offset==='30'||offset==='1000001'||offset==='01')return new Response(JSON.stringify({id:12,kind:'home',items:[]}),{headers:{'X-Next-Offset':offset}});
+    return new Response(JSON.stringify({id:12,kind:'home',items:[{video_id:'aBcD_efg-12',title:'Server first'}]}),{headers:{'X-Next-Offset':'21'}});
+  }}});
+  await view(h,'home');await h.flush();
+  await h.find('More captured videos').emit('click');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='Server page'));
+  assert.ok(h.requests.some(r=>r.url.includes('offset=21')));
+
+  const invalid=await app({snapshots:{home:new Response(JSON.stringify({id:12,kind:'home',items:[]}),{headers:{'X-Next-Offset':'1000001'}})}});
+  await view(invalid,'home');await invalid.flush();
+  assert.equal(invalid.find('More captured videos'),undefined);
+
+  const envelope=await app({snapshots:{home:{snapshot:{id:12,kind:'home',items:[{video_id:'aBcD_efg-12',title:'Envelope'}]},next_offset:10}}});
+  await view(envelope,'home');await envelope.flush();
+  await envelope.find('More captured videos').emit('click');await envelope.flush();
+  assert.ok(envelope.requests.some(r=>r.url.includes('offset=10')));
 });
 test('Desktop source picker requires an exact available response and resets unavailable choices',async()=>{
   for(const response of [new Response('',{status:404}),new Response('',{status:401}),Response.json({source:'desktop',status:'other'})]) {

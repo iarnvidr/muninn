@@ -298,6 +298,16 @@
     for(const item of records)content.append(card(item,device));
     if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
   }
+  function serverNextOffset(headers) {
+    const value=headers.get('X-Next-Offset');
+    return value!==null&&/^[0-9]+$/.test(value)&&Number(value)<=1000000?Number(value):null;
+  }
+  function normalizeCapture(data) {
+    if(data?.snapshot&&Array.isArray(data.snapshot.items))return {...data.snapshot,stale:typeof data.snapshot.stale==='boolean'?data.snapshot.stale:data.stale};
+    if(Array.isArray(data?.items))return data;
+    return null;
+  }
+
   async function renderSnapshot(watchController) {
     if(watchController&&!isCurrentWatch(watchController))return;
     let sequence=watchController?snapshotPageSequence:++snapshotPageSequence;
@@ -332,23 +342,23 @@
       const response=desktop?await readDesktop(M.desktopLatestFeedURL({kind}),isLoadCurrent):
         await fetch('/api/feeds/latest?'+query.toString(),readOptions);
       if(!response||!isLoadCurrent())return;
-      if(desktop&&response.status===404){showMessage(noCapture);return;}
+      if(response.status===404){showMessage(noCapture);return;}
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
       if(!isLoadCurrent())return;
-      const snapshot=desktop?(data?.snapshot??data):data?.snapshot;
-      if(!desktop&&!snapshot){showMessage(noCapture);return;}
-      const items=desktop?(snapshot?.items??data?.items):data.items||snapshot.items||[];
+      const snapshot=normalizeCapture(data);
+      if(!snapshot){showMessage(noCapture);return;}
+      const items=snapshot.items||[];
       if(desktop&&!Array.isArray(items))throw new Error('Invalid capture.');
       if(watchController)sequence=++snapshotPageSequence;
       state.snapshot=snapshot;
       content.replaceChildren();
-      const captureSource=desktop?'Desktop':snapshot.source||snapshot.source_id||'Muninn';
+      const captureSource=desktop?'Desktop':snapshot.source_title||snapshot.source||snapshot.source_id||'Muninn';
       const capturedAt=(desktop?M.desktopCaptureTimestamp(snapshot.captured_at):snapshot.captured_at||null)??'time not recorded';
       const meta=el('section',undefined,'feed-context');meta.append(el('h3',title+' capture'));
       meta.append(el('p','Source: '+captureSource));
       meta.append(el('p','Captured: '+capturedAt));
-      meta.append(el('p',(desktop?snapshot.stale:data.stale)?'Stale capture':'Latest capture'));
+      meta.append(el('p',snapshot.stale?'Stale capture':'Latest capture'));
       content.append(meta);
       const captureContext=captureSource+' · captured '+capturedAt;
       function appendItems(items) {
@@ -402,6 +412,23 @@
           }
         });
         content.append(next);
+      } else if(!desktop){
+        const offset=serverNextOffset(response.headers);
+        if(offset!==null){
+          const next=button('More captured videos',async()=>{
+            if(next.disabled||!isPageCurrent())return;
+            next.disabled=true;
+            const page=new URLSearchParams({kind,snapshot_id:String(snapshotId),offset:String(offset)});if(source)page.set('source',source);
+            try {
+              const result=await api('/api/feeds/latest?'+page.toString());
+              if(!isPageCurrent())return;
+              appendItems(result.items||[]);next.remove();
+            } catch(error) {
+              if(isPageCurrent()){next.disabled=false;notice('Could not read the '+title+' capture: '+error.message,true);}
+            }
+          });
+          content.append(next);
+        }
       }
     } catch(error) {
       if(!isLoadCurrent())return;
