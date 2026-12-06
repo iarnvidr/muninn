@@ -189,6 +189,16 @@ pub async fn serve_with_delivery(
     callback: Option<DeliveryCallback>,
 ) -> Response {
     let requested = Instant::now();
+    serve_with_delivery_from(method, headers, media, callback, requested).await
+}
+
+async fn serve_with_delivery_from(
+    method: &Method,
+    headers: &HeaderMap,
+    media: MediaFile,
+    callback: Option<DeliveryCallback>,
+    requested: Instant,
+) -> Response {
     let len_now = |path: &PathBuf| std::fs::metadata(path).map(|m| m.len());
     let mut cur = match len_now(&media.path) {
         Ok(n) => n,
@@ -307,6 +317,7 @@ pub async fn serve_with_delivery(
             length,
             status.as_u16(),
             callback,
+            requested,
         )) as std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send>>,
         None => Box::pin(stream)
             as std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send>>,
@@ -336,11 +347,17 @@ struct DeliveryStream<S> {
 }
 
 impl<S> DeliveryStream<S> {
-    fn new(inner: S, length: u64, status: u16, callback: DeliveryCallback) -> Self {
+    fn new(
+        inner: S,
+        length: u64,
+        status: u16,
+        callback: DeliveryCallback,
+        requested: Instant,
+    ) -> Self {
         Self {
             inner,
             callback,
-            requested: Instant::now(),
+            requested,
             started: None,
             last: None,
             first_byte_ms: None,
@@ -888,7 +905,7 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_stream_reports_complete_aborted_and_error() {
-        let (_dir, media) = complete_file(128);
+        let (_dir, media) = complete_file(600_000);
         let result = Arc::new(std::sync::Mutex::new(None));
         let sink = result.clone();
         let callback: DeliveryCallback = Arc::new(move |delivery| {
@@ -897,10 +914,10 @@ mod tests {
         let response =
             serve_with_delivery(&Method::GET, &headers(None), media.clone(), Some(callback)).await;
         let bytes = body(response).await.unwrap();
-        assert_eq!(bytes.len(), 128);
+        assert_eq!(bytes.len(), 600_000);
         let delivery = result.lock().unwrap().take().unwrap();
         assert_eq!(delivery.outcome, "complete");
-        assert_eq!(delivery.delivered_bytes, 128);
+        assert_eq!(delivery.delivered_bytes, 600_000);
         assert!(delivery.first_byte_ms.is_some());
 
         let result = Arc::new(std::sync::Mutex::new(None));
@@ -915,7 +932,8 @@ mod tests {
         drop(body);
         let delivery = result.lock().unwrap().take().unwrap();
         assert_eq!(delivery.outcome, "aborted");
-        assert!(delivery.delivered_bytes < 128);
+        assert!(delivery.delivered_bytes > 0);
+        assert!(delivery.delivered_bytes < 600_000);
 
         let result = Arc::new(std::sync::Mutex::new(None));
         let sink = result.clone();
@@ -923,7 +941,7 @@ mod tests {
             *sink.lock().unwrap() = Some(delivery);
         });
         let failing = futures_util::stream::iter(vec![Err(std::io::Error::other("failure"))]);
-        let mut stream = DeliveryStream::new(Box::pin(failing), 1, 200, callback);
+        let mut stream = DeliveryStream::new(Box::pin(failing), 1, 200, callback, Instant::now());
         use futures_util::StreamExt;
         let _ = stream.next().await;
         drop(stream);

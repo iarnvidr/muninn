@@ -1232,9 +1232,10 @@ async fn media(
     let callback_id = id.clone();
     let callback_method = method.as_str().to_string();
     let callback_range = range_metadata(&headers);
+    let media_file_requested = std::time::Instant::now();
     let response = match core.media_file(&id) {
         Ok(file) => {
-            let callback: muninn_media::range::DeliveryCallback = Arc::new(move |delivery| {
+            let callback: range::DeliveryCallback = Arc::new(move |delivery| {
                 callback_core.log_event(
                     "info",
                     "media.delivered",
@@ -1266,14 +1267,14 @@ async fn media(
                     "range": callback_range,
                     "advertised_length": 0,
                     "delivered_bytes": 0,
-                    "elapsed_ms": 0,
+                    "elapsed_ms": media_file_requested.elapsed().as_millis() as u64,
                     "first_byte_ms": null,
                     "max_gap_ms": 0,
                     "outcome": "refused",
                 }),
             );
             response
-        },
+        }
     };
     let logged_range = if bridge.is_some() {
         range_metadata(&headers)
