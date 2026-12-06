@@ -108,17 +108,87 @@ test('empty or invalid captures do not produce fake links',()=>{
  assert.equal(G.build(null).nodes.length,0);
 });
 
-test('feed list explains real provenance and missing origins without fabricating a URL',()=>{
- assert.deepEqual(L.feedProvenance({kind:'search',query:'rust',source_url:'https://www.youtube.com/results?search_query=rust'}),
-  {label:'Search: rust',origin:'www.youtube.com/results · query rust',hasSource:true});
- const related=L.feedProvenance({kind:'related',source_url:null});
- assert.equal(related.label,'Related videos');
- assert.match(related.origin,/specific origin not recorded/);
- assert.equal(L.feedProvenance({kind:'home',source_url:'https://example.com/secret'}).hasSource,false);
- assert.equal(L.feedProvenance({kind:'home'}).origin,'Origin URL not recorded');
+test('feed titles and copyable URLs identify exactly what was captured',()=>{
+ const search=L.feedProvenance({kind:'search',query:'rust',
+   source_url:'https://www.youtube.com/results?search_query=rust&feature=secret'});
+ assert.equal(search.label,'Search: rust');
+ assert.equal(search.url,'https://www.youtube.com/results?search_query=rust');
+ assert.equal(search.hasSource,true);
+ assert.match(search.origin,/search_query=rust/);
+
+ const channel=L.feedProvenance({kind:'channel',source_title:'Example Studio',
+   source_url:'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv'});
+ assert.equal(channel.label,'Channel: Example Studio');
+ assert.equal(channel.url,'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv');
+ const handle=L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/@FastLawyer'});
+ assert.equal(handle.label,'Channel: @FastLawyer');
+ assert.equal(handle.hasSource,true);
+ assert.equal(handle.url,'https://www.youtube.com/@FastLawyer');
+
+ const related=L.feedProvenance({kind:'related',query:'The actual original video',
+   source_url:'https://www.youtube.com/watch?v=aaaaaaaaaaa&list=tracking'});
+ assert.equal(related.label,'Related to: The actual original video');
+ assert.equal(related.url,'https://www.youtube.com/watch?v=aaaaaaaaaaa');
+ assert.equal(related.parentVideoId,'aaaaaaaaaaa');
+
+ const unnamed=L.feedProvenance({kind:'related',
+   source_url:'https://www.youtube.com/watch?v=bbbbbbbbbbb'});
+ assert.equal(unnamed.label,'Related to: video bbbbbbbbbbb');
+ assert.equal(unnamed.url,'https://www.youtube.com/watch?v=bbbbbbbbbbb');
+ const legacy=L.feedProvenance({kind:'related',source_url:null});
+ assert.match(legacy.label,/original video not recorded/);
+ assert.equal(legacy.url,null);
+ assert.equal(legacy.hasSource,false);
+ assert.match(legacy.origin,/not recorded/);
+ const invalid=L.feedProvenance({kind:'home',source_url:'https://example.com/secret'});
+ assert.equal(invalid.hasSource,false);
+ assert.equal(invalid.url,null);
+ assert.equal(L.feedProvenance({kind:'home'}).origin,'Source URL not recorded');
+ assert.notEqual(L.feedCapturedAt(1715360000000),'Time not recorded');
 });
 
 // The Chat Hub layout is shared rather than a fabricated four-column diagram.
+test('feed provenance rejects unsafe URLs and accepts only canonical YouTube paths',()=>{
+ for(const source_url of [
+   'https://www.youtube.com/redirect?q=https://evil.test',
+   'https://www.youtube.com/attribution_link',
+   'javascript:alert(1)',
+   'http://www.youtube.com/watch?v='+A,
+   'https://youtube.com.evil.test/watch?v='+A,
+   'https://evil.test/watch?v='+A
+ ])assert.equal(L.feedProvenance({kind:'home',source_url}).url,null,source_url);
+ assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/shorts/'+A+'?feature=share#x'}).url,
+   'https://www.youtube.com/shorts/'+A);
+ assert.equal(L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/channel/'+CHANNEL}).url,
+   'https://www.youtube.com/channel/'+CHANNEL);
+ assert.equal(L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/@FastLawyer/videos'}).url,null);
+ assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/playlist?list=PLx&index=2'}).url,
+   'https://www.youtube.com/playlist?list=PLx');
+ assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/watch?x=1'}).url,null);
+});
+
+test('watch provenance drops extra parameters and rejects malformed or deceptive hosts and ids',()=>{
+ const redirected=L.feedProvenance({kind:'home',source_url:
+   'https://www.youtube.com/watch?v=dQw4w9WgXcQ&redirect_uri=https://evil.test&list=PLx&t=5'});
+ assert.equal(redirected.url,'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+ assert.equal(redirected.url.includes('evil'),false);
+ for(const source_url of [
+   'https://youtube.com./watch?v=dQw4w9WgXcQ',
+   'https://www.youtube.com/watch?v=dQw4w9WgXcQ%0d%0aX',
+   'https://www.youtube.com/watch?v=abcdefghijkl',
+   'https://www.youtube.com.evil.test/watch?v=dQw4w9WgXcQ'
+ ])assert.equal(L.feedProvenance({kind:'home',source_url}).url,null,source_url);
+});
+
+test('graph inspector exposes copyable canonical video and channel URLs',()=>{
+ assert.equal(G.copyableNodeUrl({kind:'video',video_id:A}), 'https://www.youtube.com/watch?v='+A);
+ assert.equal(G.copyableNodeUrl({kind:'channel',channel_id:CHANNEL}),
+   'https://www.youtube.com/channel/'+CHANNEL);
+ assert.equal(G.copyableNodeUrl({kind:'channel',channel_id:'garbage'}),null);
+ assert.equal(G.copyableNodeUrl({kind:'video',video_id:'invalid'}),null);
+ assert.equal(G.copyableNodeUrl({kind:'snapshot',kindName:'related',source_url:null}),null);
+});
+
 test('network contains one capture hub and bounded actual channel nodes by default',()=>{
  const items=Array.from({length:102},(_,i)=>({
    video_id:String(i).padStart(11,'0'),title:'Video '+i,
