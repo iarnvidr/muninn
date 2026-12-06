@@ -47,35 +47,111 @@ async fn known_size_tail_waits_and_finished_requests_use_disk_length() {
     let writer = tokio::task::spawn_blocking(move || {
         release_rx.blocking_recv().unwrap();
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new().append(true).open(writer_path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(writer_path)
+            .unwrap();
         file.write_all(&writer_bytes[split..]).unwrap();
         file.flush().unwrap();
         writer_alive.store(false, Ordering::SeqCst);
     });
     let tail_media = media(path.clone(), alive.clone(), Some(bytes.len() as u64));
     let tail = tokio::spawn(async move {
-        range::serve(&Method::GET, &ranged(&format!("bytes={}-", split)), tail_media).await
+        range::serve(
+            &Method::GET,
+            &ranged(&format!("bytes={}-", split)),
+            tail_media,
+        )
+        .await
     });
-    let prefix = range::serve(&Method::GET, &ranged("bytes=0-7"), media(path.clone(), alive.clone(), Some(bytes.len() as u64))).await;
+    let prefix = range::serve(
+        &Method::GET,
+        &ranged("bytes=0-7"),
+        media(path.clone(), alive.clone(), Some(bytes.len() as u64)),
+    )
+    .await;
     assert_eq!(prefix.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(prefix.headers()[header::CONTENT_RANGE], format!("bytes 0-7/{}", bytes.len()));
-    assert_eq!(prefix.into_body().collect().await.unwrap().to_bytes().as_ref(), &bytes[..8]);
+    assert_eq!(
+        prefix.headers()[header::CONTENT_RANGE],
+        format!("bytes 0-7/{}", bytes.len())
+    );
+    assert_eq!(
+        prefix
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        &bytes[..8]
+    );
     release_tx.send(()).unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(5), tail).await.unwrap().unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), tail)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "8");
-    assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), &bytes[split..]);
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        &bytes[split..]
+    );
     writer.await.unwrap();
 
     let stale = media(path.clone(), alive.clone(), Some(bytes.len() as u64 + 9));
-    let short = range::serve(&Method::GET, &ranged(&format!("bytes={}-", bytes.len() - 4)), stale).await;
-    assert_eq!(short.headers()[header::CONTENT_RANGE], format!("bytes {}-{}/{}", bytes.len() - 4, bytes.len() + 8, bytes.len() + 9));
+    let short = range::serve(
+        &Method::GET,
+        &ranged(&format!("bytes={}-", bytes.len() - 4)),
+        stale,
+    )
+    .await;
+    assert_eq!(
+        short.headers()[header::CONTENT_RANGE],
+        format!(
+            "bytes {}-{}/{}",
+            bytes.len() - 4,
+            bytes.len() + 8,
+            bytes.len() + 9
+        )
+    );
     assert!(short.into_body().collect().await.is_err());
 
     let complete = media(path.clone(), alive.clone(), Some(bytes.len() as u64 + 9));
     let suffix = range::serve(&Method::GET, &ranged("bytes=-4"), complete.clone()).await;
-    assert_eq!(suffix.headers()[header::CONTENT_RANGE], format!("bytes {}-{}/{}", bytes.len() - 4, bytes.len() - 1, bytes.len()));
-    assert_eq!(suffix.into_body().collect().await.unwrap().to_bytes().as_ref(), &bytes[bytes.len() - 4..]);
-    assert_eq!(range::serve(&Method::GET, &ranged(&format!("bytes={}-", bytes.len())), complete).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        suffix.headers()[header::CONTENT_RANGE],
+        format!(
+            "bytes {}-{}/{}",
+            bytes.len() - 4,
+            bytes.len() - 1,
+            bytes.len()
+        )
+    );
+    assert_eq!(
+        suffix
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        &bytes[bytes.len() - 4..]
+    );
+    assert_eq!(
+        range::serve(
+            &Method::GET,
+            &ranged(&format!("bytes={}-", bytes.len())),
+            complete
+        )
+        .await
+        .status(),
+        StatusCode::RANGE_NOT_SATISFIABLE
+    );
 }
 
 #[tokio::test]
@@ -86,14 +162,38 @@ async fn unknown_size_get_waits_without_holding_head() {
     std::fs::write(&path, &bytes[..16]).unwrap();
     let alive = Arc::new(AtomicBool::new(true));
     let get_media = media(path.clone(), alive.clone(), None);
-    let get = tokio::spawn(async move {
-        range::serve(&Method::GET, &ranged("bytes=32-47"), get_media).await
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let head = range::serve(&Method::HEAD, &ranged("bytes=32-"), media(path.clone(), alive.clone(), None)).await;
+    let get =
+        tokio::spawn(async move { range::serve(&Method::GET, &ranged("bytes=32-47"), get_media).await });
+    // The GET is expected to be waiting for bytes; the test cannot observe the waiter directly.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut get = get;
+    let mut pending_checks = 0;
+    while pending_checks < 3 {
+        match tokio::time::timeout(Duration::from_millis(50), &mut get).await {
+            Err(_) => pending_checks += 1,
+            Ok(_) => panic!("GET completed before the file grew"),
+        }
+    }
+    let head = tokio::time::timeout(
+        Duration::from_secs(1),
+        range::serve(
+            &Method::HEAD,
+            &ranged("bytes=32-"),
+            media(path.clone(), alive.clone(), None),
+        ),
+    )
+    .await
+    .expect("HEAD should complete while GET is waiting");
+    assert!(!get.is_finished(), "GET should still be pending after HEAD");
     assert_eq!(head.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(head.headers()[header::CONTENT_RANGE], "bytes */*");
-    assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(head
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
     use std::io::Write;
     std::fs::OpenOptions::new()
         .append(true)
@@ -102,8 +202,20 @@ async fn unknown_size_get_waits_without_holding_head() {
         .write_all(&bytes[16..])
         .unwrap();
     alive.store(false, Ordering::SeqCst);
-    let response = tokio::time::timeout(Duration::from_secs(5), get).await.unwrap().unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), get)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 32-47/*");
     assert_eq!(response.headers()[header::CONTENT_LENGTH], "16");
-    assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), &bytes[32..48]);
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        &bytes[32..48]
+    );
 }
