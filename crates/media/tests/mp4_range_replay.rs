@@ -6,6 +6,8 @@ use axum::{
 };
 use muninn_media::range::{self, MediaFile};
 use std::{io, sync::Arc, time::Duration};
+mod http_response;
+use http_response::read_response;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -85,24 +87,13 @@ async fn connection(addr: std::net::SocketAddr, step: Replay) -> (TcpStream, Vec
         )
         .await
         .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !response.windows(4).any(|w| w == b"\r\n\r\n") {
-            let mut buf = [0; 1024];
-            let n = stream.read(&mut buf).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "headers ended",
-                ));
-            }
-            response.extend_from_slice(&buf[..n]);
-        }
-        Ok::<_, io::Error>(())
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let (head, body) = tokio::time::timeout(Duration::from_secs(3), read_response(&mut stream, step.method == "HEAD"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut response = head.into_bytes();
+    response.extend_from_slice(b"\r\n\r\n");
+    response.extend_from_slice(&body);
     (stream, response)
 }
 
@@ -190,6 +181,7 @@ async fn tail_moov_probe_abort_tail_and_seek_back() {
                 bytes.len()
             ))
         );
+        assert!(head.to_ascii_lowercase().contains(&format!("content-length: {}", expected.len())));
         assert_eq!(body, expected);
         let mut eof = [0; 1];
         assert_eq!(
@@ -262,10 +254,11 @@ async fn complete_mp4_head_does_not_poison_reused_connection() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(format!("HEAD /media HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /media HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-    let mut response = vec![0; bytes.len() + 2048];
-    let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut response)).await.unwrap().unwrap();
-    response.truncate(n);
-    let text = String::from_utf8_lossy(&response);
-    assert!(text.starts_with("HTTP/1.1 200"));
-    assert!(text.contains("HTTP/1.1 200"));
+    let (head, head_body) = tokio::time::timeout(Duration::from_secs(30), read_response(&mut stream, true)).await.unwrap().unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(head_body.is_empty());
+    let (get_head, get_body) = tokio::time::timeout(Duration::from_secs(30), read_response(&mut stream, false)).await.unwrap().unwrap();
+    assert!(get_head.starts_with("HTTP/1.1 200"));
+    assert!(get_head.to_ascii_lowercase().contains(&format!("content-length: {}", bytes.len())));
+    assert_eq!(get_body, bytes);
 }

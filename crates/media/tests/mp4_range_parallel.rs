@@ -6,6 +6,8 @@ use axum::{
     routing::any,
     Router,
 };
+mod http_response;
+use http_response::read_response;
 use muninn_media::range::{self, MediaFile};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -123,19 +125,9 @@ async fn slow_reader_does_not_block_parallel_ranges() {
     assert_eq!(read_body(&mut fast, initial_body.to_vec(), 4096).await, bytes[7_000_000..7_004_096]);
 
     fast.write_all(b"GET /media HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-199\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
-    let response = tokio::time::timeout(DEADLINE, async {
-        let mut response = Vec::new();
-        while !response.windows(4).any(|window| window == b"\r\n\r\n") {
-            let mut buffer = [0; 4096];
-            let count = fast.read(&mut buffer).await.unwrap();
-            assert_ne!(count, 0);
-            response.extend_from_slice(&buffer[..count]);
-        }
-        response
-    }).await.unwrap();
-    let (head, initial_body) = split(&response);
-    assert_range(head, 100, 199, bytes.len());
-    assert_eq!(read_body(&mut fast, initial_body.to_vec(), 100).await, bytes[100..200]);
+    let (head, initial_body) = tokio::time::timeout(DEADLINE, read_response(&mut fast, false)).await.unwrap().unwrap();
+    assert_range(&head, 100, 199, bytes.len());
+    assert_eq!(initial_body, bytes[100..200]);
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(received, bytes[..received.len()]);
