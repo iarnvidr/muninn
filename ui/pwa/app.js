@@ -14,7 +14,7 @@
   const clientProxy = document.querySelector('meta[name="muninn-client-proxy"]')?.content === 'enabled';
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
   const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,sourceChoice:'server',
-    transfer:null,playerURL:null,playing:null,watchController:null,epoch:0,refreshing:false};
+    transfer:null,playerURL:null,playingDeviceId:null,watchController:null,epoch:0,refreshing:false};
   let sourceProbeSequence=0, sourceProbePromise=null;
   let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, watchOffsetSeconds = null, watchSourceDuration = null, snapshotPageSequence = 0;
   function revealBrowse() {
@@ -82,16 +82,17 @@
     $('#queue-panel').hidden=!signedIn||state.view!=='server';
   }
   function stopPlayer() {
-    const player=$('#player');player.pause();player.removeAttribute('src');player.load();
+    state.playingDeviceId=null;watchVideoId=null;
+    const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
     if(state.playerURL)URL.revokeObjectURL(state.playerURL);
-    state.playerURL=null;state.playing=null;watchVideoId=null;watchOffsetSeconds=null;watchSourceDuration=null;state.watchController?.abort();state.watchController=null;$('#player-panel').hidden=true;
+    state.playerURL=null;watchOffsetSeconds=null;watchSourceDuration=null;state.watchController?.abort();state.watchController=null;$('#player-panel').hidden=true;
   }
   async function play(record) {
     const epoch=state.epoch,blob=await DB.get(record.id);
     if(epoch!==state.epoch)return;
     if(!blob){await loadDevice();throw new Error('This device copy is no longer available. Save it again from the server.');}
-    stopPlayer();state.playerURL=URL.createObjectURL(blob);state.playing=record.id;
+    stopPlayer();state.playerURL=URL.createObjectURL(blob);state.playingDeviceId=record.id;
     const player=$('#player');player.src=state.playerURL;$('#playing-title').textContent=record.title||record.video_id;
     $('#player-panel').hidden=false;
     player.onloadedmetadata=()=>{if(record.position_seconds>0&&record.position_seconds<player.duration)player.currentTime=record.position_seconds;};
@@ -106,9 +107,7 @@
       throw new Error('A completed server video and an active session are required.');
     stopPlayer();
     const player=$('#player');
-    player.onloadedmetadata=null;
     player.src='/media/'+encodeURIComponent(record.id);
-    state.playing=null;
     $('#playing-title').textContent=record.title||record.video_id;
     $('#player-panel').hidden=false;
     try{await player.play();}catch{notice('Video ready. Press Play to start streaming from your server.');}
@@ -153,7 +152,7 @@
     if(device||saved)actions.append(button('Play local copy',()=>play(device?record:saved)));
     else if(M.complete(record))actions.append(button('Save to device',()=>saveDevice(record)));
     if(device)actions.append(button('Remove copy',async()=>{
-      if(state.playing===record.id)stopPlayer();await DB.remove(record.id);await loadDevice();render();
+      if(state.playingDeviceId===record.id)stopPlayer();await DB.remove(record.id);await loadDevice();render();
     }));
     if(!device&&['failed','canceled'].includes(record.status))actions.append(button('Retry download',async()=>{
       await api('/api/entries/'+encodeURIComponent(record.id)+'/retry',{method:'POST'});await refresh();
@@ -193,7 +192,7 @@
     const url=playback.url||playback.url_path||status.playback_url;
     if(!url)throw new Error('Playback is not ready yet.');
     $('#playing-title').textContent=title||videoId;
-    $('#player-panel').hidden=false;state.playing=videoId;watchVideoId=videoId;
+    $('#player-panel').hidden=false;watchVideoId=videoId;
     if(url.startsWith('/media/'))player.src=url;
     else if(/\.m3u8(?:$|\?)/i.test(url)) {
       if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
@@ -202,7 +201,8 @@
     } else player.src=url;
     try{await player.play();}catch{notice('Video ready. Press Play to start playback.');}
     if(!state.watchProgressListener){state.watchProgressListener=()=>{if(!watchVideoId)return;api('/api/ingest/playback',{method:'POST',body:{video_id:watchVideoId,position_seconds:Math.floor((watchOffsetSeconds||0)+(player.currentTime||0)),duration_seconds:watchSourceDuration??(Number.isFinite(player.duration)?Math.round(player.duration):null),paused:player.paused}}).catch(()=>{});};player.addEventListener('timeupdate',state.watchProgressListener);}
-    await refresh();
+    // Watch refreshes the server library without opening device storage.
+    await refresh({readDevice:false});
   }
   async function search(query) {
     const result=await api('/api/search',{method:'POST',body:{query,category:'videos'}});
@@ -323,9 +323,10 @@
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
       if(!isCurrent())return;
-      const snapshot=desktop?data:data?.snapshot;
+      const snapshot=desktop?(data?.snapshot??data):data?.snapshot;
       if(!desktop&&!snapshot){showMessage(noCapture);return;}
-      if(desktop&&!Array.isArray(snapshot?.items))throw new Error('Invalid capture.');
+      const items=desktop?(snapshot?.items??data?.items):data.items||snapshot.items||[];
+      if(desktop&&!Array.isArray(items))throw new Error('Invalid capture.');
       state.snapshot=snapshot;
       content.replaceChildren();
       const captureSource=desktop?'Desktop':snapshot.source||snapshot.source_id||'Muninn';
@@ -333,7 +334,7 @@
       const meta=el('section',undefined,'feed-context');meta.append(el('h3',title+' capture'));
       meta.append(el('p','Source: '+captureSource));
       meta.append(el('p','Captured: '+capturedAt));
-      meta.append(el('p',data.stale?'Stale capture':'Latest capture'));
+      meta.append(el('p',(desktop?snapshot.stale:data.stale)?'Stale capture':'Latest capture'));
       content.append(meta);
       const captureContext=captureSource+' · captured '+capturedAt;
       function appendItems(items) {
@@ -347,7 +348,6 @@
           video.append(el('p',captureContext,'pwa-card-status'));content.append(video);
         }
       }
-      const items=data.items||snapshot.items||[];
       appendItems(items);
       if(!items.length)content.append(el('p','No items in this capture. '+refreshHint,'pwa-empty'));
       const snapshotId=snapshot.id;
@@ -427,11 +427,11 @@
     notice(result.entry?'Queued on the server. It will keep downloading when you close this page.':'The server did not queue this video. Check its download rules.');
     await refresh();
   }
-  async function refresh() {
+  async function refresh({readDevice=true}={}) {
     if(state.refreshing)return;state.refreshing=true;
     const epoch=state.epoch;
     try{
-      await loadDevice();
+      if(readDevice)await loadDevice();
       if(navigator.onLine){
         await api('/api/session');
         setConnection(true);
@@ -540,7 +540,14 @@
     catch(error){notice('Could not finish signing out: '+error.message+'. Retry when the server is reachable.',true);}
   });
   $('#player').addEventListener('error',()=>notice('This browser cannot play this codec or the video is unavailable. Try another quality or download a device copy.',true));
-  $('#player').addEventListener('timeupdate',()=>{if(state.playing&&Date.now()-progressWrite>5000){progressWrite=Date.now();const saved=state.device.find(d=>d.id===state.playing);if(saved)saved.position_seconds=$('#player').currentTime;DB.position(state.playing,$('#player').currentTime).catch(()=>{});}});
+  $('#player').addEventListener('timeupdate',()=>{
+    const id=state.playingDeviceId;
+    if(id===null||Date.now()-progressWrite<=5000)return;
+    progressWrite=Date.now();
+    const seconds=$('#player').currentTime,saved=state.device.find(d=>d.id===id);
+    if(saved)saved.position_seconds=seconds;
+    DB.position(id,seconds).catch(()=>{});
+  });
   addEventListener('offline',()=>{
     const rerender=state.sourceChoice==='desktop'&&isSnapshotView();
     probeSource();setConnection(false);notice('Offline. Device copies remain available.');

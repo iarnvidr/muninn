@@ -40,7 +40,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   };
   const bytes=new Uint8Array(64).fill(5);
   const entry={id:'test-entry',video_id:'aBcD_efg-12',title:'A saved video',channel:'A channel',status:complete?'complete':'downloading',size_bytes:64};
-  const stored=new Map(),requests=[],events={},copied=[],saved=[];
+  const stored=new Map(),requests=[],events={},copied=[],saved=[],deviceCalls=[];
   let resolvePage,rejectPage,resolveSnapshot,rejectSnapshot,latestRequests=0;
   const pendingPage=new Promise((resolve,reject)=>{resolvePage=resolve;rejectPage=reject;});
   const pendingSnapshot=new Promise((resolve,reject)=>{resolveSnapshot=resolve;rejectSnapshot=reject;});
@@ -49,6 +49,10 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
     list:async()=>[...stored.values()].map(x=>x.meta),get:async id=>stored.get(id)?.blob,
     save:async(e,blob)=>{saved.push(e.id);stored.set(e.id,{meta:{...e},blob});},
     clear:async()=>stored.clear(),remove:async id=>stored.delete(id),position:async()=>{}
+  };
+  for(const [method,run] of Object.entries(DB))DB[method]=(...args)=>{
+    deviceCalls.push([method,...args]);
+    return run(...args);
   };
   const navigator={onLine:online,storage:{estimate:async()=>({quota:1000000000,usage:0}),persist:async()=>true},clipboard:{writeText:async url=>copied.push(url)}};
   const hlsInstances=[];
@@ -83,6 +87,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
       if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
       if(url.startsWith('/api/watch/')){const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
+      if(url==='/api/ingest/playback'&&options.method==='POST')return Response.json({ok:true});
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
       if(url.startsWith('/desktop/api/feeds/')){
         const route=new URL(url,'https://muninn.test');
@@ -111,7 +116,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
-  return {get,tabs,requests,stored,events,navigator,copied,saved,entry,flush,find,head,hlsInstances,resolvePage,rejectPage,resolveSnapshot,rejectSnapshot};
+  return {get,tabs,requests,stored,events,navigator,copied,saved,deviceCalls,entry,flush,find,head,hlsInstances,resolvePage,rejectPage,resolveSnapshot,rejectSnapshot};
 }
 test('YouTube snapshot views use distinct captures, labels, no-snapshot and unreachable states, and shared Desktop watch',async()=>{
   const home={snapshot:{id:'home-1',source:'Desktop account',captured_at:'2025-01-02T03:04:05Z',items:[{video_id:'aBcD_efg-12',title:'Home video',channel:'Home creator',source_url:'https://youtube.com/feed/home'}]},stale:true};
@@ -327,6 +332,8 @@ test('PWA saves a complete server file, then plays only its persisted device blo
   await h.find('Play local copy').emit('click');
   assert.equal(h.requests.length,before,'offline playback must not fetch any media or session');
   assert.equal(h.get('#player').src,'blob:device-copy');
+  h.get('#player').currentTime=4;await h.get('#player').emit('timeupdate');
+  assert.deepEqual(h.deviceCalls.filter(([method])=>method==='position'),[['position','test-entry',4]]);
 });
 test('PWA never offers partial server videos as playable or downloadable device copies',async()=>{
   const h=await app({complete:false});
@@ -437,6 +444,43 @@ test('Desktop snapshots use distinct flat captures, numeric timestamps, and shar
   await view(h,'server');
   assert.equal(h.get('#source-picker').hidden,true);
   assert.equal(rendered(h).find(e=>e.tag==='img').src,'/thumb/'+id);
+});
+test('Desktop Watch reports server progress without touching device storage',async()=>{
+  const id='aBcD_efg-12';
+  const h=await app({sourceResponse:availableSource,
+    desktopResponse:()=>desktopCapture('home',{items:[{video_id:id,title:'Desktop video'}]})});
+  // Switching from a local copy with the same ID must still end local playback.
+  h.stored.set(id,{meta:{...h.entry,id,position_seconds:0},blob:new Blob()});
+  await h.get('#refresh').emit('click');await h.flush();
+  await view(h,'device');await h.find('Play local copy').emit('click');
+  assert.equal(h.get('#player').src,'blob:device-copy');
+  await view(h,'home');await h.flush();
+  await pickSource(h,'desktop');await h.flush();
+  const before=h.deviceCalls.length;
+  await h.find('Watch').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/watch/'+id&&r.options.method==='POST'));
+  const player=h.get('#player');player.currentTime=4.5;player.paused=false;
+  await player.emit('timeupdate');await h.flush();
+  const reports=h.requests.filter(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(reports.map(r=>[r.options.method,JSON.parse(r.options.body)]),
+    [['POST',{video_id:id,position_seconds:4,duration_seconds:12,paused:false}]]);
+  assert.deepEqual(h.deviceCalls.slice(before),[],'Desktop Watch must not call DB.position or any device store method');
+  assert.equal(h.stored.get(id).meta.position_seconds,0);
+});
+test('Desktop freshness labels come from the capture, not its envelope',async()=>{
+  for(const wrapped of [false,true]){
+    const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+      const kind=route.searchParams.get('kind'),stale=kind==='home';
+      const fields={id:12,kind,captured_at:1234,stale,items:[]};
+      return wrapped?Response.json({snapshot:fields,stale:!stale}):desktopCapture(kind,{stale});
+    }});
+    await view(h,'home');await h.flush();
+    await pickSource(h,'desktop');await h.flush();
+    const labels=()=>rendered(h).map(e=>e.textContent).filter(text=>text==='Stale capture'||text==='Latest capture');
+    assert.deepEqual(labels(),['Stale capture']);
+    await view(h,'subscriptions');await h.flush();
+    assert.deepEqual(labels(),['Latest capture']);
+  }
 });
 test('Desktop latest distinguishes missing, empty, and retryable captures',async()=>{
   for(const [kind,response,expected] of [
