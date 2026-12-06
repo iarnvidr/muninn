@@ -200,14 +200,14 @@
     if(typeof s.source_url==='string'&&s.source_url){
       try {
         const parsed=new URL(s.source_url);
-        if(parsed.protocol==='https:'&&!parsed.port&&
+        if(parsed.protocol==='https:'&&!parsed.port&&!parsed.username&&!parsed.password&&
            ['youtube.com','www.youtube.com','m.youtube.com'].includes(parsed.hostname)){
           const path=parsed.pathname||'/',query=parsed.searchParams;
           hostname=parsed.hostname;route=path;
           // Prefer canonical, copyable YouTube URLs. Avoid leaking unrelated
           // captured query parameters (tokens, tracking, and sign-in context).
-          if(path==='/watch'||/^\/(live|embed)\/[A-Za-z0-9_-]{11}$/.test(path)){
-            const id=path==='/watch'?query.get('v'):path.split('/')[2];
+          if(path==='/watch'){
+            const id=query.get('v');
             if(/^[A-Za-z0-9_-]{11}$/.test(id||'')){
               parentVideoId=id;
               url='https://www.youtube.com/watch?v='+id;
@@ -215,8 +215,15 @@
           }else if(path==='/results'){
             const term=query.get('search_query')||name;
             if(term)url='https://www.youtube.com/results?search_query='+encodeURIComponent(term);
-          }else {
-            url=parsed.origin+path;
+          }else if(/^\/shorts\/[A-Za-z0-9_-]{11}$/.test(path)){
+            url='https://www.youtube.com'+path;
+          }else if(/^\/channel\/UC[A-Za-z0-9_-]{22}$/.test(path)){
+            url='https://www.youtube.com'+path;
+          }else if(/^\/@[A-Za-z0-9._-]{3,30}$/.test(path)){
+            url='https://www.youtube.com'+path;
+          }else if(path==='/playlist'){
+            const list=query.get('list');
+            if(list&&/^[A-Za-z0-9_-]+$/.test(list))url='https://www.youtube.com/playlist?list='+encodeURIComponent(list);
           }
         }
       }catch(_){ /* not a trusted YouTube origin */ }

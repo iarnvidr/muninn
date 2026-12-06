@@ -117,12 +117,13 @@ test('feed titles and copyable URLs identify exactly what was captured',()=>{
  assert.match(search.origin,/search_query=rust/);
 
  const channel=L.feedProvenance({kind:'channel',source_title:'Example Studio',
-   source_url:'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv/videos'});
+   source_url:'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv'});
  assert.equal(channel.label,'Channel: Example Studio');
- assert.equal(channel.url,'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv/videos');
- const handle=L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/@FastLawyer/videos'});
+ assert.equal(channel.url,'https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv');
+ const handle=L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/@FastLawyer'});
  assert.equal(handle.label,'Channel: @FastLawyer');
  assert.equal(handle.hasSource,true);
+ assert.equal(handle.url,'https://www.youtube.com/@FastLawyer');
 
  const related=L.feedProvenance({kind:'related',query:'The actual original video',
    source_url:'https://www.youtube.com/watch?v=aaaaaaaaaaa&list=tracking'});
@@ -147,6 +148,25 @@ test('feed titles and copyable URLs identify exactly what was captured',()=>{
 });
 
 // The Chat Hub layout is shared rather than a fabricated four-column diagram.
+test('feed provenance rejects unsafe URLs and accepts only canonical YouTube paths',()=>{
+ for(const source_url of [
+   'https://www.youtube.com/redirect?q=https://evil.test',
+   'https://www.youtube.com/attribution_link',
+   'javascript:alert(1)',
+   'http://www.youtube.com/watch?v='+A,
+   'https://youtube.com.evil.test/watch?v='+A,
+   'https://evil.test/watch?v='+A
+ ])assert.equal(L.feedProvenance({kind:'home',source_url}).url,null,source_url);
+ assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/shorts/'+A+'?feature=share#x'}).url,
+   'https://www.youtube.com/shorts/'+A);
+ assert.equal(L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/channel/'+CHANNEL}).url,
+   'https://www.youtube.com/channel/'+CHANNEL);
+ assert.equal(L.feedProvenance({kind:'channel',source_url:'https://www.youtube.com/@FastLawyer/videos'}).url,null);
+ assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/playlist?list=PLx&index=2'}).url,
+   'https://www.youtube.com/playlist?list=PLx');
+ assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/watch?x=1'}).url,null);
+});
+
 test('graph inspector exposes copyable canonical video and channel URLs',()=>{
  assert.equal(G.copyableNodeUrl({kind:'video',video_id:A}), 'https://www.youtube.com/watch?v='+A);
  assert.equal(G.copyableNodeUrl({kind:'channel',channel_id:CHANNEL}),
