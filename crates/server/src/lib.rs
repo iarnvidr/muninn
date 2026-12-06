@@ -1228,8 +1228,27 @@ async fn media(
     headers: HeaderMap,
     bridge: Option<Extension<DesktopBridgeRequest>>,
 ) -> Response {
+    let callback_core = core.clone();
+    let callback_id = id.clone();
+    let callback_method = method.as_str().to_string();
     let response = match core.media_file(&id) {
-        Ok(file) => range::serve(&method, &headers, file).await,
+        Ok(file) => {
+            let callback: muninn_media::range::DeliveryCallback = Arc::new(move |delivery| {
+                callback_core.log_event("info", "media.delivered", json!({
+                    "entry_id": callback_id,
+                    "method": callback_method,
+                    "status": 200,
+                    "range": Value::Null,
+                    "advertised_length": delivery.advertised_length,
+                    "delivered_bytes": delivery.delivered_bytes,
+                    "elapsed_ms": delivery.elapsed_ms,
+                    "first_byte_ms": delivery.first_byte_ms,
+                    "max_gap_ms": delivery.max_gap_ms,
+                    "outcome": delivery.outcome,
+                }));
+            });
+            range::serve_with_delivery(&method, &headers, file, Some(callback)).await
+        }
         Err(e) => ApiError(e).into_response(),
     };
     let logged_range = if bridge.is_some() {

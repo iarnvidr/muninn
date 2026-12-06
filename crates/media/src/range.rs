@@ -147,6 +147,27 @@ fn unsatisfiable(total: Option<u64>, media: &MediaFile) -> Response {
 }
 
 pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Response {
+    serve_with_delivery(method, headers, media, None).await
+}
+
+pub type DeliveryCallback = Arc<dyn Fn(Delivery) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct Delivery {
+    pub advertised_length: u64,
+    pub delivered_bytes: u64,
+    pub elapsed_ms: u64,
+    pub first_byte_ms: Option<u64>,
+    pub max_gap_ms: u64,
+    pub outcome: &'static str,
+}
+
+pub async fn serve_with_delivery(
+    method: &Method,
+    headers: &HeaderMap,
+    media: MediaFile,
+    callback: Option<DeliveryCallback>,
+) -> Response {
     let len_now = |path: &PathBuf| std::fs::metadata(path).map(|m| m.len());
     let mut cur = match len_now(&media.path) {
         Ok(n) => n,
@@ -238,8 +259,13 @@ pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Re
         Ok(f) => f,
         Err(_) => return plain(StatusCode::NOT_FOUND, "media file missing"),
     };
+    let stream = body_stream(file, start, end, media);
+    let stream = callback.map_or_else(
+        || Box::pin(stream) as std::pin::Pin<Box<dyn futures_util::Stream<Item = _> + Send>>,
+        |callback| Box::pin(DeliveryStream::new(stream, length, callback)) as _,
+    );
     builder
-        .body(Body::from_stream(body_stream(file, start, end, media)))
+        .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
             let mut r = Response::new(Body::empty());
             *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
@@ -247,6 +273,54 @@ pub async fn serve(method: &Method, headers: &HeaderMap, media: MediaFile) -> Re
                 .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
             r
         })
+}
+
+struct DeliveryStream<S> {
+    inner: S,
+    callback: DeliveryCallback,
+    started: Instant,
+    last: Option<Instant>,
+    first_byte_ms: Option<u64>,
+    delivered: u64,
+    max_gap: u64,
+    length: u64,
+    outcome: &'static str,
+    ended: bool,
+}
+
+impl<S> DeliveryStream<S> {
+    fn new(inner: S, length: u64, callback: DeliveryCallback) -> Self {
+        Self { inner, callback, started: Instant::now(), last: None, first_byte_ms: None,
+            delivered: 0, max_gap: 0, length, outcome: "aborted", ended: false }
+    }
+}
+
+impl<S> futures_util::Stream for DeliveryStream<S>
+where S: futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Unpin {
+    type Item = Result<Vec<u8>, std::io::Error>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(bytes))) => {
+                let now = Instant::now();
+                if self.first_byte_ms.is_none() { self.first_byte_ms = Some(now.duration_since(self.started).as_millis() as u64); }
+                if let Some(last) = self.last { self.max_gap = self.max_gap.max(now.duration_since(last).as_millis() as u64); }
+                self.last = Some(now); self.delivered += bytes.len() as u64;
+                std::task::Poll::Ready(Some(Ok(bytes)))
+            }
+            std::task::Poll::Ready(Some(Err(e))) => { self.outcome = "error"; std::task::Poll::Ready(Some(Err(e))) }
+            std::task::Poll::Ready(None) => { self.outcome = if self.delivered == self.length { "complete" } else { "aborted" }; self.ended = true; std::task::Poll::Ready(None) }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for DeliveryStream<S> {
+    fn drop(&mut self) {
+        if !self.ended && self.outcome != "error" { self.outcome = "aborted"; }
+        (self.callback)(Delivery { advertised_length: self.length, delivered_bytes: self.delivered,
+            elapsed_ms: self.started.elapsed().as_millis() as u64, first_byte_ms: self.first_byte_ms,
+            max_gap_ms: self.max_gap, outcome: self.outcome });
+    }
 }
 
 struct StreamState {
