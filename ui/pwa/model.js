@@ -64,7 +64,7 @@
       const handle = src && new URL(src).pathname.match(/^\/(@[^/]+)/)?.[1];
       return title || query || handle || 'Channel — name not recorded';
     }
-    if (feed.kind.startsWith('tiktok-')) {
+    if (typeof feed.kind === 'string' && feed.kind.startsWith('tiktok-')) {
       const handle = src && new URL(src).pathname.match(/^\/(@[\w.-]+)/)?.[1];
       return ({'tiktok-for-you':'TikTok · For You','tiktok-following':'TikTok · Following',
         'tiktok-profile':handle ? 'TikTok · '+handle : 'TikTok · Creator',
@@ -98,12 +98,12 @@
     const query = desktopQuery(values, allowed);
     return path + (query ? '?' + query : '');
   };
-  const desktopFeedsURL = values => desktopURL('/desktop/feeds', values);
+  const desktopFeedsURL = values => desktopURL('/desktop/api/feeds', values);
   const desktopLatestFeedURL = values => desktopURL('/desktop/api/feeds/latest', values, ['limit', 'offset', 'kind']);
   const desktopFeedURL = (id, values) => Number.isSafeInteger(Number(id)) && Number(id) > 0 && String(Number(id)) === String(id)
     ? desktopURL('/desktop/api/feeds/' + id, values) : null;
-  const desktopLibraryURL = values => desktopURL('/desktop/library', values);
-  const desktopSearchURL = values => desktopURL('/desktop/search', values, ['limit', 'offset', 'kind']);
+  const desktopLibraryURL = values => desktopURL('/desktop/api/library', values);
+  const desktopSearchURL = values => desktopURL('/desktop/api/search', values, ['limit', 'offset', 'kind']);
   const desktopCaptureTimestamp = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
   const desktopOffset = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   function desktopNextOffset(headers) {

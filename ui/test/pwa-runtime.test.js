@@ -23,7 +23,7 @@ function deferred(){
   const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
   return {promise,resolve,reject};
 }
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,watchRequest=null,libraryRequest=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,sourceResponse=new Response('',{status:404})}={}){
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,watchRequest=null,libraryRequest=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,feedsRequest=null,searchRequest=null,clientProxy=false,sourceResponse=new Response('',{status:404})}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const picker=get('#source-picker');
@@ -64,6 +64,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   const context={document:{hidden:false,head,readyState:'interactive',
       querySelector:selector=>{
         if(selector==='meta[name="muninn-source-browser"]')return marked?{content:'enabled'}:null;
+        if(selector==='meta[name="muninn-client-proxy"]')return clientProxy?{content:'enabled'}:null;
         if(selector==='link[href="/app/browser.css"]')return marked&&!missingInitial.includes('css')?{sheet:{}}:null;
         if(selector==='.muninn-discover')return marked&&!missingInitial.includes('discovery')?new Element():null;
         if(selector==='.remote-browser')return marked&&!missingInitial.includes('browser')?new Element():null;
@@ -91,15 +92,17 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       }
       if(url==='/api/library'&&libraryRequest){const response=libraryRequest(options);if(response)return response;}
       if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
-      if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
+      if(url==='/api/search')return searchRequest?searchRequest(options):Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
       if(url.startsWith('/api/watch/')){if(watchRequest)return watchRequest(url,options);const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
       if(url==='/api/ingest/playback'&&options.method==='POST')return Response.json({ok:true});
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
-      if(url.startsWith('/desktop/api/feeds/')){
+      if(url.startsWith('/desktop/api/')){
         const route=new URL(url,'https://muninn.test');
+        if(options.method==='POST'&&options.headers?.['X-Muninn-Client']!=='pwa')return new Response('',{status:403});
         if(desktopResponse)return desktopResponse(route,options);
-        assert.equal(route.pathname,'/desktop/api/feeds/latest');
-        return desktopCapture(route.searchParams.get('kind'));
+        if(route.pathname==='/desktop/api/feeds/latest')return desktopCapture(route.searchParams.get('kind'));
+        if(['/desktop/api/library','/desktop/api/feeds'].includes(route.pathname))return Response.json([]);
+        throw new Error('Unexpected Desktop route '+url);
       }
       if(url.startsWith('/api/feeds/latest?')){
         latestRequests++;
@@ -112,7 +115,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         if(snapshot instanceof Error)return Promise.reject(snapshot);
         return snapshot instanceof Response?snapshot:Response.json(snapshot||{snapshot:null});
       }
-      if(url.startsWith('/api/feeds'))return Response.json([]);
+      if(url.startsWith('/api/feeds'))return feedsRequest?feedsRequest(url):Response.json([]);
       if(url==='/api/cache')return Response.json({entry:{...entry,status:'queued'}});
       if(url==='/media/test-entry')return new Response(truncate?bytes.subarray(0,20):bytes,{headers:{'content-length':'64','content-type':'video/mp4'}});
       throw new Error('Unexpected request '+url);
@@ -120,7 +123,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
   };
   context.window=context;
   vm.runInNewContext(source,context);
-  if(marked)events.DOMContentLoaded();
+  if(marked)events.DOMContentLoaded?.();
   const flush=async()=>{for(let i=0;i<5;i++)await new Promise(resolve=>setImmediate(resolve));};
   await flush();
   const find=text=>flatten(get('#content')).find(e=>e.tag==='button'&&e.textContent===text);
@@ -580,8 +583,12 @@ test('Desktop snapshots use distinct flat captures, numeric timestamps, and shar
   await h.find('Download on server').emit('click');await h.flush();
   const queue=h.requests.find(r=>r.url==='/api/cache');
   assert.deepEqual(JSON.parse(queue.options.body),{video_id:otherId,quality:'720',protect:true});
-  await view(h,'server');
+  await view(h,'device');
   assert.equal(h.get('#source-picker').hidden,true);
+  await view(h,'server');
+  assert.equal(h.get('#source-picker').hidden,false);
+  assert.equal(h.get('#source-picker').children[1].getAttribute('aria-pressed'),'true');
+  await pickSource(h,'server');await h.flush();
   assert.equal(rendered(h).find(e=>e.tag==='img').src,'/thumb/'+id);
 });
 test('Desktop Watch reports server progress without touching device storage',async()=>{
@@ -831,18 +838,187 @@ test('offline reprobe invalidates a deferred available source probe',async()=>{
   assert.equal(h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='server').getAttribute('aria-pressed'),'true');
 });
 test('Desktop selection scopes Feeds, Library and Search Muninn metadata while server actions remain unprefixed',async()=>{
+  const id='aBcD_efg-12',tiktok='tt_7668090902816017671';
+  const capture={id:7,kind:'home',captured_at:1741064767};
   const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
     if(route.pathname==='/desktop/api/feeds/latest')return desktopCapture('home',{items:[]});
-    if(route.pathname==='/desktop/api/feeds/7')return Response.json({id:7,kind:'home',items:[{video_id:'aBcD_efg-12',title:'Feed item',cached:{id:'shared'}}]});
+    if(route.pathname==='/desktop/api/library')return Response.json([{video_id:id,title:'Desktop library item',thumbnail:'/desktop/thumb/'+id}]);
+    if(route.pathname==='/desktop/api/feeds')return Response.json([capture]);
+    if(route.pathname==='/desktop/api/feeds/7')return Response.json({...capture,items:[{video_id:id,title:'Feed item'}]});
+    if(route.pathname==='/desktop/api/search')return Response.json({items:[
+      {id:tiktok,kind:'video',title:'Desktop hit'}, {id:'../bad',kind:'video',title:'Invalid video'},
+      {id,kind:'channel',title:'Not a video'}]});
     throw new Error('Unexpected desktop route '+route.pathname);
   }});
+  assert.equal(h.get('#source-picker').hidden,false);
+  assert.ok(h.find('Save to device'),'the default Library still uses real server entries');
   await view(h,'feeds');await h.flush();
   await pickSource(h,'desktop');await h.flush();
   assert.ok(h.requests.some(r=>r.url==='/desktop/api/library'));
   assert.ok(h.requests.some(r=>r.url==='/desktop/api/feeds?limit=100'));
+  await h.get('#feed-list').children[0].emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/api/feeds/7'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Feed item'));
+  await view(h,'server');
+  assert.ok(rendered(h).some(e=>e.textContent==='Desktop library item'));
+  assert.equal(rendered(h).find(e=>e.tag==='img').src,'/desktop/thumb/'+id);
+  assert.equal(h.get('#search-label').textContent,'Search Muninn · Desktop');
+  const start=h.requests.length;
   h.get('#search-query').value='term';await h.get('#search-form').emit('submit');await h.flush();
-  assert.ok(h.requests.some(r=>r.url==='/desktop/api/search'&&r.options.method==='POST'&&JSON.parse(r.options.body).query==='term'));
+  const [search]=h.requests.slice(start);
+  assert.equal(search.url,'/desktop/api/search');
+  assert.equal(search.options.method,'POST');
+  assert.equal(search.options.headers['X-Muninn-Client'],'pwa');
+  assert.deepEqual(JSON.parse(search.options.body),{query:'term',category:'videos'});
+  assert.equal(search.options.redirect,'error');
+  assert.equal(search.options.credentials,'same-origin');
+  assert.equal(search.options.cache,'no-store');
+  const results=h.get('#search-results');
+  assert.deepEqual(results.children.map(e=>e.textContent),['Desktop hit']);
+  await results.children[0].emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/api/watch/'+tiktok&&r.options.method==='POST'));
   assert.ok(!h.requests.some(r=>r.url.startsWith('/desktop/api/session')||r.url.startsWith('/desktop/api/cache')||r.url.startsWith('/desktop/api/watch')));
+  await pickSource(h,'server');
+  assert.equal(results.children.length,0);
+  assert.equal(h.get('#search-label').textContent,'Search Muninn');
+  await h.get('#search-form').emit('submit');await h.flush();
+  assert.equal(h.requests.at(-1).url,'/api/search');
+  assert.ok(h.find('Save to device'));
+});
+
+test('Desktop feed detail and Library do not join cached or matching IDs to server or device files',async()=>{
+  const id='aBcD_efg-12',entryId='test-entry',capture={id:7,kind:'home',captured_at:1234};
+  const item={id:entryId,video_id:id,status:'complete',size_bytes:64,media_url:'/media/unrelated-file',
+    cached:{id:entryId},source_url:'https://youtu.be/B_video-123',error:'Not a projected field'};
+  const h=await app({sourceResponse:availableSource,clientProxy:true,marked:true,
+    feedsRequest:url=>Response.json(url==='/api/feeds/7'?{...capture,items:[item]}:[capture]),
+    desktopResponse:route=>{
+      switch(route.pathname){
+        case '/desktop/api/feeds':return Response.json([capture,{...capture,id:'../7'},{...capture,id:8,kind:'search',query:'Example'}]);
+        case '/desktop/api/feeds/7':return Response.json({...capture,source_url:'https://youtu.be/B_video-123',
+          items:[{...item,title:'<em>Desktop feed metadata</em>',thumbnail:'/desktop/thumb/'+id}]});
+        case '/desktop/api/library':return Response.json([
+          {...item,title:'Desktop complete',thumbnail:'https://example.test/unexpected'},
+          {...item,status:'failed',title:'Desktop failed',thumbnail:'/desktop/thumb/B_video-123'},
+          {...item,status:'queued',title:'Desktop queued',thumbnail:'/thumb/'+id},
+          {...item,video_id:'../bad',title:'Invalid ID',thumbnail:'/desktop/thumb/../bad'}]);
+        default:throw new Error('Unexpected Desktop route '+route.pathname);
+      }
+    }});
+  h.stored.set(entryId,{meta:h.entry,blob:new Blob()});
+  await h.get('#refresh').emit('click');await h.flush();
+  await view(h,'feeds');
+  await h.get('#feed-list').children[0].emit('click');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent===h.entry.title),'This server still joins its own cached rows');
+  await pickSource(h,'desktop');await h.flush();
+  const list=h.get('#feed-list');
+  assert.equal(list.children.length,2,'invalid Desktop feed IDs are not selectable');
+  const filters=h.get('#feed-filters');
+  await filters.children.find(e=>e.textContent==='YouTube · Search').emit('click');
+  assert.equal(list.children.length,1);
+  assert.match(list.children[0].textContent,/^Search: Example/);
+  await filters.children.find(e=>e.textContent==='All').emit('click');
+  await list.children[0].emit('click');await h.flush();
+  assert.equal(list.children[0].getAttribute('aria-pressed'),'true');
+  assert.ok(rendered(h).some(e=>e.textContent==='<em>Desktop feed metadata</em>'));
+  assert.ok(!rendered(h).some(e=>e.textContent===h.entry.title));
+  assert.equal(rendered(h).find(e=>e.tag==='img').src,'/desktop/thumb/'+id);
+  assert.equal(h.find('Copy source URL'),undefined);
+  assert.deepEqual(rendered(h).filter(e=>e.tag==='button').map(e=>e.textContent),['Watch','Copy video URL']);
+  await h.find('Copy video URL').emit('click');
+  assert.deepEqual(h.copied,['https://www.youtube.com/watch?v='+id]);
+  await view(h,'server');
+  assert.ok(rendered(h).some(e=>e.textContent==='Desktop complete'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Desktop failed'));
+  assert.ok(rendered(h).some(e=>e.textContent==='Desktop queued'));
+  assert.ok(!rendered(h).some(e=>e.tag==='img'||e.textContent==='Not a projected field'));
+  const buttons=rendered(h).filter(e=>e.tag==='button').map(e=>e.textContent);
+  assert.deepEqual(buttons,Array(3).fill(['Watch','Copy video URL']).flat());
+  assert.ok(!h.requests.some(r=>r.url.startsWith('/media/')||r.url.startsWith('/desktop/media/')||r.url.startsWith('/api/entries/')));
+  const afterDesktop=h.requests.length;
+  await view(h,'device');
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.ok(h.find('Play local copy'));
+  assert.ok(h.find('Remove copy'));
+  assert.ok(rendered(h).some(e=>e.textContent===h.entry.title));
+  await view(h,'browse');await h.flush();
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(h.get('#browser-host').hidden,false);
+  assert.ok(!h.requests.slice(afterDesktop).some(r=>r.url.startsWith('/desktop/')));
+});
+
+test('Desktop availability loss restores server feeds and cancels pending metadata and search',async()=>{
+  const detail=deferred(),search=deferred(),library=deferred();let available=true,desktopReads=0;
+  const h=await app({sourceResponse:()=>available?availableSource():Response.json({source:'desktop',status:'unavailable'}),
+    feedsRequest:()=>Response.json([{id:1,kind:'subscriptions',captured_at:1234}]),
+    desktopResponse:route=>{
+      switch(route.pathname){
+        case '/desktop/api/feeds':return Response.json([{id:7,kind:'home',captured_at:1234}]);
+        case '/desktop/api/library':++desktopReads;return library.promise;
+        case '/desktop/api/feeds/7':return detail.promise;
+        case '/desktop/api/search':return search.promise;
+        default:throw new Error('Unexpected Desktop route '+route.pathname);
+      }
+    }});
+  await view(h,'feeds');await pickSource(h,'desktop');await h.flush();
+  assert.match(h.get('#feed-list').children[0].textContent,/^Home/);
+  const loading=h.get('#feed-list').children[0].emit('click');await h.flush();
+  h.get('#search-query').value='Desktop term';await h.get('#search-form').emit('submit');await h.flush();
+  available=false;await h.get('#refresh').emit('click');await h.flush();
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(h.get('#source-picker').children[0].getAttribute('aria-pressed'),'true');
+  assert.match(h.get('#feed-list').children[0].textContent,/^Subscriptions/);
+  assert.equal(h.get('#search-results').children.length,0);
+  detail.resolve(desktopCapture('home',{id:7,items:[{title:'Stale feed detail'}]}));
+  search.reject(new Error('Stale search error'));
+  library.resolve(Response.json([{video_id:'aBcD_efg-12',title:'Stale library entry'}]));
+  await loading;await h.flush();
+  assert.equal(desktopReads,1);
+  assert.ok(!rendered(h).some(e=>e.textContent==='Stale feed detail'));
+  assert.equal(h.get('#search-results').children.length,0);
+  assert.equal(h.get('#notice').textContent,'');
+  await view(h,'server');
+  assert.ok(h.find('Save to device'));
+  assert.ok(!rendered(h).some(e=>e.textContent==='Stale library entry'));
+});
+
+test('Desktop metadata errors are retryable without exposing response text or changing source',async()=>{
+  let retry=false;
+  const h=await app({sourceResponse:availableSource,desktopResponse:route=>{
+    if(route.pathname==='/desktop/api/feeds')return Response.json([]);
+    if(route.pathname==='/desktop/api/library')return retry?Response.json([]):new Response('private response body',{status:503});
+    if(route.pathname==='/desktop/api/search')return new Response('private response body',{status:503});
+    throw new Error('Unexpected Desktop route '+route.pathname);
+  }});
+  await pickSource(h,'desktop');await h.flush();
+  const message='Desktop metadata is temporarily unavailable. Please retry.';
+  assert.ok(rendered(h).some(e=>e.textContent===message));
+  assert.ok(!rendered(h).some(e=>e.textContent.includes('private response body')));
+  h.get('#search-query').value='term';await h.get('#search-form').emit('submit');await h.flush();
+  assert.equal(h.get('#search-results').children[0].textContent,message);
+  assert.equal(h.get('#source-picker').children[1].getAttribute('aria-pressed'),'true');
+  retry=true;await h.get('#refresh').emit('click');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='No videos in the Desktop library.'));
+});
+
+test('late search successes and failures cannot repopulate results after switching sources',async()=>{
+  for(const startOnDesktop of [false,true]){
+    const pending=deferred();
+    const h=await app({sourceResponse:availableSource,
+      searchRequest:()=>startOnDesktop?Response.json({items:[{id:'aBcD_efg-12',title:'Current server result'}]}):pending.promise,
+      desktopResponse:route=>route.pathname==='/desktop/api/search'?
+        (startOnDesktop?pending.promise:Response.json({items:[{id:'aBcD_efg-12',title:'Current Desktop result'}]})):Response.json([])});
+    if(startOnDesktop)await pickSource(h,'desktop');
+    h.get('#search-query').value='old';await h.get('#search-form').emit('submit');await h.flush();
+    await pickSource(h,startOnDesktop?'server':'desktop');
+    h.get('#search-query').value='new';await h.get('#search-form').emit('submit');await h.flush();
+    if(startOnDesktop)pending.reject(new Error('Old Desktop error'));
+    else pending.resolve(Response.json({items:[{id:'aBcD_efg-12',title:'Old server result'}]}));
+    await h.flush();
+    assert.deepEqual(h.get('#search-results').children.map(e=>e.textContent),
+      [startOnDesktop?'Current server result':'Current Desktop result']);
+    assert.equal(h.get('#notice').textContent,'');
+  }
 });
 test('Desktop source choice resets to This server when the source becomes unavailable',async()=>{
   let available=true;
