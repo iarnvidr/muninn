@@ -1237,7 +1237,7 @@ async fn media(
                 callback_core.log_event("info", "media.delivered", json!({
                     "entry_id": callback_id,
                     "method": callback_method,
-                    "status": 200,
+                    "status": delivery.status,
                     "range": Value::Null,
                     "advertised_length": delivery.advertised_length,
                     "delivered_bytes": delivery.delivered_bytes,
