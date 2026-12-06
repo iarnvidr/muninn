@@ -108,7 +108,9 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         if(deferPage&&query.has('offset'))return pendingPage;
         if(deferFirstSnapshot&&latestRequests===1)return pendingSnapshot;
         if(deferSnapshot&&latestRequests>1)return pendingSnapshot;
-        return snapshots[kind] instanceof Error?Promise.reject(snapshots[kind]):Response.json(snapshots[kind]||{snapshot:null});
+        const snapshot=typeof snapshots[kind]==='function'?snapshots[kind](query):snapshots[kind];
+        if(snapshot instanceof Error)return Promise.reject(snapshot);
+        return snapshot instanceof Response?snapshot:Response.json(snapshot||{snapshot:null});
       }
       if(url.startsWith('/api/feeds'))return Response.json([]);
       if(url==='/api/cache')return Response.json({entry:{...entry,status:'queued'}});
@@ -781,6 +783,28 @@ test('This server keeps the same latest and paging URLs whether the picker is av
       '/api/feeds/latest?kind=subscriptions&source=source+%26%2B+filter'
     ]);
   }
+});
+test('This server flat feed pages from validated X-Next-Offset and keeps envelope paging',async()=>{
+  const h=await app({snapshots:{home:query=>{
+    const offset=query.get('offset');
+    if(offset==='21')return Response.json({id:12,kind:'home',items:[{video_id:'B_video-1234',title:'Server page'}]});
+    if(offset==='10')return Response.json({snapshot:{id:12,kind:'home',items:[{video_id:'B_video-1234',title:'Envelope page'}]}});
+    if(offset==='30'||offset==='1000001'||offset==='01')return new Response(JSON.stringify({id:12,kind:'home',items:[]}),{headers:{'X-Next-Offset':offset}});
+    return new Response(JSON.stringify({id:12,kind:'home',items:[{video_id:'aBcD_efg-12',title:'Server first'}]}),{headers:{'X-Next-Offset':'21'}});
+  }}});
+  await view(h,'home');await h.flush();
+  await h.find('More captured videos').emit('click');await h.flush();
+  assert.ok(rendered(h).some(e=>e.textContent==='Server page'));
+  assert.ok(h.requests.some(r=>r.url.includes('offset=21')));
+
+  const invalid=await app({snapshots:{home:new Response(JSON.stringify({id:12,kind:'home',items:[]}),{headers:{'X-Next-Offset':'1000001'}})}});
+  await view(invalid,'home');await invalid.flush();
+  assert.equal(invalid.find('More captured videos'),undefined);
+
+  const envelope=await app({snapshots:{home:{snapshot:{id:12,kind:'home',items:[{video_id:'aBcD_efg-12',title:'Envelope'}]},next_offset:10}}});
+  await view(envelope,'home');await envelope.flush();
+  await envelope.find('More captured videos').emit('click');await envelope.flush();
+  assert.ok(envelope.requests.some(r=>r.url.includes('offset=10')));
 });
 test('Desktop source picker requires an exact available response and resets unavailable choices',async()=>{
   for(const response of [new Response('',{status:404}),new Response('',{status:401}),Response.json({source:'desktop',status:'other'})]) {

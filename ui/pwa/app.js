@@ -298,6 +298,10 @@
     for(const item of records)content.append(card(item,device));
     if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
   }
+  function serverNextOffset(headers) {
+    const value=headers.get('X-Next-Offset');
+    return value!==null&&/^[0-9]+$/.test(value)&&Number(value)<=1000000?Number(value):null;
+  }
   function normalizeCapture(data) {
     if(data?.snapshot&&Array.isArray(data.snapshot.items))return {...data.snapshot,stale:typeof data.snapshot.stale==='boolean'?data.snapshot.stale:data.stale};
     if(Array.isArray(data?.items))return data;
@@ -409,7 +413,7 @@
         });
         content.append(next);
       } else if(!desktop){
-        const offset=M.desktopNextOffset(response.headers);
+        const offset=serverNextOffset(response.headers);
         if(offset!==null){
           const next=button('More captured videos',async()=>{
             if(next.disabled||!isPageCurrent())return;
