@@ -5,7 +5,7 @@ use axum::{
     Router,
 };
 use muninn_media::range::{self, MediaFile};
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 mod http_response;
 use http_response::read_response;
 use tokio::{
@@ -87,16 +87,24 @@ async fn connection(addr: std::net::SocketAddr, step: Replay) -> (TcpStream, Vec
         )
         .await
         .unwrap();
-    let (head, body) = tokio::time::timeout(
-        Duration::from_secs(3),
-        read_response(&mut stream, step.method == "HEAD"),
-    )
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut buf = [0; 1024];
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "headers ended",
+                ));
+            }
+            response.extend_from_slice(&buf[..n]);
+        }
+        Ok::<_, io::Error>(())
+    })
     .await
     .unwrap()
     .unwrap();
-    let mut response = head.into_bytes();
-    response.extend_from_slice(b"\r\n\r\n");
-    response.extend_from_slice(&body);
     (stream, response)
 }
 
@@ -219,19 +227,28 @@ async fn complete_mp4_tail_first_and_late_seek_match_disk() {
         ("bytes=0-1", 0, 2),
         ("bytes=", 0, bytes.len()),
     ] {
-        let (mut stream, response) = connection(
-            addr,
-            Replay {
-                method: "GET",
-                range,
-                action: Action::Drain,
-            },
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /media HTTP/1.1\r\nHost: localhost\r\nRange: {}\r\nConnection: close\r\n\r\n",
+                    range
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (head, initial) = tokio::time::timeout(
+            Duration::from_secs(30),
+            read_response(&mut stream, false),
         )
-        .await;
-        let (head, initial) = split_response(&response);
-        assert!(head.starts_with("HTTP/1.1 206"));
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(head.starts_with(if range == "bytes=" { "HTTP/1.1 200" } else { "HTTP/1.1 206" }));
+        assert!(head.to_ascii_lowercase().contains(&format!("content-length: {}", end - start)));
         let length = end - start;
-        let mut body = initial.to_vec();
+        let mut body = initial;
         while body.len() < length {
             let mut chunk = [0; 4096];
             let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk))
