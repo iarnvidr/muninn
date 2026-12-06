@@ -167,6 +167,19 @@ test('feed provenance rejects unsafe URLs and accepts only canonical YouTube pat
  assert.equal(L.feedProvenance({kind:'home',source_url:'https://www.youtube.com/watch?x=1'}).url,null);
 });
 
+test('watch provenance drops extra parameters and rejects malformed or deceptive hosts and ids',()=>{
+ const redirected=L.feedProvenance({kind:'home',source_url:
+   'https://www.youtube.com/watch?v=dQw4w9WgXcQ&redirect_uri=https://evil.test&list=PLx&t=5'});
+ assert.equal(redirected.url,'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+ assert.equal(redirected.url.includes('evil'),false);
+ for(const source_url of [
+   'https://youtube.com./watch?v=dQw4w9WgXcQ',
+   'https://www.youtube.com/watch?v=dQw4w9WgXcQ%0d%0aX',
+   'https://www.youtube.com/watch?v=abcdefghijkl',
+   'https://www.youtube.com.evil.test/watch?v=dQw4w9WgXcQ'
+ ])assert.equal(L.feedProvenance({kind:'home',source_url}).url,null,source_url);
+});
+
 test('graph inspector exposes copyable canonical video and channel URLs',()=>{
  assert.equal(G.copyableNodeUrl({kind:'video',video_id:A}), 'https://www.youtube.com/watch?v='+A);
  assert.equal(G.copyableNodeUrl({kind:'channel',channel_id:CHANNEL}),
