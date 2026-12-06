@@ -9,15 +9,19 @@ test('desktop read builders allow only operation-specific paths and query parame
   assert.deepEqual([M.desktopFeedsURL({limit:10,offset:2,kind:'search',source:'desktop'}),
     M.desktopLatestFeedURL({limit:5,offset:0,kind:'home'}),M.desktopFeedURL('12',{limit:3,offset:1,kind:'home'}),
     M.desktopLibraryURL({limit:8,offset:4,kind:'home'}),M.desktopSearchURL({limit:9,offset:2,kind:'search'})],
-  ['/desktop/feeds?limit=10&offset=2','/desktop/feeds/latest?limit=5&offset=0',
-    '/desktop/feeds/12?limit=3&offset=1&kind=home','/desktop/library?limit=8&offset=4',
+  ['/desktop/feeds?limit=10&offset=2','/desktop/api/feeds/latest?limit=5&offset=0&kind=home',
+    '/desktop/api/feeds/12?limit=3&offset=1','/desktop/library?limit=8&offset=4',
     '/desktop/search?limit=9&offset=2&kind=search']);
   for(const id of ['0','-1','1.2','01','../1','/api/session'])assert.equal(M.desktopFeedURL(id),null);
   assert.equal(M.desktopFeedsURL({limit:'x',offset:-1,kind:'home',snapshot_id:4}),'/desktop/feeds');
   assert.equal(M.desktopFeedsURL({limit:'0',offset:'12'}),'/desktop/feeds?limit=0&offset=12');
-  assert.equal(M.desktopLatestFeedURL({limit:'10',offset:'2'}),'/desktop/feeds/latest?limit=10&offset=2');
+  assert.equal(M.desktopLatestFeedURL({limit:'10',offset:'2'}),'/desktop/api/feeds/latest?limit=10&offset=2');
   assert.equal(M.desktopCaptureTimestamp(1234),1234);assert.equal(M.desktopCaptureTimestamp('1234'),null);
   assert.equal(M.desktopOffset(12),12);assert.equal(M.desktopOffset(-1),null);
+  for(const cursor of [undefined,'','0','-1','1.5','2e1','0x12','21, 22','1000001','9007199254740993'])
+    assert.equal(M.desktopNextOffset(new Headers(cursor===undefined?{}:{'X-Next-Offset':cursor})),null);
+  assert.equal(M.desktopNextOffset(new Headers({'X-Next-Offset':'21'})),21);
+  assert.equal(M.desktopNextOffset(new Headers({'X-Next-Offset':'1000000'})),1000000);
   assert.deepEqual(M.desktopSnapshot({id:1,video_id:ID,title:'x',captured_at:1234,offset:2,source:'evil',media:'/media/x'}),
     {id:1,video_id:ID,title:'x',captured_at:1234,offset:2});
   assert.equal(M.desktopArtwork({video_id:ID,artwork:'/desktop/thumb/'+ID}),'/desktop/thumb/'+ID);
@@ -99,7 +103,7 @@ test('service worker caches only owner-authorized static shell and refuses login
 });
 test('service worker never intercepts private APIs, media, sessions or foreign requests',()=>{
   const w=worker();
-  for(const target of ['/api/session','/api/entries','/media/some-file','/thumb/'+ID,'/app/?token=secret','/app/?utm_source=chatgpt.com','https://evil.test/app/']){
+  for(const target of ['/api/session','/api/entries','/media/some-file','/desktop/thumb/'+ID,'/desktop/feeds','/desktop/api/feeds/latest?kind=home','/desktop/api/feeds/12?offset=21','/thumb/'+ID,'/app/?token=secret','/app/?utm_source=chatgpt.com','https://evil.test/app/']){
     let intercepted=false;
     w.events.fetch({request:new Request(new URL(target,'https://muninn.test')),respondWith:()=>intercepted=true});
     assert.equal(intercepted,false,target);
