@@ -1231,6 +1231,7 @@ async fn media(
     let callback_core = core.clone();
     let callback_id = id.clone();
     let callback_method = method.as_str().to_string();
+    let callback_range = range_metadata(&headers);
     let response = match core.media_file(&id) {
         Ok(file) => {
             let callback: muninn_media::range::DeliveryCallback = Arc::new(move |delivery| {
@@ -1241,7 +1242,7 @@ async fn media(
                         "entry_id": callback_id,
                         "method": callback_method,
                         "status": delivery.status,
-                        "range": Value::Null,
+                        "range": callback_range,
                         "advertised_length": delivery.advertised_length,
                         "delivered_bytes": delivery.delivered_bytes,
                         "elapsed_ms": delivery.elapsed_ms,

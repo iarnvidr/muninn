@@ -134,6 +134,24 @@ fn plain(status: StatusCode, text: &'static str) -> Response {
         .unwrap()
 }
 
+fn report_without_body(
+    callback: &Option<DeliveryCallback>,
+    status: StatusCode,
+    outcome: &'static str,
+) {
+    if let Some(callback) = callback {
+        callback(Delivery {
+            advertised_length: 0,
+            delivered_bytes: 0,
+            elapsed_ms: 0,
+            first_byte_ms: None,
+            max_gap_ms: 0,
+            outcome,
+            status: status.as_u16(),
+        });
+    }
+}
+
 fn unsatisfiable(total: Option<u64>, media: &MediaFile) -> Response {
     let value = match total {
         Some(t) => format!("bytes */{t}"),
@@ -172,7 +190,10 @@ pub async fn serve_with_delivery(
     let len_now = |path: &PathBuf| std::fs::metadata(path).map(|m| m.len());
     let mut cur = match len_now(&media.path) {
         Ok(n) => n,
-        Err(_) => return plain(StatusCode::NOT_FOUND, "media file missing"),
+        Err(_) => {
+            report_without_body(&callback, StatusCode::NOT_FOUND, "refused");
+            return plain(StatusCode::NOT_FOUND, "media file missing");
+        }
     };
     let growing = (media.growing)();
     // A complete file ignores `final_size`; a growing one advertises it when known.
@@ -187,6 +208,7 @@ pub async fn serve_with_delivery(
     let (start, end, range_total, status) = match (range, total) {
         (None, Some(t)) => {
             if t == 0 {
+                report_without_body(&callback, StatusCode::OK, "refused");
                 return base(StatusCode::OK, &media, growing)
                     .header(header::CONTENT_LENGTH, "0")
                     .body(Body::empty())
@@ -196,7 +218,10 @@ pub async fn serve_with_delivery(
         }
         (Some(r), Some(t)) => match resolve(r, t) {
             Ok((s, e)) => (s, e, Some(t), StatusCode::PARTIAL_CONTENT),
-            Err(()) => return unsatisfiable(Some(t), &media),
+            Err(()) => {
+                report_without_body(&callback, StatusCode::RANGE_NOT_SATISFIABLE, "refused");
+                return unsatisfiable(Some(t), &media);
+            }
         },
         // Growing, final size unknown.
         (r, None) => {
@@ -210,6 +235,12 @@ pub async fn serve_with_delivery(
                 cur = len_now(&media.path).unwrap_or(cur);
             }
             if cur <= wanted_start && (r.is_some() || cur == 0) {
+                let status = if r.is_some() {
+                    StatusCode::RANGE_NOT_SATISFIABLE
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                report_without_body(&callback, status, "refused");
                 return if r.is_some() {
                     unsatisfiable(None, &media)
                 } else {
@@ -238,7 +269,10 @@ pub async fn serve_with_delivery(
                         StatusCode::OK
                     },
                 ),
-                Err(()) => return unsatisfiable(None, &media),
+                Err(()) => {
+                    report_without_body(&callback, StatusCode::RANGE_NOT_SATISFIABLE, "refused");
+                    return unsatisfiable(None, &media);
+                }
             }
         }
     };
@@ -254,11 +288,15 @@ pub async fn serve_with_delivery(
     }
     builder = builder.header(header::CONTENT_LENGTH, length.to_string());
     if head {
+        report_without_body(&callback, status, "no_body");
         return builder.body(Body::empty()).unwrap();
     }
     let file = match tokio::fs::File::open(&media.path).await {
         Ok(f) => f,
-        Err(_) => return plain(StatusCode::NOT_FOUND, "media file missing"),
+        Err(_) => {
+            report_without_body(&callback, StatusCode::NOT_FOUND, "refused");
+            return plain(StatusCode::NOT_FOUND, "media file missing");
+        }
     };
     let stream = body_stream(file, start, end, media);
     let stream = callback.map_or_else(
@@ -889,6 +927,39 @@ mod tests {
         let _ = stream.next().await;
         drop(stream);
         assert_eq!(result.lock().unwrap().take().unwrap().outcome, "error");
+    }
+
+    #[tokio::test]
+    async fn early_range_and_head_responses_report_once() {
+        let (_dir, media) = complete_file(1000);
+        for (method, range, outcome) in [
+            (Method::GET, Some("bytes=1000-"), "refused"),
+            (Method::HEAD, None, "no_body"),
+        ] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let callback: DeliveryCallback = Arc::new(move |delivery| {
+                sink.lock().unwrap().push(delivery);
+            });
+            let response = serve_with_delivery(
+                &method,
+                &headers(range),
+                media.clone(),
+                Some(callback),
+            )
+            .await;
+            if method == Method::GET {
+                assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            }
+            drop(response);
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].outcome, outcome);
+            assert_eq!(events[0].delivered_bytes, 0);
+            assert_eq!(events[0].elapsed_ms, 0);
+            assert_eq!(events[0].first_byte_ms, None);
+            assert_eq!(events[0].max_gap_ms, 0);
+        }
     }
 
     #[test]
