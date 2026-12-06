@@ -303,7 +303,7 @@ pub async fn serve_with_delivery(
         || Box::pin(stream) as std::pin::Pin<Box<dyn futures_util::Stream<Item = _> + Send>>,
         |callback| {
             Box::pin(DeliveryStream::new(
-                stream,
+                Box::pin(stream),
                 length,
                 status.as_u16(),
                 callback,
@@ -922,7 +922,7 @@ mod tests {
             *sink.lock().unwrap() = Some(delivery);
         });
         let failing = futures_util::stream::iter(vec![Err(std::io::Error::other("failure"))]);
-        let mut stream = DeliveryStream::new(failing, 1, 200, callback);
+        let mut stream = DeliveryStream::new(Box::pin(failing), 1, 200, callback);
         use futures_util::StreamExt;
         let _ = stream.next().await;
         drop(stream);
@@ -941,13 +941,8 @@ mod tests {
             let callback: DeliveryCallback = Arc::new(move |delivery| {
                 sink.lock().unwrap().push(delivery);
             });
-            let response = serve_with_delivery(
-                &method,
-                &headers(range),
-                media.clone(),
-                Some(callback),
-            )
-            .await;
+            let response =
+                serve_with_delivery(&method, &headers(range), media.clone(), Some(callback)).await;
             if method == Method::GET {
                 assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
             }
