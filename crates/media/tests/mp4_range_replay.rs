@@ -201,3 +201,71 @@ async fn tail_moov_probe_abort_tail_and_seek_back() {
         );
     }
 }
+
+#[tokio::test]
+async fn complete_mp4_tail_first_and_late_seek_match_disk() {
+    let bytes = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("complete.mp4");
+    std::fs::write(&path, &bytes).unwrap();
+    let app = Router::new()
+        .route("/media", any(serve))
+        .with_state(App(MediaFile::complete(path, "video/mp4")));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for (range, start, end) in [
+        ("bytes=-64", bytes.len() - 64, bytes.len()),
+        ("bytes=0-1", 0, 2),
+        ("bytes=", 0, bytes.len()),
+    ] {
+        let (mut stream, response) = connection(
+            addr,
+            Replay {
+                method: "GET",
+                range,
+                action: Action::Drain,
+            },
+        )
+        .await;
+        let (head, initial) = split_response(&response);
+        assert!(head.starts_with("HTTP/1.1 206"));
+        let length = end - start;
+        let mut body = initial.to_vec();
+        while body.len() < length {
+            let mut chunk = [0; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(n, 0);
+            body.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(body, bytes[start..end]);
+    }
+}
+
+#[tokio::test]
+async fn complete_mp4_head_does_not_poison_reused_connection() {
+    let bytes = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("complete.mp4");
+    std::fs::write(&path, &bytes).unwrap();
+    let app = Router::new()
+        .route("/media", any(serve))
+        .with_state(App(MediaFile::complete(path, "video/mp4")));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(format!("HEAD /media HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /media HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut response = vec![0; bytes.len() + 2048];
+    let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut response)).await.unwrap().unwrap();
+    response.truncate(n);
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"));
+    assert!(text.contains("HTTP/1.1 200"));
+}
