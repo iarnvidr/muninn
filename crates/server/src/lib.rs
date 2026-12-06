@@ -1254,7 +1254,26 @@ async fn media(
             });
             range::serve_with_delivery(&method, &headers, file, Some(callback)).await
         }
-        Err(e) => ApiError(e).into_response(),
+        Err(e) => {
+            let response = ApiError(e).into_response();
+            core.log_event(
+                "info",
+                "media.delivered",
+                json!({
+                    "entry_id": id,
+                    "method": method.as_str(),
+                    "status": response.status().as_u16(),
+                    "range": callback_range,
+                    "advertised_length": 0,
+                    "delivered_bytes": 0,
+                    "elapsed_ms": 0,
+                    "first_byte_ms": null,
+                    "max_gap_ms": 0,
+                    "outcome": "refused",
+                }),
+            );
+            response
+        },
     };
     let logged_range = if bridge.is_some() {
         range_metadata(&headers)

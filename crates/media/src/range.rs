@@ -138,12 +138,13 @@ fn report_without_body(
     callback: &Option<DeliveryCallback>,
     status: StatusCode,
     outcome: &'static str,
+    requested: Instant,
 ) {
     if let Some(callback) = callback {
         callback(Delivery {
             advertised_length: 0,
             delivered_bytes: 0,
-            elapsed_ms: 0,
+            elapsed_ms: requested.elapsed().as_millis() as u64,
             first_byte_ms: None,
             max_gap_ms: 0,
             outcome,
@@ -187,11 +188,12 @@ pub async fn serve_with_delivery(
     media: MediaFile,
     callback: Option<DeliveryCallback>,
 ) -> Response {
+    let requested = Instant::now();
     let len_now = |path: &PathBuf| std::fs::metadata(path).map(|m| m.len());
     let mut cur = match len_now(&media.path) {
         Ok(n) => n,
         Err(_) => {
-            report_without_body(&callback, StatusCode::NOT_FOUND, "refused");
+            report_without_body(&callback, StatusCode::NOT_FOUND, "refused", requested);
             return plain(StatusCode::NOT_FOUND, "media file missing");
         }
     };
@@ -208,7 +210,7 @@ pub async fn serve_with_delivery(
     let (start, end, range_total, status) = match (range, total) {
         (None, Some(t)) => {
             if t == 0 {
-                report_without_body(&callback, StatusCode::OK, "refused");
+                report_without_body(&callback, StatusCode::OK, "refused", requested);
                 return base(StatusCode::OK, &media, growing)
                     .header(header::CONTENT_LENGTH, "0")
                     .body(Body::empty())
@@ -219,7 +221,7 @@ pub async fn serve_with_delivery(
         (Some(r), Some(t)) => match resolve(r, t) {
             Ok((s, e)) => (s, e, Some(t), StatusCode::PARTIAL_CONTENT),
             Err(()) => {
-                report_without_body(&callback, StatusCode::RANGE_NOT_SATISFIABLE, "refused");
+                report_without_body(&callback, StatusCode::RANGE_NOT_SATISFIABLE, "refused", requested);
                 return unsatisfiable(Some(t), &media);
             }
         },
@@ -240,7 +242,7 @@ pub async fn serve_with_delivery(
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
                 };
-                report_without_body(&callback, status, "refused");
+                report_without_body(&callback, status, "refused", requested);
                 return if r.is_some() {
                     unsatisfiable(None, &media)
                 } else {
@@ -270,7 +272,7 @@ pub async fn serve_with_delivery(
                     },
                 ),
                 Err(()) => {
-                    report_without_body(&callback, StatusCode::RANGE_NOT_SATISFIABLE, "refused");
+                    report_without_body(&callback, StatusCode::RANGE_NOT_SATISFIABLE, "refused", requested);
                     return unsatisfiable(None, &media);
                 }
             }
@@ -288,28 +290,27 @@ pub async fn serve_with_delivery(
     }
     builder = builder.header(header::CONTENT_LENGTH, length.to_string());
     if head {
-        report_without_body(&callback, status, "no_body");
+        report_without_body(&callback, status, "no_body", requested);
         return builder.body(Body::empty()).unwrap();
     }
     let file = match tokio::fs::File::open(&media.path).await {
         Ok(f) => f,
         Err(_) => {
-            report_without_body(&callback, StatusCode::NOT_FOUND, "refused");
+            report_without_body(&callback, StatusCode::NOT_FOUND, "refused", requested);
             return plain(StatusCode::NOT_FOUND, "media file missing");
         }
     };
     let stream = body_stream(file, start, end, media);
-    let stream = callback.map_or_else(
-        || Box::pin(stream) as std::pin::Pin<Box<dyn futures_util::Stream<Item = _> + Send>>,
-        |callback| {
-            Box::pin(DeliveryStream::new(
-                Box::pin(stream),
-                length,
-                status.as_u16(),
-                callback,
-            )) as _
-        },
-    );
+    let stream = match callback {
+        Some(callback) => Box::pin(DeliveryStream::new(
+            Box::pin(stream),
+            length,
+            status.as_u16(),
+            callback,
+        )) as std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send>>,
+        None => Box::pin(stream)
+            as std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send>>,
+    };
     builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
         let mut r = Response::new(Body::empty());
         *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
@@ -951,7 +952,7 @@ mod tests {
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].outcome, outcome);
             assert_eq!(events[0].delivered_bytes, 0);
-            assert_eq!(events[0].elapsed_ms, 0);
+            assert!(events[0].elapsed_ms < 1000);
             assert_eq!(events[0].first_byte_ms, None);
             assert_eq!(events[0].max_gap_ms, 0);
         }
