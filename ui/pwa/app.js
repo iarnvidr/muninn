@@ -214,11 +214,11 @@
     for(const button of group.children){const selected=button.dataset.sourceChoice===state.sourceChoice;button.setAttribute('aria-pressed',String(selected));}
   }
   async function probeSource() {
+    if(!navigator.onLine){++sourceProbeSequence;state.sourceAvailable=false;state.sourceChoice='server';updateSourcePicker();return;}
     if(sourceProbePromise)return sourceProbePromise;
     const sequence=++sourceProbeSequence;
-    if(!navigator.onLine){state.sourceAvailable=false;state.sourceChoice='server';updateSourcePicker();return;}
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);
-    sourceProbePromise=(async()=>{let available=false;try{const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});if(response.status===200&&response.headers.get('content-type')?.includes('application/json')){const data=await response.json();available=Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';}}catch{}finally{clearTimeout(timer);if(sequence===sourceProbeSequence){state.sourceAvailable=available;if(!available)state.sourceChoice='server';updateSourcePicker();}sourceProbePromise=null;}})();
+    sourceProbePromise=(async()=>{let available=false;try{const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});if(response.status===200&&response.headers.get('content-type')?.includes('application/json')){const data=await response.json();available=Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';}}catch{}finally{clearTimeout(timer);if(sequence===sourceProbeSequence){state.sourceAvailable=available;if(!available){++sourceProbeSequence;state.sourceChoice='server';}updateSourcePicker();}sourceProbePromise=null;}})();
     return sourceProbePromise;
   }
   for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{state.sourceChoice=button.dataset.sourceChoice;updateSourcePicker();});
@@ -440,7 +440,7 @@
   });
   $('#player').addEventListener('error',()=>notice('This browser cannot play this codec or the video is unavailable. Try another quality or download a device copy.',true));
   $('#player').addEventListener('timeupdate',()=>{if(state.playing&&Date.now()-progressWrite>5000){progressWrite=Date.now();const saved=state.device.find(d=>d.id===state.playing);if(saved)saved.position_seconds=$('#player').currentTime;DB.position(state.playing,$('#player').currentTime).catch(()=>{});}});
-  addEventListener('offline',()=>{setConnection(false);notice('Offline. Device copies remain available.');});
+  addEventListener('offline',()=>{probeSource();setConnection(false);notice('Offline. Device copies remain available.');});
   addEventListener('online',()=>{refresh();recoverBrowse();openRequestedWebsites();});
   addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;$('#install').hidden=false;});
   $('#install').addEventListener('click',async()=>{await installPrompt?.prompt();installPrompt=null;$('#install').hidden=true;});

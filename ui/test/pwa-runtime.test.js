@@ -401,6 +401,17 @@ test('Desktop source picker requires an exact available response and resets unav
   await desktop.emit('click');
   assert.equal(desktop.getAttribute('aria-pressed'),'true');
 });
+test('offline reprobe invalidates a deferred available source probe',async()=>{
+  let resolveProbe;
+  const h=await app({sourceResponse:()=>new Promise(resolve=>{resolveProbe=resolve;})});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  h.navigator.onLine=false;h.events.offline();
+  await h.flush();
+  resolveProbe(Response.json({source:'desktop',status:'available'}));
+  await h.flush();
+  assert.equal(h.get('#source-picker').hidden,true);
+  assert.equal(h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='server').getAttribute('aria-pressed'),'true');
+});
 test('Desktop source choice resets to This server when the source becomes unavailable',async()=>{
   let available=true;
   const h=await app({sourceResponse:()=>available?Response.json({source:'desktop',status:'available'}):Response.json({source:'desktop',status:'unavailable'})});
