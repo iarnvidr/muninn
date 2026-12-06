@@ -263,17 +263,22 @@ pub async fn serve_with_delivery(
     let stream = body_stream(file, start, end, media);
     let stream = callback.map_or_else(
         || Box::pin(stream) as std::pin::Pin<Box<dyn futures_util::Stream<Item = _> + Send>>,
-        |callback| Box::pin(DeliveryStream::new(stream, length, status.as_u16(), callback)) as _,
+        |callback| {
+            Box::pin(DeliveryStream::new(
+                stream,
+                length,
+                status.as_u16(),
+                callback,
+            )) as _
+        },
     );
-    builder
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| {
-            let mut r = Response::new(Body::empty());
-            *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            r.headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-            r
-        })
+    builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        r.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        r
+    })
 }
 
 struct DeliveryStream<S> {
@@ -293,27 +298,66 @@ struct DeliveryStream<S> {
 
 impl<S> DeliveryStream<S> {
     fn new(inner: S, length: u64, status: u16, callback: DeliveryCallback) -> Self {
-        Self { inner, callback, requested: Instant::now(), started: None, last: None, first_byte_ms: None,
-            delivered: 0, max_gap: 0, length, status, outcome: "aborted", ended: false }
+        Self {
+            inner,
+            callback,
+            requested: Instant::now(),
+            started: None,
+            last: None,
+            first_byte_ms: None,
+            delivered: 0,
+            max_gap: 0,
+            length,
+            status,
+            outcome: "aborted",
+            ended: false,
+        }
     }
 }
 
 impl<S> futures_util::Stream for DeliveryStream<S>
-where S: futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Unpin {
+where
+    S: futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Unpin,
+{
     type Item = Result<Vec<u8>, std::io::Error>;
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
         self.started.get_or_insert_with(Instant::now);
         match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
             std::task::Poll::Ready(Some(Ok(bytes))) => {
                 let now = Instant::now();
                 self.started.get_or_insert(now);
-                if self.first_byte_ms.is_none() { self.first_byte_ms = Some(now.duration_since(self.requested).as_millis() as u64); }
-                if let Some(last) = self.last { self.max_gap = self.max_gap.max(now.duration_since(last).as_millis() as u64); }
-                self.last = Some(now); self.delivered += bytes.len() as u64;
+                if self.first_byte_ms.is_none() {
+                    self.first_byte_ms =
+                        Some(now.duration_since(self.requested).as_millis() as u64);
+                }
+                if let Some(last) = self.last {
+                    self.max_gap = self
+                        .max_gap
+                        .max(now.duration_since(last).as_millis() as u64);
+                }
+                self.last = Some(now);
+                self.delivered += bytes.len() as u64;
                 std::task::Poll::Ready(Some(Ok(bytes)))
             }
-            std::task::Poll::Ready(Some(Err(e))) => { self.started.get_or_insert_with(Instant::now); self.outcome = "error"; self.ended = true; std::task::Poll::Ready(Some(Err(e))) }
-            std::task::Poll::Ready(None) => { self.started.get_or_insert_with(Instant::now); self.outcome = if self.delivered == self.length { "complete" } else { "aborted" }; self.ended = true; std::task::Poll::Ready(None) }
+            std::task::Poll::Ready(Some(Err(e))) => {
+                self.started.get_or_insert_with(Instant::now);
+                self.outcome = "error";
+                self.ended = true;
+                std::task::Poll::Ready(Some(Err(e)))
+            }
+            std::task::Poll::Ready(None) => {
+                self.started.get_or_insert_with(Instant::now);
+                self.outcome = if self.delivered == self.length {
+                    "complete"
+                } else {
+                    "aborted"
+                };
+                self.ended = true;
+                std::task::Poll::Ready(None)
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -321,10 +365,20 @@ where S: futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Unpin {
 
 impl<S> Drop for DeliveryStream<S> {
     fn drop(&mut self) {
-        if !self.ended && self.outcome != "error" { self.outcome = "aborted"; }
-        (self.callback)(Delivery { advertised_length: self.length, delivered_bytes: self.delivered,
-            elapsed_ms: self.started.map_or(0, |started| started.elapsed().as_millis() as u64), first_byte_ms: self.first_byte_ms,
-            max_gap_ms: self.max_gap, outcome: self.outcome, status: self.status });
+        if !self.ended && self.outcome != "error" {
+            self.outcome = "aborted";
+        }
+        (self.callback)(Delivery {
+            advertised_length: self.length,
+            delivered_bytes: self.delivered,
+            elapsed_ms: self
+                .started
+                .map_or(0, |started| started.elapsed().as_millis() as u64),
+            first_byte_ms: self.first_byte_ms,
+            max_gap_ms: self.max_gap,
+            outcome: self.outcome,
+            status: self.status,
+        });
     }
 }
 
@@ -801,7 +855,8 @@ mod tests {
         let callback: DeliveryCallback = Arc::new(move |delivery| {
             *sink.lock().unwrap() = Some(delivery);
         });
-        let response = serve_with_delivery(&Method::GET, &headers(None), media.clone(), Some(callback)).await;
+        let response =
+            serve_with_delivery(&Method::GET, &headers(None), media.clone(), Some(callback)).await;
         let bytes = body(response).await.unwrap();
         assert_eq!(bytes.len(), 128);
         let delivery = result.lock().unwrap().take().unwrap();
@@ -814,7 +869,8 @@ mod tests {
         let callback: DeliveryCallback = Arc::new(move |delivery| {
             *sink.lock().unwrap() = Some(delivery);
         });
-        let response = serve_with_delivery(&Method::GET, &headers(None), media, Some(callback)).await;
+        let response =
+            serve_with_delivery(&Method::GET, &headers(None), media, Some(callback)).await;
         let mut body = response.into_body();
         let _ = body.frame().await.unwrap().unwrap();
         drop(body);
