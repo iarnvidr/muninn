@@ -21,11 +21,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 struct App(MediaFile);
 
-async fn serve(
-    State(app): State<App>,
-    method: Method,
-    headers: HeaderMap,
-) -> Response {
+async fn serve(State(app): State<App>, method: Method, headers: HeaderMap) -> Response {
     range::serve(&method, &headers, app.0).await
 }
 
@@ -84,8 +80,14 @@ async fn request(addr: std::net::SocketAddr, range: &str) -> (TcpStream, Vec<u8>
 }
 
 fn split(response: &[u8]) -> (&str, &[u8]) {
-    let at = response.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
-    (std::str::from_utf8(&response[..at]).unwrap(), &response[at + 4..])
+    let at = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    (
+        std::str::from_utf8(&response[..at]).unwrap(),
+        &response[at + 4..],
+    )
 }
 
 async fn read_body(stream: &mut TcpStream, mut body: Vec<u8>, length: usize) -> Vec<u8> {
@@ -122,10 +124,16 @@ async fn slow_reader_does_not_block_parallel_ranges() {
     let (mut fast, response) = request(addr, "bytes=7000000-7004095").await;
     let (head, initial_body) = split(&response);
     assert_range(head, 7_000_000, 7_004_095, bytes.len());
-    assert_eq!(read_body(&mut fast, initial_body.to_vec(), 4096).await, bytes[7_000_000..7_004_096]);
+    assert_eq!(
+        read_body(&mut fast, initial_body.to_vec(), 4096).await,
+        bytes[7_000_000..7_004_096]
+    );
 
     fast.write_all(b"GET /media HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-199\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
-    let (head, initial_body) = tokio::time::timeout(DEADLINE, read_response(&mut fast, false)).await.unwrap().unwrap();
+    let (head, initial_body) = tokio::time::timeout(DEADLINE, read_response(&mut fast, false))
+        .await
+        .unwrap()
+        .unwrap();
     assert_range(&head, 100, 199, bytes.len());
     assert_eq!(initial_body, bytes[100..200]);
 
@@ -149,10 +157,16 @@ async fn aborted_range_releases_body_and_allows_followup() {
     let (mut followup, response) = request(addr, "bytes=12345-13200").await;
     let (head, body) = split(&response);
     assert_range(head, 12345, 13200, bytes.len());
-    assert_eq!(read_body(&mut followup, body.to_vec(), 856).await, bytes[12345..13201]);
+    assert_eq!(
+        read_body(&mut followup, body.to_vec(), 856).await,
+        bytes[12345..13201]
+    );
 
     let (mut baseline, response) = request(addr, "bytes=0-524287").await;
     let (head, body) = split(&response);
     assert_range(head, 0, 524287, bytes.len());
-    assert_eq!(read_body(&mut baseline, body.to_vec(), 512 * 1024).await, bytes[..512 * 1024]);
+    assert_eq!(
+        read_body(&mut baseline, body.to_vec(), 512 * 1024).await,
+        bytes[..512 * 1024]
+    );
 }
