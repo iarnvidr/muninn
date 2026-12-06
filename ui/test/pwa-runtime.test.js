@@ -18,7 +18,12 @@ class Element {
   async emit(name){for(const fn of this.listeners[name]||[])await fn({preventDefault(){}});}
 }
 const flatten=node=>[node,...node.children.flatMap(flatten)];
-async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,watchRequest=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,sourceResponse=new Response('',{status:404})}={}){
+function deferred(){
+  let resolve,reject;
+  const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
+  return {promise,resolve,reject};
+}
+async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce=null,marked=false,missingInitial=[],search='',online=true,nativeHls=false,watchResponses=null,watchRequest=null,libraryRequest=null,hlsSupport=true,snapshots={},deferPage=false,deferSnapshot=false,deferFirstSnapshot=false,desktopResponse=null,sourceResponse=new Response('',{status:404})}={}){
   const nodes=new Map();
   const get=id=>{if(!nodes.has(id)){const element=new Element();if(id==='#player')element.canPlayType=()=>nativeHls?'probably':'';nodes.set(id,element);}return nodes.get(id);};
   const picker=get('#source-picker');
@@ -84,6 +89,7 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
         if(options.method==='POST')authed=true;
         return new Response(JSON.stringify(authed||options.method==='DELETE'?{ok:true}:{error:'unauthorized'}),{status:authed||options.method==='DELETE'?200:401});
       }
+      if(url==='/api/library'&&libraryRequest){const response=libraryRequest(options);if(response)return response;}
       if(url==='/api/entries'||url==='/api/library')return Response.json([entry]);
       if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
       if(url.startsWith('/api/watch/')){if(watchRequest)return watchRequest(url,options);const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
@@ -238,6 +244,107 @@ test('cancelled watch request errors are silent while current watch failures are
   const current=await app({watchRequest:()=>Promise.reject(new Error('current watch failed'))});
   await current.find('Watch').emit('click');await current.flush();
   assert.match(current.get('#notice').textContent,/current watch failed/);
+});
+test('a rejected poll after closing Watch cannot show an error',async()=>{
+  const poll=deferred();
+  const h=await app({watchRequest:(url,{method})=>method==='POST'?Response.json({playback:{state:'pending'}}):poll.promise});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  const pollRequest=h.requests.find(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='GET');
+  assert.ok(pollRequest);
+  await h.get('#close-player').emit('click');
+  assert.equal(pollRequest.options.signal.aborted,true);
+  poll.reject(new Error('late poll failure'));
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  assert.equal(h.get('#player-panel').hidden,true);
+});
+test('a late poll cannot overwrite the newer Watch offset or duration',async()=>{
+  const poll=deferred();
+  const h=await app({watchRequest:(url,{method})=>{
+    if(method==='GET')return poll.promise;
+    if(url.endsWith('/aBcD_efg-12'))return Response.json({playback:{state:'pending'}});
+    return Response.json({playback:{ready:true,url:'/media/second',offset_seconds:200,duration_seconds:900}});
+  }});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  const pollRequest=h.requests.find(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='GET');
+  assert.ok(pollRequest);
+  await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');
+  assert.equal(pollRequest.options.signal.aborted,true);
+  poll.resolve(Response.json({playback:{ready:true,url:'/media/first',offset_seconds:600,duration_seconds:3600}}));
+  await watching;await h.flush();
+  const player=h.get('#player');assert.equal(player.src,'/media/second');
+  player.currentTime=8;await player.emit('timeupdate');await h.flush();
+  const report=h.requests.find(r=>r.url==='/api/ingest/playback');
+  assert.deepEqual(JSON.parse(report.options.body),{video_id:'B_video-1234',position_seconds:208,duration_seconds:900});
+});
+test('a superseded player.play rejection cannot show Video ready or start a refresh',async()=>{
+  const playing=deferred();
+  const h=await app({watchResponses:[{playback:{ready:true,url:'/media/first'}},{playback:{ready:true,url:'/media/second'}}]});
+  const player=h.get('#player');
+  player.play=()=>player.src==='/media/first'?playing.promise:Promise.resolve();
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(player.src,'/media/first');
+  await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');
+  assert.equal(player.src,'/media/second');
+  const requestCount=h.requests.length;
+  playing.reject(new Error('first play interrupted'));
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  assert.equal(h.requests.length,requestCount);
+});
+test('a Watch refresh failure after closing the player cannot show Server unavailable',async()=>{
+  const library=deferred();let refreshStarted=false,watchRead=false;
+  const h=await app({libraryRequest:()=>{
+    if(refreshStarted){watchRead=true;return library.promise;}
+  }});
+  refreshStarted=true;
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(watchRead,true);
+  await h.get('#close-player').emit('click');
+  library.reject(new Error('late library failure'));
+  await watching;await h.flush();
+  assert.equal(h.get('#notice').textContent,'');
+  assert.equal(h.get('#player-panel').hidden,true);
+});
+test('a failed poll for the current Watch still shows its server error',async()=>{
+  const h=await app({watchRequest:(url,{method})=>method==='POST'?Response.json({playback:{state:'pending'}}):
+    Response.json({error:'current poll failed'},{status:503})});
+  await h.find('Watch').emit('click');await h.flush();
+  assert.equal(h.get('#notice').textContent,'current poll failed');
+  assert.equal(h.get('#player').src,undefined);
+});
+test('a superseded Watch refresh cannot overwrite the newer Library',async()=>{
+  const library=deferred();let reads=0;
+  const h=await app({libraryRequest:()=>{
+    ++reads;
+    if(reads===2)return library.promise;
+    if(reads===3)return Response.json([]);
+  }});
+  const watching=h.find('Watch').emit('click');await h.flush();
+  assert.equal(reads,2);
+  await h.get('#search-form').emit('submit');await h.flush();
+  await h.get('#search-results').children[1].emit('click');
+  assert.equal(reads,3);
+  assert.equal(h.get('#server-count').textContent,0);
+  library.resolve(Response.json([h.entry]));
+  await watching;await h.flush();
+  assert.equal(h.get('#server-count').textContent,0);
+  assert.equal(h.get('#notice').textContent,'');
+});
+test('closing Watch leaves the displayed capture intact if its background reload fails',async()=>{
+  const home={snapshot:{id:'home-1',items:[{video_id:'aBcD_efg-12',title:'Current capture'}]}};
+  const h=await app({snapshots:{home},deferSnapshot:true});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const content=()=>flatten(h.get('#content')).map(e=>e.textContent);
+  const current=content();assert.ok(current.includes('Current capture'));
+  await h.find('Watch').emit('click');await h.flush();
+  assert.equal(h.requests.filter(r=>r.url==='/api/feeds/latest?kind=home').length,2);
+  await h.get('#close-player').emit('click');
+  h.rejectSnapshot(new Error('late Watch capture failure'));await h.flush();
+  assert.deepEqual(content(),current);
+  assert.equal(h.get('#notice').textContent,'');
 });
 test('terminal watch failure is visible and never assigns its URL',async()=>{
   const h=await app({watchResponses:[{playback:{state:'failed',url:'/media/aBcD_efg-12'}}]});
