@@ -489,7 +489,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         # Keep the fake's routes independent of the gateway allowlist.
         app = web.Application()
         for path in ("/api/library", "/api/entries", "/api/feeds", "/api/feeds/latest",
-                     r"/api/feeds/{id:[1-9][0-9]*}", "/thumb/{id}"):
+                     r"/api/feeds/{id:0*[1-9][0-9]*}", "/thumb/{id}"):
             app.router.add_get(path, handler)
         app.router.add_post("/api/search", handler)
         return app
@@ -565,6 +565,8 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1000001"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1x"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42\t"}, "42"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "\t42 "}, "42"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42" + chr(92)}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42t"}, None),
             ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0" * 5000 + "1"}, None),
             ("/desktop/api/feeds/latest", 200, CIMultiDict([("X-Next-Offset", "1"), ("X-Next-Offset", "2")]), None),
