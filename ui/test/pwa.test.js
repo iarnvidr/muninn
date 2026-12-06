@@ -99,7 +99,7 @@ test('service worker caches only owner-authorized static shell and refuses login
 });
 test('service worker never intercepts private APIs, media, sessions or foreign requests',()=>{
   const w=worker();
-  for(const target of ['/api/session','/api/entries','/media/some-file','/thumb/'+ID,'/app/?token=secret','/app/?utm_source=chatgpt.com','https://evil.test/app/']){
+  for(const target of ['/api/session','/api/entries','/media/some-file','/desktop/thumb/'+ID,'/desktop/feeds','/thumb/'+ID,'/app/?token=secret','/app/?utm_source=chatgpt.com','https://evil.test/app/']){
     let intercepted=false;
     w.events.fetch({request:new Request(new URL(target,'https://muninn.test')),respondWith:()=>intercepted=true});
     assert.equal(intercepted,false,target);

@@ -128,9 +128,10 @@
     const article=el('article',undefined,'library-video-card');
     const cover=el('div',undefined,'library-card-image');
     if(!device&&M.validId(record.video_id)) {
-      const img=el('img');img.src='/thumb/'+record.video_id;img.alt='';
+      const artwork=state.sourceChoice==='desktop'?M.desktopArtwork(record):'/thumb/'+record.video_id;
+      if(!artwork){cover.append(el('span','Video','pwa-empty-art'));}else {const img=el('img');img.src=artwork;img.alt='';
       img.loading='lazy';img.addEventListener('error',()=>img.replaceWith(el('span','Video','pwa-empty-art')));
-      cover.append(img);
+      cover.append(img);}
     } else {
       cover.append(el('span',device?'Offline copy':'Video','pwa-empty-art'));
     }
@@ -218,10 +219,10 @@
     if(sourceProbePromise)return sourceProbePromise;
     const sequence=++sourceProbeSequence;
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);
-    sourceProbePromise=(async()=>{let available=false;try{const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});if(response.status===200&&response.headers.get('content-type')?.includes('application/json')){const data=await response.json();available=Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';}}catch{}finally{clearTimeout(timer);if(sequence===sourceProbeSequence){state.sourceAvailable=available;if(!available){++sourceProbeSequence;state.sourceChoice='server';}updateSourcePicker();}sourceProbePromise=null;}})();
+    sourceProbePromise=(async()=>{let available=false;try{const response=await fetch('/api/sources',{method:'GET',cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'manual'});if(response.status===200&&response.headers.get('content-type')?.includes('application/json')){const data=await response.json();available=Object.keys(data).length===2&&data.source==='desktop'&&data.status==='available';}}catch{}finally{clearTimeout(timer);if(sequence===sourceProbeSequence){state.sourceAvailable=available;if(!available){++sourceProbeSequence;state.sourceChoice='server';}else state.sourceAvailable=true;updateSourcePicker();}sourceProbePromise=null;}})();
     return sourceProbePromise;
   }
-  for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{state.sourceChoice=button.dataset.sourceChoice;updateSourcePicker();});
+  for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{state.sourceChoice=button.dataset.sourceChoice;updateSourcePicker();if(['home','subscriptions'].includes(state.view))renderSnapshot();});
   function render() {
     for(const tab of document.querySelectorAll('[data-view]')){
       const selected=tab.dataset.view===state.view;
@@ -257,34 +258,39 @@
   }
   async function renderSnapshot() {
     const sequence=++snapshotPageSequence;
-    const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'';
+    const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'',sourceChoice=state.sourceChoice;
     if(state.snapshotKind!==kind||state.snapshotSource!==source){state.snapshot=null;state.snapshotKind=kind;state.snapshotSource=source;}
     const title=kind==='home'?'Home':'Subscriptions';
-    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&state.snapshotKind===kind&&state.snapshotSource===source;
+    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&state.snapshotKind===kind&&state.snapshotSource===source&&state.sourceChoice===sourceChoice;
     content.append(el('p','Checking captured '+title+'…','pwa-empty'));
     try {
-      const query=new URLSearchParams({kind});if(source)query.set('source',source);
-      const response=await fetch('/api/feeds/latest?'+query.toString(),{credentials:'same-origin',cache:'no-store'});
+      const desktop=sourceChoice==='desktop';
+      const url=desktop?M.desktopLatestFeedURL({kind}):'/api/feeds/latest?'+(()=>{const query=new URLSearchParams({kind});if(source)query.set('source',source);return query.toString();})();
+      const response=await fetch(url,{credentials:'same-origin',cache:'no-store'});
+      if(desktop&&response.status===503){if(!isCurrent())return;if(state.sourceAvailable){content.replaceChildren(el('p','Desktop capture is temporarily unavailable. Please retry.','pwa-empty'));return;}state.sourceChoice='server';return renderSnapshot();}
+      if(desktop&&response.status===404){if(!isCurrent())return;content.replaceChildren(el('p','No '+title+' capture is available. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));return;}
       if(!response.ok)throw new Error('Snapshot request failed ('+response.status+').');
       const data=await response.json();
       if(!isCurrent())return;
-      if(!data||!data.snapshot){state.snapshot=null;content.replaceChildren(el('p','No '+title+' capture is available. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));return;}
-      state.snapshot=data.snapshot;
+      const snapshot=desktop?data:data?.snapshot;
+      if(!snapshot){state.snapshot=null;content.replaceChildren(el('p','No '+title+' capture is available. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));return;}
+      state.snapshot=snapshot;
       content.replaceChildren();
       const meta=el('section',undefined,'feed-context');meta.append(el('h3',title+' capture'));
-      meta.append(el('p','Source: '+(data.snapshot.source||data.snapshot.source_id||'Muninn')));
-      meta.append(el('p','Captured: '+(data.snapshot.captured_at||'time not recorded')));
+      meta.append(el('p','Source: '+(snapshot.source||snapshot.source_id||'Muninn')));
+      meta.append(el('p','Captured: '+(snapshot.captured_at||'time not recorded')));
       meta.append(el('p',data.stale?'Stale capture':'Latest capture'));
       content.append(meta);
-      const items=data.items||data.snapshot.items||[];
-      const captureContext=(data.snapshot.source||data.snapshot.source_id||'Muninn')+' · captured '+(data.snapshot.captured_at||'time not recorded');
+      const items=data.items||snapshot.items||[];
+      const captureContext=(snapshot.source||snapshot.source_id||'Muninn')+' · captured '+(snapshot.captured_at||'time not recorded');
       for(const item of items){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
       if(!items.length)content.append(el('p','No items in this capture. Open Muninn on your Mac to refresh '+title+'.','pwa-empty'));
-      if(data.next_offset!=null){const next=button('More captured videos',async()=>{const snapshotId=String(data.snapshot.id),pageSequence=sequence;
+      const nextOffset=desktop?M.desktopOffset(Number(response.headers.get('X-Next-Offset'))):data.next_offset;
+      if(nextOffset!=null){const next=button('More captured videos',async()=>{const snapshotId=String(snapshot.id),pageSequence=sequence;
         const token={kind,source,snapshotId,sequence:pageSequence};
-        const page=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(data.next_offset)});if(source)page.set('source',source);
+        const page=desktop?M.desktopFeedURL(snapshotId,{kind,offset:nextOffset}):(()=>{const q=new URLSearchParams({kind,snapshot_id:snapshotId,offset:String(nextOffset)});if(source)q.set('source',source);return '/api/feeds/latest?'+q.toString();})();
         try {
-          const result=await api('/api/feeds/latest?'+page.toString());
+          const result=desktop?await (async()=>{const r=await fetch(page,{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw new Error('Desktop capture request failed.');return r.json();})():await api(page);
           if(pageSequence!==snapshotPageSequence||state.view!==token.kind||($('#source-select')?.value||'')!==token.source||state.snapshotKind!==token.kind||state.snapshotSource!==token.source||String(state.snapshot?.id)!==token.snapshotId)return;
           for(const item of result.items||[]){const video=card(item);video.append(el('p',captureContext,'pwa-card-status'));content.append(video);}
         } catch(error) {

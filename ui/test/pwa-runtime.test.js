@@ -83,6 +83,11 @@ async function app({complete=true,truncate=false,browseProbe=false,failAssetOnce
       if(url==='/api/search')return Response.json({items:[{id:'aBcD_efg-12',title:'Search result'},{id:'B_video-1234',title:'Second result'}]});
       if(url.startsWith('/api/watch/')){const next=watchResponses?.shift();return Response.json(next||{playback:{ready:true,kind:'hls',url:`${url}/playlist.m3u8`}});}
       if(url==='/media/aBcD_efg-12')return new Response(bytes,{headers:{'content-type':'video/mp4'}});
+      if(url.startsWith('/desktop/feeds')){
+        const query=new URLSearchParams(url.split('?')[1]);
+        if(url.includes('/latest'))return snapshots[query.get('kind')] instanceof Response?snapshots[query.get('kind')]:Response.json(snapshots[query.get('kind')]||{id:12,kind:query.get('kind'),captured_at:1234,stale:false,items:[]});
+        return Response.json({items:[]});
+      }
       if(url.startsWith('/api/feeds/latest?')){
         latestRequests++;
         const query=new URLSearchParams(url.split('?')[1]),kind=query.get('kind');
@@ -388,6 +393,24 @@ test('normal tracked URL opens websites, explicit captured URL and offline start
   }
 });
 
+test('Desktop snapshots use distinct flat captures, numeric timestamps, and shared server Watch',async()=>{
+  const h=await app({sourceResponse:Response.json({source:'desktop',status:'available'}),snapshots:{home:{id:12,kind:'home',captured_at:1234,stale:true,items:[{id:'a',video_id:'aBcD_efg-12',title:'Desktop home'}]},subscriptions:{id:13,kind:'subscriptions',captured_at:2345,stale:false,items:[{id:'b',video_id:'B_video-1234',title:'Desktop subs'}]}}});
+  await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();
+  const desktop=h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='desktop');await desktop.emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/feeds/latest?kind=home'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Desktop home'));
+  await h.find('Watch').emit('click');await h.flush();assert.ok(h.requests.some(r=>r.url==='/api/watch/aBcD_efg-12'&&r.options.method==='POST'));
+  await h.tabs.find(t=>t.dataset.view==='subscriptions').emit('click');await h.flush();
+  assert.ok(h.requests.some(r=>r.url==='/desktop/feeds/latest?kind=subscriptions'));
+  assert.ok(flatten(h.get('#content')).some(e=>e.textContent==='Desktop subs'));
+});
+test('Desktop latest distinguishes missing, empty, and retryable captures',async()=>{
+  for(const [response,expected] of [[new Response('',{status:404}),'No Home capture is available.'],[Response.json({id:1,captured_at:123,items:[]}), 'No items in this capture.'],[new Response('',{status:503}),'Please retry']]){
+    const h=await app({sourceResponse:Response.json({source:'desktop',status:'available'}),snapshots:{home:response}});
+    await h.tabs.find(t=>t.dataset.view==='home').emit('click');await h.flush();await h.get('#source-picker').children.find(b=>b.dataset.sourceChoice==='desktop').emit('click');await h.flush();
+    assert.ok(h.get('#content').textContent.includes(expected));
+  }
+});
 test('Desktop source picker requires an exact available response and resets unavailable choices',async()=>{
   for(const response of [new Response('',{status:404}),new Response('',{status:401}),Response.json({source:'desktop',status:'other'})]) {
     const h=await app({sourceResponse:response});
