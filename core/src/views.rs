@@ -269,7 +269,15 @@ impl Core {
             .iter()
             .map(|i| self.item_view(i, &by_video))
             .collect();
-        feed_json(snapshot.meta, stale, items)
+        let source_title = (snapshot.meta.kind == "channel")
+            .then(|| {
+                crate::ingest::channel_snapshot_title(
+                    snapshot.meta.source_url.as_deref(),
+                    &snapshot.items,
+                )
+            })
+            .flatten();
+        feed_json(snapshot.meta, stale, items, source_title)
     }
 
     pub fn feed_page_view(&self, db: &PageDatabases<'_>, snapshot: Snapshot) -> Result<Value> {
@@ -295,7 +303,15 @@ impl Core {
                 Self::item_view_in(db.content, i, &by_video, true)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(feed_json(snapshot.meta, stale, items))
+        let source_title = (snapshot.meta.kind == "channel")
+            .then(|| {
+                crate::ingest::channel_snapshot_title(
+                    snapshot.meta.source_url.as_deref(),
+                    &snapshot.items,
+                )
+            })
+            .flatten();
+        Ok(feed_json(snapshot.meta, stale, items, source_title))
     }
 
     fn feed_stale_in(&self, video: &VideoDb, content: &ContentCache, snapshot: &Snapshot) -> bool {
@@ -386,10 +402,15 @@ impl Core {
     }
 }
 
-fn feed_json(meta: SnapshotMeta, stale: bool, items: Vec<Value>) -> Value {
+fn feed_json(
+    meta: SnapshotMeta,
+    stale: bool,
+    items: Vec<Value>,
+    source_title: Option<String>,
+) -> Value {
     json!({
         "id": meta.id, "kind": meta.kind, "captured_at": meta.captured_at,
-        "source_url": meta.source_url, "query": meta.query, "stale": stale,
+        "source_url": meta.source_url, "query": meta.query, "source_title": source_title, "stale": stale,
         "items": items,
     })
 }
