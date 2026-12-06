@@ -489,7 +489,7 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         # Keep the fake's routes independent of the gateway allowlist.
         app = web.Application()
         for path in ("/api/library", "/api/entries", "/api/feeds", "/api/feeds/latest",
-                     r"/api/feeds/{id:[1-9][0-9]*}", "/thumb/{id}"):
+                     r"/api/feeds/{id:0*[1-9][0-9]*}", "/thumb/{id}"):
             app.router.add_get(path, handler)
         app.router.add_post("/api/search", handler)
         return app
@@ -548,6 +548,50 @@ class DesktopProxyResponseTests(unittest.IsolatedAsyncioTestCase):
         })
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
+
+    async def test_paged_desktop_cursor_is_validated_and_only_exposed_on_json_routes(self):
+        cases = (
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42"}, "42"),
+            ("/desktop/api/feeds/12", 200, {"X-Next-Offset": "1000000"}, "1000000"),
+            ("/desktop/api/feeds/0012", 200, {"X-Next-Offset": "00042"}, "42"),
+            ("/desktop/api/library", 200, {"X-Next-Offset": "2"}, "2"),
+            ("/desktop/api/entries", 200, {"X-Next-Offset": "3"}, "3"),
+            ("/desktop/api/feeds/latest", 200, {}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "9" * 5000}, None),
+            ("/desktop/api/search", 200, {"X-Next-Offset": "2"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Other": "private"}, None),
+            ("/desktop/api/feeds", 200, {"X-Next-Offset": "1"}, "1"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1000001"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "1x"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42\t"}, "42"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "\t42 "}, "42"),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42" + chr(92)}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "42t"}, None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "0" * 5000 + "1"}, None),
+            ("/desktop/api/feeds/latest", 200, CIMultiDict([("X-Next-Offset", "1"), ("X-Next-Offset", "2")]), None),
+            ("/desktop/api/feeds/latest", 200, {"X-Next-Offset": "2", "Connection": "X-Next-Offset"}, None),
+            ("/desktop/thumb/abcdefghijk", 200, {"Content-Type": "image/jpeg", "X-Next-Offset": "2"}, None),
+            ("/desktop/api/feeds/latest", 503, {"X-Next-Offset": "2"}, None),
+        )
+        for path, status, headers, expected in cases:
+            with self.subTest(path=path, status=status, headers=dict(headers)):
+                self.status = status
+                self.headers = CIMultiDict(headers)
+                if "/thumb/" not in path:
+                    self.headers.setdefault("Content-Type", "application/json")
+                self.chunks = [self.IMAGE_SIGNATURES["image/jpeg"] if "/thumb/" in path else b"{}"]
+                request = (self.client.post(path, json={"query": "fixture"}) if path == "/desktop/api/search"
+                           else self.client.get(path))
+                async with request as response:
+                    expected_body = (DESKTOP_UNAVAILABLE.encode() if status == 503 else
+                                     self.IMAGE_SIGNATURES["image/jpeg"] if "/thumb/" in path else b"{}")
+                    self.assertEqual(response.status, 503 if status == 503 else 200)
+                    self.assertEqual(await response.read(), expected_body)
+                    cursors = response.headers.getall("X-Next-Offset", [])
+                    self.assertEqual(cursors, [expected] if expected is not None else [])
+                    if path == "/desktop/api/feeds/latest" and headers == {"X-Other": "private"}:
+                        self.assertNotIn("X-Other", response.headers)
 
     async def test_desktop_adapter_headers_on_the_wire(self):
         calls = []
