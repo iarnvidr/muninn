@@ -12,6 +12,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 script = (ROOT / "build/updater-smoke/run-macos.sh").read_text()
 assert '"$TMP/healthy/Muninn.app"' in script
 assert '"$TMP/tampered/Muninn.app"' in script
+assert 'https://github.com/iarnvidr/muninn/releases/latest/download/latest.json' in script
+assert re.search(r'curl[^\n]*--silent[^\n]*--show-error[^\n]*--location[^\n]*--fail[^\n]*--max-time [0-9]+', script)
+
 assert 'mkdir -p "$TMP/data" "$TMP/feed" "$TMP/e2e" "$TMP/home" "$TMP/healthy" "$TMP/tampered"' in script
 assert re.search(r'for bundle in .*healthy/Muninn\.app.*tampered/Muninn\.app', script)
 assert 'Set :CFBundleShortVersionString $OLD' in script

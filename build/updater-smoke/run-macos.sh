@@ -75,6 +75,10 @@ python3 "$ROOT/build/updater-smoke/verify_artifacts.py" "$TMP"
 # loopback-only server, shared by actual plugin fetches
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$TMP/feed" >"$TMP/http.log" 2>&1 & SERVER=$!
 trap 'kill "$SERVER" 2>/dev/null || true; cleanup' EXIT
+# Independently verify the public release feed is reachable; do not compare its
+# version with the deliberately older local fixture. Redirects and total time are bounded.
+curl --silent --show-error --location --fail --max-time 20 \
+  "https://github.com/iarnvidr/muninn/releases/latest/download/latest.json" -o /dev/null
 # Wait for the actual feed endpoint, not an assumed startup delay. Keep the server
 # alive throughout polling and fail with a bounded, credential-free diagnostic.
 ready=0
