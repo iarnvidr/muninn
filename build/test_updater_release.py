@@ -130,4 +130,92 @@ class UpdaterReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError): make_feed('1.2.3','file:///tmp/app.tar.gz','sig')
         with self.assertRaises(ValueError): make_feed('1.2.3','https://example/app.tar.gz','')
         with self.assertRaises(ValueError): make_feed('1.2.3-preview.1','https://example/app.tar.gz','sig')
+
+class UpdaterFeedRefreshTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from refresh_updater_feed import refresh
+        self.refresh = refresh
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.manifest = Path(tmp.name) / "latest.json"
+        self.manifest.write_text('{"version":"1.2.3"}\n', encoding="utf-8")
+        self.product = dict(tagName="v1.2.3", isDraft=False, isPrerelease=True)
+        self.feed = dict(tagName="updater-feed", isDraft=False, isPrerelease=False,
+                         assets=[{"name": "latest.json"}])
+        self.current = '{"version":"1.2.2"}'
+        self.run_gh = Mock(side_effect=self.fake_gh)
+
+    def fake_gh(self, args, **kwargs):
+        command, tag = args[2:4]
+        if command == "view":
+            value = json.dumps(self.product if tag == "v1.2.3" else self.feed)
+        elif command == "download":
+            if isinstance(self.current, Exception):
+                raise self.current
+            value = self.current
+        else:
+            value = ""
+        return subprocess.CompletedProcess(args, 0, stdout=value)
+
+    def commands(self):
+        commands = []
+        for call in self.run_gh.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[:2], ["gh", "release"])
+            self.assertEqual(args[-2:], ["--repo", "iarnvidr/muninn"])
+            commands.append(args[2:-2])
+        return commands
+
+    def test_exact_product_manifest_updates_only_existing_feed(self):
+        self.assertTrue(self.refresh(self.manifest, "v1.2.3", self.run_gh))
+        self.assertEqual(self.commands(), [
+            ["view", "v1.2.3", "--json", "tagName,isDraft,isPrerelease"],
+            ["view", "updater-feed", "--json", "tagName,isDraft,isPrerelease,assets"],
+            ["download", "updater-feed", "--pattern", "latest.json", "--output", "-"],
+            ["upload", "updater-feed", str(self.manifest), "--clobber"],
+            ["edit", "updater-feed", "--latest"],
+        ])
+        self.assertEqual(self.manifest.read_bytes(), b'{"version":"1.2.3"}\n')
+
+    def test_newer_feed_is_not_overwritten(self):
+        self.current = '{"version":"1.2.10"}'
+        self.assertFalse(self.refresh(self.manifest, "v1.2.3", self.run_gh))
+        self.assertEqual([cmd[0] for cmd in self.commands()], ["view", "view", "download"])
+
+    def test_stable_and_draft_products_leave_feed_untouched(self):
+        for draft, prerelease in ((False, False), (True, True)):
+            with self.subTest(draft=draft, prerelease=prerelease):
+                self.run_gh.reset_mock()
+                self.product.update(isDraft=draft, isPrerelease=prerelease)
+                self.assertFalse(self.refresh(self.manifest, "v1.2.3", self.run_gh))
+                self.assertEqual([cmd[0] for cmd in self.commands()], ["view"])
+
+    def test_rejects_feed_with_unsafe_flags(self):
+        for draft, prerelease in ((False, True), (True, False)):
+            with self.subTest(draft=draft, prerelease=prerelease):
+                self.run_gh.reset_mock()
+                self.feed.update(isDraft=draft, isPrerelease=prerelease)
+                with self.assertRaises(ValueError):
+                    self.refresh(self.manifest, "v1.2.3", self.run_gh)
+                self.assertEqual([cmd[0] for cmd in self.commands()], ["view", "view"])
+
+    def test_missing_asset_is_repaired_but_download_failure_is_not_ignored(self):
+        self.current = subprocess.CalledProcessError(1, ["gh", "release", "download"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.refresh(self.manifest, "v1.2.3", self.run_gh)
+        self.assertEqual([cmd[0] for cmd in self.commands()], ["view", "view", "download"])
+        self.run_gh.reset_mock()
+        self.feed["assets"] = []
+        self.assertTrue(self.refresh(self.manifest, "v1.2.3", self.run_gh))
+        self.assertEqual([cmd[0] for cmd in self.commands()], ["view", "view", "upload", "edit"])
+
+    def test_workflows_refresh_only_after_product_publication(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        preview = (workflows / "auto-preview-release.yml").read_text()
+        protected = (workflows / "release.yml").read_text()
+        refresh = "python3 build/refresh_updater_feed.py --manifest release-assets/latest.json"
+        self.assertEqual(preview.count(f'bash build/publish_auto_preview.sh\n          {refresh} --target "$TAG"'), 2)
+        self.assertIn(f'gh release upload "$INPUT_TAG" "${{assets[@]}}" --clobber\n          {refresh} --target "$INPUT_TAG"', protected)
+
 if __name__=='__main__': unittest.main()

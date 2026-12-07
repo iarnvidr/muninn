@@ -44,6 +44,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
@@ -174,6 +177,9 @@ jobs:
           retention-days: 30
   publish:
     if: github.ref == 'refs/heads/main' && inputs.publish
+    concurrency:
+      group: muninn-release-publisher
+      cancel-in-progress: false
     needs: prepare
     environment:
       name: muninn-release
@@ -200,3 +206,4 @@ jobs:
             test -s "$file"
           done
           gh release upload "$INPUT_TAG" "${assets[@]}" --clobber
+          python3 build/refresh_updater_feed.py --manifest release-assets/latest.json --target "$INPUT_TAG"

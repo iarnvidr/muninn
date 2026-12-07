@@ -3,6 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       recover:
+    concurrency:
+      group: muninn-release-publisher
+      cancel-in-progress: false
         description: Recover an interrupted, previously accepted signed release
         type: boolean
         required: true
@@ -14,9 +17,6 @@ on:
 # This is a trusted workflow_run consumer of the post-merge acceptance mapping,
 # never a privileged PR-event job and never an unreviewed PR build publisher.
 # Serial publication prevents two successive accepted merges racing on a tag.
-concurrency:
-  group: muninn-accepted-preview-publisher
-  cancel-in-progress: false
 permissions:
   contents: read
 
@@ -78,6 +78,7 @@ jobs:
           minisign -Vm release-assets/Muninn.app.tar.gz \
             -p release-assets/updater.pub -x release-assets/Muninn.app.tar.gz.sig.minisig
           bash build/publish_auto_preview.sh
+          python3 build/refresh_updater_feed.py --manifest release-assets/latest.json --target "$TAG"
 
   package:
     if: >-
@@ -212,6 +213,9 @@ jobs:
           retention-days: 30
 
   publish:
+    concurrency:
+      group: muninn-release-publisher
+      cancel-in-progress: false
     needs: package
     if: needs.package.outputs.release_needed == 'true'
     runs-on: ubuntu-24.04
@@ -235,4 +239,8 @@ jobs:
           VERSION: ${{ needs.package.outputs.version }}
           TAG: ${{ needs.package.outputs.tag }}
           MAPPING_RUN_ID: ${{ needs.package.outputs.mapping_run_id }}
-        run: bash build/publish_auto_preview.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash build/publish_auto_preview.sh
+          python3 build/refresh_updater_feed.py --manifest release-assets/latest.json --target "$TAG"
