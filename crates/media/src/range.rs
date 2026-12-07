@@ -188,7 +188,17 @@ pub async fn serve_with_delivery(
     media: MediaFile,
     callback: Option<DeliveryCallback>,
 ) -> Response {
-    let requested = Instant::now();
+    serve_with_delivery_since(method, headers, media, callback, Instant::now()).await
+}
+
+/// Serve a media response with delivery timing measured from the original request start.
+pub async fn serve_with_delivery_since(
+    method: &Method,
+    headers: &HeaderMap,
+    media: MediaFile,
+    callback: Option<DeliveryCallback>,
+    requested: Instant,
+) -> Response {
     serve_with_delivery_from(method, headers, media, callback, requested).await
 }
 
@@ -427,9 +437,9 @@ impl<S> Drop for DeliveryStream<S> {
         (self.callback)(Delivery {
             advertised_length: self.length,
             delivered_bytes: self.delivered,
-            elapsed_ms: self
-                .started
-                .map_or(0, |started| started.elapsed().as_millis() as u64),
+            // elapsed_ms is request-to-end, matching first_byte_ms and bodyless responses.
+            // max_gap_ms remains measured between stream chunks.
+            elapsed_ms: self.requested.elapsed().as_millis() as u64,
             first_byte_ms: self.first_byte_ms,
             max_gap_ms: self.max_gap,
             outcome: self.outcome,
@@ -946,6 +956,35 @@ mod tests {
         let _ = stream.next().await;
         drop(stream);
         assert_eq!(result.lock().unwrap().take().unwrap().outcome, "error");
+    }
+
+    #[tokio::test]
+    async fn delivery_timing_uses_supplied_request_start_for_get_and_head() {
+        let (_dir, media) = complete_file(16);
+        for method in [Method::GET, Method::HEAD] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let callback: DeliveryCallback = Arc::new(move |delivery| {
+                sink.lock().unwrap().push(delivery);
+            });
+            let requested = Instant::now() - Duration::from_secs(2);
+            let response = serve_with_delivery_since(
+                &method,
+                &headers(None),
+                media.clone(),
+                Some(callback),
+                requested,
+            )
+            .await;
+            if method == Method::GET {
+                assert_eq!(body(response).await.unwrap().len(), 16);
+            } else {
+                drop(response);
+            }
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(events[0].elapsed_ms >= 1_500, "{:?}", events[0]);
+        }
     }
 
     #[tokio::test]

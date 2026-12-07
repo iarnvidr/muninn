@@ -1253,7 +1253,14 @@ async fn media(
                     }),
                 );
             });
-            range::serve_with_delivery(&method, &headers, file, Some(callback)).await
+            range::serve_with_delivery_since(
+                &method,
+                &headers,
+                file,
+                Some(callback),
+                media_file_requested,
+            )
+            .await
         }
         Err(e) => {
             let response = ApiError(e).into_response();
