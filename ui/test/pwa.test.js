@@ -9,12 +9,12 @@ test('desktop read builders allow only operation-specific paths and query parame
   assert.deepEqual([M.desktopFeedsURL({limit:10,offset:2,kind:'search',source:'desktop'}),
     M.desktopLatestFeedURL({limit:5,offset:0,kind:'home'}),M.desktopFeedURL('12',{limit:3,offset:1,kind:'home'}),
     M.desktopLibraryURL({limit:8,offset:4,kind:'home'}),M.desktopSearchURL({limit:9,offset:2,kind:'search'})],
-  ['/desktop/feeds?limit=10&offset=2','/desktop/api/feeds/latest?limit=5&offset=0&kind=home',
-    '/desktop/api/feeds/12?limit=3&offset=1','/desktop/library?limit=8&offset=4',
-    '/desktop/search?limit=9&offset=2&kind=search']);
+  ['/desktop/api/feeds?limit=10&offset=2','/desktop/api/feeds/latest?limit=5&offset=0&kind=home',
+    '/desktop/api/feeds/12?limit=3&offset=1','/desktop/api/library?limit=8&offset=4',
+    '/desktop/api/search?limit=9&offset=2&kind=search']);
   for(const id of ['0','-1','1.2','01','../1','/api/session'])assert.equal(M.desktopFeedURL(id),null);
-  assert.equal(M.desktopFeedsURL({limit:'x',offset:-1,kind:'home',snapshot_id:4}),'/desktop/feeds');
-  assert.equal(M.desktopFeedsURL({limit:'0',offset:'12'}),'/desktop/feeds?limit=0&offset=12');
+  assert.equal(M.desktopFeedsURL({limit:'x',offset:-1,kind:'home',snapshot_id:4}),'/desktop/api/feeds');
+  assert.equal(M.desktopFeedsURL({limit:'0',offset:'12'}),'/desktop/api/feeds?limit=0&offset=12');
   assert.equal(M.desktopLatestFeedURL({limit:'10',offset:'2'}),'/desktop/api/feeds/latest?limit=10&offset=2');
   assert.equal(M.desktopCaptureTimestamp(1234),1234);assert.equal(M.desktopCaptureTimestamp('1234'),null);
   assert.equal(M.desktopOffset(12),12);assert.equal(M.desktopOffset(-1),null);
@@ -103,7 +103,9 @@ test('service worker caches only owner-authorized static shell and refuses login
 });
 test('service worker never intercepts private APIs, media, sessions or foreign requests',()=>{
   const w=worker();
-  for(const target of ['/api/session','/api/entries','/media/some-file','/desktop/thumb/'+ID,'/desktop/feeds','/desktop/api/feeds/latest?kind=home','/desktop/api/feeds/12?offset=21','/thumb/'+ID,'/app/?token=secret','/app/?utm_source=chatgpt.com','https://evil.test/app/']){
+  for(const target of ['/api/session','/api/entries','/media/some-file','/desktop/thumb/'+ID,'/desktop/feeds',
+    '/desktop/api/feeds?limit=100','/desktop/api/library','/desktop/api/search','/desktop/api/feeds/latest?kind=home',
+    '/desktop/api/feeds/12?offset=21','/thumb/'+ID,'/app/?token=secret','/app/?utm_source=chatgpt.com','https://evil.test/app/']){
     let intercepted=false;
     w.events.fetch({request:new Request(new URL(target,'https://muninn.test')),respondWith:()=>intercepted=true});
     assert.equal(intercepted,false,target);
@@ -161,7 +163,7 @@ test('PWA honors server-selected authentication without token fallback',()=>{
   assert.match(js,/Reconnect through Authelia/);
   assert.match(js,/if\(tokenLogin\) \$\('#login-form'\)\.addEventListener/);
   assert.match(js,/!signedIn\|\|!tokenLogin/);
-  assert.match(js,/await api\('\/api\/session'\);\s*setConnection\(true\);\s*const \[entries,feeds\]/);
+  assert.match(js,/await api\('\/api\/session'\);\s*if\(!isCurrent\(\)\)return;\s*setConnection\(true\);\s*const \[entries,feeds\]/);
   assert.match(js,/response\.status===401&&path==='\/api\/session'/);
   assert.doesNotMatch(js,/localStorage|sessionStorage|document\.cookie/);
 });

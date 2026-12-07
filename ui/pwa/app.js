@@ -13,7 +13,7 @@
   // already supports Browse. Recover through a real protected capability probe.
   const clientProxy = document.querySelector('meta[name="muninn-client-proxy"]')?.content === 'enabled';
   let browserEnabled = document.querySelector('meta[name="muninn-source-browser"]')?.content === 'enabled';
-  const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,kind:'',snapshot:null,sourceChoice:'server',
+  const state = {view:browserEnabled && navigator.onLine ? 'browse' : navigator.onLine ? 'server' : 'device',signedIn:false,entries:[],device:[],feeds:[],feed:null,desktopFeedError:false,kind:'',snapshot:null,sourceChoice:'server',
     transfer:null,playerURL:null,playingDeviceId:null,watchController:null,epoch:0,refreshing:null};
   let sourceProbeSequence=0, sourceProbePromise=null;
   let installPrompt, progressWrite = 0, browserRecovery = null, workspaceChosen = false, watchVideoId = null, watchOffsetSeconds = null, watchSourceDuration = null, snapshotPageSequence = 0;
@@ -67,11 +67,12 @@
   const el = (tag, text, className) => { const n=document.createElement(tag); if(text!==undefined)n.textContent=text; if(className)n.className=className; return n; };
   const button = (text, action) => { const n=el('button',text); n.type='button'; n.addEventListener('click',()=>Promise.resolve().then(action).catch(e=>notice(e.message,true))); return n; };
   async function api(path, {method='GET',body,signal,isCurrent=()=>true}={}) {
+    const epoch=state.epoch;
     const response=await fetch(path,{method,credentials:'same-origin',cache:'no-store',signal,
       headers:{'X-Muninn-Client':'pwa',...(body?{'Content-Type':'application/json'}:{})},
       body:body?JSON.stringify(body):undefined});
     const value=await response.json();
-    if(!response.ok){if(response.status===401&&path==='/api/session'&&isCurrent())setConnection(false);throw new Error(value.error||'Server request failed.');}
+    if(!response.ok){if(response.status===401&&path==='/api/session'&&epoch===state.epoch&&isCurrent())setConnection(false);throw new Error(value.error||'Server request failed.');}
     return value;
   }
   function setConnection(signedIn) {
@@ -123,7 +124,7 @@
   }
   // The PWA uses the same library-card structure and CSS classes as the desktop.
   // Only PWA-safe actions are exposed; no native shell or provider iframe.
-  function card(record, device=false, desktop=false) {
+  function card(record, device=false, desktop=false, offerDownload=false) {
     const article=el('article',undefined,'library-video-card');
     const cover=el('div',undefined,'library-card-image');
     const validVideo=M.validId(record.video_id);
@@ -138,13 +139,23 @@
     article.append(cover);
     const info=el('div',undefined,'library-card-info');
     const heading=el('h3',undefined,'pwa-card-title');
-    heading.append(el('span',record.title||'Video '+record.video_id,'library-card-title'));
+    heading.append(el('span',record.title||(validVideo?'Video '+record.video_id:'Untitled video'),'library-card-title'));
     info.append(heading);
     info.append(el('p',record.channel||'Channel not recorded','pwa-card-info'));
-    info.append(el('p',device?'Saved on this device · '+M.bytes(record.size_bytes):
+    info.append(el('p',device?'Saved on this device · '+M.bytes(record.size_bytes):desktop?'Desktop · read-only metadata':
       (M.complete(record)?'Ready on server':record.status||'Not downloaded')+' · '+M.bytes(record.size_bytes),'pwa-card-status'));
-    if(record.error)info.append(el('p',record.error,'error'));
     const actions=el('div',undefined,'pwa-card-actions');
+    if(desktop){
+      // A Desktop row is not a server entry or a local copy. Only a validated
+      // video ID can cross over to the independent server Watch/queue paths.
+      if(validVideo){
+        actions.append(button('Watch',()=>playWatch(record.video_id,record.title)));
+        if(offerDownload)actions.append(button('Download on server',()=>queue(record.video_id)));
+        actions.append(button('Copy video URL',()=>copy(M.videoURL(record.video_id))));
+      }
+      info.append(actions);article.append(info);return article;
+    }
+    if(record.error)info.append(el('p',record.error,'error'));
     const saved=state.device.find(d=>d.id===record.id);
     if(!device&&validVideo)actions.append(button('Watch',()=>playWatch(record.video_id,record.title)));
     if(!device&&M.complete(record)&&!clientProxy)actions.append(button('Play from server',()=>playWatch(record.video_id,record.title)));
@@ -160,12 +171,16 @@
     if(!device&&['queued','downloading'].includes(record.status))actions.append(button('Cancel server download',async()=>{
       await api('/api/entries/'+encodeURIComponent(record.id)+'/cancel',{method:'POST'});await refresh();
     }));
-    if(!device&&!record.id&&(!desktop||validVideo))actions.append(button('Download on server',()=>queue(record.video_id,desktop?undefined:record.title)));
-    if(!desktop||validVideo)actions.append(button('Copy video URL',()=>copy((!desktop&&M.sourceURL(record.source_url))||M.videoURL(record.video_id))));
+    if(!device&&!record.id)actions.append(button('Download on server',()=>queue(record.video_id,record.title)));
+    actions.append(button('Copy video URL',()=>copy(M.sourceURL(record.source_url)||M.videoURL(record.video_id))));
     info.append(actions);article.append(info);return article;
   }
   function isCurrentWatch(controller) {
     return state.watchController===controller&&!controller.signal.aborted;
+  }
+  function cancelWatchStartup() {
+    // Once media is attached, navigation should leave playback alone.
+    if(state.watchController&&watchVideoId===null)stopPlayer();
   }
   async function playWatch(videoId,title) {
     stopPlayer();
@@ -197,14 +212,14 @@
       }
       const url=playback.url||playback.url_path||status.playback_url;
       if(!url)throw new Error('Playback is not ready yet.');
-      $('#playing-title').textContent=title||videoId;
-      $('#player-panel').hidden=false;watchVideoId=videoId;
       if(url.startsWith('/media/'))player.src=url;
       else if(/\.m3u8(?:$|\?)/i.test(url)) {
         if(player.canPlayType?.('application/vnd.apple.mpegurl'))player.src=url;
         else if(window.Hls?.isSupported?.()) {const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;}
         else throw new Error('This browser does not support HLS playback.');
       } else player.src=url;
+      $('#playing-title').textContent=title||videoId;
+      $('#player-panel').hidden=false;watchVideoId=videoId;
       let autoplayBlocked=false;
       try{await player.play();}catch{autoplayBlocked=true;}
       if(!isCurrentWatch(controller))return;
@@ -215,25 +230,76 @@
       if(!isCurrentWatch(controller))return;
     }catch(error){if(isCurrentWatch(controller))notice(error.message,true);}
   }
-  async function search(query) {
-    const result=await api('/api/search',{method:'POST',body:{query,category:'videos'}});
-    const results=$('#search-results');results.replaceChildren();
-    for(const item of result.items||[])results.append(button(item.title||item.id,()=>playWatch(item.id,item.title)));
-  }
   const isSnapshotView = () => ['home','subscriptions'].includes(state.view);
+  const isCollectionView = () => ['feeds','server'].includes(state.view);
+  const isDesktop = () => state.sourceChoice==='desktop';
+  const desktopRetryMessage = 'Desktop metadata is temporarily unavailable. Please retry.';
+  const desktopLists = {library:{},feeds:{}};
+  let sourceSequence=0,searchSequence=0,feedSequence=0;
+  async function readDesktop(url,isCurrent,options={}) {
+    const response=await fetch(url,{credentials:'same-origin',cache:'no-store',...options,redirect:'error'});
+    if(isCurrent()&&response.status===503)await probeSource(isCurrent);
+    return isCurrent()?response:null;
+  }
+  async function desktopJSON(url,isCurrent,options) {
+    const response=await readDesktop(url,isCurrent,options);
+    if(!response)return;
+    if(!response.ok)throw new Error(desktopRetryMessage);
+    return response.json();
+  }
+  function desktopCard(record,offerDownload=false) {
+    const item=M.desktopSnapshot(record);
+    return item&&card({video_id:item.video_id,title:item.title,
+      channel:typeof record.channel==='string'?record.channel:undefined,artwork:record.thumbnail},false,true,offerDownload);
+  }
+  function desktopFeedTitle(feed) {
+    return M.feedTitle({kind:feed.kind,
+      query:typeof feed.query==='string'?feed.query:undefined,
+      source_title:typeof feed.source_title==='string'?feed.source_title:undefined});
+  }
+  async function search(query) {
+    const desktop=isDesktop(),sequence=++searchSequence,epoch=state.epoch;
+    const isCurrent=()=>sequence===searchSequence&&epoch===state.epoch;
+    const body={query,category:'videos'},results=$('#search-results');
+    results.replaceChildren();
+    try {
+      const result=desktop?await desktopJSON(M.desktopSearchURL(),isCurrent,{method:'POST',
+        headers:{'Content-Type':'application/json','X-Muninn-Client':'pwa'},body:JSON.stringify(body)}):await api('/api/search',{method:'POST',body});
+      if(!isCurrent())return;
+      if(desktop&&!Array.isArray(result?.items))throw new Error(desktopRetryMessage);
+      for(const item of result.items||[]){
+        if(desktop&&(!M.validId(item?.id)||(item.kind&&item.kind!=='video')))continue;
+        const title=desktop&&typeof item.title!=='string'?item.id:item.title;
+        results.append(button(title||item.id,()=>{if(isCurrent())return playWatch(item.id,title);}));
+      }
+      if(desktop&&!results.children.length)results.append(el('p','No videos found on Desktop.','pwa-empty'));
+    } catch(error) {
+      if(!isCurrent())return;
+      if(desktop)results.append(el('p',desktopRetryMessage,'error'));else notice(error.message,true);
+    }
+  }
+  function changeSource(choice) {
+    cancelWatchStartup();
+    state.sourceChoice=choice;
+    ++sourceSequence;++feedSequence;++searchSequence;
+    state.snapshot=null;state.feed=null;state.desktopFeedError=false;
+    Object.assign(desktopLists,{library:{},feeds:{}});
+    $('#search-results').replaceChildren();
+    // Snapshot fallback must not be tied to the Watch that triggered the probe.
+    render();
+    if(isDesktop()&&isCollectionView())refreshDesktopLists();
+  }
   function updateSourcePicker() {
+    const label=$('#search-label');
+    if(label)label.textContent=isDesktop()?'Search Muninn · Desktop':'Search Muninn';
     const group=$('#source-picker');
     if(!group)return;
-    group.hidden=!(state.sourceAvailable&&isSnapshotView());
+    group.hidden=!(state.sourceAvailable&&(isSnapshotView()||isCollectionView()));
     for(const button of group.children){const selected=button.dataset.sourceChoice===state.sourceChoice;button.setAttribute('aria-pressed',String(selected));}
   }
   function setSourceAvailability(available) {
-    const fellBack=!available&&state.sourceChoice==='desktop';
     state.sourceAvailable=available;
-    if(fellBack){state.sourceChoice='server';state.snapshot=null;}
-    updateSourcePicker();
-    // Clear the displayed capture now and load the server capture independently of Watch.
-    if(fellBack&&isSnapshotView())renderSnapshot();
+    if(!available&&isDesktop())changeSource('server');else updateSourcePicker();
   }
   async function probeSource(isCurrent=()=>true) {
     if(!navigator.onLine){
@@ -259,10 +325,8 @@
   }
   for(const button of $('#source-picker')?.children||[])button.addEventListener('click',()=>{
     const choice=button.dataset.sourceChoice;
-    if(!isSnapshotView()||$('#source-picker').hidden||choice===state.sourceChoice)return;
-    state.sourceChoice=choice;
-    updateSourcePicker();
-    renderSnapshot();
+    if($('#source-picker').hidden||choice===state.sourceChoice)return;
+    changeSource(choice);
   });
   function render(watchController,reloadSnapshot=true) {
     for(const tab of document.querySelectorAll('[data-view]')){
@@ -273,14 +337,18 @@
       }
     }
     const browsing=browserEnabled && state.view==='browse',device=state.view==='device',feeds=state.view==='feeds',snapshotView=isSnapshotView();
+    const desktop=isDesktop()&&isCollectionView();
+    const feedList=desktop?desktopLists.feeds.rows:state.feeds;
+    const records=device?state.device:desktop?desktopLists.library.rows:state.entries;
     updateSourcePicker();
     $('#view-title').textContent=browsing?'Browse':device?'On this device':feeds?'Feeds':snapshotView?(state.view==='home'?'YouTube Home':'YouTube Subscriptions'):'Library';
     $('#view-hint').textContent=browsing?
       (clientProxy?'Browse the real providers on your device. Muninn captures through your configured private proxy.':'Explore YouTube and TikTok through Muninn’s private server browser, not an embedded video player.'):
       device?'Your complete offline video copies, with playback positions saved locally.':feeds?
-      'Explore captured sources from YouTube and TikTok.':
-      'Downloads, saved videos and provider captures from your Muninn server.';
-    $('#view-meta').textContent=device?state.device.length+' device copies':feeds?state.feeds.length+' captured sources':snapshotView?'Captured snapshot':state.entries.length+' server videos';
+      (desktop?'Explore captures from your Muninn desktop.':'Explore captured sources from YouTube and TikTok.'):
+      desktop?'Read-only metadata from Desktop. Watch uses this server.':'Downloads, saved videos and provider captures from your Muninn server.';
+    $('#view-meta').textContent=device?state.device.length+' device copies':feeds?(feedList?.length??0)+' captured sources':snapshotView?'Captured snapshot':
+      desktop?(records?.length??0)+' Desktop videos':state.entries.length+' server videos';
     $('#persist').hidden=!device;$('#feed-list').hidden=!feeds;$('#feed-filters').hidden=!feeds;
     $('#queue-panel').hidden=!state.signedIn||state.view!=='server';
     $('#server-count').textContent=state.entries.length;
@@ -292,9 +360,13 @@
     const content=$('#content');content.hidden=browsing;
     if(!snapshotView)content.replaceChildren();
     if(browsing)return;
-    if(feeds){renderFeeds();return;}
+    if(feeds){renderFeeds(feedList,desktop);return;}
     if(snapshotView){if(reloadSnapshot)renderSnapshot(watchController);return;}
-    const records=device?state.device:state.entries;
+    if(desktop){
+      for(const item of records||[]){const video=desktopCard(item);if(video)content.append(video);}
+      if(!content.children.length)content.append(el('p',desktopListMessage('library','No videos in the Desktop library.'),'pwa-empty'));
+      return;
+    }
     for(const item of records)content.append(card(item,device));
     if(!records.length)content.append(el('p',device?'No device copies yet. Save a complete video from the server library.':state.signedIn?'No server downloads yet. Add a YouTube or TikTok video above.':'Search works now; Home and Subscriptions need a connected Muninn desktop session.','pwa-empty'));
   }
@@ -311,10 +383,10 @@
   async function renderSnapshot(watchController) {
     if(watchController&&!isCurrentWatch(watchController))return;
     let sequence=watchController?snapshotPageSequence:++snapshotPageSequence;
-    const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'',sourceChoice=state.sourceChoice;
+    const content=$('#content'),kind=state.view,source=$('#source-select')?.value||'',sourceChoice=state.sourceChoice,epoch=state.epoch;
     const desktop=sourceChoice==='desktop';
     const title=kind==='home'?'Home':'Subscriptions';
-    const isCurrent=()=>sequence===snapshotPageSequence&&state.view===kind&&($('#source-select')?.value||'')===source&&state.sourceChoice===sourceChoice;
+    const isCurrent=()=>sequence===snapshotPageSequence&&epoch===state.epoch&&state.view===kind&&($('#source-select')?.value||'')===source&&state.sourceChoice===sourceChoice;
     const isLoadCurrent=()=>isCurrent()&&(!watchController||isCurrentWatch(watchController));
     const showMessage=message=>{
       if(watchController)sequence=++snapshotPageSequence;
@@ -326,16 +398,6 @@
     const readOptions={credentials:'same-origin',cache:'no-store'};
     // A background Watch refresh should not clear the visible capture while it waits.
     if(!watchController)showMessage('Checking captured '+title+'…');
-
-    async function readDesktop(url,requestIsCurrent) {
-      const response=await fetch(url,{...readOptions,redirect:'error'});
-      if(!requestIsCurrent())return null;
-      if(response.status===503){
-        // A feed error can also occur while the Mac is still reachable.
-        await probeSource(requestIsCurrent);
-      }
-      return requestIsCurrent()?response:null;
-    }
 
     try {
       const query=new URLSearchParams({kind});if(source)query.set('source',source);
@@ -363,12 +425,8 @@
       const captureContext=captureSource+' · captured '+capturedAt;
       function appendItems(items) {
         for(const item of items){
-          // Desktop capture rows are not server library entries. Do not mix in
-          // entry IDs, download status, or URLs from the capture.
-          const record=desktop?M.desktopSnapshot(item):item;
-          if(!record)continue;
-          const video=card(desktop?{video_id:record.video_id,title:record.title,
-            channel:typeof item.channel==='string'?item.channel:undefined,artwork:item.thumbnail}:record,false,desktop);
+          const video=desktop?desktopCard(item,true):card(item);
+          if(!video)continue;
           video.append(el('p',captureContext,'pwa-card-status'));content.append(video);
         }
       }
@@ -436,30 +494,93 @@
         desktop?desktopRetry:'Could not read the '+title+' capture: '+error.message);
     }
   }
-  function renderFeeds() {
+  function renderFeeds(feeds,desktop) {
     const filters=$('#feed-filters');filters.replaceChildren();
     for(const [kind,label] of [['','All'],['home','YouTube · Home'],['subscriptions','YouTube · Subscriptions'],['search','YouTube · Search'],['channel','YouTube · Channels'],['related','YouTube · Related'],
       ['tiktok-for-you','TikTok · For You'],['tiktok-following','TikTok · Following'],['tiktok-profile','TikTok · Creators'],['tiktok-search','TikTok · Search'],['tiktok-related','TikTok · Related']]){
-      const b=button(label,()=>{state.kind=kind;state.feed=null;render();});b.setAttribute('aria-pressed',String(state.kind===kind));filters.append(b);
+      const b=button(label,()=>{++feedSequence;state.kind=kind;state.feed=null;state.desktopFeedError=false;render();});b.setAttribute('aria-pressed',String(state.kind===kind));filters.append(b);
     }
     const list=$('#feed-list');list.replaceChildren();
-    for(const feed of state.feeds.filter(f=>!state.kind||state.kind===f.kind)){
-      const b=button(M.feedTitle(feed)+' · '+new Date(feed.captured_at).toLocaleString(),async()=>{
-        state.feed=await api('/api/feeds/'+feed.id);render();
-      });b.className='feed-row';b.setAttribute('aria-pressed',String(state.feed?.id===feed.id));list.append(b);
+    const source=sourceSequence;
+    for(const feed of feeds||[]){
+      if(!feed||(state.kind&&state.kind!==feed.kind))continue;
+      const path=desktop?M.desktopFeedURL(feed.id):'/api/feeds/'+feed.id;
+      if(!path)continue;
+      const time=desktop?M.desktopCaptureTimestamp(feed.captured_at):null;
+      const date=desktop?(time===null?'time not recorded':new Date(time*1000).toLocaleString()):new Date(feed.captured_at).toLocaleString();
+      const b=button((desktop?desktopFeedTitle(feed):M.feedTitle(feed))+' · '+date,async()=>{
+        if(source!==sourceSequence||state.view!=='feeds')return;
+        const sequence=++feedSequence,epoch=state.epoch;
+        const isCurrent=()=>sequence===feedSequence&&epoch===state.epoch;
+        try {
+          const detail=desktop?await desktopJSON(path,isCurrent):await api(path);
+          if(!isCurrent())return;
+          if(desktop){
+            if(!Array.isArray(detail?.items)||M.desktopFeedURL(detail.id)!==path)throw new Error(desktopRetryMessage);
+            state.feed={id:detail.id,items:detail.items,title:desktopFeedTitle(detail)};
+          }else state.feed=detail;
+          state.desktopFeedError=false;render();
+        } catch(error) {
+          if(!isCurrent())return;
+          if(desktop){state.desktopFeedError=true;render();}else notice(error.message,true);
+        }
+      });b.className='feed-row';b.setAttribute('aria-pressed',String(String(state.feed?.id)===String(feed.id)));list.append(b);
     }
     const content=$('#content');
+    if(desktop&&state.desktopFeedError)content.append(el('p',desktopRetryMessage,'error'));
     if(state.feed){
-      const info=el('section',undefined,'feed-context');info.append(el('h3',M.feedTitle(state.feed)));
-      const url=M.sourceURL(state.feed.source_url);
-      if(url){info.append(el('p',url,'source-url'),button('Copy source URL',()=>copy(url)));}
-      else info.append(el('p','Original source URL was not recorded.'));
+      const info=el('section',undefined,'feed-context');info.append(el('h3',desktop?state.feed.title:M.feedTitle(state.feed)));
+      if(desktop)info.append(el('p','Source: Desktop'));
+      else {
+        const url=M.sourceURL(state.feed.source_url);
+        if(url){info.append(el('p',url,'source-url'),button('Copy source URL',()=>copy(url)));}
+        else info.append(el('p','Original source URL was not recorded.'));
+      }
       content.append(info);
-      for(const item of state.feed.items||[]){
+      const items=state.feed.items||[];
+      if(desktop){
+        const videos=items.map(item=>desktopCard(item)).filter(Boolean);
+        if(videos.length)content.append(...videos);
+        else content.append(el('p','No items in this Desktop capture.','pwa-empty'));
+        return;
+      }
+      for(const item of items){
         const entry=state.entries.find(e=>e.id===item.cached?.id);
         content.append(card(entry||{...item,id:null,status:'Not downloaded'}));
       }
-    }else content.append(el('p',state.feeds.length?'Choose a captured source above.':'No feed captures on this server yet. You can still add videos by URL.','empty'));
+    }else content.append(el('p',list.children.length?'Choose a captured source above.':
+      desktop?desktopListMessage('feeds','No matching Desktop feed captures.'):
+      'No feed captures on this server yet. You can still add videos by URL.','empty'));
+  }
+  function desktopListMessage(key,empty) {
+    const list=desktopLists[key];
+    return list.error?desktopRetryMessage:list.rows?empty:'Checking Desktop…';
+  }
+  function refreshDesktopLists({onlyMissing=false}={}) {
+    if(!navigator.onLine||!isDesktop()||!isCollectionView())return;
+    const epoch=state.epoch;
+    async function readList(key,url,view) {
+      const list=desktopLists[key];
+      if(list.loading||(onlyMissing&&list.rows))return;
+      list.loading=true;
+      const isCurrent=()=>list===desktopLists[key]&&epoch===state.epoch;
+      try {
+        const rows=await desktopJSON(url,isCurrent);
+        if(!isCurrent())return;
+        if(!Array.isArray(rows))throw new Error(desktopRetryMessage);
+        list.rows=rows;
+        list.error=false;
+      } catch {
+        if(!isCurrent())return;
+        list.rows=null;
+        list.error=true;
+      } finally {
+        list.loading=false;
+        if(isCurrent()&&state.view===view)render();
+      }
+    }
+    readList('library',M.desktopLibraryURL(),'server');
+    readList('feeds',M.desktopFeedsURL({limit:100}),'feeds');
   }
   async function queue(id,title) {
     if(!M.validId(id))throw new Error('Enter a YouTube or TikTok video URL (or a recognized source ID).');
@@ -469,41 +590,42 @@
     await refresh();
   }
   async function refresh({readDevice=true,watchController}={}) {
-    const epoch=state.epoch;
+    const epoch=state.epoch,source=sourceSequence,snapshotSequence=snapshotPageSequence;
     const isCurrent=()=>epoch===state.epoch&&(!watchController||isCurrentWatch(watchController));
+    if(!watchController)refreshDesktopLists();
     if(state.refreshing?.()||!isCurrent())return;
     state.refreshing=isCurrent;
-    let reloadSnapshot=true;
     try{
       if(readDevice)await loadDevice();
       if(!isCurrent())return;
       if(navigator.onLine){
         let data;
         if(watchController){
-          // Defer connection updates until the Watch's server reads are still current.
+          // Watch still refreshes the actual server library without touching Desktop lists.
           const options={signal:watchController.signal,isCurrent};
           await api('/api/session',options);
           if(!isCurrent())return;
           data=await Promise.all([api('/api/library',options),api('/api/feeds?limit=100',options)]);
         }else{
           await api('/api/session');
+          if(!isCurrent())return;
           setConnection(true);
           const [entries,feeds]=await Promise.all([api('/api/library'),api('/api/feeds?limit=100')]);
           data=[entries,feeds];
         }
-        if(!isCurrent())return;
-        const sourceChoice=state.sourceChoice;
-        await probeSource(isCurrent);
-        // A switch to server during the probe already started its own snapshot load.
-        reloadSnapshot=!(sourceChoice==='desktop'&&state.sourceChoice==='server');
         if(!isCurrent())return;
         [state.entries,state.feeds]=data;setConnection(true);
       }else setConnection(false);
     }catch(error){
       if(isCurrent())notice('Server unavailable: '+error.message+' Saved device copies remain playable.',true);
     }finally{
-      if(state.refreshing===isCurrent)state.refreshing=null;
-      if(isCurrent())render(watchController,reloadSnapshot);
+      try {
+        if(navigator.onLine&&isCurrent()&&source===sourceSequence)await probeSource(()=>isCurrent()&&source===sourceSequence);
+      } finally {
+        if(state.refreshing===isCurrent)state.refreshing=null;
+        // A selection, navigation, or fallback that already started a capture wins.
+        if(isCurrent())render(watchController,source===sourceSequence&&snapshotSequence===snapshotPageSequence);
+      }
     }
   }
   async function saveDevice(entry) {
@@ -574,11 +696,13 @@
     try{await api('/api/session',{method:'POST',body:{token}});notice('Connected.');await refresh();}catch(e){notice(e.message,true);}
   });
   $('#queue-form').addEventListener('submit',event=>{event.preventDefault();queue(M.videoId($('#url').value)).catch(e=>notice(e.message,true));});
-  $('#search-form').addEventListener('submit',event=>{event.preventDefault();search($('#search-query').value).catch(e=>notice(e.message,true));});
+  $('#search-form').addEventListener('submit',event=>{event.preventDefault();search($('#search-query').value);});
   for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
     workspaceChosen=true;
     if(b.dataset.view!=='browse' && requestedBrowse!=='websites')websitesLinkPending=false;
+    if(state.view!==b.dataset.view){++feedSequence;cancelWatchStartup();}
     state.view=b.dataset.view;snapshotPageSequence++;render();
+    refreshDesktopLists({onlyMissing:true});
   });
   // Mobile keeps the native rail visible; desktop can collapse the sidebar.
   $('#side-toggle').addEventListener('click',()=>{
@@ -599,7 +723,7 @@
   $('#logout').addEventListener('click',async()=>{
     if(!confirm('Sign out and remove all saved videos from this device? Server originals are kept.'))return;
     state.epoch++;state.transfer?.abort();stopPlayer();
-    try{await DB.clear();await api('/api/session',{method:'DELETE'});state.entries=[];state.feeds=[];state.feed=null;state.device=[];$('#device-count').textContent='0';setConnection(false);render();notice('Signed out; device copies removed.');}
+    try{await DB.clear();await api('/api/session',{method:'DELETE'});state.entries=[];state.feeds=[];state.feed=null;state.device=[];$('#device-count').textContent='0';setConnection(false);setSourceAvailability(false);$('#search-results').replaceChildren();render();notice('Signed out; device copies removed.');}
     catch(error){notice('Could not finish signing out: '+error.message+'. Retry when the server is reachable.',true);}
   });
   $('#player').addEventListener('error',()=>notice('This browser cannot play this codec or the video is unavailable. Try another quality or download a device copy.',true));
