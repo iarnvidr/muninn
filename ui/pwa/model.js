@@ -52,26 +52,36 @@
     const query = url.pathname === '/results' ? url.searchParams.get('search_query') : null;
     return 'https://www.youtube.com' + url.pathname + (query ? '?search_query=' + encodeURIComponent(query) : '');
   }
+  const feedKindTitles = {
+    home:'Home',subscriptions:'Subscriptions',search:'Search — query not recorded',
+    channel:'Channel — name not recorded',related:'Related — original video not recorded',
+    'tiktok-for-you':'TikTok · For You','tiktok-following':'TikTok · Following',
+    'tiktok-profile':'TikTok · Creator','tiktok-search':'TikTok · Search','tiktok-related':'TikTok · Related'
+  };
+  const normalizeFeedKind = kind => typeof kind === 'string' && Object.prototype.hasOwnProperty.call(feedKindTitles,kind) ? kind : null;
   function feedTitle(feed) {
+    const kind = normalizeFeedKind(feed.kind);
+    if (kind === null) return 'Captured feed';
     const src = sourceURL(feed.source_url);
     const parent = src && videoId(src);
     const title = String(feed.source_title || feed.parent_title || '').trim();
     const query = String(feed.query || '').trim();
-    if (feed.kind === 'related') return title || query ? 'Related to: ' + (title || query) :
-      parent ? 'Related to video ' + parent + ' (title not recorded)' : 'Related — original video not recorded';
-    if (feed.kind === 'search') return query ? 'Search: ' + query : 'Search — query not recorded';
-    if (feed.kind === 'channel') {
+    if (kind === 'related') return title || query ? 'Related to: ' + (title || query) :
+      parent ? 'Related to video ' + parent + ' (title not recorded)' : feedKindTitles[kind];
+    if (kind === 'search' && query) return 'Search: ' + query;
+    if (kind === 'channel') {
       const handle = src && new URL(src).pathname.match(/^\/(@[^/]+)/)?.[1];
-      return title || query || handle || 'Channel — name not recorded';
+      return title || query || handle || feedKindTitles[kind];
     }
-    if (feed.kind.startsWith('tiktok-')) {
+    if (kind === 'tiktok-profile') {
       const handle = src && new URL(src).pathname.match(/^\/(@[\w.-]+)/)?.[1];
-      return ({'tiktok-for-you':'TikTok · For You','tiktok-following':'TikTok · Following',
-        'tiktok-profile':handle ? 'TikTok · '+handle : 'TikTok · Creator',
-        'tiktok-search':src && new URL(src).searchParams.get('q') ? 'TikTok · Search: '+new URL(src).searchParams.get('q') : 'TikTok · Search',
-        'tiktok-related':'TikTok · Related'})[feed.kind] || 'TikTok feed';
+      if (handle) return 'TikTok · '+handle;
     }
-    return ({home:'Home',subscriptions:'Subscriptions'})[feed.kind] || 'Captured feed';
+    if (kind === 'tiktok-search') {
+      const term = src && new URL(src).searchParams.get('q');
+      if (term) return 'TikTok · Search: '+term;
+    }
+    return feedKindTitles[kind];
   }
   function bytes(size) {
     if (!Number.isFinite(Number(size)) || Number(size) < 0) return 'Unknown size';
@@ -98,12 +108,12 @@
     const query = desktopQuery(values, allowed);
     return path + (query ? '?' + query : '');
   };
-  const desktopFeedsURL = values => desktopURL('/desktop/feeds', values);
+  const desktopFeedsURL = values => desktopURL('/desktop/api/feeds', values);
   const desktopLatestFeedURL = values => desktopURL('/desktop/api/feeds/latest', values, ['limit', 'offset', 'kind']);
   const desktopFeedURL = (id, values) => Number.isSafeInteger(Number(id)) && Number(id) > 0 && String(Number(id)) === String(id)
     ? desktopURL('/desktop/api/feeds/' + id, values) : null;
-  const desktopLibraryURL = values => desktopURL('/desktop/library', values);
-  const desktopSearchURL = values => desktopURL('/desktop/search', values, ['limit', 'offset', 'kind']);
+  const desktopLibraryURL = values => desktopURL('/desktop/api/library', values);
+  const desktopSearchURL = values => desktopURL('/desktop/api/search', values, ['limit', 'offset', 'kind']);
   const desktopCaptureTimestamp = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
   const desktopOffset = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   function desktopNextOffset(headers) {
