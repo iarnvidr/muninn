@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const U = require('../updates.js');
 test('all updater lifecycle states have safe actionable view', () => {
-  for (const state of ['idle','checking','current','available','downloading','installing','unavailable','failed','ready_to_install','installed']) {
+  for (const state of ['idle','checking','current','available','downloading','retrying','installing','unavailable','failed','ready_to_install','installed']) {
     const v = U.view({ state, available_version: state === 'available' ? '2.0' : undefined });
     assert.equal(v.state, state); assert.ok(v.label); assert.equal(v.canInstall, state === 'ready_to_install');
   }
@@ -32,6 +32,18 @@ test('stable channel semantics, cumulative progress, cancellation boundaries and
   assert.equal(U.view({ state: 'installing' }).canCancel, false); assert.equal(U.view({ state: 'ready_to_install' }).canInstall, true);
   assert.match(U.view({ state: 'current', channel: 'stable' }).label, /up to date/);
 });
+test('retry delay is visible and cancellable; a full restart can reset progress', () => {
+  const retry = U.view({ state: 'retrying', downloaded: 6, content_length: 10,
+    attempt: 1, max_attempts: 4, retry_in_ms: 2000, message: 'The download stalled.' });
+  assert.match(retry.label, /Retrying.*in 2 s.*retry 1 of 3.*stalled/);
+  assert.equal(retry.progress, 60);
+  assert.equal(retry.busy, true);
+  assert.equal(retry.canCheck, false);
+  assert.equal(retry.canCancel, true);
+  assert.equal(retry.canInstall, false);
+  assert.equal(U.view({ state: 'downloading', downloaded: 0, content_length: 20 }).progress, 0);
+  assert.equal(U.view({ state: 'retrying', downloaded: 0, content_length: null }).progress, null);
+});
 test('errors and offline unavailable do not expose unspecified fields', () => {
   const v = U.view({ state: 'failed', error: 'offline', token: 'secret' });
   assert.equal(v.label, 'offline'); assert.equal('token' in v, false);
@@ -46,4 +58,79 @@ test('PR build is a distinct opt-in discovery outcome, never an in-place update'
   assert.equal(candidate.canInstall, false);
   assert.equal(candidate.sourceSha.slice(0, 7), '9f2cfdd');
   assert.equal(U.view({ ...candidate, url: 'https://example.com/unsafe' }).state, 'unavailable');
+});
+
+test('Settings keeps polling retries, ignores a stale poll after cancel, and resumes on return', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const buttons = new Map(), timers = new Map(), statuses = [];
+  let nextTimer = 0, cancels = 0;
+  function h(tag, props = {}) {
+    const el = { ...props, classList: { add() {} }, append() {}, replaceChildren() {},
+      addEventListener() {}, removeAttribute(name) { delete this[name]; } };
+    if (tag === 'button') buttons.set(props.text, el);
+    if (tag === 'progress') buttons.set('progress', el);
+    return el;
+  }
+  const M = {
+    h, setText: (el, text) => { el.textContent = text; }, setHidden: (el, value) => { el.hidden = value; },
+    L: { SETTINGS_FIELDS: [], developerMode: () => false, settingsPatch: () => ({ patch: {} }) },
+    settings: {}, api: async () => ({}),
+    pollSystemNow: async () => {}, flashError: assert.fail,
+    invoke(command) {
+      if (command === 'updater_status') return new Promise(resolve => statuses.push(resolve));
+      if (command === 'updater_cancel') { cancels++; return Promise.resolve(); }
+      if (command === 'youtube_session_status') return Promise.resolve(null);
+      throw new Error(`unexpected command ${command}`);
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../pages.js'), 'utf8'), {
+    window: { Muninn: M, MuninnUpdates: U, __TAURI_INTERNALS__: { invoke() {} } },
+    document: { createTextNode: text => text },
+    localStorage: { getItem: () => 'stable' },
+    setTimeout(fn, ms) { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  function tickUpdate() {
+    const timer = [...timers].find(([, { ms }]) => ms === 1000);
+    assert.ok(timer, 'updater polling should continue');
+    timers.delete(timer[0]);
+    timer[1].fn();
+  }
+
+  const page = M.pages.settings;
+  page.mount(h('main'));
+  const replyToMount = statuses.shift();
+  replyToMount({ state: 'retrying', downloaded: 6, content_length: 10, attempt: 1, max_attempts: 4, retry_in_ms: 2000 });
+  await settle();
+  assert.equal(buttons.get('progress').value, 60);
+  assert.equal(buttons.get('Cancel update').hidden, false);
+  tickUpdate();
+  const stalePoll = statuses.shift();
+  const cancelling = buttons.get('Cancel update').onclick();
+  assert.equal(cancels, 1);
+  assert.equal(buttons.get('Cancel update').disabled, true);
+  await settle();
+  statuses.shift()({ state: 'idle' });
+  await cancelling;
+  stalePoll({ state: 'downloading', downloaded: 8, content_length: 10 });
+  await settle();
+  assert.equal(buttons.get('Cancel update').hidden, true);
+  assert.equal(buttons.get('progress').hidden, true);
+  assert.ok(![...timers.values()].some(({ ms }) => ms === 1000));
+
+  page.unmount();
+  page.mount(h('main'));
+  statuses.shift()({ state: 'downloading', downloaded: 0, content_length: 10 });
+  await settle();
+  assert.equal(buttons.get('progress').value, 0);
+  assert.equal(buttons.get('Cancel update').hidden, false);
+  tickUpdate();
+  const pending = statuses.shift();
+  page.unmount();
+  pending({ state: 'ready_to_install' });
+  await settle();
+  assert.equal(buttons.get('Install and restart').hidden, true);
+  assert.ok(![...timers.values()].some(({ ms }) => ms === 1000));
 });

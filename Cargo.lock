@@ -2318,6 +2318,7 @@ name = "muninn"
 version = "0.2.33"
 dependencies = [
  "block2",
+ "bytes",
  "core-foundation 0.10.1",
  "gtk",
  "muninn-cli",
@@ -2325,6 +2326,8 @@ dependencies = [
  "muninn-core",
  "muninn-server",
  "objc2",
+ "reqwest",
+ "rustls",
  "security-framework",
  "semver",
  "serde",
