@@ -1,11 +1,12 @@
 //! Signature-verified, chrome-only updater lifecycle.
 mod audit;
+mod discovery;
 mod transport;
 
 use audit::Audit;
 use serde::Serialize;
 use serde_json::json;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -138,58 +139,6 @@ fn contains_native_artifact(artifacts: &serde_json::Value, sha: &str) -> bool {
     })
 }
 
-/// Fixed GitHub API paths only; no user-controlled hosts, URLs or tokens.
-fn github_json(path: &str) -> Result<serde_json::Value, String> {
-    let url = format!("https://api.github.com/repos/{REPOSITORY}/{path}");
-    let response = ureq::get(&url)
-        .set("User-Agent", "Muninn PR build discovery")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(12))
-        .call()
-        .map_err(|_| {
-            "Could not check PR builds. Check your connection and try again.".to_string()
-        })?;
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(2 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err("GitHub response is too large".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid GitHub response".into())
-}
-
-fn latest_pr_build() -> Result<PrBuild, String> {
-    let listing = github_json(
-        "actions/workflows/macos.yml/runs?event=pull_request&status=success&per_page=25",
-    )?;
-    // Bound API calls (and public rate-limit usage); never fetch code from PRs.
-    for build in pr_build_candidates(&listing).into_iter().take(5) {
-        let pr = github_json(&format!("pulls/{}", build.number))?;
-        if pr["state"] != "open"
-            || pr["head"]["sha"] != build.sha
-            || pr["head"]["repo"]["full_name"] != REPOSITORY
-        {
-            continue;
-        }
-        let checks = github_json(&format!("commits/{}/check-runs?per_page=100", build.sha))?;
-        if !check_names_passed(&checks, &build.sha) {
-            continue;
-        }
-        let artifacts = github_json(&format!(
-            "actions/runs/{}/artifacts?per_page=100",
-            build.run_id
-        ))?;
-        if contains_native_artifact(&artifacts, &build.sha) {
-            return Ok(build);
-        }
-    }
-    Err("No PR build has both passing checks and an unexpired macOS artifact yet.".into())
-}
-
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MANIFEST_TIMEOUT_MESSAGE: &str =
     "Checking the update manifest timed out. Check your connection and try again.";
@@ -199,58 +148,39 @@ const MANIFEST_FAILED: &str =
 async fn configured_updater(
     app: &AppHandle,
     previews: bool,
+    request: &RequestGuard,
     audit: &Audit,
-) -> Result<tauri_plugin_updater::Updater, String> {
+) -> Result<tauri_plugin_updater::Updater, DownloadError> {
     let mut builder = app.updater_builder();
     let smoke_mode = debug_smoke_mode();
     let smoke_current = smoke_mode.then(current_version);
     if !smoke_mode {
-        audit.event("info", "updater.listing_started", json!({}));
-        let endpoint = tauri::async_runtime::spawn_blocking(move || {
-            let response =
-                ureq::get("https://api.github.com/repos/iarnvidr/muninn/releases?per_page=100")
-                    .set("User-Agent", "Muninn updater")
-                    .set("Accept", "application/vnd.github+json")
-                    .timeout(std::time::Duration::from_secs(20))
-                    .call()
-                    .map_err(|_| {
-                        "Could not check releases. Check your connection and try again.".to_string()
-                    })?;
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .take(2 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            if bytes.len() > 2 * 1024 * 1024 {
-                return Err("Release listing is too large".into());
-            }
-            let releases = serde_json::from_slice(&bytes)
-                .map_err(|_| "Invalid release listing".to_string())?;
-            release_endpoint(&releases, previews)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        audit.event("info", "updater.listing_completed", json!({}));
-        builder = builder
-            .endpoints(vec![url::Url::parse(&endpoint).map_err(|e| e.to_string())?])
-            .map_err(|e| e.to_string())?;
+        request.event(audit, "updater.listing_started", json!({}));
+        let github = discovery::Github::new(request)?;
+        let endpoint = github.release_endpoint(previews).await?;
+        request.event(audit, "updater.listing_completed", json!({}));
+        let url = url::Url::parse(&endpoint).map_err(|_| manifest_error())?;
+        builder = builder.endpoints(vec![url]).map_err(|_| manifest_error())?;
     }
     #[cfg(debug_assertions)]
-    if debug_smoke_mode() {
+    if smoke_mode {
         if let (Ok(endpoint), Ok(pubkey)) = (
             std::env::var("MUNINN_UPDATER_SMOKE_ENDPOINT"),
             std::env::var("MUNINN_UPDATER_SMOKE_PUBKEY"),
         ) {
-            if let Ok(url) = url::Url::parse(&endpoint) {
-                builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
-                builder = builder.pubkey(pubkey);
+            let url = url::Url::parse(&endpoint).map_err(|_| manifest_error())?;
+            if !discovery::is_loopback(&url) {
+                return Err(manifest_error());
             }
+            builder = builder.endpoints(vec![url]).map_err(|_| manifest_error())?;
+            builder = builder.pubkey(pubkey);
         }
     }
-    audit.event("info", "updater.manifest_check_started", json!({}));
-    Ok(builder
+    let request = request.clone();
+    builder
+        .configure_client(move |client| {
+            discovery::manifest_client(client, request.clone(), smoke_mode)
+        })
         .version_comparator(move |installed, release| {
             let installed_version = installed.to_string();
             let installed = smoke_current.as_deref().unwrap_or(&installed_version);
@@ -258,8 +188,42 @@ async fn configured_updater(
                 .is_ok_and(|order| order == std::cmp::Ordering::Greater)
         })
         .build()
-        .map_err(|e| e.to_string())?)
+        .map_err(|_| manifest_error())
 }
+
+fn manifest_error() -> DownloadError {
+    DownloadError::new(MANIFEST_FAILED, "manifest_check_failed")
+}
+
+async fn check_manifest(
+    app: &AppHandle,
+    previews: bool,
+    request: &RequestGuard,
+    audit: &Audit,
+) -> Result<Option<Update>, DownloadError> {
+    let updater = configured_updater(app, previews, request, audit).await?;
+    request.event(audit, "updater.manifest_check_started", json!({}));
+    // Tauri gets exactly one (pinned or debug loopback) endpoint; the configured
+    // client guards every redirect and disables automatic retries.
+    request.ensure_online()?;
+    let result = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check()).await;
+    request.ensure_online()?;
+    let update = result
+        .map_err(|_| DownloadError::new(MANIFEST_TIMEOUT_MESSAGE, "manifest_check_timeout"))?
+        .map_err(|e| {
+            DownloadError::new(
+                MANIFEST_FAILED,
+                signature_error_reason(&e).unwrap_or("manifest_check_failed"),
+            )
+        })?;
+    request.event(
+        audit,
+        "updater.manifest_check_completed",
+        json!({ "update_available": update.is_some() }),
+    );
+    Ok(update)
+}
+
 #[cfg(debug_assertions)]
 fn debug_smoke_mode() -> bool {
     std::env::args().any(|a| a == "--updater-smoke")
@@ -359,14 +323,38 @@ impl Operation {
     }
 }
 
-type Pending = (Update, Vec<u8>);
+struct VerifiedArchive {
+    update: Update,
+    bytes: Vec<u8>,
+}
 
 #[derive(Default)]
 struct Lifecycle {
     generation: u64,
     operation: Option<Operation>,
-    pending: Option<Pending>,
+    ready: Option<VerifiedArchive>,
     status: UpdateStatus,
+}
+
+impl Lifecycle {
+    fn status(&self) -> UpdateStatus {
+        // Ready is derived from the archive itself, never a separate flag.
+        match &self.ready {
+            Some(archive) => UpdateStatus::ReadyToInstall {
+                version: archive.update.version.clone(),
+            },
+            None => self.status.clone(),
+        }
+    }
+
+    fn active(&self, generation: u64) -> bool {
+        self.generation == generation && self.operation.is_some()
+    }
+}
+
+enum Start {
+    Started(u64),
+    Unchanged(UpdateStatus),
 }
 
 pub struct UpdaterState {
@@ -389,7 +377,7 @@ impl UpdaterState {
     }
 
     pub fn status(&self) -> UpdateStatus {
-        self.lock().status.clone()
+        self.lock().status()
     }
 
     fn ensure_idle(s: &Lifecycle) -> Result<(), String> {
@@ -400,67 +388,77 @@ impl UpdaterState {
         }
     }
 
-    fn unavailable(&self, reason: &str) -> Result<UpdateStatus, String> {
+    fn begin(
+        &self,
+        operation: Operation,
+        blocked: Option<&str>,
+        started: impl FnOnce(u64),
+    ) -> Result<Start, String> {
         let mut s = self.lock();
         Self::ensure_idle(&s)?;
-        s.pending = None;
-        s.status = UpdateStatus::Unavailable {
-            reason: reason.into(),
-        };
-        Ok(s.status.clone())
-    }
-
-    fn begin(&self, operation: Operation) -> Result<u64, String> {
-        let mut s = self.lock();
-        Self::ensure_idle(&s)?;
+        // Check (including a blocked check) must not discard a verified archive.
+        // A redundant Download also leaves it alone. Cancel/channel change is explicit.
+        if s.ready.is_some() {
+            return Ok(Start::Unchanged(s.status()));
+        }
+        if let Some(reason) = blocked {
+            s.status = UpdateStatus::Unavailable {
+                reason: reason.into(),
+            };
+            return Ok(Start::Unchanged(s.status()));
+        }
         s.generation = s.generation.wrapping_add(1);
         s.operation = Some(operation);
-        s.pending = None;
         s.status = UpdateStatus::Checking;
-        Ok(s.generation)
+        started(s.generation);
+        Ok(Start::Started(s.generation))
     }
 
-    fn begin_install(&self) -> Result<(u64, Pending), String> {
+    fn begin_install(
+        &self,
+        core: Option<&muninn_core::Core>,
+        started: impl FnOnce(u64),
+    ) -> Result<(u64, u64, VerifiedArchive), String> {
         let mut s = self.lock();
         Self::ensure_idle(&s)?;
-        let pending = s
-            .pending
-            .take()
-            .ok_or("download a verified update before installing")?;
-        s.generation = s.generation.wrapping_add(1);
-        s.operation = Some(Operation::Install);
-        s.status = UpdateStatus::Installing {
-            version: pending.0.version.clone(),
-        };
-        Ok((s.generation, pending))
+        let (archive, offline_revision) = with_offline_mode(core, |offline, revision| {
+            if offline {
+                return Err(OFFLINE_REASON);
+            }
+            let archive = s
+                .ready
+                .take()
+                .ok_or("download a verified update before installing")?;
+            s.generation = s.generation.wrapping_add(1);
+            s.operation = Some(Operation::Install);
+            s.status = UpdateStatus::Installing {
+                version: archive.update.version.clone(),
+            };
+            Ok((archive, revision))
+        })?;
+        started(s.generation);
+        Ok((s.generation, offline_revision, archive))
     }
 
-    fn active(&self, g: u64) -> bool {
-        let s = self.lock();
-        s.generation == g && s.operation.is_some()
-    }
-
-    fn set_active(&self, g: u64, status: UpdateStatus) -> bool {
+    fn with_active(&self, g: u64, apply: impl FnOnce(&mut Lifecycle)) -> bool {
         let mut s = self.lock();
-        if s.generation != g || s.operation.is_none() {
+        if !s.active(g) {
             return false;
         }
-        s.status = status;
+        // Write the audit record under the same lock as its transition. A cancel
+        // must not overtake an accepted event, or allow stale generation events.
+        apply(&mut s);
         true
     }
 
-    fn complete(&self, g: u64, status: UpdateStatus, pending: Option<Pending>) -> bool {
-        let mut s = self.lock();
-        if s.generation != g || s.operation.is_none() {
-            return false;
-        }
-        s.status = status;
-        s.pending = pending;
-        s.operation = None;
-        true
+    fn finish(&self, g: u64, apply: impl FnOnce(&mut Lifecycle)) -> bool {
+        self.with_active(g, |s| {
+            apply(s);
+            s.operation = None;
+        })
     }
 
-    fn cancel(&self) -> Result<Option<(u64, Operation)>, String> {
+    fn cancel(&self, cancelled: impl FnOnce(u64, Operation)) -> Result<(), String> {
         let mut s = self.lock();
         if s.operation == Some(Operation::Install) {
             return Err("an update cannot be cancelled while installing".into());
@@ -468,13 +466,19 @@ impl UpdaterState {
         let previous = s
             .operation
             .take()
-            .or_else(|| s.pending.is_some().then_some(Operation::Download));
-        let previous = previous.map(|op| (s.generation, op));
+            .or_else(|| s.ready.is_some().then_some(Operation::Download));
+        if let Some(operation) = previous {
+            cancelled(s.generation, operation);
+        }
         s.generation = s.generation.wrapping_add(1);
-        s.pending = None;
+        s.ready = None;
         s.status = UpdateStatus::Idle;
         self.cancelled.send_replace(s.generation);
-        Ok(previous)
+        Ok(())
+    }
+
+    fn active(&self, g: u64) -> bool {
+        self.lock().active(g)
     }
 
     async fn wait_cancelled(&self, g: u64) {
@@ -528,9 +532,58 @@ pub async fn updater_status(
 }
 const OFFLINE_REASON: &str = "updates are unavailable in offline mode";
 
-fn offline(app: &AppHandle) -> bool {
+fn core(app: &AppHandle) -> Option<Arc<muninn_core::Core>> {
     app.try_state::<Arc<crate::shell::Shell>>()
-        .is_some_and(|shell| shell.core.is_offline())
+        .map(|shell| shell.core.clone())
+}
+
+fn with_offline_mode<T>(core: Option<&muninn_core::Core>, apply: impl FnOnce(bool, u64) -> T) -> T {
+    match core {
+        Some(core) => core.with_offline_mode(apply),
+        None => apply(false, 0),
+    }
+}
+
+#[derive(Clone)]
+struct RequestGuard {
+    // Tauri may keep the configured client hook in Update, which Ready retains.
+    // Do not make the hook an owning reference back to the lifecycle.
+    state: Weak<UpdaterState>,
+    g: u64,
+    core: Option<Arc<muninn_core::Core>>,
+    offline_revision: u64,
+}
+
+impl RequestGuard {
+    fn block(&self) -> Option<transport::Failure> {
+        let Some(state) = self.state.upgrade() else {
+            return Some(transport::Failure::Cancelled);
+        };
+        let lifecycle = state.lock();
+        if !lifecycle.active(self.g) {
+            Some(transport::Failure::Cancelled)
+        } else if with_offline_mode(self.core.as_deref(), |offline, revision| {
+            offline || revision != self.offline_revision
+        }) {
+            Some(transport::Failure::Offline)
+        } else {
+            None
+        }
+    }
+
+    fn ensure_online(&self) -> Result<(), DownloadError> {
+        match self.block() {
+            Some(transport::Failure::Offline) => Err(DownloadError::new(OFFLINE_REASON, "offline")),
+            Some(_) => Err(DownloadError::new("Update operation cancelled.", "cancelled")),
+            None => Ok(()),
+        }
+    }
+
+    fn event(&self, audit: &Audit, name: &str, data: serde_json::Value) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            state.with_active(self.g, |_| audit.event("info", name, data))
+        })
+    }
 }
 
 #[tauri::command]
@@ -542,31 +595,39 @@ pub async fn updater_check(
     include_pr_builds: Option<bool>,
 ) -> Result<UpdateStatus, String> {
     trusted(&webview)?;
-    if is_preview_app(&app) && !include_pr_builds.unwrap_or(false) {
-        return state.unavailable(
-            "Muninn Preview uses the PR build channel; production updates cannot replace it.",
+    let pr_builds = include_pr_builds.unwrap_or(false);
+    let previews = include_previews.unwrap_or(false);
+    let core = core(&app);
+    let (offline, offline_revision) =
+        with_offline_mode(core.as_deref(), |offline, revision| (offline, revision));
+    let blocked = if is_preview_app(&app) && !pr_builds {
+        Some("Muninn Preview uses the PR build channel; production updates cannot replace it.")
+    } else {
+        offline.then_some(OFFLINE_REASON)
+    };
+    let operation = Operation::Check;
+    let g = match state.begin(operation, blocked, |g| {
+        Audit::new(&app, g, operation).event(
+            "info",
+            "updater.check_started",
+            json!({ "previews": previews, "pr_builds": pr_builds }),
         );
-    }
-    if offline(&app) {
-        return state.unavailable(OFFLINE_REASON);
-    }
-    let g = state.begin(Operation::Check)?;
+    })? {
+        Start::Started(g) => g,
+        Start::Unchanged(status) => return Ok(status),
+    };
     let state = state.inner().clone();
-    let audit = Audit::new(&app, g, Operation::Check);
-    audit.event(
-        "info",
-        "updater.check_started",
-        json!({
-            "previews": include_previews.unwrap_or(false),
-            "pr_builds": include_pr_builds.unwrap_or(false),
-        }),
-    );
+    let request = RequestGuard {
+        state: Arc::downgrade(&state),
+        g,
+        core,
+        offline_revision,
+    };
+    let audit = Audit::new(&app, g, operation);
     tauri::async_runtime::spawn(async move {
         let check = async {
-            if include_pr_builds.unwrap_or(false) {
-                let build = tauri::async_runtime::spawn_blocking(latest_pr_build)
-                    .await
-                    .map_err(|e| e.to_string())??;
+            if pr_builds {
+                let build = discovery::Github::new(&request)?.latest_pr_build().await?;
                 return Ok(UpdateStatus::PrCandidate {
                     pr_number: build.number,
                     source_sha: build.sha,
@@ -577,64 +638,52 @@ pub async fn updater_check(
                     ),
                 });
             }
-            let updater =
-                configured_updater(&app, include_previews.unwrap_or(false), &audit).await?;
-            if offline(&app) {
-                return Err(OFFLINE_REASON.to_string());
+            let update = check_manifest(&app, previews, &request, &audit).await?;
+            if let Some(update) = update {
+                let order = compare_versions(&current_version(), &update.version)
+                    .map_err(|error| DownloadError::new(error, "invalid_version"))?;
+                if order == std::cmp::Ordering::Greater {
+                    return Ok(UpdateStatus::Available {
+                        version: update.version,
+                        notes: update.body,
+                        date: update.date.map(|d| d.to_string()),
+                    });
+                }
             }
-            let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
-                .await
-                .map_err(|_| MANIFEST_TIMEOUT_MESSAGE.to_string())?
-                .map_err(|_| MANIFEST_FAILED.to_string())?;
-            audit.event(
-                "info",
-                "updater.manifest_check_completed",
-                json!({ "update_available": update.is_some() }),
-            );
-            let Some(update) = update else {
-                return Ok(UpdateStatus::Current {
-                    version: current_version(),
-                });
-            };
-            match compare_versions(&current_version(), &update.version)? {
-                std::cmp::Ordering::Greater => Ok(UpdateStatus::Available {
-                    version: update.version,
-                    notes: update.body,
-                    date: update.date.map(|d| d.to_string()),
-                }),
-                _ => Ok(UpdateStatus::Current {
-                    version: current_version(),
-                }),
-            }
+            Ok(UpdateStatus::Current {
+                version: current_version(),
+            })
         };
-        let result = tokio::select! {
+        let result: Result<UpdateStatus, DownloadError> = tokio::select! {
             biased;
             _ = state.wait_cancelled(g) => return,
             result = check => result,
         };
-        let (status, outcome) = match result {
-            Ok(status) => {
-                let outcome = match &status {
+        state.finish(g, |s| {
+            let outcome = with_offline_mode(request.core.as_deref(), |offline, revision| {
+                s.status = if offline || revision != request.offline_revision {
+                    UpdateStatus::Unavailable {
+                        reason: OFFLINE_REASON.into(),
+                    }
+                } else {
+                    result.unwrap_or_else(|error| UpdateStatus::Unavailable {
+                        reason: error.message,
+                    })
+                };
+                match s.status {
                     UpdateStatus::Available { .. } => "available",
                     UpdateStatus::PrCandidate { .. } => "pr_candidate",
-                    _ => "current",
-                };
-                (status, outcome)
-            }
-            Err(reason) => (UpdateStatus::Unavailable { reason }, "unavailable"),
-        };
-        if state.complete(g, status, None) {
+                    UpdateStatus::Current { .. } => "current",
+                    _ => "unavailable",
+                }
+            });
             let level = if outcome == "unavailable" {
                 "warn"
             } else {
                 "info"
             };
-            audit.event(
-                level,
-                "updater.check_finished",
-                json!({ "outcome": outcome }),
-            );
-        }
+            audit.event(level, "updater.check_finished", json!({ "outcome": outcome }));
+        });
     });
     Ok(UpdateStatus::Checking)
 }
@@ -685,76 +734,62 @@ pub async fn updater_download(
     if is_preview_app(&app) {
         return Err("Production updates are disabled inside Muninn Preview.".into());
     }
-    if offline(&app) {
-        return state.unavailable(OFFLINE_REASON);
-    }
-    let g = state.begin(Operation::Download)?;
+    let previews = include_previews.unwrap_or(false);
+    let core = core(&app);
+    let (offline, offline_revision) =
+        with_offline_mode(core.as_deref(), |offline, revision| (offline, revision));
+    let blocked = offline.then_some(OFFLINE_REASON);
+    let operation = Operation::Download;
+    let g = match state.begin(operation, blocked, |g| {
+        Audit::new(&app, g, operation).event(
+            "info",
+            "updater.download_started",
+            json!({ "previews": previews }),
+        );
+    })? {
+        Start::Started(g) => g,
+        Start::Unchanged(status) => return Ok(status),
+    };
     let state = state.inner().clone();
-    let audit = Audit::new(&app, g, Operation::Download);
-    audit.event(
-        "info",
-        "updater.download_started",
-        json!({ "previews": include_previews.unwrap_or(false) }),
-    );
+    let request = RequestGuard {
+        state: Arc::downgrade(&state),
+        g,
+        core,
+        offline_revision,
+    };
+    let audit = Audit::new(&app, g, operation);
     tauri::async_runtime::spawn(async move {
         let download = async {
-            let updater = configured_updater(&app, include_previews.unwrap_or(false), &audit)
-                .await
-                .map_err(|_| {
-                    DownloadError::new(
-                        "Could not discover an update release.",
-                        "release_discovery_failed",
-                    )
-                })?;
-            if offline(&app) {
-                return Err(DownloadError::new(OFFLINE_REASON, "offline"));
-            }
-            let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
-                .await
-                .map_err(|_| {
-                    DownloadError::new(MANIFEST_TIMEOUT_MESSAGE, "manifest_check_timeout")
-                })?
-                .map_err(|e| {
-                    DownloadError::new(
-                        MANIFEST_FAILED,
-                        signature_error_reason(&e).unwrap_or("manifest_check_failed"),
-                    )
-                })?
+            let update = check_manifest(&app, previews, &request, &audit)
+                .await?
                 .ok_or_else(|| DownloadError::new("No valid update is available.", "no_update"))?;
-            audit.event(
-                "info",
-                "updater.manifest_check_completed",
-                json!({ "update_available": true }),
-            );
             require_newer(&update)?;
             let version = &update.version;
             let mut last_progress = transport::Progress::default();
             let mut last_log = tokio::time::Instant::now();
-            let offline_app = app.clone();
+            let archive_request = request.clone();
             let bytes = transport::download(
                 &update.download_url,
                 debug_smoke_mode(),
-                move || offline(&offline_app),
+                move || archive_request.block(),
                 |event| {
                     if let transport::Event::Failed { progress, .. } = event {
                         last_progress = progress;
                     }
-                    if let Some(status) = download_status(version, event) {
-                        if !state.set_active(g, status) {
-                            return;
+                    state.with_active(g, |s| {
+                        if let Some(status) = download_status(version, event) {
+                            s.status = status;
                         }
-                    } else if !state.active(g) {
-                        return;
-                    }
-                    if let transport::Event::Progress(progress) = event {
-                        if last_log.elapsed() >= std::time::Duration::from_secs(5) {
-                            last_log = tokio::time::Instant::now();
-                            audit.event("info", "updater.download_progress", json!({
-                                "downloaded": progress.downloaded, "content_length": progress.content_length,
-                            }));
+                        if let transport::Event::Progress(progress) = event {
+                            if last_log.elapsed() >= std::time::Duration::from_secs(5) {
+                                last_log = tokio::time::Instant::now();
+                                audit.event("info", "updater.download_progress", json!({
+                                    "downloaded": progress.downloaded, "content_length": progress.content_length,
+                                }));
+                            }
                         }
-                    }
-                    audit.transport(event);
+                        audit.transport(event);
+                    });
                 },
             )
             .await
@@ -767,46 +802,44 @@ pub async fn updater_download(
             result = download => result,
         };
         let result = result.and_then(|(update, bytes)| {
-            if !state.active(g) {
-                return Err(DownloadError::new(
-                    "Update download cancelled.",
-                    "cancelled",
-                ));
-            }
-            audit.event(
-                "info",
+            request.ensure_online()?;
+            if !request.event(
+                &audit,
                 "updater.download_completed",
                 json!({ "downloaded": bytes.len() }),
-            );
+            ) {
+                return Err(DownloadError::new("Update operation cancelled.", "cancelled"));
+            }
+            // Verification can be expensive. Do not hold the lifecycle lock or
+            // block an Offline settings write while computing the signature.
             let result = verify_payload(&update, &bytes);
-            if state.active(g) {
-                audit.verification(&result);
-            }
-            result.map(|()| (update, bytes))
+            state.with_active(g, |_| audit.verification(&result));
+            result.map(|()| VerifiedArchive { update, bytes })
         });
-        match result {
-            Ok((update, bytes)) => {
-                let version = update.version.clone();
-                if state.complete(
-                    g,
-                    UpdateStatus::ReadyToInstall { version },
-                    Some((update, bytes)),
-                ) {
-                    audit.event("info", "updater.ready_to_install", json!({}));
-                }
-            }
-            Err(error) => {
-                let message = error.message.clone();
-                let reason = error.reason;
-                if state.complete(g, error.status(), None) {
+        state.finish(g, |s| {
+            // The final Offline read and the Ready assignment are ordered with
+            // Core::apply_settings. Do not publish bytes if Offline won the race.
+            let result = with_offline_mode(request.core.as_deref(), |offline, revision| {
+                let archive = if offline || revision != request.offline_revision {
+                    return Err(DownloadError::new(OFFLINE_REASON, "offline"));
+                } else {
+                    result?
+                };
+                s.ready = Some(archive);
+                Ok(())
+            });
+            match result {
+                Ok(()) => audit.event("info", "updater.ready_to_install", json!({})),
+                Err(error) => {
                     audit.event(
                         "warn",
                         "updater.download_failed",
-                        json!({ "reason": reason, "error": message }),
+                        json!({ "reason": error.reason, "error": error.message }),
                     );
+                    s.status = error.status();
                 }
             }
-        }
+        });
     });
     Ok(UpdateStatus::Checking)
 }
@@ -871,19 +904,25 @@ pub async fn updater_install(
     if is_preview_app(&app) {
         return Err("Production updates cannot replace Muninn Preview.".into());
     }
-    if offline(&app) {
-        return state.unavailable(OFFLINE_REASON);
-    }
-    let (g, (update, bytes)) = state.begin_install()?;
-    let audit = Audit::new(&app, g, Operation::Install);
-    audit.event("info", "updater.install_started", json!({}));
+    let core = core(&app);
+    let operation = Operation::Install;
+    let (g, offline_revision, archive) = state.begin_install(core.as_deref(), |g| {
+        Audit::new(&app, g, operation).event("info", "updater.install_started", json!({}));
+    })?;
+    let audit = Audit::new(&app, g, operation);
     let result = (|| {
-        require_newer(&update)?;
-        // Verify again at the install boundary; never rely on transport or pending state alone.
-        let verification = verify_payload(&update, &bytes);
+        require_newer(&archive.update)?;
+        let verification = verify_payload(&archive.update, &archive.bytes);
         audit.verification(&verification);
         verification?;
-        update.install(&bytes).map_err(|error| {
+        // If Offline was enabled during verification, restore the verified
+        // archive. The installer itself is a non-cancellable filesystem action.
+        if with_offline_mode(core.as_deref(), |offline, revision| {
+            offline || revision != offline_revision
+        }) {
+            return Err(DownloadError::new(OFFLINE_REASON, "offline"));
+        }
+        archive.update.install(&archive.bytes).map_err(|error| {
             DownloadError::new(
                 error.to_string(),
                 signature_error_reason(&error).unwrap_or("install_failed"),
@@ -892,13 +931,18 @@ pub async fn updater_install(
     })();
     if let Err(error) = result {
         let message = error.message.clone();
-        let reason = error.reason;
-        state.complete(g, error.status(), None);
-        audit.event(
-            "error",
-            "updater.install_failed",
-            json!({ "reason": reason }),
-        );
+        state.finish(g, |s| {
+            audit.event(
+                "error",
+                "updater.install_failed",
+                json!({ "reason": error.reason }),
+            );
+            if error.reason == "offline" {
+                s.ready = Some(archive);
+            } else {
+                s.status = error.status();
+            }
+        });
         return Err(message);
     }
     audit.event(
@@ -919,31 +963,69 @@ pub async fn updater_cancel(
     state: tauri::State<'_, Arc<UpdaterState>>,
 ) -> Result<(), String> {
     trusted(&webview)?;
-    if let Some((g, operation)) = state.cancel()? {
+    state.cancel(|g, operation| {
         Audit::new(&app, g, operation).event("info", "updater.cancelled", json!({}));
-    }
-    Ok(())
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn start(state: &UpdaterState, operation: Operation) -> u64 {
+        match state.begin(operation, None, |_| {}).unwrap() {
+            Start::Started(g) => g,
+            Start::Unchanged(_) => panic!("expected a new operation"),
+        }
+    }
+
     #[test]
-    fn cancelled_generation_cannot_publish_or_clear_a_new_operation() {
-        let state = UpdaterState::default();
-        let old = state.begin(Operation::Download).unwrap();
-        assert_eq!(state.cancel().unwrap(), Some((old, Operation::Download)));
-        assert_eq!(state.status(), UpdateStatus::Idle);
-        let next = state.begin(Operation::Check).unwrap();
-        let stale = UpdateStatus::ReadyToInstall {
-            version: "2.0.0".into(),
+    fn cancelled_generation_cannot_issue_requests_publish_or_audit() {
+        let state = Arc::new(UpdaterState::default());
+        let old = start(&state, Operation::Download);
+        let request = RequestGuard {
+            state: Arc::downgrade(&state),
+            g: old,
+            core: None,
+            offline_revision: 0,
         };
-        assert!(!state.set_active(old, stale.clone()));
-        assert!(!state.complete(old, stale, None));
-        assert!(state.unavailable(OFFLINE_REASON).is_err());
+        assert_eq!(request.block(), None);
+        assert!(state.with_active(old, |s| s.status = UpdateStatus::Checking));
+        state
+            .cancel(|g, op| assert_eq!((g, op), (old, Operation::Download)))
+            .unwrap();
+        assert_eq!(state.status(), UpdateStatus::Idle);
+        let next = start(&state, Operation::Check);
+        assert_eq!(request.block(), Some(transport::Failure::Cancelled));
+        assert!(!state.with_active(old, |_| panic!("stale event")));
+        assert!(!state.finish(old, |_| panic!("stale completion")));
+        assert!(state
+            .begin(Operation::Check, Some(OFFLINE_REASON), |_| {})
+            .is_err());
         assert!(state.active(next));
         assert_eq!(state.status(), UpdateStatus::Checking);
-        assert!(state.begin_install().is_err());
+        assert!(state.begin_install(None, |_| {}).is_err());
+    }
+
+    #[test]
+    fn terminal_audit_precedes_cancel_and_the_next_start() {
+        let state = UpdaterState::default();
+        let mut events = Vec::new();
+        let Start::Started(g) = state
+            .begin(Operation::Download, None, |_| events.push("start"))
+            .unwrap()
+        else {
+            panic!("expected a new operation");
+        };
+        assert!(state.finish(g, |_| events.push("finish")));
+        state
+            .cancel(|_, _| panic!("operation is already finished"))
+            .unwrap();
+        assert!(!state.with_active(g, |_| events.push("late event")));
+        assert!(matches!(
+            state.begin(Operation::Check, None, |_| events.push("new start")),
+            Ok(Start::Started(_))
+        ));
+        assert_eq!(events, ["start", "finish", "new start"]);
     }
 
     #[test]
@@ -958,8 +1040,8 @@ mod tests {
             };
             lifecycle.generation
         };
-        assert!(state.cancel().is_err());
-        assert!(state.begin(Operation::Check).is_err());
+        assert!(state.cancel(|_, _| {}).is_err());
+        assert!(state.begin(Operation::Check, None, |_| {}).is_err());
         assert!(state.active(generation));
         assert_eq!(state.status(), UpdateStatus::Installing { version });
     }
@@ -970,7 +1052,7 @@ mod tests {
         use tokio::time::{sleep, Instant};
 
         let state = UpdaterState::default();
-        let g = state.begin(Operation::Download).unwrap();
+        let g = start(&state, Operation::Download);
         let wait = state.wait_cancelled(g);
         tokio::pin!(wait);
         // Register the waiter before cancelling, without relying on thread scheduling.
@@ -980,7 +1062,9 @@ mod tests {
         })
         .await;
         let start = Instant::now();
-        assert_eq!(state.cancel().unwrap(), Some((g, Operation::Download)));
+        state
+            .cancel(|previous, op| assert_eq!((previous, op), (g, Operation::Download)))
+            .unwrap();
         tokio::select! {
             _ = &mut wait => {},
             _ = sleep(Duration::from_secs(2)) => panic!("retry delay won over cancellation"),

@@ -512,7 +512,7 @@ async fn offline_flipped_before_redirect_follow_returns_offline_without_followin
     let offline = Arc::new(AtomicBool::new(false));
     let server_offline = offline.clone();
     let server = thread::spawn(move || {
-        let deadline = StdInstant::now() + Duration::from_secs(3);
+        let deadline = StdInstant::now() + Duration::from_secs(10);
         let (mut stream, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -527,7 +527,7 @@ async fn offline_flipped_before_redirect_follow_returns_offline_without_followin
             }
         };
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
@@ -544,26 +544,19 @@ async fn offline_flipped_before_redirect_follow_returns_offline_without_followin
         let redirect = b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\n\
                          Content-Length: 0\r\nConnection: close\r\n\r\n";
         stream.write_all(redirect).unwrap();
-        let deadline = StdInstant::now() + Duration::from_millis(300);
-        loop {
-            match listener.accept() {
-                Ok(_) => return true,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if StdInstant::now() >= deadline {
-                        return false;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("accept failed: {error}"),
-            }
-        }
+        listener
     });
     let url = Url::parse(&format!("http://{address}/archive")).unwrap();
-    let is_offline = move || offline.load(Ordering::SeqCst);
-    let result = download(&url, true, is_offline, |_| {}).await;
-    assert_eq!(result, Err(Failure::Offline));
-    assert!(
-        !server.join().unwrap(),
+    let blocked = move || offline.load(Ordering::SeqCst).then_some(Failure::Offline);
+    let result = tokio::time::timeout(Duration::from_secs(15), download(&url, true, blocked, |_| {}))
+        .await;
+    // Keep the listening socket alive until reqwest has returned. An erroneous
+    // follow either times out waiting for a response or leaves a queued connection.
+    let listener = server.join().unwrap();
+    assert_eq!(result.unwrap(), Err(Failure::Offline));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
         "redirected request must not be sent"
     );
 }
@@ -589,11 +582,11 @@ async fn offline_mode_during_retry_backoff_prevents_the_next_request() {
     let fake = Fake::new([instant(ok(TAG, vec![Step::Disconnect]))]);
     let offline = std::cell::Cell::new(false);
     let started = Instant::now();
-    let result = collect_with_offline(
+    let result = collect_guarded(
         &fake,
         8,
         IDLE,
-        || offline.get(),
+        || offline.get().then_some(Failure::Offline),
         |event| {
             if matches!(event, Event::Retrying { .. }) {
                 offline.set(true);
@@ -604,4 +597,26 @@ async fn offline_mode_during_retry_backoff_prevents_the_next_request() {
     assert_eq!(result, Err(Failure::Offline));
     assert_eq!(started.elapsed(), Duration::from_secs(2));
     assert_eq!(fake.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn request_boundary_rechecks_after_attempt_observers() {
+    for failure in [Failure::Offline, Failure::Cancelled] {
+        let fake = Fake::default();
+        let blocked = std::cell::Cell::new(None);
+        let result = collect_guarded(
+            &fake,
+            8,
+            IDLE,
+            || blocked.get(),
+            |event| {
+                if matches!(event, Event::Attempt { .. }) {
+                    blocked.set(Some(failure));
+                }
+            },
+        )
+        .await;
+        assert_eq!(result, Err(failure));
+        assert!(fake.calls.lock().unwrap().is_empty());
+    }
 }

@@ -1,10 +1,209 @@
 """Host-independent checks for updater evidence contract and fail-closed negatives."""
-import ast,copy,json,pathlib,shutil,subprocess,sys,tempfile,unittest
+import ast,copy,io,json,pathlib,shutil,subprocess,sys,tempfile,threading,unittest
+from contextlib import contextmanager
+from http.client import HTTPConnection, IncompleteRead
+from unittest.mock import patch
+
+from smoke_protocol import AUDIT_CAPTURE, app_logs, capture_audit, verify_transfer
+from throttle_server import ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, TRANSFER_PROOF, SmokeServer, TransferPlan, send_paced
+
 HERE=pathlib.Path(__file__).resolve().parent
-BASE_H={'signature_accepted':True,'replacement_installed':True,'restart_requested':True,'restart_observed':True,'restart_process_exited':True,'settings_persisted':True,'tabs_persisted':True,'restart_identity':{'before_pid':101,'after_pid':202,'expected_executable':'/tmp/Muninn.app/Contents/MacOS/muninn','actual_executable':'/tmp/Muninn.app/Contents/MacOS/muninn'}}
-BASE_T={'tamper_rejected':True,'tamper_status':{'state':'failed','reason':'signature_verification_failed'},'old_version_retained':True,'app_usable':True}
+BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_observed',
+ 'signature_accepted','ready_to_install_observed','install_started','install_signature_verified',
+ 'install_completed','restart_requested','download_over_two_minutes','replacement_installed',
+ 'restart_observed','restart_process_exited','settings_persisted','tabs_persisted'),True)
+BASE_H['restart_identity']={'before_pid':101,'after_pid':202,'expected_executable':'/tmp/Muninn.app/Contents/MacOS/muninn','actual_executable':'/tmp/Muninn.app/Contents/MacOS/muninn'}
+BASE_T={'native_app':True,'tamper_rejected':True,'tamper_status':{'state':'failed','reason':'signature_verification_failed'},'old_version_retained':True,'app_usable':True}
+PAYLOAD=b'the synthetic archive'
+
+def make_feed(root):
+ for folder, payload in [('new',PAYLOAD),('feed',b'alt'+PAYLOAD[3:])]:
+  (root/folder).mkdir()
+  (root/folder/ARCHIVE).write_bytes(payload)
+ (root/'new.json').write_text(json.dumps({'version':'0.2.14-smoke.2','signature':'fixture'}))
+
+def audit_events(plan):
+ def event(stage, operation='download', **fields):
+  return {'event':'updater.'+stage,'data':{
+   'generation':2 if operation=='download' else 3,'operation':operation,**fields}}
+ partial={'downloaded':plan.cut,'content_length':plan.size}
+ return [event('download_started'),event('download_attempt',attempt=1,range_requested=False,downloaded=0),
+         event('download_response',attempt=1,mode='fresh',downloaded=0,content_length=plan.size),
+         event('download_attempt_failed',attempt=1,reason='network_error',**partial),
+         event('download_retrying',attempt=1,reason='network_error',retain_partial=True,**partial),
+         event('download_attempt',attempt=2,range_requested=True,**partial),
+         event('download_response',attempt=2,mode='resumed',**partial),
+         event('download_completed',downloaded=plan.size),event('verification_succeeded'),event('ready_to_install'),
+         event('install_started','install'),event('verification_succeeded','install'),
+         event('install_completed','install',restart_requested=True)]
+
+def write_jsonl(path, events):
+ path.write_text(''.join(json.dumps(event)+'\n' for event in events))
+
 def run(root): return subprocess.run([sys.executable,str(HERE/'verify_evidence.py'),str(root)],capture_output=True)
+
+
+class TransportProtocol(unittest.TestCase):
+ @contextmanager
+ def feed(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=pathlib.Path(directory); make_feed(root)
+   with SmokeServer(('127.0.0.1',0),root) as server, patch('throttle_server.time.sleep'):
+    thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True); thread.start()
+    try: yield root,server.server_port,server.plan
+    finally: server.shutdown(); thread.join()
+
+ def request(self,port,path,headers=None,method='GET'):
+  conn=HTTPConnection('127.0.0.1',port,timeout=3)
+  try:
+   conn.request(method,path,headers=headers or {})
+   response=conn.getresponse(); truncated=False
+   try: body=response.read()
+   except IncompleteRead as error: body=error.partial; truncated=True
+   return response,body,truncated
+  finally: conn.close()
+
+ def test_rate_and_deadline_scale_to_actual_size(self):
+  for size in (2,1_000_000,39_000_000,100_000_000,MAX_ARCHIVE_BYTES):
+   with self.subTest(size=size):
+    p=TransferPlan(size)
+    self.assertTrue(0<p.cut<size)
+    self.assertLessEqual(p.rate,300_000)
+    self.assertAlmostEqual(size/p.rate,max(130,size/300_000))
+    self.assertGreaterEqual(p.deadline_seconds-size/p.rate,60)
+    self.assertLess(p.deadline_seconds,960)
+  for bad in (0,1,MAX_ARCHIVE_BYTES+1):
+   with self.assertRaises(ValueError): TransferPlan(bad)
+
+ def test_final_short_chunk_is_paced_before_write(self):
+  calls=[]
+  class Output:
+   def write(self, data): calls.append(('write',data)); return len(data)
+   def flush(self): pass
+  with patch('throttle_server.time.sleep',side_effect=lambda n:calls.append(('sleep',n))):
+   send_paced(io.BytesIO(b'abcde'),Output(),5,8)
+  self.assertEqual(calls,[('sleep',.25),('write',b'ab'),('sleep',.25),('write',b'cd'),('sleep',.125),('write',b'e')])
+
+ def test_strict_resume_and_no_extra_request(self):
+  with self.feed() as (root,port,plan):
+   path='/'+ARCHIVE; proof=root/TRANSFER_PROOF
+   response,body,truncated=self.request(port,path)
+   self.assertEqual((response.status,body,truncated),(200,PAYLOAD[:plan.cut],True))
+   self.assertEqual(response.getheader('ETag'),ETAG)
+   self.assertFalse(json.loads(proof.read_text())['completed'])
+   headers={'Range':f'bytes={plan.cut}-','If-Range':ETAG}
+   # Observe the proof from inside the paced body send, before completion.
+   def verify_before_send(*args):
+    self.assertFalse(json.loads(proof.read_text())['completed'])
+    send_paced(*args)
+   with patch('throttle_server.send_paced',side_effect=verify_before_send):
+    response,body,truncated=self.request(port,path,headers)
+    self.assertEqual((response.status,body,truncated),(206,PAYLOAD[plan.cut:],False))
+    self.assertEqual(response.getheader('Content-Range'),f'bytes {plan.cut}-{plan.size-1}/{plan.size}')
+    # The next request is serialized after the resume proof is written.
+    self.request(port,'/latest.json')
+   self.assertEqual(json.loads(proof.read_text()),{'size':plan.size,'cut':plan.cut,
+                    'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False})
+   self.assertEqual(self.request(port,path,headers)[0].status,409)
+   self.assertTrue(json.loads(proof.read_text())['rejected'])
+   with self.assertRaises(ValueError): verify_transfer(root,plan)
+
+ def test_wrong_resume_invalidates_run_and_rejects_fallback(self):
+  for offset_delta,validator,code in [(None,None,409),(1,ETAG,416),(0,'"wrong"',412),(0,None,412)]:
+   with self.subTest(offset_delta=offset_delta,validator=validator), self.feed() as (root,port,plan):
+    path='/'+ARCHIVE
+    self.request(port,path)
+    headers={} if offset_delta is None else {'Range':f'bytes={plan.cut+offset_delta}-'}
+    if validator is not None: headers['If-Range']=validator
+    self.assertEqual(self.request(port,path,headers)[0].status,code)
+    self.assertEqual(self.request(port,path)[0].status,409)
+    proof=json.loads((root/TRANSFER_PROOF).read_text())
+    self.assertTrue(proof['rejected']); self.assertFalse(proof['completed'])
+    self.assertEqual(proof['resume_requests'],0)
+
+ def test_bad_initial_request_cannot_be_followed_by_a_fresh_download(self):
+  with self.feed() as (root,port,plan):
+   path='/'+ARCHIVE
+   self.assertEqual(self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})[0].status,400)
+   self.assertEqual(self.request(port,path)[0].status,409)
+
+ def test_non_get_archive_request_invalidates_transfer(self):
+  with self.feed() as (root,port,_):
+   path='/'+ARCHIVE
+   self.assertEqual(self.request(port,path,method='HEAD')[0].status,405)
+   self.assertEqual(self.request(port,path)[0].status,409)
+   self.assertTrue(json.loads((root/TRANSFER_PROOF).read_text())['rejected'])
+
+ def test_duplicate_resume_headers_are_rejected(self):
+  for repeated in ('Range','If-Range'):
+   with self.subTest(repeated=repeated), self.feed() as (root,port,plan):
+    path='/'+ARCHIVE; self.request(port,path)
+    headers={'Range':f'bytes={plan.cut}-','If-Range':ETAG}
+    conn=HTTPConnection('127.0.0.1',port,timeout=3)
+    try:
+     conn.putrequest('GET',path)
+     for key,value in headers.items(): conn.putheader(key,value)
+     conn.putheader(repeated,headers[repeated]); conn.endheaders()
+     response=conn.getresponse()
+     self.assertEqual(response.status,416 if repeated=='Range' else 412)
+     response.read()
+    finally: conn.close()
+    self.assertTrue(json.loads((root/TRANSFER_PROOF).read_text())['rejected'])
+
+ def test_failed_resume_write_never_marks_completion(self):
+  with self.feed() as (root,port,plan):
+   path='/'+ARCHIVE
+   self.request(port,path)
+   with patch('throttle_server.send_paced',side_effect=BrokenPipeError):
+    self.assertTrue(self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})[2])
+   proof=json.loads((root/TRANSFER_PROOF).read_text())
+   self.assertEqual(proof['resume_requests'],1)
+   self.assertTrue(proof['rejected']); self.assertFalse(proof['completed'])
+
+ def test_tamper_has_distinct_url_without_exercising_cut(self):
+  with self.feed() as (root,port,_):
+   path='/tampered/'+ARCHIVE; proof=root/TRANSFER_PROOF
+   before=proof.read_bytes()
+   healthy=json.loads(self.request(port,'/latest.json')[1]); tamper=json.loads(self.request(port,'/tampered/latest.json')[1])
+   self.assertEqual(tamper['version'],healthy['version'])
+   h=healthy['platforms']['darwin-aarch64']; t=tamper['platforms']['darwin-aarch64']
+   self.assertEqual(t['signature'],h['signature']); self.assertNotEqual(t['url'],h['url'])
+   self.assertTrue(t['url'].endswith(path))
+   response,body,truncated=self.request(port,path)
+   self.assertEqual((response.status,body,truncated),(200,b'alt'+PAYLOAD[3:],False))
+   self.assertEqual(proof.read_bytes(),before)
+
+
 class EvidenceProtocol(unittest.TestCase):
+ def test_driver_waits_for_server_post_write_record(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=pathlib.Path(directory); plan=TransferPlan(len(PAYLOAD)); path=root/TRANSFER_PROOF
+   proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,'completed':False,'rejected':False}
+   path.write_text(json.dumps(proof))
+   with self.assertRaises(ValueError): verify_transfer(root,plan)
+   def publish_after_write(_): path.write_text(json.dumps({**proof,'completed':True}))
+   with patch('smoke_protocol.sleep',side_effect=publish_after_write) as wait:
+    self.assertEqual(verify_transfer(root,plan,settle_seconds=5),{'strict_resume_completed':True})
+    wait.assert_called_once()
+
+ def test_missing_native_logs_do_not_fall_back_to_another_home(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=pathlib.Path(directory)
+   with self.assertRaisesRegex(ValueError,'no Core JSONL'):
+    capture_audit(app_logs(root/'home','io.github.iarnvidr.muninn'),root/AUDIT_CAPTURE)
+
+ def test_capture_reads_only_updater_events_from_isolated_native_logs(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=pathlib.Path(directory); logs=app_logs(root/'home','io.github.iarnvidr.muninn')
+   self.assertEqual(logs,root/'home/Library/Application Support/io.github.iarnvidr.muninn/logs')
+   logs.mkdir(parents=True)
+   first,second=audit_events(TransferPlan(len(PAYLOAD)))[:2]
+   write_jsonl(logs/'muninn.previous.jsonl',[{'event':'unrelated'},first])
+   write_jsonl(logs/'muninn.jsonl',[second])
+   with (logs/'muninn.jsonl').open('a') as log: log.write('{"event":')
+   capture_audit(logs,root/AUDIT_CAPTURE)
+   self.assertEqual([json.loads(line) for line in (root/AUDIT_CAPTURE).read_text().splitlines()],[first,second])
+
  def test_tampered_mode_usable_marker_does_not_require_healthy_fixture_theme(self):
   driver=(HERE/'driver.py').read_text()
   self.assertIn("usable=valid_settings(settings) and proc.poll() is None",driver)
@@ -36,7 +235,7 @@ class EvidenceProtocol(unittest.TestCase):
   self.assertIn('def schedule_install()',driver)
   self.assertIn('setTimeout(() => { Muninn.invoke',driver)
   self.assertIn('os.replace(tmp,command)',driver)
-  self.assertIn("owned_pid=locals().get('after_pid')",driver)
+  self.assertIn('owned_pid=after_pid',driver)
   self.assertIn("if pathlib.Path(observed).resolve()==expected.resolve()",driver)
   self.assertIn('proc.wait(timeout=120)',driver)
   self.assertNotIn("root/'healthy'/'Muninn.app'",driver)
@@ -64,14 +263,23 @@ class EvidenceProtocol(unittest.TestCase):
  def test_missing_evidence_fails_closed(self):
   with tempfile.TemporaryDirectory() as d:
    result=run(d); self.assertNotEqual(result.returncode,0); self.assertIn(b'FAIL',result.stderr)
+   self.assertFalse((pathlib.Path(d)/'public').exists())
  def test_complete_evidence_and_negative_identity_and_reason(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d); h=copy.deepcopy(BASE_H); t=copy.deepcopy(BASE_T)
+   make_feed(root); plan=TransferPlan(len(PAYLOAD)); events=audit_events(plan); write_jsonl(root/AUDIT_CAPTURE,events)
+   proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
+   (root/TRANSFER_PROOF).write_text(json.dumps(proof))
    def write():
     (root/'healthy-result.json').write_text(json.dumps(h)); (root/'tampered-result.json').write_text(json.dumps(t))
    write(); subprocess.run([sys.executable,str(HERE/'verify_evidence.py'),d],check=True)
-   emitted=json.loads((root/'evidence.json').read_text()); self.assertEqual(emitted,{'healthy':h,'tampered':t})
-   for key,value in [('after_pid',101),('actual_executable','/wrong/app')]:
+   emitted=json.loads((root/'public/evidence.json').read_text())
+   self.assertEqual(emitted,{'healthy':{k:v for k,v in h.items() if k!='restart_identity'},
+                             'tampered':{k:v for k,v in t.items() if k!='tamper_status'}})
+   for mode, flags in emitted.items():
+    self.assertEqual(json.loads((root/f'public/{mode}-result.json').read_text()),flags)
+    self.assertTrue(all(value is True for value in flags.values()))
+   for key,value in [('after_pid',101),('after_pid',True),('actual_executable','/wrong/app')]:
     bad=copy.deepcopy(h); bad['restart_identity'][key]=value
     (root/'healthy-result.json').write_text(json.dumps(bad)); self.assertNotEqual(run(root).returncode,0)
    for bad_status in (
@@ -83,4 +291,25 @@ class EvidenceProtocol(unittest.TestCase):
     bad=copy.deepcopy(t); bad['tamper_status']=bad_status
     (root/'healthy-result.json').write_text(json.dumps(h)); (root/'tampered-result.json').write_text(json.dumps(bad))
     self.assertNotEqual(run(root).returncode,0)
+   write()
+   for key,value in [('completed',False),('rejected',True),('resume_requests',2),('initial_requests',True),('cut',plan.cut+1)]:
+    (root/TRANSFER_PROOF).write_text(json.dumps({**proof,key:value}))
+    self.assertNotEqual(run(root).returncode,0)
+   (root/TRANSFER_PROOF).write_text(json.dumps(proof))
+   for missing in (4,6,8,9,10,11,12):
+    write_jsonl(root/AUDIT_CAPTURE,events[:missing]+events[missing+1:])
+    self.assertNotEqual(run(root).returncode,0)
+   for index,key,value in [(4,'retain_partial',False),(4,'reason','no_bytes_timeout'),
+                           (6,'mode','restarted'),(6,'downloaded',0),
+                           (12,'restart_requested',False),(11,'generation',2)]:
+    bad=copy.deepcopy(events); bad[index]['data'][key]=value
+    write_jsonl(root/AUDIT_CAPTURE,bad)
+    self.assertNotEqual(run(root).returncode,0)
+   write_jsonl(root/AUDIT_CAPTURE,[*events[:10],events[11],events[10],events[12]])
+   self.assertNotEqual(run(root).returncode,0)
+   write_jsonl(root/AUDIT_CAPTURE,events)
+   for key in ('resume_206_observed','retry_observed','ready_to_install_observed','install_completed'):
+    (root/'healthy-result.json').write_text(json.dumps({**h,key:1}))
+    self.assertNotEqual(run(root).returncode,0)
+
 if __name__=='__main__': unittest.main()

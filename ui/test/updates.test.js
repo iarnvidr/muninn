@@ -60,11 +60,11 @@ test('PR build is a distinct opt-in discovery outcome, never an in-place update'
   assert.equal(U.view({ ...candidate, url: 'https://example.com/unsafe' }).state, 'unavailable');
 });
 
-test('Settings keeps polling retries, ignores a stale poll after cancel, and resumes on return', async () => {
+test('Settings reconciles updater polling, cancellation, and Offline controls', async () => {
   const vm = require('node:vm');
   const fs = require('node:fs');
   const buttons = new Map(), timers = new Map(), statuses = [];
-  let nextTimer = 0, cancels = 0, rejectCancel = false, finishCheck;
+  let nextTimer = 0, checks = 0, cancels = 0, rejectCancel = false, finishCheck;
   function h(tag, props = {}) {
     const el = { ...props, classList: { add() {} }, append() {}, replaceChildren() {},
       addEventListener() {}, removeAttribute(name) { delete this[name]; } };
@@ -79,7 +79,10 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
     settings: {}, api: async () => ({}),
     pollSystemNow: async () => {}, flashError: assert.fail, errText: e => e.message,
     invoke(command) {
-      if (command === 'updater_check') return new Promise(resolve => { finishCheck = resolve; });
+      if (command === 'updater_check') {
+        checks++;
+        return checks === 1 ? new Promise(resolve => { finishCheck = resolve; }) : Promise.resolve({ state: 'idle' });
+      }
       if (command === 'updater_status') return new Promise(resolve => statuses.push(resolve));
       if (command === 'updater_cancel') { cancels++; return rejectCancel ? Promise.reject(new Error('Cancel rejected')) : Promise.resolve(); }
       if (command === 'youtube_session_status') return Promise.resolve(null);
@@ -179,4 +182,32 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   await settle();
   assert.equal(buttons.get('Install and restart').hidden, true);
   assert.ok(![...timers.values()].some(({ ms }) => ms === 1000));
+
+  M.settings.offline_mode = true;
+  M.offline = false; // The local API is still reachable in deliberate Offline mode.
+  page.mount(h('main'));
+  statuses.shift()({ state: 'ready_to_install', version: '2.0.0' });
+  await settle();
+  const check = buttons.get('Check for updates'), install = buttons.get('Install and restart');
+  assert.equal(check.disabled, true);
+  assert.equal(install.hidden, false);
+  assert.equal(install.disabled, true);
+  assert.equal(buttons.get('channel').disabled, false, 'channel changes remain available Offline');
+  assert.match(buttons.get('status').textContent, /Ready to install.*Reconnect/);
+  const blockedCheck = check.onclick(); // Direct calls must also be guarded.
+  assert.equal(checks, 1, 'no additional Check IPC while Offline');
+  await blockedCheck;
+  await install.onclick(); // Would call the (absent) confirmation function if not guarded.
+  M.settings.offline_mode = false;
+  page.refreshUpdateControls(); // Same status, no native IPC or remount needed.
+  assert.equal(check.disabled, false);
+  assert.equal(install.disabled, false);
+  assert.match(buttons.get('status').textContent, /Ready to install/);
+  assert.doesNotMatch(buttons.get('status').textContent, /Reconnect/);
+  assert.equal(statuses.length, 0, 'reconnect does not replace the ready status');
+  M.offline = true;
+  page.refreshUpdateControls();
+  assert.equal(check.disabled, true, 'the local service being unreachable also blocks checks');
+  assert.equal(install.disabled, true);
+  page.unmount();
 });

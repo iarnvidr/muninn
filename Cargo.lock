@@ -2337,7 +2337,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
- "ureq",
  "url",
  "webkit2gtk",
 ]

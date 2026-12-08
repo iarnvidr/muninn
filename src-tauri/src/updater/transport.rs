@@ -25,6 +25,7 @@ pub(super) enum Failure {
     Allocation,
     Empty,
     Offline,
+    Cancelled,
 }
 
 impl Failure {
@@ -44,6 +45,7 @@ impl Failure {
             Self::Allocation => "allocation_failed",
             Self::Empty => "empty_payload",
             Self::Offline => "offline",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -106,6 +108,7 @@ impl fmt::Display for Failure {
             Self::Allocation => "There is not enough memory to download the update.",
             Self::Empty => "The server returned an empty update download.",
             Self::Offline => "The update download was stopped because offline mode is enabled.",
+            Self::Cancelled => "The update download was cancelled.",
         };
         f.write_str(message)
     }
@@ -165,18 +168,26 @@ pub(super) enum Event {
 pub(super) async fn download(
     url: &Url,
     allow_loopback_http: bool,
-    offline: impl Fn() -> bool + Send + Sync + 'static,
+    blocked: impl Fn() -> Option<Failure> + Send + Sync + 'static,
     observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
     if !allowed_url(url, allow_loopback_http) {
         return Err(Failure::Url);
     }
-    let offline = std::sync::Arc::new(offline);
-    let redirect_offline = offline.clone();
-    let fresh = client_builder()
+    let blocked = std::sync::Arc::new(blocked);
+    let before_redirect = blocked.clone();
+    let builder = || {
+        let client = client_builder();
+        if allow_loopback_http {
+            client.no_proxy()
+        } else {
+            client
+        }
+    };
+    let fresh = builder()
         .redirect(reqwest::redirect::Policy::custom(move |redirect| {
-            if redirect_offline() {
-                redirect.error(OfflineRedirect)
+            if let Some(failure) = before_redirect() {
+                redirect.error(BlockedRedirect(failure))
             } else if redirect.previous().len() >= 10
                 || !allowed_url(redirect.url(), allow_loopback_http)
             {
@@ -189,26 +200,30 @@ pub(super) async fn download(
         .map_err(|_| Failure::Request)?;
     // A range validator is scoped to the URL that issued it. Do not follow a
     // redirect with If-Range; fall back to a fresh request from the manifest URL.
-    let ranged = client_builder()
+    let ranged = builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| Failure::Request)?;
-    collect_with_offline(
+    collect_guarded(
         &Http { fresh, ranged, url },
         MAX_BYTES,
         NO_BYTES_TIMEOUT,
-        move || offline(),
+        || blocked(),
         observe,
     )
     .await
 }
 
-fn client_builder() -> reqwest::ClientBuilder {
+pub(super) fn install_crypto_provider() {
     // The updater's reqwest TLS features do not select a crypto provider.
     // Install Ring if one has not already been set by the application.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
+}
+
+pub(super) fn client_builder() -> reqwest::ClientBuilder {
+    install_crypto_provider();
     reqwest::Client::builder()
         .no_gzip()
         .no_brotli()
@@ -237,25 +252,25 @@ struct Http<'a> {
 }
 
 #[derive(Debug)]
-struct OfflineRedirect;
+struct BlockedRedirect(Failure);
 
-impl fmt::Display for OfflineRedirect {
+impl fmt::Display for BlockedRedirect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("update download redirect rejected")
     }
 }
 
-impl Error for OfflineRedirect {}
+impl Error for BlockedRedirect {}
 
-fn is_offline_redirect(error: &reqwest::Error) -> bool {
+fn redirect_block(error: &reqwest::Error) -> Option<Failure> {
     let mut cause: Option<&(dyn Error + 'static)> = Some(error);
     while let Some(error) = cause {
-        if error.downcast_ref::<OfflineRedirect>().is_some() {
-            return true;
+        if let Some(blocked) = error.downcast_ref::<BlockedRedirect>() {
+            return Some(blocked.0);
         }
         cause = error.source();
     }
-    false
+    None
 }
 
 impl Http<'_> {
@@ -303,8 +318,8 @@ impl Source for Http<'_> {
         let body = self.request(resume).send().await.map_err(|error| {
             // Inspect the private marker before generic redirect classification. Do not
             // surface reqwest errors (they may contain signed redirect URLs).
-            if is_offline_redirect(&error) {
-                Failure::Offline
+            if let Some(failure) = redirect_block(&error) {
+                failure
             } else if error.is_builder() || error.is_redirect() {
                 Failure::Request
             } else {
@@ -389,20 +404,20 @@ async fn collect(
     idle: Duration,
     observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
-    collect_with_offline(source, cap, idle, || false, observe).await
+    collect_guarded(source, cap, idle, || None, observe).await
 }
 
-async fn collect_with_offline(
+async fn collect_guarded(
     source: &impl Source,
     cap: usize,
     idle: Duration,
-    offline: impl Fn() -> bool,
+    blocked: impl Fn() -> Option<Failure>,
     mut observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
     let mut partial = Partial::default();
     for attempt in 1..=MAX_ATTEMPTS {
-        if offline() {
-            return Err(Failure::Offline);
+        if let Some(failure) = blocked() {
+            return Err(failure);
         }
         let resume = partial.resume();
         observe(Event::Attempt {
@@ -410,6 +425,11 @@ async fn collect_with_offline(
             range_requested: resume.is_some(),
             progress: partial.progress(),
         });
+        // A state/audit observer can take time, so recheck at the actual send
+        // boundary, not just before publishing the attempt.
+        if let Some(failure) = blocked() {
+            return Err(failure);
+        }
         let failure = match transfer(
             source,
             &mut partial,

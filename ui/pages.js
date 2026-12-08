@@ -669,6 +669,7 @@
     let updateRevision = 0, updateTimer = null, settingsMounted = false;
     let updateDiagnostic = '', reconcilingUpdater = false;
     const updateView = () => window.MuninnUpdates.view(updateState.value);
+    const updaterOffline = () => M.offline || M.settings?.offline_mode;
     function beginUpdateAction() {
       clearTimeout(updateTimer);
       updateDiagnostic = '';
@@ -746,25 +747,25 @@
       await refreshUpdate(revision);
     }
     const checkUpdate = h('button', { type: 'button', text: 'Check for updates', onclick: async () => {
-      if (!updateView().canCheck || M.offline) return;
+      if (!updateView().canCheck || updaterOffline()) return;
       await runUpdater('updater_check', { state: 'checking' }, updateOptions());
     } });
     const downloadUpdate = h('button', { type: 'button', class: 'primary', text: 'Download update', hidden: true, onclick: async () => {
-      if (!updateView().canDownload || M.offline) return;
+      if (!updateView().canDownload || updaterOffline()) return;
       await runUpdater('updater_download', { state: 'checking' }, updateOptions());
     } });
     const openPrBuild = h('button', { type: 'button', class: 'primary', text: 'Open PR build on GitHub', hidden: true, onclick: async () => {
       const v = updateView(), revision = updateRevision;
-      if (!v.canOpenPrBuild || M.offline) return;
+      if (!v.canOpenPrBuild || updaterOffline()) return;
       try { await M.invoke('open_external', { url: v.buildUrl }); }
       catch (e) { updateError(revision, e); }
     } });
     const installUpdate = h('button', { type: 'button', class: 'primary', text: 'Install and restart', hidden: true, onclick: async () => {
       const revision = updateRevision;
-      if (!updateView().canInstall || M.offline) return;
+      if (!updateView().canInstall || updaterOffline()) return;
       if (!(await M.confirm('Install this verified update and restart Muninn? Any unsaved settings changes will be saved first.', 'Install and restart'))) return;
       await flush();
-      if (settingsMounted && revision === updateRevision && updateView().canInstall && !M.offline) {
+      if (settingsMounted && revision === updateRevision && updateView().canInstall && !updaterOffline()) {
         await runUpdater('updater_install', { state: 'installing' });
       }
     } });
@@ -774,7 +775,8 @@
     } });
     function renderUpdate() {
       const v = updateView();
-      setText(updateStatus, [v.label, v.state !== 'failed' && updateDiagnostic].filter(Boolean).join(' '));
+      const offlineNote = M.settings?.offline_mode ? 'Reconnect to use updates.' : '';
+      setText(updateStatus, [v.label, v.state !== 'failed' && updateDiagnostic, offlineNote].filter(Boolean).join(' '));
       const installed = v.installedVersion || v.currentVersion || M.boot?.version;
       const build = M.boot?.build || {};
       const provenance = build.source_sha
@@ -793,7 +795,7 @@
       updateProgress.hidden = !['downloading','retrying'].includes(v.state);
       if (v.progress == null) updateProgress.removeAttribute('value');
       else updateProgress.value = v.progress;
-      const blocked = updateCommandPending || reconcilingUpdater || !!M.offline;
+      const blocked = updateCommandPending || reconcilingUpdater || !!updaterOffline();
       checkUpdate.disabled = !v.canCheck || blocked;
       downloadUpdate.hidden = !v.canDownload; downloadUpdate.disabled = blocked;
       openPrBuild.hidden = !v.canOpenPrBuild; openPrBuild.disabled = blocked;
@@ -968,6 +970,7 @@
         if (inApp) refreshUpdate(beginUpdateAction());
         fetchSettings().then(syncDeveloper).catch(M.flashError);
       },
+      refreshUpdateControls() { if (settingsMounted) renderUpdate(); },
       unmount() {
         settingsMounted = false; mountedUpdater = null; beginUpdateAction();
         clearTimeout(S.timer); setupPoll.stop(); accountPoll.stop(); flush();
@@ -1121,6 +1124,7 @@
     let inst = null;
     return {
       mount(el) { inst = factory(); el.classList.add('page'); inst.mount(el); },
+      refreshUpdateControls() { inst?.refreshUpdateControls?.(); },
       unmount() { if (inst) { inst.unmount(); inst = null; } },
     };
   }

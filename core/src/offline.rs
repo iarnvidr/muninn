@@ -68,6 +68,23 @@ mod tests {
         assert_eq!(network.0.load(Ordering::SeqCst), 1);
     }
     #[test]
+    fn offline_revision_remembers_a_reconnect_without_counting_other_saves() {
+        let (_dir, core) = test_core(None, None);
+        let snapshot = || core.with_offline_mode(|offline, revision| (offline, revision));
+        let mut settings = core.video.settings();
+        assert_eq!(snapshot(), (false, 0));
+        core.apply_settings(&settings).unwrap();
+        assert_eq!(snapshot(), (false, 0));
+        settings.offline_mode = true;
+        core.apply_settings(&settings).unwrap();
+        core.apply_settings(&settings).unwrap();
+        assert_eq!(snapshot(), (true, 1));
+        settings.offline_mode = false;
+        core.apply_settings(&settings).unwrap();
+        assert_eq!(snapshot(), (false, 1));
+    }
+
+    #[test]
     fn offline_cancellation_requeues_after_worker_stops_but_explicit_cancel_does_not() {
         let (_dir, core) = test_core(None, None);
         let mut entry = EntryRow::new("aaaaaaaaaaa", "720", "720", "manual", core.now());
@@ -143,9 +160,30 @@ impl Core {
             Ok(())
         }
     }
+    /// Order a short state transition against settings commits in this Core.
+    /// The revision advances on an Offline transition, even if the app later
+    /// goes back online. The callback must not perform I/O or update settings.
+    pub fn with_offline_mode<T>(&self, transition: impl FnOnce(bool, u64) -> T) -> T {
+        let revision = self
+            .offline_revision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        transition(self.is_offline(), *revision)
+    }
+
     pub fn apply_settings(&self, settings: &Settings) -> Result<()> {
-        let was_offline = self.is_offline();
-        self.video.put_settings(settings)?;
+        let was_offline = {
+            let mut revision = self
+                .offline_revision
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let was_offline = self.is_offline();
+            self.video.put_settings(settings)?;
+            if settings.offline_mode && !was_offline {
+                *revision = revision.wrapping_add(1);
+            }
+            was_offline
+        };
         if self.is_offline() && !was_offline {
             self.invalidate_youtube_account();
         }
