@@ -134,6 +134,7 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   const rejected = buttons.get('Cancel update').onclick();
   await settle();
   assert.equal(cancels, 2);
+  assert.equal(buttons.get('Cancel update').disabled, true, 'wait for native status after rejection');
   statuses.shift()({ state: 'downloading', downloaded: 1, content_length: 10 });
   await rejected;
   for (let i = 0; i < 125; i++) {

@@ -741,6 +741,7 @@
         return;
       }
       updateDiagnostic = diagnostic;
+      reconcilingUpdater = !accepted;
       showUpdate(revision, accepted ? status || initialState : previous);
       await refreshUpdate(revision);
     }
