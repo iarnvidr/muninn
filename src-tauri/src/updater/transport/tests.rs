@@ -562,7 +562,10 @@ async fn offline_flipped_before_redirect_follow_returns_offline_without_followin
     let is_offline = move || offline.load(Ordering::SeqCst);
     let result = download(&url, true, is_offline, |_| {}).await;
     assert_eq!(result, Err(Failure::Offline));
-    assert!(!server.join().unwrap(), "redirected request must not be sent");
+    assert!(
+        !server.join().unwrap(),
+        "redirected request must not be sent"
+    );
 }
 
 #[test]
