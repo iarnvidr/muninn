@@ -954,6 +954,7 @@
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
         settingsMounted = true;
+        reconcilingUpdater = inApp;
         mountedUpdater = async (diagnostic) => {
           const revision = beginUpdateAction();
           updateDiagnostic = diagnostic;

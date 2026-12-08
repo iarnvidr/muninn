@@ -124,6 +124,8 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
 
   page.unmount();
   page.mount(h('main'));
+  assert.equal(buttons.get('channel').disabled, true, 'wait for initial native status on remount');
+  assert.equal(buttons.get('Check for updates').disabled, true);
   statuses.shift()({ state: 'downloading', downloaded: 0, content_length: 10 });
   await settle();
   assert.equal(buttons.get('progress').value, 0);
