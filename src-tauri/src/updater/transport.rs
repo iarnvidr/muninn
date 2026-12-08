@@ -1,7 +1,7 @@
 //! Bounded transport for the *unverified* updater archive. Only the caller can verify it.
 use bytes::Bytes;
 use reqwest::{header as h, StatusCode};
-use std::{fmt, future::Future, time::Duration};
+use std::{error::Error, fmt, future::Future, time::Duration};
 use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
 
@@ -165,15 +165,20 @@ pub(super) enum Event {
 pub(super) async fn download(
     url: &Url,
     allow_loopback_http: bool,
-    offline: impl Fn() -> bool,
+    offline: impl Fn() -> bool + Send + Sync + 'static,
     observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
     if !allowed_url(url, allow_loopback_http) {
         return Err(Failure::Url);
     }
+    let offline = std::sync::Arc::new(offline);
+    let redirect_offline = offline.clone();
     let fresh = client_builder()
         .redirect(reqwest::redirect::Policy::custom(move |redirect| {
-            if redirect.previous().len() >= 10 || !allowed_url(redirect.url(), allow_loopback_http)
+            if redirect_offline() {
+                redirect.error(OfflineRedirect)
+            } else if redirect.previous().len() >= 10
+                || !allowed_url(redirect.url(), allow_loopback_http)
             {
                 redirect.error("update download redirect rejected")
             } else {
@@ -192,7 +197,7 @@ pub(super) async fn download(
         &Http { fresh, ranged, url },
         MAX_BYTES,
         NO_BYTES_TIMEOUT,
-        offline,
+        move || offline(),
         observe,
     )
     .await
@@ -229,6 +234,28 @@ struct Http<'a> {
     fresh: reqwest::Client,
     ranged: reqwest::Client,
     url: &'a Url,
+}
+
+#[derive(Debug)]
+struct OfflineRedirect;
+
+impl fmt::Display for OfflineRedirect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("update download redirect rejected")
+    }
+}
+
+impl Error for OfflineRedirect {}
+
+fn is_offline_redirect(error: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.downcast_ref::<OfflineRedirect>().is_some() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 impl Http<'_> {
@@ -274,8 +301,11 @@ impl Source for Http<'_> {
 
     async fn get(&self, resume: Option<&Resume>) -> Result<Response<Self::Body>, Failure> {
         let body = self.request(resume).send().await.map_err(|error| {
-            // Do not surface reqwest errors (they may contain signed redirect URLs).
-            if error.is_builder() || error.is_redirect() {
+            // Inspect the private marker before generic redirect classification. Do not
+            // surface reqwest errors (they may contain signed redirect URLs).
+            if is_offline_redirect(&error) {
+                Failure::Offline
+            } else if error.is_builder() || error.is_redirect() {
                 Failure::Request
             } else {
                 Failure::Network

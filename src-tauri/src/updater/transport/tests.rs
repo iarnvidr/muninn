@@ -1,5 +1,16 @@
 use super::*;
-use std::{collections::VecDeque, future::pending, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    future::pending,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Instant as StdInstant,
+};
 
 const IDLE: Duration = Duration::from_secs(10);
 const URL: &str = "https://example.test/asset";
@@ -491,6 +502,67 @@ fn actual_reqwest_request_uses_identity_and_scopes_range_to_the_validated_url() 
     assert_eq!(request.headers()[h::ACCEPT_ENCODING], "identity");
     assert_eq!(request.headers()[h::RANGE], "bytes=42-");
     assert_eq!(request.headers()[h::IF_RANGE], TAG);
+}
+
+#[tokio::test]
+async fn offline_flipped_before_redirect_follow_returns_offline_without_following() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let offline = Arc::new(AtomicBool::new(false));
+    let server_offline = offline.clone();
+    let server = thread::spawn(move || {
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        StdInstant::now() < deadline,
+                        "timed out waiting for archive request"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        assert!(line.starts_with("GET /archive "));
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        server_offline.store(true, Ordering::SeqCst);
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(redirect).unwrap();
+        let deadline = StdInstant::now() + Duration::from_millis(300);
+        loop {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if StdInstant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    });
+    let url = Url::parse(&format!("http://{address}/archive")).unwrap();
+    let is_offline = move || offline.load(Ordering::SeqCst);
+    let result = download(&url, true, is_offline, |_| {}).await;
+    assert_eq!(result, Err(Failure::Offline));
+    assert!(!server.join().unwrap(), "redirected request must not be sent");
 }
 
 #[test]

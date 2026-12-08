@@ -579,6 +579,9 @@ pub async fn updater_check(
             }
             let updater =
                 configured_updater(&app, include_previews.unwrap_or(false), &audit).await?;
+            if offline(&app) {
+                return Err(OFFLINE_REASON.to_string());
+            }
             let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
                 .await
                 .map_err(|_| MANIFEST_TIMEOUT_MESSAGE.to_string())?
@@ -703,6 +706,9 @@ pub async fn updater_download(
                         "release_discovery_failed",
                     )
                 })?;
+            if offline(&app) {
+                return Err(DownloadError::new(OFFLINE_REASON, "offline"));
+            }
             let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
                 .await
                 .map_err(|_| {
@@ -724,10 +730,11 @@ pub async fn updater_download(
             let version = &update.version;
             let mut last_progress = transport::Progress::default();
             let mut last_log = tokio::time::Instant::now();
+            let offline_app = app.clone();
             let bytes = transport::download(
                 &update.download_url,
                 debug_smoke_mode(),
-                || offline(&app),
+                move || offline(&offline_app),
                 |event| {
                     if let transport::Event::Failed { progress, .. } = event {
                         last_progress = progress;
