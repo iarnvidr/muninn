@@ -70,14 +70,13 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
       addEventListener() {}, removeAttribute(name) { delete this[name]; } };
     if (tag === 'button') buttons.set(props.text, el);
     if (tag === 'progress') buttons.set('progress', el);
-    if (tag === 'p' && props.role === 'status' && !buttons.has('status')) buttons.set('status', el);
     return el;
   }
   const M = {
-    h, setText: (el, text) => { el.textContent = text; }, setHidden: (el, value) => { el.hidden = value; },
+    h, setText: (el, text) => { el.textContent = text; if (el.role === 'status' && el.class === 'muted') buttons.set('status', el); }, setHidden: (el, value) => { el.hidden = value; },
     L: { SETTINGS_FIELDS: [], developerMode: () => false, settingsPatch: () => ({ patch: {} }) },
     settings: {}, api: async () => ({}),
-    pollSystemNow: async () => {}, flashError: assert.fail,
+    pollSystemNow: async () => {}, flashError: assert.fail, errText: e => e.message,
     invoke(command) {
       if (command === 'updater_status') return new Promise(resolve => statuses.push(resolve));
       if (command === 'updater_cancel') { cancels++; return rejectCancel ? Promise.reject(new Error('Cancel rejected')) : Promise.resolve(); }
