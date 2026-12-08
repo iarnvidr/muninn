@@ -372,8 +372,8 @@ impl Lifecycle {
     }
 }
 
-enum Start {
-    Started(u64),
+enum Start<T> {
+    Started(T),
     Unchanged(UpdateStatus),
 }
 
@@ -408,12 +408,13 @@ impl UpdaterState {
         }
     }
 
-    fn begin(
+    fn begin_online(
         &self,
         operation: Operation,
+        core: Option<&muninn_core::Core>,
         blocked: Option<&str>,
         started: impl FnOnce(u64),
-    ) -> Result<Start, String> {
+    ) -> Result<Start<(u64, u64)>, String> {
         let mut s = self.lock();
         Self::ensure_idle(&s)?;
         // Check (including a blocked check) must not discard a verified archive.
@@ -421,17 +422,35 @@ impl UpdaterState {
         if s.ready.is_some() {
             return Ok(Start::Unchanged(s.status()));
         }
-        if let Some(reason) = blocked {
-            s.status = UpdateStatus::Unavailable {
-                reason: reason.into(),
-            };
-            return Ok(Start::Unchanged(s.status()));
-        }
-        s.generation = s.generation.wrapping_add(1);
-        s.operation = Some(operation);
-        s.status = UpdateStatus::Checking;
-        started(s.generation);
-        Ok(Start::Started(s.generation))
+        // Lifecycle first, settings gate second. An Offline commit must not
+        // interleave with admission, revision capture or the start audit.
+        Ok(with_offline_mode(core, |offline, revision| {
+            if let Some(reason) = blocked.or(offline.then_some(OFFLINE_REASON)) {
+                s.status = UpdateStatus::Unavailable {
+                    reason: reason.into(),
+                };
+                return Start::Unchanged(s.status());
+            }
+            s.generation = s.generation.wrapping_add(1);
+            s.operation = Some(operation);
+            s.status = UpdateStatus::Checking;
+            started(s.generation);
+            Start::Started((s.generation, revision))
+        }))
+    }
+
+    #[cfg(test)]
+    fn begin(
+        &self,
+        operation: Operation,
+        blocked: Option<&str>,
+        started: impl FnOnce(u64),
+    ) -> Result<Start<u64>, String> {
+        self.begin_online(operation, None, blocked, started)
+            .map(|start| match start {
+                Start::Started((g, _)) => Start::Started(g),
+                Start::Unchanged(status) => Start::Unchanged(status),
+            })
     }
 
     fn begin_install(
@@ -671,32 +690,29 @@ pub async fn updater_check(
     let pr_builds = include_pr_builds.unwrap_or(false);
     let previews = include_previews.unwrap_or(false);
     let core = core(&app);
-    let (offline, offline_revision) =
-        with_offline_mode(core.as_deref(), |offline, revision| (offline, revision));
-    let blocked = if is_preview_app(&app) && !pr_builds {
-        Some("Muninn Preview uses the PR build channel; production updates cannot replace it.")
-    } else {
-        offline.then_some(OFFLINE_REASON)
-    };
+    let blocked = (is_preview_app(&app) && !pr_builds).then_some(
+        "Muninn Preview uses the PR build channel; production updates cannot replace it.",
+    );
     let operation = Operation::Check;
-    let g = match state.begin(operation, blocked, |g| {
-        Audit::new(&app, g, operation).event(
+    let start = state.begin_online(operation, core.as_deref(), blocked, |g| {
+        Audit::for_core(core.clone(), g, operation).event(
             "info",
             "updater.check_started",
             json!({ "previews": previews, "pr_builds": pr_builds }),
         );
-    })? {
-        Start::Started(g) => g,
+    })?;
+    let (g, offline_revision) = match start {
+        Start::Started(admission) => admission,
         Start::Unchanged(status) => return Ok(status),
     };
     let state = state.inner().clone();
+    let audit = Audit::for_core(core.clone(), g, operation);
     let request = RequestGuard {
         state: Arc::downgrade(&state),
         g,
         core,
         offline_revision,
     };
-    let audit = Audit::new(&app, g, operation);
     tauri::async_runtime::spawn(async move {
         let check = async {
             if pr_builds {
@@ -727,29 +743,42 @@ pub async fn updater_check(
                 version: current_version(),
             })
         };
-        let result: Result<UpdateStatus, DownloadError> = tokio::select! {
-            biased;
-            _ = state.wait_cancelled(g) => return,
-            result = check => result,
-        };
-        state.finish(g, |s| {
-            let outcome = with_offline_mode(request.core.as_deref(), |offline, revision| {
-                s.status = if offline || revision != request.offline_revision {
-                    UpdateStatus::Unavailable {
-                        reason: OFFLINE_REASON.into(),
-                    }
-                } else {
-                    result.unwrap_or_else(|error| UpdateStatus::Unavailable {
-                        reason: error.message,
-                    })
-                };
-                match s.status {
-                    UpdateStatus::Available { .. } => "available",
-                    UpdateStatus::PrCandidate { .. } => "pr_candidate",
-                    UpdateStatus::Current { .. } => "current",
-                    _ => "unavailable",
-                }
+        run_check(&state, &request, &audit, check).await;
+    });
+    Ok(UpdateStatus::Checking)
+}
+
+async fn run_check(
+    state: &UpdaterState,
+    request: &RequestGuard,
+    audit: &Audit,
+    check: impl Future<Output = Result<UpdateStatus, DownloadError>>,
+) {
+    let g = request.g;
+    let result = tokio::select! {
+        biased;
+        _ = state.wait_cancelled(g) => return,
+        _ = request.wait_offline() => Err(DownloadError::offline()),
+        result = check => result,
+    };
+    state.finish(g, |s| {
+        // Offline may commit after the work branch wins the select. Decide the
+        // published outcome and audit it together under the settings gate.
+        with_offline_mode(request.core.as_deref(), |offline, revision| {
+            let result = if offline || revision != request.offline_revision {
+                Err(DownloadError::offline())
+            } else {
+                result
+            };
+            s.status = result.unwrap_or_else(|error| UpdateStatus::Unavailable {
+                reason: error.message,
             });
+            let outcome = match s.status {
+                UpdateStatus::Available { .. } => "available",
+                UpdateStatus::PrCandidate { .. } => "pr_candidate",
+                UpdateStatus::Current { .. } => "current",
+                _ => "unavailable",
+            };
             let level = if outcome == "unavailable" {
                 "warn"
             } else {
@@ -758,7 +787,6 @@ pub async fn updater_check(
             audit.event(level, "updater.check_finished", json!({ "outcome": outcome }));
         });
     });
-    Ok(UpdateStatus::Checking)
 }
 
 #[derive(Debug)]
@@ -820,28 +848,26 @@ pub async fn updater_download(
     }
     let previews = include_previews.unwrap_or(false);
     let core = core(&app);
-    let (offline, offline_revision) =
-        with_offline_mode(core.as_deref(), |offline, revision| (offline, revision));
-    let blocked = offline.then_some(OFFLINE_REASON);
     let operation = Operation::Download;
-    let g = match state.begin(operation, blocked, |g| {
-        Audit::new(&app, g, operation).event(
+    let start = state.begin_online(operation, core.as_deref(), None, |g| {
+        Audit::for_core(core.clone(), g, operation).event(
             "info",
             "updater.download_started",
             json!({ "previews": previews }),
         );
-    })? {
-        Start::Started(g) => g,
+    })?;
+    let (g, offline_revision) = match start {
+        Start::Started(admission) => admission,
         Start::Unchanged(status) => return Ok(status),
     };
     let state = state.inner().clone();
+    let audit = Audit::for_core(core.clone(), g, operation);
     let request = RequestGuard {
         state: Arc::downgrade(&state),
         g,
         core,
         offline_revision,
     };
-    let audit = Audit::new(&app, g, operation);
     tauri::async_runtime::spawn(async move {
         let download = async {
             let update = tokio::select! {
@@ -1055,6 +1081,24 @@ pub async fn updater_cancel(
 mod tests {
     use super::*;
 
+    fn test_core() -> (tempfile::TempDir, Arc<muninn_core::Core>) {
+        let dir = tempfile::tempdir().unwrap();
+        let core = muninn_core::Core::open(muninn_core::CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            tool_dirs: Some(vec![]),
+            spawn_workers: false,
+            ..Default::default()
+        })
+        .unwrap();
+        (dir, core)
+    }
+
+    fn set_offline(core: &muninn_core::Core, offline: bool) {
+        let mut settings = core.video.settings();
+        settings.offline_mode = offline;
+        core.apply_settings(&settings).unwrap();
+    }
+
     fn start(state: &UpdaterState, operation: Operation) -> u64 {
         match state.begin(operation, None, |_| {}).unwrap() {
             Start::Started(g) => g,
@@ -1155,6 +1199,119 @@ mod tests {
         }
         assert_eq!(Instant::now(), start);
         assert_eq!(state.status(), UpdateStatus::Idle);
+    }
+
+    #[test]
+    fn check_and_download_admission_respect_the_committed_mode_and_revision() {
+        let (_dir, core) = test_core();
+        for operation in [Operation::Check, Operation::Download] {
+            let state = UpdaterState::default();
+            set_offline(&core, true);
+            let mut audited = None;
+            let blocked = state
+                .begin_online(operation, Some(&core), None, |g| audited = Some(g))
+                .unwrap();
+            assert!(matches!(blocked, Start::Unchanged(_)));
+            assert_eq!(
+                state.status(),
+                UpdateStatus::Unavailable {
+                    reason: OFFLINE_REASON.into(),
+                }
+            );
+            assert_eq!(audited, None);
+            assert!(state.lock().operation.is_none());
+            assert_eq!(state.lock().generation, 0);
+
+            set_offline(&core, false);
+            let retained_revision = core.with_offline_mode(|_, revision| revision);
+            assert_ne!(retained_revision, 0);
+            let Start::Started((g, revision)) = state
+                .begin_online(operation, Some(&core), None, |g| audited = Some(g))
+                .unwrap()
+            else {
+                panic!("expected a new operation after reconnecting");
+            };
+            assert_eq!(audited, Some(g));
+            assert_eq!(revision, retained_revision);
+            assert!(state.active(g));
+            assert_eq!(state.status(), UpdateStatus::Checking);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_interrupts_pending_checks_even_after_a_quick_reconnect() {
+        use std::time::Duration;
+        use tokio::{sync::oneshot, time::timeout};
+
+        let (_dir, core) = test_core();
+        let state = Arc::new(UpdaterState::default());
+        for reconnect in [false, true] {
+            let Start::Started((g, offline_revision)) = state
+                .begin_online(Operation::Check, Some(&core), None, |g| {
+                    Audit::for_core(Some(core.clone()), g, Operation::Check).event(
+                        "info",
+                        "updater.check_started",
+                        json!({}),
+                    );
+                })
+                .unwrap()
+            else {
+                panic!("expected a new check");
+            };
+            let request = RequestGuard {
+                state: Arc::downgrade(&state),
+                g,
+                core: Some(core.clone()),
+                offline_revision,
+            };
+            let audit = Audit::for_core(Some(core.clone()), g, Operation::Check);
+            let (entered, pending_io) = oneshot::channel();
+            let check = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    run_check(&state, &request, &audit, async {
+                        entered.send(()).unwrap();
+                        pending().await
+                    })
+                    .await;
+                }
+            });
+            // The biased select has registered its Offline waiter before this
+            // signal. Only the mode change can wake the stalled check now.
+            pending_io.await.unwrap();
+            assert_eq!(state.status(), UpdateStatus::Checking);
+
+            set_offline(&core, true);
+            if reconnect {
+                // No await on this current-thread runtime: the check can
+                // resume only after both commits, when the mode is online again.
+                set_offline(&core, false);
+            }
+            timeout(Duration::from_secs(1), check)
+                .await
+                .expect("Offline did not interrupt the pending check")
+                .unwrap();
+            assert!(!state.active(g));
+            assert_eq!(
+                state.status(),
+                UpdateStatus::Unavailable {
+                    reason: OFFLINE_REASON.into(),
+                }
+            );
+            let logs = core.logs(20);
+            let records = logs["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["data"]["generation"].as_u64() == Some(g))
+                .collect::<Vec<_>>();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0]["event"], "updater.check_started");
+            assert_eq!(records[1]["event"], "updater.check_finished");
+            assert_eq!(records[1]["level"], "warn");
+            assert_eq!(records[1]["data"]["outcome"], "unavailable");
+            set_offline(&core, false);
+        }
     }
 
     #[test]
