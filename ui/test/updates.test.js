@@ -64,12 +64,13 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   const vm = require('node:vm');
   const fs = require('node:fs');
   const buttons = new Map(), timers = new Map(), statuses = [];
-  let nextTimer = 0, cancels = 0;
+  let nextTimer = 0, cancels = 0, rejectCancel = false;
   function h(tag, props = {}) {
     const el = { ...props, classList: { add() {} }, append() {}, replaceChildren() {},
       addEventListener() {}, removeAttribute(name) { delete this[name]; } };
     if (tag === 'button') buttons.set(props.text, el);
     if (tag === 'progress') buttons.set('progress', el);
+    if (tag === 'p' && props.role === 'status' && !buttons.has('status')) buttons.set('status', el);
     return el;
   }
   const M = {
@@ -79,7 +80,7 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
     pollSystemNow: async () => {}, flashError: assert.fail,
     invoke(command) {
       if (command === 'updater_status') return new Promise(resolve => statuses.push(resolve));
-      if (command === 'updater_cancel') { cancels++; return Promise.resolve(); }
+      if (command === 'updater_cancel') { cancels++; return rejectCancel ? Promise.reject(new Error('Cancel rejected')) : Promise.resolve(); }
       if (command === 'youtube_session_status') return Promise.resolve(null);
       throw new Error(`unexpected command ${command}`);
     },
@@ -126,6 +127,26 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   await settle();
   assert.equal(buttons.get('progress').value, 0);
   assert.equal(buttons.get('Cancel update').hidden, false);
+  rejectCancel = true;
+  const rejected = buttons.get('Cancel update').onclick();
+  await settle();
+  assert.equal(cancels, 2);
+  statuses.shift()({ state: 'downloading', downloaded: 1, content_length: 10 });
+  await rejected;
+  for (let i = 0; i < 125; i++) {
+    tickUpdate();
+    statuses.shift()({ state: 'downloading', downloaded: 2, content_length: 10 });
+    await settle();
+  }
+  tickUpdate();
+  statuses.shift()({ state: 'failed', message: 'Download stalled' });
+  await settle();
+  assert.equal(buttons.get('status').textContent, 'Download stalled');
+  assert.ok(![...timers.values()].some(({ ms }) => ms === 1000));
+  page.unmount();
+  page.mount(h('main'));
+  statuses.shift()({ state: 'downloading', downloaded: 0, content_length: 10 });
+  await settle();
   tickUpdate();
   const pending = statuses.shift();
   page.unmount();

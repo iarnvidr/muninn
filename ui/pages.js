@@ -666,9 +666,11 @@
 
     const updateState = { value: { state: 'idle' } };
     let updateRevision = 0, updateTimer = null, settingsMounted = false, updateCommandPending = false;
+    let updateDiagnostic = '';
     const updateView = () => window.MuninnUpdates.view(updateState.value);
     function beginUpdateAction() {
       clearTimeout(updateTimer);
+      updateDiagnostic = '';
       return ++updateRevision;
     }
     function showUpdate(revision, status) {
@@ -713,6 +715,7 @@
     const updateProgress = h('progress', { max: 100, class: 'update-progress', hidden: true, 'aria-label': 'Update download progress' });
     async function runUpdater(command, initialState, options, onAccepted) {
       if (updateCommandPending) return;
+      const previous = updateState.value;
       const revision = beginUpdateAction();
       updateCommandPending = true;
       showUpdate(revision, initialState);
@@ -726,7 +729,9 @@
       } catch (e) {
         if (revision !== updateRevision) return;
         updateCommandPending = false;
-        updateError(revision, e);
+        updateDiagnostic = M.errText(e);
+        showUpdate(revision, previous);
+        await refreshUpdate(revision);
       }
     }
     const checkUpdate = h('button', { type: 'button', text: 'Check for updates', onclick: async () => {
@@ -758,7 +763,7 @@
     } });
     function renderUpdate() {
       const v = updateView();
-      setText(updateStatus, v.label);
+      setText(updateStatus, [v.label, v.state !== 'failed' && updateDiagnostic].filter(Boolean).join(' '));
       const installed = v.installedVersion || v.currentVersion || M.boot?.version;
       const build = M.boot?.build || {};
       const provenance = build.source_sha

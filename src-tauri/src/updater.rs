@@ -190,6 +190,11 @@ fn latest_pr_build() -> Result<PrBuild, String> {
     Err("No PR build has both passing checks and an unexpired macOS artifact yet.".into())
 }
 
+const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MANIFEST_TIMEOUT_MESSAGE: &str =
+    "Checking the update manifest timed out. Check your connection and try again.";
+const MANIFEST_FAILED: &str = "Could not check the update manifest. Check your connection and try again.";
+
 async fn configured_updater(
     app: &AppHandle,
     previews: bool,
@@ -263,20 +268,6 @@ fn debug_smoke_mode() -> bool {
 fn debug_smoke_mode() -> bool {
     false
 }
-fn error_cause_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    // Keep diagnostics useful but bounded; updater endpoints are the pinned public
-    // feed or the isolated loopback smoke feed, never user-provided URLs in release.
-    for _ in 0..7 {
-        let Some(cause) = source else { break };
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
-}
-
 fn signature_error_reason(error: &tauri_plugin_updater::Error) -> Option<&'static str> {
     use tauri_plugin_updater::Error;
     match error {
@@ -585,11 +576,11 @@ pub async fn updater_check(
                     ),
                 });
             }
-            let update = configured_updater(&app, include_previews.unwrap_or(false), &audit)
-                .await?
-                .check()
+            let updater = configured_updater(&app, include_previews.unwrap_or(false), &audit).await?;
+            let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
                 .await
-                .map_err(|e| format!("updater check failed: {}", error_cause_chain(&e)))?;
+                .map_err(|_| MANIFEST_TIMEOUT_MESSAGE.to_string())?
+                .map_err(|_| MANIFEST_FAILED.to_string())?;
             audit.event("info", "updater.manifest_check_completed", json!({ "update_available": update.is_some() }));
             let Some(update) = update else {
                 return Ok(UpdateStatus::Current {
@@ -694,14 +685,15 @@ pub async fn updater_download(
     );
     tauri::async_runtime::spawn(async move {
         let download = async {
-            let update = configured_updater(&app, include_previews.unwrap_or(false), &audit)
+            let updater = configured_updater(&app, include_previews.unwrap_or(false), &audit)
                 .await
-                .map_err(|e| DownloadError::new(e, "release_discovery_failed"))?
-                .check()
+                .map_err(|_| DownloadError::new("Could not discover an update release.", "release_discovery_failed"))?;
+            let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
                 .await
+                .map_err(|_| DownloadError::new(MANIFEST_TIMEOUT_MESSAGE, "manifest_check_timeout"))?
                 .map_err(|e| {
                     DownloadError::new(
-                        "Could not check the update manifest. Check your connection and try again.",
+                        MANIFEST_FAILED,
                         signature_error_reason(&e).unwrap_or("manifest_check_failed"),
                     )
                 })?
@@ -710,6 +702,7 @@ pub async fn updater_download(
             require_newer(&update)?;
             let version = &update.version;
             let mut last_progress = transport::Progress::default();
+            let mut last_log = tokio::time::Instant::now();
             let bytes = transport::download(
                 &update.download_url,
                 debug_smoke_mode(),
@@ -723,6 +716,14 @@ pub async fn updater_download(
                         }
                     } else if !state.active(g) {
                         return;
+                    }
+                    if let transport::Event::Progress(progress) = event {
+                        if last_log.elapsed() >= std::time::Duration::from_secs(5) {
+                            last_log = tokio::time::Instant::now();
+                            audit.event("info", "updater.download_progress", json!({
+                                "downloaded": progress.downloaded, "content_length": progress.content_length,
+                            }));
+                        }
                     }
                     audit.transport(event);
                 },
