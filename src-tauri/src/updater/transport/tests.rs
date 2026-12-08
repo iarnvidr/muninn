@@ -485,3 +485,25 @@ fn only_https_or_explicit_loopback_smoke_urls_are_allowed() {
         assert_eq!(allowed_url(&url, true), smoke);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn offline_mode_during_retry_backoff_prevents_the_next_request() {
+    let fake = Fake::new([instant(ok(TAG, vec![Step::Disconnect]))]);
+    let offline = std::cell::Cell::new(false);
+    let started = Instant::now();
+    let result = collect_with_offline(
+        &fake,
+        8,
+        IDLE,
+        || offline.get(),
+        |event| {
+            if matches!(event, Event::Retrying { .. }) {
+                offline.set(true);
+            }
+        },
+    )
+    .await;
+    assert_eq!(result, Err(Failure::Offline));
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+}

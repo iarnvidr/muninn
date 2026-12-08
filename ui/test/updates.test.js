@@ -64,12 +64,13 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   const vm = require('node:vm');
   const fs = require('node:fs');
   const buttons = new Map(), timers = new Map(), statuses = [];
-  let nextTimer = 0, cancels = 0, rejectCancel = false;
+  let nextTimer = 0, cancels = 0, rejectCancel = false, finishCheck;
   function h(tag, props = {}) {
     const el = { ...props, classList: { add() {} }, append() {}, replaceChildren() {},
       addEventListener() {}, removeAttribute(name) { delete this[name]; } };
     if (tag === 'button') buttons.set(props.text, el);
     if (tag === 'progress') buttons.set('progress', el);
+    if (props?.id === 'update-channel') buttons.set('channel', el);
     return el;
   }
   const M = {
@@ -78,6 +79,7 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
     settings: {}, api: async () => ({}),
     pollSystemNow: async () => {}, flashError: assert.fail, errText: e => e.message,
     invoke(command) {
+      if (command === 'updater_check') return new Promise(resolve => { finishCheck = resolve; });
       if (command === 'updater_status') return new Promise(resolve => statuses.push(resolve));
       if (command === 'updater_cancel') { cancels++; return rejectCancel ? Promise.reject(new Error('Cancel rejected')) : Promise.resolve(); }
       if (command === 'youtube_session_status') return Promise.resolve(null);
@@ -142,6 +144,26 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   await settle();
   assert.equal(buttons.get('status').textContent, 'Download stalled');
   assert.ok(![...timers.values()].some(({ ms }) => ms === 1000));
+
+  const channel = buttons.get('channel');
+  channel.value = 'preview';
+  const channelChange = channel.onchange();
+  await settle();
+  statuses.shift()({ state: 'failed', error: 'Download stalled' });
+  await channelChange;
+  assert.equal(channel.value, 'stable');
+
+  const checking = buttons.get('Check for updates').onclick();
+  page.unmount();
+  page.mount(h('main'));
+  statuses.shift()({ state: 'idle' });
+  await settle();
+  assert.equal(buttons.get('Check for updates').disabled, true);
+  finishCheck({ state: 'checking' });
+  await settle();
+  statuses.shift()({ state: 'checking' });
+  await checking;
+  assert.equal(buttons.get('Cancel update').hidden, false);
   page.unmount();
   page.mount(h('main'));
   statuses.shift()({ state: 'downloading', downloaded: 0, content_length: 10 });

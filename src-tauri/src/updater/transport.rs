@@ -24,6 +24,7 @@ pub(super) enum Failure {
     TooLarge,
     Allocation,
     Empty,
+    Offline,
 }
 
 impl Failure {
@@ -42,6 +43,7 @@ impl Failure {
             Self::TooLarge => "payload_too_large",
             Self::Allocation => "allocation_failed",
             Self::Empty => "empty_payload",
+            Self::Offline => "offline",
         }
     }
 
@@ -97,6 +99,7 @@ impl fmt::Display for Failure {
             Self::TooLarge => "The update exceeds the download size limit.",
             Self::Allocation => "There is not enough memory to download the update.",
             Self::Empty => "The server returned an empty update download.",
+            Self::Offline => "The update download was stopped because offline mode is enabled.",
         };
         f.write_str(message)
     }
@@ -156,6 +159,7 @@ pub(super) enum Event {
 pub(super) async fn download(
     url: &Url,
     allow_loopback_http: bool,
+    offline: impl Fn() -> bool,
     observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
     if !allowed_url(url, allow_loopback_http) {
@@ -178,10 +182,11 @@ pub(super) async fn download(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| Failure::Request)?;
-    collect(
+    collect_with_offline(
         &Http { fresh, ranged, url },
         MAX_BYTES,
         NO_BYTES_TIMEOUT,
+        offline,
         observe,
     )
     .await
@@ -341,14 +346,28 @@ impl Partial {
     }
 }
 
+#[cfg(test)]
 async fn collect(
     source: &impl Source,
     cap: usize,
     idle: Duration,
+    observe: impl FnMut(Event),
+) -> Result<Vec<u8>, Failure> {
+    collect_with_offline(source, cap, idle, || false, observe).await
+}
+
+async fn collect_with_offline(
+    source: &impl Source,
+    cap: usize,
+    idle: Duration,
+    offline: impl Fn() -> bool,
     mut observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
     let mut partial = Partial::default();
     for attempt in 1..=MAX_ATTEMPTS {
+        if offline() {
+            return Err(Failure::Offline);
+        }
         let resume = partial.resume();
         observe(Event::Attempt {
             attempt,

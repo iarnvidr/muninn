@@ -656,6 +656,7 @@
 
   /* ================================================================== Settings */
 
+  let updateCommandPending = false, mountedUpdater = null, acceptedChannel;
   function settingsPage() {
     const S = { orig:null, inputs:{}, saving:false, revision:0, timer:null };
     const form=h('form',{class:'settings-form',autocomplete:'off'});
@@ -665,7 +666,7 @@
     const signMsg=slot('slot-xl');
 
     const updateState = { value: { state: 'idle' } };
-    let updateRevision = 0, updateTimer = null, settingsMounted = false, updateCommandPending = false;
+    let updateRevision = 0, updateTimer = null, settingsMounted = false;
     let updateDiagnostic = '';
     const updateView = () => window.MuninnUpdates.view(updateState.value);
     function beginUpdateAction() {
@@ -697,7 +698,9 @@
     }
     const updateChannel = h('select', { id: 'update-channel', onchange: async () => {
       const channel = updateChannel.value;
+      updateChannel.value = acceptedChannel;
       await runUpdater('updater_cancel', { state: 'idle' }, undefined, () => {
+        acceptedChannel = updateChannel.value = channel;
         try { localStorage.setItem('muninn.updates.previews', channel); }
         catch (e) { /* preference is still selected for this visit */ }
       });
@@ -708,7 +711,9 @@
       updateChannel.value = M.boot?.build?.channel === 'pr-preview' ? 'pr'
         : ['stable', 'preview', 'pr'].includes(saved) ? saved : 'stable';
     } catch (e) { /* default stable */ }
-    const updateOptions = () => ({ includePreviews: updateChannel.value === 'preview', includePrBuilds: updateChannel.value === 'pr' });
+    acceptedChannel ??= updateChannel.value || 'stable';
+    updateChannel.value = acceptedChannel;
+    const updateOptions = () => ({ includePreviews: acceptedChannel === 'preview', includePrBuilds: acceptedChannel === 'pr' });
     const updateStatus = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' });
     const updateDetails = h('p', { class: 'muted' });
     const updateNotes = h('pre', { class: 'update-notes', hidden: true });
@@ -719,20 +724,23 @@
       const revision = beginUpdateAction();
       updateCommandPending = true;
       showUpdate(revision, initialState);
+      let status, accepted = false, diagnostic = '';
       try {
-        const status = await M.invoke(command, options);
-        if (revision !== updateRevision) return;
+        status = await M.invoke(command, options);
         onAccepted?.();
-        updateCommandPending = false;
-        if (status) showUpdate(revision, status);
-        await refreshUpdate(revision);
+        accepted = true;
       } catch (e) {
-        if (revision !== updateRevision) return;
-        updateCommandPending = false;
-        updateDiagnostic = M.errText(e);
-        showUpdate(revision, previous);
-        await refreshUpdate(revision);
+        diagnostic = M.errText(e);
       }
+      updateCommandPending = false;
+      if (!settingsMounted || revision !== updateRevision) {
+        // A new Settings instance may have read idle before native registered the command.
+        await mountedUpdater?.(diagnostic);
+        return;
+      }
+      updateDiagnostic = diagnostic;
+      showUpdate(revision, accepted ? status || initialState : previous);
+      await refreshUpdate(revision);
     }
     const checkUpdate = h('button', { type: 'button', text: 'Check for updates', onclick: async () => {
       if (!updateView().canCheck || M.offline) return;
@@ -943,14 +951,20 @@
             h('p', { class: 'muted', text: 'Downloads use your saved YouTube login. Open YouTube in Browse to refresh the account used for subscriptions.' }),
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
-        updateCommandPending = false;
         settingsMounted = true;
+        mountedUpdater = async (diagnostic) => {
+          const revision = beginUpdateAction();
+          updateDiagnostic = diagnostic;
+          updateChannel.value = acceptedChannel;
+          renderUpdate();
+          await refreshUpdate(revision);
+        };
         renderUpdate(); renderSetup(); setupPoll.kick(); accountPoll.kick();
         if (inApp) refreshUpdate(beginUpdateAction());
         fetchSettings().then(syncDeveloper).catch(M.flashError);
       },
       unmount() {
-        settingsMounted = false; beginUpdateAction();
+        settingsMounted = false; mountedUpdater = null; beginUpdateAction();
         clearTimeout(S.timer); setupPoll.stop(); accountPoll.stop(); flush();
       },
 

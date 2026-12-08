@@ -193,7 +193,8 @@ fn latest_pr_build() -> Result<PrBuild, String> {
 const MANIFEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MANIFEST_TIMEOUT_MESSAGE: &str =
     "Checking the update manifest timed out. Check your connection and try again.";
-const MANIFEST_FAILED: &str = "Could not check the update manifest. Check your connection and try again.";
+const MANIFEST_FAILED: &str =
+    "Could not check the update manifest. Check your connection and try again.";
 
 async fn configured_updater(
     app: &AppHandle,
@@ -706,6 +707,7 @@ pub async fn updater_download(
             let bytes = transport::download(
                 &update.download_url,
                 debug_smoke_mode(),
+                || offline(&app),
                 |event| {
                     if let transport::Event::Failed { progress, .. } = event {
                         last_progress = progress;
