@@ -210,19 +210,23 @@ return await (async()=>{
         ev(f"(()=>{{const n=document.querySelector('#tabstrip .tab-main[aria-selected=\\\"true\\\"]');n.dispatchEvent(new KeyboardEvent('keydown',{{key:{json.dumps(key)},bubbles:true,cancelable:true}}));return true}})()")
         after=tabstate(); check('plain '+key+' leaves tab state unchanged',after['active']==base['active'] and after['count']==base['count'],after)
     screenshot('key')
-    for shift in (False,True):
+    for key,delta in [('H',-1),('K',-1),('J',1),('L',1)]:
         before=select_and_sync(tabs[0])
         visible=[int(b['id']) for b in before['buttons']]
         index=visible.index(int(before['active']))
-        delta=-1 if shift else 1
         expected=visible[(index+delta)%len(visible)]
-        ev(f"(()=>{{const n=document.querySelector('#tabstrip .tab-main[aria-selected=\\\"true\\\"]');n.dispatchEvent(new KeyboardEvent('keydown',{{key:'Tab',ctrlKey:true,shiftKey:{str(shift).lower()},bubbles:true,cancelable:true}}));return true}})()")
+        ev(f"(()=>{{const n=document.querySelector('#tabstrip .tab-main[aria-selected=\\\"true\\\"]');n.dispatchEvent(new KeyboardEvent('keydown',{{key:{json.dumps(key)},shiftKey:true,bubbles:true,cancelable:true}}));return true}})()")
         deadline=time.monotonic()+5
         while time.monotonic()<deadline:
             after=tabstate()
             if str(after['active'])==str(expected) and str(after['focusedTab'])==str(expected): break
             time.sleep(.05)
-        check('Ctrl'+('Shift+' if shift else '+')+'Tab activates adjacent tab',str(after['active'])==str(expected) and str(after['focusedTab'])==str(expected),{'before':before,'after':after,'expected':expected})
+        check('Shift+'+key+' activates adjacent tab',str(after['active'])==str(expected) and str(after['focusedTab'])==str(expected),{'before':before,'after':after,'expected':expected})
+    for shift in (False,True):
+        before=select_and_sync(tabs[0])
+        ev(f"(()=>{{const n=document.querySelector('#tabstrip .tab-main[aria-selected=\\\"true\\\"]');n.dispatchEvent(new KeyboardEvent('keydown',{{key:'Tab',ctrlKey:true,shiftKey:{str(shift).lower()},bubbles:true,cancelable:true}}));return true}})()")
+        after=tabstate()
+        check('Ctrl+'+('Shift+' if shift else '')+'Tab leaves active tab unchanged',after['active']==before['active'] and after['count']==before['count'],{'before':before,'after':after})
     for op,key in [('search_menu','K'),('address_menu','L')]:
         send({'op':'eval','target':'chrome','js':'return await window.Muninn.activateTab('+str(tabs[0])+');'})
         before=ev('window.Muninn.tabs.list.length')

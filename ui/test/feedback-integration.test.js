@@ -64,9 +64,10 @@ test('player shortcuts on a focused tab pass through the strip without changing 
     toggleFullscreen: () => effects.push('fullscreen'),
     togglePlay: () => effects.push('play'),
     seekBy: value => effects.push(value),
+    toggleTheatre: () => effects.push('theatre'),
   });
   const focused = Object.assign(tabs[1], { tagName: 'BUTTON', type: 'button',
-    closest: selector => selector === '#tabstrip button' ? focused : null });
+    closest: selector => selector === '#tabstrip button.tab-main' ? focused : null });
   focused.focus();
   for (const [key, effect] of [['f', 'fullscreen'], ['j', -10], ['k', 'play'], ['l', 10], [' ', 'play']]) {
     effects.length = 0;
@@ -88,6 +89,17 @@ test('player shortcuts on a focused tab pass through the strip without changing 
   watchHandler(shiftJ);
   assert.equal(M.activated, 3);
   assert.deepEqual(effects, [], 'consumed tab shortcut does not also seek');
+  for (const control of ['tab-group-label', 'tab-close']) {
+    const button = { tagName: 'BUTTON', type: 'button', className: control,
+      closest: selector => selector === '#tabstrip button' ? button : null };
+    for (const key of [' ', 't']) {
+      const ev = { key, target: button, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; } };
+      watchHandler(ev);
+      assert.equal(ev.defaultPrevented, false, `${control} does not intercept ${JSON.stringify(key)}`);
+      assert.deepEqual(effects, [], `${control} dispatches no player action`);
+    }
+  }
   const button = { tagName: 'BUTTON', type: 'button', closest: () => null };
   const space = { key: ' ', target: button, defaultPrevented: false,
     preventDefault() { this.defaultPrevented = true; } };

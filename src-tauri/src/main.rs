@@ -82,10 +82,8 @@ fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         .item(&item("back", "Back", "CmdOrCtrl+[")?)
         .item(&item("forward", "Forward", "CmdOrCtrl+]")?)
         .build()?;
-    let window = SubmenuBuilder::new(app, "Window")
-        .minimize()
-        .close_window()
-        .build()?;
+    // Cmd+W belongs to File → Close Tab, not the predefined Close Window item.
+    let window = SubmenuBuilder::new(app, "Window").minimize().build()?;
     let menu = MenuBuilder::new(app)
         .items(&[&app_menu, &file, &edit, &view, &history, &window])
         .build()?;
