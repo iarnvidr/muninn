@@ -4,7 +4,9 @@ from contextlib import contextmanager
 from http.client import HTTPConnection, IncompleteRead
 from unittest.mock import patch
 
-from smoke_protocol import AUDIT_CAPTURE, app_logs, capture_audit, verify_transfer
+from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audit,
+                            diagnose_transfer_failure, failed_flags, verify_audit, verify_transfer,
+                            wait_install_exit)
 from throttle_server import ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, TRANSFER_PROOF, SmokeServer, TransferPlan, send_paced
 
 HERE=pathlib.Path(__file__).resolve().parent
@@ -103,13 +105,19 @@ class TransportProtocol(unittest.TestCase):
     # The next request is serialized after the resume proof is written.
     self.request(port,'/latest.json')
    self.assertEqual(json.loads(proof.read_text()),{'size':plan.size,'cut':plan.cut,
-                    'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False})
+                    'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False,
+                    'rejection_reason':None})
    self.assertEqual(self.request(port,path,headers)[0].status,409)
-   self.assertTrue(json.loads(proof.read_text())['rejected'])
-   with self.assertRaises(ValueError): verify_transfer(root,plan)
+   self.assertEqual(json.loads(proof.read_text())['rejection_reason'],'extra_request')
+   with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: extra_request$'):
+    verify_transfer(root,plan)
 
  def test_wrong_resume_invalidates_run_and_rejects_fallback(self):
-  for offset_delta,validator,code in [(None,None,409),(1,ETAG,416),(0,'"wrong"',412),(0,None,412)]:
+  private_validator='https://example.invalid/private-validator'
+  for offset_delta,validator,code,reason in [
+   (None,None,409,'missing_resume_range'),(1,ETAG,416,'wrong_resume_offset'),
+   (0,private_validator,412,'wrong_resume_validator'),(0,None,412,'wrong_resume_validator'),
+  ]:
    with self.subTest(offset_delta=offset_delta,validator=validator), self.feed() as (root,port,plan):
     path='/'+ARCHIVE
     self.request(port,path)
@@ -120,19 +128,26 @@ class TransportProtocol(unittest.TestCase):
     proof=json.loads((root/TRANSFER_PROOF).read_text())
     self.assertTrue(proof['rejected']); self.assertFalse(proof['completed'])
     self.assertEqual(proof['resume_requests'],0)
+    self.assertEqual(proof['rejection_reason'],reason)
+    self.assertNotIn(private_validator,json.dumps(proof))
+    with self.assertRaisesRegex(ProtocolError,f'^transfer_rejected: {reason}$'):
+     verify_transfer(root,plan)
 
  def test_bad_initial_request_cannot_be_followed_by_a_fresh_download(self):
   with self.feed() as (root,port,plan):
    path='/'+ARCHIVE
    self.assertEqual(self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})[0].status,400)
    self.assertEqual(self.request(port,path)[0].status,409)
+   self.assertEqual(json.loads((root/TRANSFER_PROOF).read_text())['rejection_reason'],'unexpected_initial_headers')
 
  def test_non_get_archive_request_invalidates_transfer(self):
   with self.feed() as (root,port,_):
    path='/'+ARCHIVE
    self.assertEqual(self.request(port,path,method='HEAD')[0].status,405)
    self.assertEqual(self.request(port,path)[0].status,409)
-   self.assertTrue(json.loads((root/TRANSFER_PROOF).read_text())['rejected'])
+   proof=json.loads((root/TRANSFER_PROOF).read_text())
+   self.assertTrue(proof['rejected'])
+   self.assertEqual(proof['rejection_reason'],'unexpected_method')
 
  def test_duplicate_resume_headers_are_rejected(self):
   for repeated in ('Range','If-Range'):
@@ -154,11 +169,25 @@ class TransportProtocol(unittest.TestCase):
   with self.feed() as (root,port,plan):
    path='/'+ARCHIVE
    self.request(port,path)
-   with patch('throttle_server.send_paced',side_effect=BrokenPipeError):
+   with patch('throttle_server.send_paced',side_effect=BrokenPipeError('private write details')):
     self.assertTrue(self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})[2])
+   self.assertEqual(self.request(port,path)[0].status,409)
    proof=json.loads((root/TRANSFER_PROOF).read_text())
    self.assertEqual(proof['resume_requests'],1)
    self.assertTrue(proof['rejected']); self.assertFalse(proof['completed'])
+   self.assertEqual(proof['rejection_reason'],'socket_write_failed')
+   with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: socket_write_failed$'):
+    verify_transfer(root,plan)
+
+ def test_truncated_archive_file_has_a_distinct_failure_reason(self):
+  with self.feed() as (root,port,plan):
+   path='/'+ARCHIVE
+   self.request(port,path)
+   (root/'new'/ARCHIVE).write_bytes(PAYLOAD[:plan.cut])
+   self.assertTrue(self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})[2])
+   self.request(port,'/latest.json')  # Serialize after the attempted resume.
+   with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: archive_read_failed$'):
+    verify_transfer(root,plan)
 
  def test_tamper_has_distinct_url_without_exercising_cut(self):
   with self.feed() as (root,port,_):
@@ -174,7 +203,100 @@ class TransportProtocol(unittest.TestCase):
    self.assertEqual(proof.read_bytes(),before)
 
 
+class InstallDiagnostics(unittest.TestCase):
+ def fake_process(self, exits_at):
+  self.now=0
+  case=self
+  class Process:
+   def poll(self): return 0 if exits_at is not None and case.now>=exits_at else None
+   def wait(self, timeout):
+    case.assertLessEqual(timeout,1)
+    deadline=case.now+timeout
+    case.now=min(deadline,exits_at) if exits_at is not None else deadline
+    if self.poll() is None: raise subprocess.TimeoutExpired('fixture',timeout)
+    return 0
+  return Process()
+
+ def test_scheduled_rejection_is_observed_while_original_process_is_live(self):
+  proc=self.fake_process(exits_at=None); replies=iter((False,'private error text',True))
+  def probe(deadline):
+   self.assertIsNone(proc.poll())
+   self.assertEqual(deadline,self.now+1)
+   return next(replies)
+  with patch('smoke_protocol.monotonic',side_effect=lambda:self.now):
+   with self.assertRaisesRegex(ProtocolError,'^scheduled_install_rejected$'):
+    wait_install_exit(proc,probe)
+  self.assertEqual(self.now,2)
+
+ def test_bridge_loss_is_inconclusive_and_exit_does_not_need_another_probe(self):
+  for exits_at,late_rejection in ((.5,False),(1.5,False),(.5,True)):
+   with self.subTest(exits_at=exits_at,late_rejection=late_rejection):
+    proc=self.fake_process(exits_at)
+    def probe(deadline):
+     self.assertIsNone(proc.poll())
+     self.now=deadline
+     if late_rejection: return True  # Response arrived only after the original exited.
+     raise RuntimeError('bridge gone')
+    with patch('smoke_protocol.monotonic',side_effect=lambda:self.now):
+     wait_install_exit(proc,probe)
+    self.assertEqual(proc.poll(),0)
+
+ def test_unresponsive_bridge_does_not_extend_original_exit_budget(self):
+  proc=self.fake_process(exits_at=None)
+  def probe(deadline):
+   self.assertLess(self.now,deadline)
+   self.assertLessEqual(deadline,min(self.now+1,120))
+   self.now=deadline
+   raise RuntimeError('bridge timed out')
+  with patch('smoke_protocol.monotonic',side_effect=lambda:self.now):
+   with self.assertRaisesRegex(ProtocolError,'did not restart/exit within 120 seconds'):
+    wait_install_exit(proc,probe)
+  self.assertEqual(self.now,120)
+
+
 class EvidenceProtocol(unittest.TestCase):
+ def test_early_download_failure_reports_rejection_only_when_proof_has_one(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=pathlib.Path(directory); proof=root/TRANSFER_PROOF
+   self.assertIsNone(diagnose_transfer_failure(root))
+   proof.write_text('broken JSON')
+   self.assertIsNone(diagnose_transfer_failure(root))
+   proof.write_text(json.dumps({'rejected':False,'completed':False}))
+   self.assertIsNone(diagnose_transfer_failure(root))
+   proof.write_text(json.dumps({'rejected':True,'completed':False,'rejection_reason':'wrong_resume_offset'}))
+   with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: wrong_resume_offset$'):
+    diagnose_transfer_failure(root)
+
+ def test_transfer_rejection_does_not_echo_unrecognized_proof_data(self):
+  with tempfile.TemporaryDirectory() as directory:
+   root=pathlib.Path(directory); plan=TransferPlan(len(PAYLOAD))
+   (root/TRANSFER_PROOF).write_text(json.dumps({
+    'rejected':True,'rejection_reason':'https://example.invalid/private-validator',
+   }))
+   with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: unknown_rejection$'):
+    verify_transfer(root,plan)
+
+ def test_audit_sequence_diagnostic_is_fixed_and_identifies_first_mismatch(self):
+  with tempfile.TemporaryDirectory() as directory:
+   path=pathlib.Path(directory)/AUDIT_CAPTURE; plan=TransferPlan(len(PAYLOAD)); events=audit_events(plan)
+   events[-1]['data']['private']='https://example.invalid/private-audit'
+   for records,diagnostic in (
+    (events[:-1],'audit_stage_missing: slot 13 expected install.install_completed'),
+    ([*events,events[-1]],'audit_stage_extra: slot 14 observed install.install_completed'),
+    ([*events[:10],events[11],events[10],events[12]],
+     'audit_stage_mismatch: slot 11 expected install.install_started, observed install.verification_succeeded'),
+   ):
+    with self.subTest(diagnostic=diagnostic):
+     write_jsonl(path,records)
+     with self.assertRaises(ProtocolError) as error: verify_audit(path,plan)
+     self.assertEqual(str(error.exception),diagnostic)
+
+ def test_late_flags_report_only_failed_allowlisted_labels(self):
+  flags={'replacement_installed':True,'settings_persisted':False,'tabs_persisted':1,
+         'https://example.invalid/private-status':False}
+  self.assertEqual(failed_flags(flags,('replacement_installed','settings_persisted','tabs_persisted')),
+                   ['settings_persisted','tabs_persisted'])
+
  def test_driver_waits_for_server_post_write_record(self):
   with tempfile.TemporaryDirectory() as directory:
    root=pathlib.Path(directory); plan=TransferPlan(len(PAYLOAD)); path=root/TRANSFER_PROOF
@@ -222,7 +344,10 @@ class EvidenceProtocol(unittest.TestCase):
    self.assertFalse(valid(malformed))
  def test_driver_state_identity_keys_match_native_schema(self):
   driver=(HERE/'driver.py').read_text()
-  schema=(HERE.parent.parent/'src-tauri/src/e2e.rs').read_text()
+  schema_path=HERE.parent.parent/'src-tauri/src/e2e.rs'
+  if schema_path.exists(): schema=schema_path.read_text()
+  else:  # Sparse updater-smoke checkout.
+   schema=subprocess.check_output(['git','show','HEAD:src-tauri/src/e2e.rs'],cwd=HERE,text=True)
   self.assertIn('state["process_id"]',schema)
   self.assertIn("before.get('process_id')",driver)
   self.assertIn("after_state.get('process_id')",driver)
@@ -237,7 +362,8 @@ class EvidenceProtocol(unittest.TestCase):
   self.assertIn('os.replace(tmp,command)',driver)
   self.assertIn('owned_pid=after_pid',driver)
   self.assertIn("if pathlib.Path(observed).resolve()==expected.resolve()",driver)
-  self.assertIn('proc.wait(timeout=120)',driver)
+  self.assertLess(driver.index('wait_install_exit(proc,probe_install_rejection)'),
+                  driver.index('after=wait_bridge(); after_state=native_state()'))
   self.assertNotIn("root/'healthy'/'Muninn.app'",driver)
   self.assertNotIn('has_process_id',driver)
  def test_marker_uses_persistable_youtube_search_and_restart_checked_before_reads(self):
@@ -249,21 +375,61 @@ class EvidenceProtocol(unittest.TestCase):
   settings=source.index("post_settings=api('GET','/api/settings')",healthy)
   self.assertLess(guarded,settings)
   self.assertLess(source.index("if not after_exe",healthy),settings)
- def test_install_schedule_is_valid_javascript_expression(self):
+ def test_install_schedule_and_probe_share_a_boolean_only_rejection_marker(self):
   if not shutil.which('node'): self.skipTest('node is unavailable')
   tree=ast.parse((HERE/'driver.py').read_text())
-  fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='schedule_install')
-  call=next(n for n in ast.walk(fn) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='bridge')
-  expression=ast.literal_eval(call.args[0])
-  with tempfile.TemporaryDirectory() as d:
-   js=pathlib.Path(d)/'schedule.js'
-   js.write_text('async function bridge(){ return await ('+expression+'); }\n')
-   result=subprocess.run(['node','--check',str(js)],capture_output=True)
-   self.assertEqual(result.returncode,0,result.stderr.decode())
+  def expression(name):
+   fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==name)
+   call=next(n for n in ast.walk(fn) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='bridge')
+   return ast.literal_eval(call.args[0])
+  js='\n'.join([
+   'const assert = require("node:assert/strict");',
+   'const window = {}; let pending;',
+   'function setTimeout(fn, delay) { assert.equal(delay, 150); assert.equal(pending, undefined); pending = fn; }',
+   'const Muninn = {invoke(cmd) { assert.equal(cmd, "updater_install"); return Promise.reject("private error"); }};',
+   'async function schedule() { return await ('+expression('schedule_install')+'); }',
+   'async function probe() { return await ('+expression('probe_install_rejection')+'); }',
+   '(async () => {',
+   '  assert.deepEqual(await schedule(), {scheduled: true});',
+   '  assert.equal(await probe(), false);',
+   '  pending();',
+   '  await Promise.resolve(); // Let the rejection handler set the marker.',
+   '  assert.equal(await probe(), true);',
+   '  assert.deepEqual(Object.values(window), [true]);',
+   '})().catch(err => { console.error(err); process.exitCode = 1; });',
+  ])
+  result=subprocess.run(['node','-e',js],capture_output=True)
+  self.assertEqual(result.returncode,0,result.stderr.decode())
  def test_missing_evidence_fails_closed(self):
   with tempfile.TemporaryDirectory() as d:
    result=run(d); self.assertNotEqual(result.returncode,0); self.assertIn(b'FAIL',result.stderr)
    self.assertFalse((pathlib.Path(d)/'public').exists())
+ def test_failed_evidence_has_only_safe_labels_and_no_public_receipt(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d); make_feed(root); plan=TransferPlan(len(PAYLOAD))
+   write_jsonl(root/AUDIT_CAPTURE,audit_events(plan))
+   h={**BASE_H,'replacement_installed':False,'tabs_persisted':False}
+   (root/'healthy-result.json').write_text(json.dumps(h))
+   (root/'tampered-result.json').write_text(json.dumps(BASE_T))
+   proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
+   for transport,diagnostic in (
+    (proof,b'missing or false evidence: replacement_installed, tabs_persisted'),
+    ({**proof,'rejected':True,'rejection_reason':'wrong_resume_validator'},b'transfer_rejected: wrong_resume_validator'),
+    ({**proof,'rejected':True,'rejection_reason':'https://example.invalid/private'},b'transfer_rejected: unknown_rejection'),
+   ):
+    with self.subTest(diagnostic=diagnostic):
+     (root/TRANSFER_PROOF).write_text(json.dumps(transport))
+     result=run(root)
+     self.assertNotEqual(result.returncode,0)
+     self.assertEqual(result.stderr,b'FAIL: invalid updater smoke evidence: '+diagnostic+b'\n')
+     self.assertFalse((root/'public').exists())
+   (root/TRANSFER_PROOF).write_text(json.dumps(proof))
+   (root/AUDIT_CAPTURE).write_bytes(b'{\xff private audit data}\n')
+   result=run(root)
+   self.assertNotEqual(result.returncode,0)
+   self.assertEqual(result.stderr,b'FAIL: invalid updater smoke evidence: audit_invalid_json\n')
+   self.assertFalse((root/'public').exists())
+
  def test_complete_evidence_and_negative_identity_and_reason(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d); h=copy.deepcopy(BASE_H); t=copy.deepcopy(BASE_T)
@@ -272,10 +438,11 @@ class EvidenceProtocol(unittest.TestCase):
    (root/TRANSFER_PROOF).write_text(json.dumps(proof))
    def write():
     (root/'healthy-result.json').write_text(json.dumps(h)); (root/'tampered-result.json').write_text(json.dumps(t))
+   h['private_diagnostic']='https://example.invalid/private'; t['not_allowlisted']=True
    write(); subprocess.run([sys.executable,str(HERE/'verify_evidence.py'),d],check=True)
    emitted=json.loads((root/'public/evidence.json').read_text())
-   self.assertEqual(emitted,{'healthy':{k:v for k,v in h.items() if k!='restart_identity'},
-                             'tampered':{k:v for k,v in t.items() if k!='tamper_status'}})
+   self.assertEqual(emitted,{'healthy':{k:v for k,v in BASE_H.items() if k!='restart_identity'},
+                             'tampered':{k:v for k,v in BASE_T.items() if k!='tamper_status'}})
    for mode, flags in emitted.items():
     self.assertEqual(json.loads((root/f'public/{mode}-result.json').read_text()),flags)
     self.assertTrue(all(value is True for value in flags.values()))

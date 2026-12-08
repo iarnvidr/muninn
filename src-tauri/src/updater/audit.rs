@@ -15,6 +15,14 @@ impl Audit {
         let core = app
             .try_state::<Arc<crate::shell::Shell>>()
             .map(|shell| shell.core.clone());
+        Self::for_core(core, generation, operation)
+    }
+
+    pub(super) fn for_core(
+        core: Option<Arc<muninn_core::Core>>,
+        generation: u64,
+        operation: Operation,
+    ) -> Self {
         Self {
             core,
             generation,

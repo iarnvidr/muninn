@@ -76,11 +76,11 @@ export NO_PROXY="127.0.0.1${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0.0.1${no_proxy
 python3 "$ROOT/build/updater-smoke/throttle_server.py" "$TMP" 0 >"$TMP/http.log" 2>&1 & SERVER=$!
 # Wait for the actual feed endpoint, not an assumed startup delay. Keep the server
 # alive throughout polling and fail with a bounded, credential-free diagnostic.
+# The raw server log stays in the private workspace, even on readiness failure.
 ready=0
 for attempt in {1..50}; do
   if ! kill -0 "$SERVER" 2>/dev/null; then
     echo 'FAIL: updater feed server exited before readiness' >&2
-    tail -n 20 "$TMP/http.log" >&2 || true
     exit 2
   fi
   if [[ -s "$TMP/feed-port.json" ]]; then
@@ -95,7 +95,6 @@ for attempt in {1..50}; do
 done
 if [[ "$ready" != 1 ]]; then
   echo 'FAIL: updater feed did not become ready at loopback endpoint' >&2
-  tail -n 20 "$TMP/http.log" >&2 || true
   exit 2
 fi
 # Desktop Core logs below Tauri's app-data directory in HOME, not MUNINN_DATA_DIR.

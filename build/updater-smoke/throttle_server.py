@@ -16,6 +16,15 @@ MAX_RATE = 300_000
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 DOWNLOAD_HEADROOM = 60
 TRANSFER_PROOF = 'healthy-transfer.json'
+TRANSFER_REASONS = (
+    'unexpected_method', 'extra_request', 'missing_resume_range',
+    'wrong_resume_offset', 'wrong_resume_validator', 'unexpected_initial_headers',
+    'archive_read_failed', 'socket_write_failed',
+)
+
+
+class ArchiveReadError(OSError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -55,8 +64,18 @@ class SmokeServer(http.server.HTTPServer):
         self.phase = 'initial'
         self.initial_requests = 0
         self.resume_requests = 0
-        self.rejected = False
+        self.rejection_reason = None
         super().__init__(address, Handler)
+        self.record()
+
+    @property
+    def rejected(self):
+        return self.rejection_reason is not None
+
+    def invalidate(self, reason):
+        # A later fallback must not overwrite the failure that triggered it.
+        if not self.rejected:
+            self.rejection_reason = reason
         self.record()
 
     def record(self):
@@ -67,6 +86,7 @@ class SmokeServer(http.server.HTTPServer):
             'resume_requests': self.resume_requests,
             'completed': self.phase == 'complete',
             'rejected': self.rejected,
+            'rejection_reason': self.rejection_reason,
         })
 
 
@@ -77,7 +97,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not super().parse_request():
             return False
         if self.path == f'/{ARCHIVE}' and self.command != 'GET':
-            self.reject(405)
+            self.reject(405, 'unexpected_method')
             return False
         return True
 
@@ -115,9 +135,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def reject(self, status):
-        self.server.rejected = True
-        self.server.record()
+    def reject(self, status, reason):
+        self.server.invalidate(reason)
         self.send_error(status)
 
     def serve_healthy(self):
@@ -129,29 +148,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         validators = self.headers.get_all('If-Range', [])
         resumed = server.phase == 'resume'
         if server.rejected or server.phase not in ('initial', 'resume'):
-            self.reject(409)
+            self.reject(409, 'extra_request')
             return
         if resumed:
             if ranges != [f'bytes={plan.cut}-']:
-                self.reject(416 if ranges else 409)
+                if ranges:
+                    self.reject(416, 'wrong_resume_offset')
+                else:
+                    self.reject(409, 'missing_resume_range')
                 return
             if validators != [ETAG]:
-                self.reject(412)
+                self.reject(412, 'wrong_resume_validator')
                 return
             server.resume_requests += 1
             start, stop = plan.cut, plan.size
         else:
             if ranges or validators:
-                self.reject(400)
+                self.reject(400, 'unexpected_initial_headers')
                 return
             server.initial_requests += 1
             start, stop = 0, plan.cut
 
         server.record()
         self.close_connection = True
+        io_reason = 'archive_read_failed'
         try:
             with server.archive.open('rb') as archive:
                 archive.seek(start)
+                io_reason = 'socket_write_failed'
                 self.send_response(206 if resumed else 200)
                 if resumed:
                     self.send_header('Content-Range', f'bytes {start}-{stop - 1}/{plan.size}')
@@ -161,10 +185,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-Length', str(plan.size - start))
                 self.end_headers()
                 send_paced(archive, self.wfile, stop - start, plan.rate)
-        except OSError:
+                io_reason = 'archive_read_failed'  # Closing the input file.
+        except OSError as error:
             # A failed write/read is not the intentional cut or a completed resume.
-            server.rejected = True
-            server.record()
+            server.invalidate('archive_read_failed' if isinstance(error, ArchiveReadError) else io_reason)
             return
         server.phase = 'complete' if resumed else 'resume'
         server.record()
@@ -176,9 +200,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def send_paced(archive, output, remaining, rate):
     chunk_size = max(1, int(rate / 4))
     while remaining:
-        chunk = archive.read(min(remaining, chunk_size))
+        try:
+            chunk = archive.read(min(remaining, chunk_size))
+        except OSError as error:
+            raise ArchiveReadError from error
         if not chunk:
-            raise OSError('signed fixture shortened while serving')
+            raise ArchiveReadError
         # Wait before each write, including the final (possibly short) chunk.
         time.sleep(len(chunk) / rate)
         if output.write(chunk) != len(chunk):

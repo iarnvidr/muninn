@@ -1,7 +1,7 @@
 //! Bounded transport for the *unverified* updater archive. Only the caller can verify it.
 use bytes::Bytes;
 use reqwest::{header as h, StatusCode};
-use std::{error::Error, fmt, future::Future, time::Duration};
+use std::{error::Error, fmt, future::Future, pin::Pin, time::Duration};
 use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
 
@@ -169,7 +169,8 @@ pub(super) async fn download(
     url: &Url,
     allow_loopback_http: bool,
     blocked: impl Fn() -> Option<Failure> + Send + Sync + 'static,
-    observe: impl FnMut(Event),
+    offline: impl Future<Output = ()>,
+    observe: impl FnMut(Event) -> Result<(), Failure>,
 ) -> Result<Vec<u8>, Failure> {
     if !allowed_url(url, allow_loopback_http) {
         return Err(Failure::Url);
@@ -209,6 +210,7 @@ pub(super) async fn download(
         MAX_BYTES,
         NO_BYTES_TIMEOUT,
         || blocked(),
+        offline,
         observe,
     )
     .await
@@ -402,9 +404,13 @@ async fn collect(
     source: &impl Source,
     cap: usize,
     idle: Duration,
-    observe: impl FnMut(Event),
+    mut observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
-    collect_guarded(source, cap, idle, || None, observe).await
+    collect_guarded(source, cap, idle, || None, std::future::pending(), |event| {
+        observe(event);
+        Ok(())
+    })
+    .await
 }
 
 async fn collect_guarded(
@@ -412,8 +418,10 @@ async fn collect_guarded(
     cap: usize,
     idle: Duration,
     blocked: impl Fn() -> Option<Failure>,
-    mut observe: impl FnMut(Event),
+    offline: impl Future<Output = ()>,
+    mut observe: impl FnMut(Event) -> Result<(), Failure>,
 ) -> Result<Vec<u8>, Failure> {
+    tokio::pin!(offline);
     let mut partial = Partial::default();
     for attempt in 1..=MAX_ATTEMPTS {
         if let Some(failure) = blocked() {
@@ -424,7 +432,7 @@ async fn collect_guarded(
             attempt,
             range_requested: resume.is_some(),
             progress: partial.progress(),
-        });
+        })?;
         // A state/audit observer can take time, so recheck at the actual send
         // boundary, not just before publishing the attempt.
         if let Some(failure) = blocked() {
@@ -437,11 +445,20 @@ async fn collect_guarded(
             cap,
             idle,
             attempt,
+            offline.as_mut(),
             &mut observe,
         )
         .await
         {
-            Ok(()) => return Ok(partial.bytes),
+            Ok(()) => {
+                // EOF can race a mode change after the last watch poll. The
+                // caller still gates completion and verification separately.
+                if let Some(failure) = blocked() {
+                    return Err(failure);
+                }
+                return Ok(partial.bytes);
+            }
+            Err(failure @ (Failure::Offline | Failure::Cancelled)) => return Err(failure),
             Err(failure) => failure,
         };
         let progress = partial.progress();
@@ -449,7 +466,7 @@ async fn collect_guarded(
             attempt,
             failure,
             progress,
-        });
+        })?;
         if attempt == MAX_ATTEMPTS || !failure.retryable() {
             return Err(failure);
         }
@@ -468,10 +485,27 @@ async fn collect_guarded(
             failure,
             progress,
             retain_partial,
-        });
-        sleep(delay).await;
+        })?;
+        tokio::select! {
+            biased;
+            _ = &mut offline => return Err(Failure::Offline),
+            _ = sleep(delay) => {},
+        }
     }
     unreachable!("at least one attempt and the last attempt always returns")
+}
+
+// Check the revision at each I/O boundary, not just once per poll of the
+// overall transfer: multiple body chunks can be ready in the same poll.
+async fn until_offline<T>(
+    offline: Pin<&mut impl Future<Output = ()>>,
+    work: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    tokio::select! {
+        biased;
+        _ = offline => Err(Failure::Offline),
+        result = work => result,
+    }
 }
 
 // A single absolute deadline spans send/redirects/headers and the first body byte.
@@ -500,7 +534,8 @@ async fn transfer(
     cap: usize,
     idle: Duration,
     attempt: u8,
-    observe: &mut impl FnMut(Event),
+    mut offline: Pin<&mut impl Future<Output = ()>>,
+    observe: &mut impl FnMut(Event) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let mut deadline = Instant::now() + idle;
     let Response {
@@ -508,7 +543,7 @@ async fn transfer(
         url,
         headers,
         mut body,
-    } = before(deadline, source.get(resume)).await?;
+    } = until_offline(offline.as_mut(), before(deadline, source.get(resume))).await?;
     if resume.is_some()
         && (status.is_redirection()
             || matches!(
@@ -594,9 +629,9 @@ async fn transfer(
         attempt,
         mode,
         progress: partial.progress(),
-    });
+    })?;
 
-    while let Some(chunk) = before(deadline, body.next()).await? {
+    while let Some(chunk) = until_offline(offline.as_mut(), before(deadline, body.next())).await? {
         if !chunk.is_empty() {
             deadline = Instant::now() + idle;
             if response_end.is_some_and(|end| chunk.len() as u64 > end - partial.bytes.len() as u64)
@@ -609,7 +644,7 @@ async fn transfer(
                 });
             }
             partial.append(&chunk, cap)?;
-            observe(Event::Progress(partial.progress()));
+            observe(Event::Progress(partial.progress()))?;
         }
         // Keep cancellation/other tasks responsive even if a body is always ready.
         tokio::task::consume_budget().await;

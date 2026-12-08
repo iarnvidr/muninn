@@ -91,7 +91,9 @@ pub struct Core {
     pub youtube_cookie_reader: RwLock<Option<crate::youtube_session::CookieReader>>,
     pub(crate) account: RwLock<crate::account::Account>,
     pub(crate) offline_paused: Mutex<HashSet<String>>,
-    pub(crate) offline_revision: Mutex<u64>,
+    // Settings-commit gate and retained (offline, revision) snapshot. Publish
+    // changes only via apply_settings, after persisting them.
+    pub(crate) offline_mode: Mutex<tokio::sync::watch::Sender<(bool, u64)>>,
     pub(crate) catalog_running: Mutex<HashSet<String>>,
     pub(crate) local_playbacks: Mutex<crate::local_playback::LocalPlaybacks>,
     pub(crate) local_playback_gate: Mutex<()>,
@@ -152,6 +154,7 @@ impl Core {
         paths.create_all()?;
         let token = load_or_create_token(&paths.data_dir.join("token"))?;
         let video = VideoDb::open(&paths.db_dir.join("video.sqlite"))?;
+        let offline = video.settings().offline_mode;
         let content = ContentCache::open(&paths.db_dir.join("content.sqlite"))?;
         let browsing = BrowsingState::open(&paths.db_dir.join("browsing.sqlite"))?;
         if let Some(dir) = &config.bundled_bin {
@@ -166,7 +169,7 @@ impl Core {
             youtube_cookie_reader: RwLock::new(config.youtube_cookie_reader),
             account: RwLock::new(Default::default()),
             offline_paused: Mutex::new(HashSet::new()),
-            offline_revision: Mutex::new(0),
+            offline_mode: Mutex::new(tokio::sync::watch::channel((offline, 0)).0),
             channel_lock: Mutex::new(()),
             catalog_running: Mutex::new(HashSet::new()),
             local_playbacks: Mutex::new(Default::default()),

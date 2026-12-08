@@ -548,8 +548,12 @@ async fn offline_flipped_before_redirect_follow_returns_offline_without_followin
     });
     let url = Url::parse(&format!("http://{address}/archive")).unwrap();
     let blocked = move || offline.load(Ordering::SeqCst).then_some(Failure::Offline);
-    let result = tokio::time::timeout(Duration::from_secs(15), download(&url, true, blocked, |_| {}))
-        .await;
+    // Leave the wake signal pending so the reqwest redirect guard must stop it.
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        download(&url, true, blocked, pending(), |_| Ok(())),
+    )
+    .await;
     // Keep the listening socket alive until reqwest has returned. An erroneous
     // follow either times out waiting for a response or leaves a queued connection.
     let listener = server.join().unwrap();
@@ -577,25 +581,274 @@ fn only_https_or_explicit_loopback_smoke_urls_are_allowed() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn offline_mode_during_retry_backoff_prevents_the_next_request() {
-    let fake = Fake::new([instant(ok(TAG, vec![Step::Disconnect]))]);
-    let offline = std::cell::Cell::new(false);
+// Let the collector reach the pending phase before the signal fires. The
+// result must arrive before even the shortest retry delay (2 s), and must
+// not produce an archive, another request, or an attempt failure on the way out.
+async fn interrupted_by_offline(fake: &Fake) -> Vec<Event> {
+    let (mode, mut signal) = tokio::sync::watch::channel(false);
+    let mut events = Vec::new();
     let started = Instant::now();
+    let commit = tokio::spawn({
+        let mode = mode.clone();
+        async move {
+            sleep(Duration::from_secs(1)).await;
+            mode.send_replace(true);
+        }
+    });
+    let download = collect_guarded(
+        fake,
+        8,
+        IDLE,
+        || (*mode.borrow()).then_some(Failure::Offline),
+        async {
+            let _ = signal.wait_for(|&offline| offline).await;
+        },
+        |event| {
+            events.push(event);
+            Ok(())
+        },
+    );
+    let result = timeout_at(started + Duration::from_secs(2), download)
+        .await
+        .expect("Offline did not interrupt the pending download");
+    assert_eq!(result, Err(Failure::Offline));
+    commit.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    events
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_mode_interrupts_pending_headers() {
+    let fake = Fake::new([(
+        Duration::from_secs(9),
+        ok(TAG, vec![Step::Chunk(b"late!")]),
+    )]);
+    let events = interrupted_by_offline(&fake).await;
+    assert!(matches!(events.as_slice(), [Event::Attempt { .. }]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_mode_interrupts_a_stalled_body_after_progress() {
+    let fake = Fake::new([instant(ok(TAG, vec![Step::Chunk(b"a"), Step::Stall]))]);
+    let events = interrupted_by_offline(&fake).await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::Attempt { .. },
+            Event::Response { .. },
+            Event::Progress(Progress { downloaded: 1, .. }),
+        ]
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn offline_mode_interrupts_a_pending_retry_delay() {
+    let fake = Fake::new([instant(ok(TAG, vec![Step::Disconnect]))]);
+    let events = interrupted_by_offline(&fake).await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::Attempt { .. },
+            Event::Response { .. },
+            Event::Failed {
+                failure: Failure::Network,
+                ..
+            },
+            Event::Retrying { delay, .. },
+        ] if *delay == Duration::from_secs(2)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_does_not_revive_a_download_or_allow_stale_audit() {
+    use super::super::{
+        run_download, Audit, DownloadError, Operation, RequestGuard, Start, UpdateStatus,
+        UpdaterState, OFFLINE_REASON,
+    };
+    use muninn_core::{Core, CoreConfig};
+    use serde_json::json;
+    use Step::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(CoreConfig {
+        data_dir: dir.path().to_path_buf(),
+        tool_dirs: Some(vec![]),
+        spawn_workers: false,
+        ..CoreConfig::default()
+    })
+    .unwrap();
+    let state = Arc::new(UpdaterState::default());
+    let start = || {
+        let revision = core.with_offline_mode(|offline, revision| {
+            assert!(!offline);
+            revision
+        });
+        let Start::Started(g) = state.begin(Operation::Download, None, |_| {}).unwrap() else {
+            panic!("expected a new download");
+        };
+        RequestGuard {
+            state: Arc::downgrade(&state),
+            g,
+            core: Some(core.clone()),
+            offline_revision: revision,
+        }
+    };
+    let request = start();
+    let audit = Audit::for_core(Some(core.clone()), request.g, Operation::Download);
+    // Wait long enough to make progress auditable. The rest of the valid
+    // response is immediately readable: no stall, EOF error, or backoff.
+    let fake = Fake::new([instant(ok(
+        TAG,
+        vec![Delay(6, b"a"), Chunk(b"bc"), Chunk(b"de")],
+    ))]);
+    let started = Instant::now();
+    let mut last_log = started;
+    let mut events = Vec::new();
+    run_download(&state, &request, &audit, async {
+        let result = collect_guarded(
+            &fake,
+            8,
+            IDLE,
+            || request.block(),
+            request.wait_offline(),
+            |event| {
+                events.push(event);
+                request.archive_event(&audit, "2.0.0", &mut last_log, event)?;
+                if let Event::Progress(progress) = event {
+                    assert_eq!(progress.downloaded, 1);
+                    let before = UpdateStatus::Downloading {
+                        version: "2.0.0".into(),
+                        downloaded: 1,
+                        content_length: Some(5),
+                    };
+                    assert_eq!(state.status(), before);
+                    let mut settings = core.video.settings();
+                    settings.offline_mode = true;
+                    core.apply_settings(&settings).unwrap();
+                    settings.offline_mode = false;
+                    core.apply_settings(&settings).unwrap();
+
+                    // Model an observer already in flight when Offline committed.
+                    // The old generation is still active and the Core is online
+                    // again, but its revision no longer permits publication.
+                    assert!(state.active(request.g));
+                    let progress = Progress {
+                        downloaded: 3,
+                        content_length: Some(5),
+                    };
+                    let stale_retry = Event::Retrying {
+                        attempt: 1,
+                        max_attempts: 4,
+                        delay: Duration::from_secs(2),
+                        failure: Failure::Network,
+                        progress,
+                        retain_partial: true,
+                    };
+                    // A stale progress event would also qualify for an audit.
+                    let mut stale_log = started;
+                    for event in [Event::Progress(progress), stale_retry] {
+                        assert_eq!(
+                            request.archive_event(&audit, "2.0.0", &mut stale_log, event),
+                            Err(Failure::Offline),
+                        );
+                    }
+                    assert_eq!(
+                        request.publish_verification(&audit, &Ok(())),
+                        Err(Failure::Offline),
+                    );
+                    assert_eq!(state.status(), before);
+                }
+                Ok(())
+            },
+        )
+        .await;
+        let failure = result.expect_err("no archive may reach verification");
+        assert_eq!(failure, Failure::Offline);
+        Err(DownloadError::blocked(failure))
+    })
+    .await;
+
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::Attempt { .. },
+            Event::Response { .. },
+            Event::Progress(_)
+        ]
+    ));
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        state.status(),
+        UpdateStatus::Failed {
+            message: OFFLINE_REASON.into(),
+            reason: Some("offline".into()),
+        }
+    );
+    assert!(state.lock().ready.is_none());
+    let logs = core.logs(20);
+    let records = logs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["data"]["generation"].as_u64() == Some(request.g))
+        .collect::<Vec<_>>();
+    let names = records
+        .iter()
+        .map(|entry| entry["event"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "updater.download_attempt",
+            "updater.download_response",
+            "updater.download_progress",
+            "updater.download_failed",
+        ]
+    );
+    assert_eq!(records.last().unwrap()["data"]["reason"], json!("offline"));
+
+    let fresh = start();
+    assert_ne!(fresh.g, request.g);
+    assert_eq!(fresh.block(), None);
+    assert_eq!(request.block(), Some(Failure::Cancelled));
+    assert_eq!(state.status(), UpdateStatus::Checking);
+}
+
+#[tokio::test]
+async fn rejected_progress_aborts_without_an_attempt_failure_or_retry() {
+    for failure in [Failure::Offline, Failure::Cancelled] {
+        let fake = Fake::new([instant(ok(TAG, vec![Step::Chunk(b"whole")]))]);
+        let result = collect_guarded(&fake, 8, IDLE, || None, pending(), |event| match event {
+            Event::Attempt { .. } | Event::Response { .. } => Ok(()),
+            Event::Progress(_) => Err(failure),
+            _ => panic!("a blocked publication is not a failed transfer attempt"),
+        })
+        .await;
+        assert_eq!(result, Err(failure));
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn completed_body_is_not_returned_when_the_request_guard_is_blocked() {
+    let fake = Fake::new([instant(ok(TAG, vec![Step::Chunk(b"whole")]))]);
+    let blocked = std::cell::Cell::new(None);
     let result = collect_guarded(
         &fake,
         8,
         IDLE,
-        || offline.get().then_some(Failure::Offline),
+        || blocked.get(),
+        pending(),
         |event| {
-            if matches!(event, Event::Retrying { .. }) {
-                offline.set(true);
+            if matches!(event, Event::Progress(_)) {
+                blocked.set(Some(Failure::Offline));
             }
+            Ok(())
         },
     )
     .await;
     assert_eq!(result, Err(Failure::Offline));
-    assert_eq!(started.elapsed(), Duration::from_secs(2));
     assert_eq!(fake.calls.lock().unwrap().len(), 1);
 }
 
@@ -609,10 +862,12 @@ async fn request_boundary_rechecks_after_attempt_observers() {
             8,
             IDLE,
             || blocked.get(),
+            pending(),
             |event| {
                 if matches!(event, Event::Attempt { .. }) {
                     blocked.set(Some(failure));
                 }
+                Ok(())
             },
         )
         .await;

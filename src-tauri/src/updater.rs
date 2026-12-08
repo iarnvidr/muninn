@@ -6,6 +6,7 @@ mod transport;
 use audit::Audit;
 use serde::Serialize;
 use serde_json::json;
+use std::future::{pending, Future};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -155,10 +156,10 @@ async fn configured_updater(
     let smoke_mode = debug_smoke_mode();
     let smoke_current = smoke_mode.then(current_version);
     if !smoke_mode {
-        request.event(audit, "updater.listing_started", json!({}));
+        request.event(audit, "updater.listing_started", json!({}))?;
         let github = discovery::Github::new(request)?;
         let endpoint = github.release_endpoint(previews).await?;
-        request.event(audit, "updater.listing_completed", json!({}));
+        request.event(audit, "updater.listing_completed", json!({}))?;
         let url = url::Url::parse(&endpoint).map_err(|_| manifest_error())?;
         builder = builder.endpoints(vec![url]).map_err(|_| manifest_error())?;
     }
@@ -202,7 +203,7 @@ async fn check_manifest(
     audit: &Audit,
 ) -> Result<Option<Update>, DownloadError> {
     let updater = configured_updater(app, previews, request, audit).await?;
-    request.event(audit, "updater.manifest_check_started", json!({}));
+    request.event(audit, "updater.manifest_check_started", json!({}))?;
     // Tauri gets exactly one (pinned or debug loopback) endpoint; the configured
     // client guards every redirect and disables automatic retries.
     request.ensure_online()?;
@@ -220,15 +221,34 @@ async fn check_manifest(
         audit,
         "updater.manifest_check_completed",
         json!({ "update_available": update.is_some() }),
-    );
+    )?;
     Ok(update)
 }
 
 #[cfg(debug_assertions)]
 fn debug_smoke_mode() -> bool {
-    std::env::args().any(|a| a == "--updater-smoke")
-        && std::env::var_os("MUNINN_NATIVE_UI_SMOKE").is_some()
+    updater_smoke_launch(
+        std::env::var_os("MUNINN_NATIVE_UI_SMOKE").as_deref(),
+        std::env::args_os(),
+    )
 }
+
+#[cfg(debug_assertions)]
+fn updater_smoke_launch(
+    enabled: Option<&std::ffi::OsStr>,
+    argv: impl Iterator<Item = std::ffi::OsString>,
+) -> bool {
+    if enabled != Some(std::ffi::OsStr::new("1")) {
+        return false;
+    }
+    let (mut native, mut updater) = (false, false);
+    for arg in argv.skip(1) {
+        native |= arg == "--native-ui-smoke";
+        updater |= arg == "--updater-smoke";
+    }
+    native && updater
+}
+
 #[cfg(not(debug_assertions))]
 fn debug_smoke_mode() -> bool {
     false
@@ -555,34 +575,87 @@ struct RequestGuard {
 }
 
 impl RequestGuard {
-    fn block(&self) -> Option<transport::Failure> {
-        let Some(state) = self.state.upgrade() else {
-            return Some(transport::Failure::Cancelled);
-        };
-        let lifecycle = state.lock();
+    // Lifecycle first, settings gate second, as in install and final publication.
+    // Authorize a publication and write its audit in the same critical section:
+    // neither Cancel nor an Offline commit can overtake an accepted event.
+    fn with_online<T>(
+        &self,
+        apply: impl FnOnce(&mut Lifecycle) -> T,
+    ) -> Result<T, transport::Failure> {
+        use transport::Failure;
+        let state = self.state.upgrade().ok_or(Failure::Cancelled)?;
+        let mut lifecycle = state.lock();
         if !lifecycle.active(self.g) {
-            Some(transport::Failure::Cancelled)
-        } else if with_offline_mode(self.core.as_deref(), |offline, revision| {
-            offline || revision != self.offline_revision
-        }) {
-            Some(transport::Failure::Offline)
-        } else {
-            None
+            return Err(Failure::Cancelled);
         }
+        with_offline_mode(self.core.as_deref(), |offline, revision| {
+            if offline || revision != self.offline_revision {
+                Err(Failure::Offline)
+            } else {
+                Ok(apply(&mut lifecycle))
+            }
+        })
+    }
+
+    fn block(&self) -> Option<transport::Failure> {
+        self.with_online(|_| ()).err()
     }
 
     fn ensure_online(&self) -> Result<(), DownloadError> {
-        match self.block() {
-            Some(transport::Failure::Offline) => Err(DownloadError::new(OFFLINE_REASON, "offline")),
-            Some(_) => Err(DownloadError::new("Update operation cancelled.", "cancelled")),
-            None => Ok(()),
-        }
+        self.with_online(|_| ()).map_err(DownloadError::blocked)
     }
 
-    fn event(&self, audit: &Audit, name: &str, data: serde_json::Value) -> bool {
-        self.state.upgrade().is_some_and(|state| {
-            state.with_active(self.g, |_| audit.event("info", name, data))
+    fn event(
+        &self,
+        audit: &Audit,
+        name: &str,
+        data: serde_json::Value,
+    ) -> Result<(), DownloadError> {
+        self.with_online(|_| audit.event("info", name, data))
+            .map_err(DownloadError::blocked)
+    }
+
+    fn publish_verification(
+        &self,
+        audit: &Audit,
+        result: &Result<(), DownloadError>,
+    ) -> Result<(), transport::Failure> {
+        self.with_online(|_| audit.verification(result))
+    }
+
+    fn archive_event(
+        &self,
+        audit: &Audit,
+        version: &str,
+        last_log: &mut tokio::time::Instant,
+        event: transport::Event,
+    ) -> Result<(), transport::Failure> {
+        self.with_online(|s| {
+            if let Some(status) = download_status(version, event) {
+                s.status = status;
+            }
+            if let transport::Event::Progress(progress) = event {
+                if last_log.elapsed() >= std::time::Duration::from_secs(5) {
+                    *last_log = tokio::time::Instant::now();
+                    audit.event(
+                        "info",
+                        "updater.download_progress",
+                        json!({
+                            "downloaded": progress.downloaded,
+                            "content_length": progress.content_length,
+                        }),
+                    );
+                }
+            }
+            audit.transport(event);
         })
+    }
+
+    async fn wait_offline(&self) {
+        match &self.core {
+            Some(core) => core.wait_for_offline_transition(self.offline_revision).await,
+            None => pending().await,
+        }
     }
 }
 
@@ -702,6 +775,17 @@ impl DownloadError {
         }
     }
 
+    fn offline() -> Self {
+        Self::new(OFFLINE_REASON, "offline")
+    }
+
+    fn blocked(failure: transport::Failure) -> Self {
+        match failure {
+            transport::Failure::Offline => Self::offline(),
+            _ => Self::new("Update operation cancelled.", "cancelled"),
+        }
+    }
+
     fn status(self) -> UpdateStatus {
         UpdateStatus::Failed {
             message: self.message,
@@ -760,11 +844,13 @@ pub async fn updater_download(
     let audit = Audit::new(&app, g, operation);
     tauri::async_runtime::spawn(async move {
         let download = async {
-            let update = check_manifest(&app, previews, &request, &audit)
-                .await?
-                .ok_or_else(|| DownloadError::new("No valid update is available.", "no_update"))?;
+            let update = tokio::select! {
+                biased;
+                _ = request.wait_offline() => return Err(DownloadError::offline()),
+                result = check_manifest(&app, previews, &request, &audit) => result?,
+            }
+            .ok_or_else(|| DownloadError::new("No valid update is available.", "no_update"))?;
             require_newer(&update)?;
-            let version = &update.version;
             let mut last_progress = transport::Progress::default();
             let mut last_log = tokio::time::Instant::now();
             let archive_request = request.clone();
@@ -772,64 +858,63 @@ pub async fn updater_download(
                 &update.download_url,
                 debug_smoke_mode(),
                 move || archive_request.block(),
+                request.wait_offline(),
                 |event| {
+                    request.archive_event(&audit, &update.version, &mut last_log, event)?;
                     if let transport::Event::Failed { progress, .. } = event {
                         last_progress = progress;
                     }
-                    state.with_active(g, |s| {
-                        if let Some(status) = download_status(version, event) {
-                            s.status = status;
-                        }
-                        if let transport::Event::Progress(progress) = event {
-                            if last_log.elapsed() >= std::time::Duration::from_secs(5) {
-                                last_log = tokio::time::Instant::now();
-                                audit.event("info", "updater.download_progress", json!({
-                                    "downloaded": progress.downloaded, "content_length": progress.content_length,
-                                }));
-                            }
-                        }
-                        audit.transport(event);
-                    });
+                    Ok(())
                 },
             )
             .await
             .map_err(|failure| DownloadError::new(failure.message(last_progress), failure.code()))?;
-            Ok::<_, DownloadError>((update, bytes))
+            Ok((update, bytes))
         };
-        let result = tokio::select! {
-            biased;
-            _ = state.wait_cancelled(g) => return,
-            result = download => result,
-        };
-        let result = result.and_then(|(update, bytes)| {
-            request.ensure_online()?;
-            if !request.event(
-                &audit,
-                "updater.download_completed",
-                json!({ "downloaded": bytes.len() }),
-            ) {
-                return Err(DownloadError::new("Update operation cancelled.", "cancelled"));
-            }
-            // Verification can be expensive. Do not hold the lifecycle lock or
-            // block an Offline settings write while computing the signature.
-            let result = verify_payload(&update, &bytes);
-            state.with_active(g, |_| audit.verification(&result));
-            result.map(|()| VerifiedArchive { update, bytes })
-        });
-        state.finish(g, |s| {
-            // The final Offline read and the Ready assignment are ordered with
-            // Core::apply_settings. Do not publish bytes if Offline won the race.
-            let result = with_offline_mode(request.core.as_deref(), |offline, revision| {
-                let archive = if offline || revision != request.offline_revision {
-                    return Err(DownloadError::new(OFFLINE_REASON, "offline"));
-                } else {
-                    result?
-                };
-                s.ready = Some(archive);
-                Ok(())
-            });
+        run_download(&state, &request, &audit, download).await;
+    });
+    Ok(UpdateStatus::Checking)
+}
+
+async fn run_download(
+    state: &UpdaterState,
+    request: &RequestGuard,
+    audit: &Audit,
+    download: impl Future<Output = Result<(Update, Vec<u8>), DownloadError>>,
+) {
+    let g = request.g;
+    let result = tokio::select! {
+        biased;
+        _ = state.wait_cancelled(g) => return,
+        result = download => result,
+    };
+    let result = result.and_then(|(update, bytes)| {
+        request.event(
+            audit,
+            "updater.download_completed",
+            json!({ "downloaded": bytes.len() }),
+        )?;
+        // Verification can be expensive. Do not hold either lock during it.
+        let result = verify_payload(&update, &bytes);
+        request
+            .publish_verification(audit, &result)
+            .map_err(DownloadError::blocked)?;
+        result.map(|()| VerifiedArchive { update, bytes })
+    });
+    state.finish(g, |s| {
+        // Do not publish bytes if Offline won the race. If Ready won the race,
+        // later Offline transitions still leave the verified archive pending.
+        with_offline_mode(request.core.as_deref(), |offline, revision| {
+            let result = if offline || revision != request.offline_revision {
+                Err(DownloadError::offline())
+            } else {
+                result
+            };
             match result {
-                Ok(()) => audit.event("info", "updater.ready_to_install", json!({})),
+                Ok(archive) => {
+                    s.ready = Some(archive);
+                    audit.event("info", "updater.ready_to_install", json!({}));
+                }
                 Err(error) => {
                     audit.event(
                         "warn",
@@ -841,7 +926,6 @@ pub async fn updater_download(
             }
         });
     });
-    Ok(UpdateStatus::Checking)
 }
 
 fn download_status(version: &str, event: transport::Event) -> Option<UpdateStatus> {
@@ -1222,6 +1306,28 @@ mod tests {
             std::cmp::Ordering::Greater
         );
     }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn updater_smoke_requires_the_exact_opt_in_and_both_flags() {
+        use std::ffi::{OsStr, OsString};
+
+        let native = "--native-ui-smoke";
+        let updater = "--updater-smoke";
+        let launch = |enabled: Option<&str>, argv: &[&str]| {
+            updater_smoke_launch(
+                enabled.map(OsStr::new),
+                argv.iter().copied().map(OsString::from),
+            )
+        };
+        for enabled in [None, Some(""), Some("0"), Some("true")] {
+            assert!(!launch(enabled, &["muninn", native, updater]));
+        }
+        for argv in [["muninn", native], ["muninn", updater], [native, updater]] {
+            assert!(!launch(Some("1"), &argv));
+        }
+        assert!(launch(Some("1"), &["muninn", updater, native]));
+    }
+
     #[test]
     fn prereleases_are_gated_by_smoke_policy() {
         assert_ne!(

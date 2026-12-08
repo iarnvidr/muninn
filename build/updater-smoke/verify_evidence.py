@@ -4,12 +4,9 @@ import json
 from pathlib import Path
 import sys
 
-from smoke_protocol import AUDIT_CAPTURE, healthy_plan, require, verify_audit, verify_transfer
+from smoke_protocol import (AUDIT_CAPTURE, HEALTHY_FLAGS, ProtocolError, failed_flags,
+                            healthy_plan, require, verify_audit, verify_transfer)
 
-HEALTHY_FLAGS = (
-    'download_over_two_minutes', 'replacement_installed', 'restart_observed',
-    'restart_process_exited', 'settings_persisted', 'tabs_persisted',
-)
 TAMPER_FLAGS = ('native_app', 'tamper_rejected', 'old_version_retained', 'app_usable')
 
 
@@ -20,8 +17,8 @@ def load_result(root, mode):
 
 
 def true_flags(result, keys):
-    for key in keys:
-        require(result.get(key) is True, f'missing or false evidence: {key}')
+    failed = failed_flags(result, keys)
+    require(not failed, 'missing or false evidence: ' + ', '.join(failed))
     return {key: True for key in keys}
 
 
@@ -52,8 +49,10 @@ def validate(root):
 def main(root):
     try:
         evidence = validate(root)
-    except (OSError, ValueError, TypeError) as error:
+    except ProtocolError as error:
         raise SystemExit(f'FAIL: invalid updater smoke evidence: {error}') from None
+    except (OSError, ValueError, TypeError):
+        raise SystemExit('FAIL: unreadable or malformed updater smoke evidence') from None
     public = root / 'public'
     public.mkdir(exist_ok=True)
     for name, result in (('healthy-result', evidence['healthy']),
