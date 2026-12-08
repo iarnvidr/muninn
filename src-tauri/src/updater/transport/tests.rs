@@ -115,7 +115,9 @@ async fn sending_and_waiting_for_the_first_nonempty_chunk_share_one_deadline() {
     ]);
     let mut events = Vec::new();
     assert_eq!(
-        collect(&fake, 8, IDLE, |event| events.push(event)).await.unwrap(),
+        collect(&fake, 8, IDLE, |event| events.push(event))
+            .await
+            .unwrap(),
         b"fresh".to_vec()
     );
     let calls = fake.calls.lock().unwrap();
@@ -148,12 +150,18 @@ async fn nonempty_chunks_reset_the_deadline_and_resume_cumulatively_after_a_stal
                 vec![Delay(4, b"a"), Delay(8, b"b"), Delay(7, b""), Stall],
             ),
         ),
-        instant(partial("bytes 2-4/5", TAG, vec![Chunk(b"c"), Delay(8, b"de")])),
+        instant(partial(
+            "bytes 2-4/5",
+            TAG,
+            vec![Chunk(b"c"), Delay(8, b"de")],
+        )),
     ]);
     let start = Instant::now();
     let mut events = Vec::new();
     assert_eq!(
-        collect(&fake, 5, IDLE, |event| events.push(event)).await.unwrap(),
+        collect(&fake, 5, IDLE, |event| events.push(event))
+            .await
+            .unwrap(),
         b"abcde".to_vec()
     );
     let calls = fake.calls.lock().unwrap();
@@ -173,7 +181,10 @@ async fn nonempty_chunks_reset_the_deadline_and_resume_cumulatively_after_a_stal
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(progress, [(1, Some(5)), (2, Some(5)), (3, Some(5)), (5, Some(5))]);
+    assert_eq!(
+        progress,
+        [(1, Some(5)), (2, Some(5)), (3, Some(5)), (5, Some(5))]
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         Event::Retrying {
@@ -193,7 +204,9 @@ async fn range_ignored_with_200_restarts_from_zero_without_appending_old_bytes()
     ]);
     let mut events = Vec::new();
     assert_eq!(
-        collect(&fake, 8, IDLE, |event| events.push(event)).await.unwrap(),
+        collect(&fake, 8, IDLE, |event| events.push(event))
+            .await
+            .unwrap(),
         b"fresh".to_vec()
     );
     assert_eq!(fake.calls.lock().unwrap()[1].1.as_ref().unwrap().offset, 2);
@@ -289,7 +302,9 @@ async fn inconsistent_206_discards_partial_before_retrying_full() {
         ]);
         let mut events = Vec::new();
         assert_eq!(
-            collect(&fake, 8, IDLE, |event| events.push(event)).await.unwrap(),
+            collect(&fake, 8, IDLE, |event| events.push(event))
+                .await
+                .unwrap(),
             b"fresh".to_vec()
         );
         let calls = fake.calls.lock().unwrap();
@@ -351,13 +366,19 @@ async fn truncated_full_and_short_valid_ranges_can_continue_with_a_validator() {
 async fn rejects_oversize_headers_bodies_and_range_totals_without_retrying() {
     use Step::*;
     let fake = Fake::new([instant(ok(TAG, vec![Stall]))]);
-    assert_eq!(collect(&fake, 4, IDLE, |_| {}).await, Err(Failure::TooLarge));
+    assert_eq!(
+        collect(&fake, 4, IDLE, |_| {}).await,
+        Err(Failure::TooLarge)
+    );
     let fake = Fake::new([instant(response(
         StatusCode::OK,
         &[],
         vec![Chunk(b"ab"), Chunk(b"cde")],
     ))]);
-    assert_eq!(collect(&fake, 4, IDLE, |_| {}).await, Err(Failure::TooLarge));
+    assert_eq!(
+        collect(&fake, 4, IDLE, |_| {}).await,
+        Err(Failure::TooLarge)
+    );
     let fake = Fake::new([
         instant(response(
             StatusCode::OK,
@@ -366,7 +387,10 @@ async fn rejects_oversize_headers_bodies_and_range_totals_without_retrying() {
         )),
         instant(partial("bytes 2-3/500", TAG, vec![Stall])),
     ]);
-    assert_eq!(collect(&fake, 4, IDLE, |_| {}).await, Err(Failure::TooLarge));
+    assert_eq!(
+        collect(&fake, 4, IDLE, |_| {}).await,
+        Err(Failure::TooLarge)
+    );
     let mut partial = Partial::default();
     partial.append(b"abc", 5).unwrap();
     partial.append(b"de", 5).unwrap();
@@ -377,9 +401,8 @@ async fn rejects_oversize_headers_bodies_and_range_totals_without_retrying() {
 
 #[tokio::test(start_paused = true)]
 async fn retries_transient_errors_exactly_three_times_with_backoff() {
-    let fake = Fake::new((0..4).map(|_| {
-        instant(response(StatusCode::SERVICE_UNAVAILABLE, &[], vec![]))
-    }));
+    let fake =
+        Fake::new((0..4).map(|_| instant(response(StatusCode::SERVICE_UNAVAILABLE, &[], vec![]))));
     let start = Instant::now();
     let mut retries = Vec::new();
     let result = collect(&fake, 5, IDLE, |event| {

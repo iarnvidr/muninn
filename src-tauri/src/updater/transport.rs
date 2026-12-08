@@ -53,7 +53,10 @@ impl Failure {
         }
         let downloaded = progress.downloaded as f64 / 1_000_000.0;
         match progress.content_length {
-            Some(total) => format!("Download stalled at {downloaded:.1} of {:.1} MB: check your connection", total as f64 / 1_000_000.0),
+            Some(total) => format!(
+                "Download stalled at {downloaded:.1} of {:.1} MB: check your connection",
+                total as f64 / 1_000_000.0
+            ),
             None => format!("Download stalled at {downloaded:.1} MB: check your connection"),
         }
     }
@@ -69,7 +72,10 @@ impl Failure {
         match self {
             Self::Http(status) => {
                 status.is_server_error()
-                    || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    )
             }
             Self::Network
             | Self::Stalled
@@ -427,7 +433,9 @@ async fn before<T>(
     if Instant::now() >= deadline {
         return Err(Failure::Stalled);
     }
-    let result = timeout_at(deadline, work).await.map_err(|_| Failure::Stalled)?;
+    let result = timeout_at(deadline, work)
+        .await
+        .map_err(|_| Failure::Stalled)?;
     // timeout_at can poll a ready inner future first, even at the deadline.
     if Instant::now() >= deadline {
         return Err(Failure::Stalled);

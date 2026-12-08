@@ -577,12 +577,17 @@ pub async fn updater_check(
                     ),
                 });
             }
-            let updater = configured_updater(&app, include_previews.unwrap_or(false), &audit).await?;
+            let updater =
+                configured_updater(&app, include_previews.unwrap_or(false), &audit).await?;
             let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
                 .await
                 .map_err(|_| MANIFEST_TIMEOUT_MESSAGE.to_string())?
                 .map_err(|_| MANIFEST_FAILED.to_string())?;
-            audit.event("info", "updater.manifest_check_completed", json!({ "update_available": update.is_some() }));
+            audit.event(
+                "info",
+                "updater.manifest_check_completed",
+                json!({ "update_available": update.is_some() }),
+            );
             let Some(update) = update else {
                 return Ok(UpdateStatus::Current {
                     version: current_version(),
@@ -621,7 +626,11 @@ pub async fn updater_check(
             } else {
                 "info"
             };
-            audit.event(level, "updater.check_finished", json!({ "outcome": outcome }));
+            audit.event(
+                level,
+                "updater.check_finished",
+                json!({ "outcome": outcome }),
+            );
         }
     });
     Ok(UpdateStatus::Checking)
@@ -688,10 +697,17 @@ pub async fn updater_download(
         let download = async {
             let updater = configured_updater(&app, include_previews.unwrap_or(false), &audit)
                 .await
-                .map_err(|_| DownloadError::new("Could not discover an update release.", "release_discovery_failed"))?;
+                .map_err(|_| {
+                    DownloadError::new(
+                        "Could not discover an update release.",
+                        "release_discovery_failed",
+                    )
+                })?;
             let update = tokio::time::timeout(MANIFEST_TIMEOUT, updater.check())
                 .await
-                .map_err(|_| DownloadError::new(MANIFEST_TIMEOUT_MESSAGE, "manifest_check_timeout"))?
+                .map_err(|_| {
+                    DownloadError::new(MANIFEST_TIMEOUT_MESSAGE, "manifest_check_timeout")
+                })?
                 .map_err(|e| {
                     DownloadError::new(
                         MANIFEST_FAILED,
@@ -699,7 +715,11 @@ pub async fn updater_download(
                     )
                 })?
                 .ok_or_else(|| DownloadError::new("No valid update is available.", "no_update"))?;
-            audit.event("info", "updater.manifest_check_completed", json!({ "update_available": true }));
+            audit.event(
+                "info",
+                "updater.manifest_check_completed",
+                json!({ "update_available": true }),
+            );
             require_newer(&update)?;
             let version = &update.version;
             let mut last_progress = transport::Progress::default();
@@ -741,7 +761,10 @@ pub async fn updater_download(
         };
         let result = result.and_then(|(update, bytes)| {
             if !state.active(g) {
-                return Err(DownloadError::new("Update download cancelled.", "cancelled"));
+                return Err(DownloadError::new(
+                    "Update download cancelled.",
+                    "cancelled",
+                ));
             }
             audit.event(
                 "info",
@@ -786,13 +809,11 @@ fn download_status(version: &str, event: transport::Event) -> Option<UpdateStatu
     match event {
         Event::Attempt { progress, .. }
         | Event::Response { progress, .. }
-        | Event::Progress(progress) => {
-            Some(UpdateStatus::Downloading {
-                version: version.into(),
-                downloaded: progress.downloaded,
-                content_length: progress.content_length,
-            })
-        }
+        | Event::Progress(progress) => Some(UpdateStatus::Downloading {
+            version: version.into(),
+            downloaded: progress.downloaded,
+            content_length: progress.content_length,
+        }),
         Event::Retrying {
             attempt,
             max_attempts,
@@ -866,7 +887,11 @@ pub async fn updater_install(
         let message = error.message.clone();
         let reason = error.reason;
         state.complete(g, error.status(), None);
-        audit.event("error", "updater.install_failed", json!({ "reason": reason }));
+        audit.event(
+            "error",
+            "updater.install_failed",
+            json!({ "reason": reason }),
+        );
         return Err(message);
     }
     audit.event(
@@ -981,7 +1006,11 @@ mod tests {
             assert_eq!(status["downloaded"], if retain_partial { 3 } else { 0 });
             assert_eq!(
                 status["content_length"],
-                if retain_partial { json!(5) } else { json!(null) }
+                if retain_partial {
+                    json!(5)
+                } else {
+                    json!(null)
+                }
             );
         }
     }
