@@ -303,6 +303,7 @@ test('window shortcuts', () => {
   assert.equal(k('t', { metaKey: true }), 'new-tab');
   assert.equal(k('T', { ctrlKey: true }), 'new-tab');
   assert.equal(k('w', { metaKey: true }), 'close-tab');
+  assert.equal(k('w', { ctrlKey: true }), 'close-tab');
   assert.equal(k('l', { ctrlKey: true }), 'focus-address');
   assert.equal(k('r', { metaKey: true }), 'reload');
   assert.equal(k(',', { metaKey: true }), 'settings');

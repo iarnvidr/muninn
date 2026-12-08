@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
+const L = require('../lib.js');
 
 // Execute the production tabstrip keydown callback against a minimal DOM model.
 function wiredHandler() {
@@ -46,4 +47,44 @@ test('Shift+Ctrl+Tab wraps backward; plain Tab is not intercepted', () => {
   prevented = false;
   handler({ key: 'Tab', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault() { prevented = true; } });
   assert.equal(prevented, false);
+});
+
+
+test('player shortcuts on a focused tab pass through the strip without changing selection', () => {
+  const { handler: stripHandler, tabs, document, M } = wiredHandler();
+  document.querySelector = () => null;
+  const effects = [];
+  const source = fs.readFileSync(path.join(__dirname, '../watch.js'), 'utf8');
+  const marker = "window.addEventListener('keydown', ";
+  const start = source.indexOf(marker);
+  assert.notEqual(start, -1, 'production watch handler exists');
+  const end = source.indexOf('\n  });', start);
+  assert.notEqual(end, -1, 'production watch handler closes');
+  const watchHandler = vm.runInNewContext(`(${source.slice(start + marker.length, end + 4).trim()})`, {
+    document, L, cur: { background: false },
+    toggleFullscreen: () => effects.push('fullscreen'),
+    togglePlay: () => effects.push('play'),
+    seekBy: value => effects.push(value),
+  });
+  const focused = Object.assign(tabs[1], { tagName: 'BUTTON', type: 'button',
+    closest: selector => selector === '#tabstrip button' ? focused : null });
+  focused.focus();
+  for (const [key, effect] of [['f', 'fullscreen'], ['j', -10], ['k', 'play'], ['l', 10], [' ', 'play']]) {
+    effects.length = 0;
+    const ev = { key, target: document.activeElement, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; } };
+    stripHandler(ev);
+    assert.equal(ev.defaultPrevented, false, `${key}: strip does not intercept`);
+    watchHandler(ev);
+    assert.deepEqual(effects, [effect], `${key}: expected one player action`);
+    assert.equal(ev.defaultPrevented, true, `${key}: native activation is suppressed`);
+    assert.equal(document.activeElement, focused);
+    assert.equal(M.activated, undefined);
+    assert.equal(M.tabs.active, 2);
+  }
+  const button = { tagName: 'BUTTON', type: 'button', closest: () => null };
+  const space = { key: ' ', target: button, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; } };
+  watchHandler(space);
+  assert.equal(space.defaultPrevented, false, 'ordinary buttons retain native Space activation');
 });
