@@ -542,9 +542,9 @@
 
   // Player keyboard shortcuts: only while the watch view is up and no dialog is open.
   window.addEventListener('keydown', (ev) => {
-    if (!cur || cur.background || document.querySelector('dialog[open]') || ev.isComposing) return;
+    if (ev.defaultPrevented || !cur || cur.background || document.querySelector('dialog[open]') || ev.isComposing) return;
     const t = ev.target || {};
-    const act = L.playerKeyAction(ev, { tag: t.tagName, type: t.type, editable: !!t.isContentEditable });
+    const act = L.playerKeyAction(ev, { tag: t.tagName, type: t.type, editable: !!t.isContentEditable, tabControl: !!t.closest?.('#tabstrip button.tab-main') });
     if (!act) return;
     if((act==='queue-next'||act==='queue-previous')&&cur.queue){ev.preventDefault();advanceQueue(act==='queue-next'?1:-1,false);return;}
     ev.preventDefault();

@@ -2,7 +2,7 @@
 
 Use the tab-layout button beside New tab, or Settings → Appearance → Tab layout,
 to switch between horizontal and vertical tabs. The choice is saved. Both layouts
-use the same tabs, groups, close controls and Ctrl+Tab navigation.
+use the same tabs, groups, close controls and Shift+H/J/K/L navigation within the tab strip.
 
 Search Muninn is available from the toolbar, **Cmd/Ctrl+L** and **Cmd/Ctrl+K**,
 including from Browse, Player and Settings. The shortcut focuses and selects the
