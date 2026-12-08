@@ -161,6 +161,7 @@ test('Settings keeps polling retries, ignores a stale poll after cancel, and res
   assert.equal(buttons.get('Check for updates').disabled, true);
   finishCheck({ state: 'checking' });
   await settle();
+  assert.equal(buttons.get('Check for updates').disabled, true, 'wait for native status after handoff');
   statuses.shift()({ state: 'checking' });
   await checking;
   assert.equal(buttons.get('Cancel update').hidden, false);

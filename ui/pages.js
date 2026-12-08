@@ -667,7 +667,7 @@
 
     const updateState = { value: { state: 'idle' } };
     let updateRevision = 0, updateTimer = null, settingsMounted = false;
-    let updateDiagnostic = '';
+    let updateDiagnostic = '', reconcilingUpdater = false;
     const updateView = () => window.MuninnUpdates.view(updateState.value);
     function beginUpdateAction() {
       clearTimeout(updateTimer);
@@ -687,6 +687,8 @@
       if (!settingsMounted || revision !== updateRevision) return;
       try {
         const status = await M.invoke('updater_status');
+        if (!settingsMounted || revision !== updateRevision) return;
+        reconcilingUpdater = false;
         if (showUpdate(revision, status) && updateView().busy) {
           updateTimer = setTimeout(() => refreshUpdate(revision), 1000);
         }
@@ -719,7 +721,7 @@
     const updateNotes = h('pre', { class: 'update-notes', hidden: true });
     const updateProgress = h('progress', { max: 100, class: 'update-progress', hidden: true, 'aria-label': 'Update download progress' });
     async function runUpdater(command, initialState, options, onAccepted) {
-      if (updateCommandPending) return;
+      if (updateCommandPending || reconcilingUpdater) return;
       const previous = updateState.value;
       const revision = beginUpdateAction();
       updateCommandPending = true;
@@ -786,17 +788,17 @@
       updateDetails.replaceChildren(document.createTextNode([installed ? 'Installed version ' + installed : '', provenance, v.availableVersion ? 'Available version ' + v.availableVersion : '', buildNote, channelNote].filter(Boolean).join('\n')));
       updateNotes.textContent = v.notes;
       updateNotes.hidden = !v.notes;
-      updateChannel.disabled = updateCommandPending || v.busy;
+      updateChannel.disabled = updateCommandPending || reconcilingUpdater || v.busy;
       updateProgress.hidden = !['downloading','retrying'].includes(v.state);
       if (v.progress == null) updateProgress.removeAttribute('value');
       else updateProgress.value = v.progress;
-      const blocked = updateCommandPending || !!M.offline;
+      const blocked = updateCommandPending || reconcilingUpdater || !!M.offline;
       checkUpdate.disabled = !v.canCheck || blocked;
       downloadUpdate.hidden = !v.canDownload; downloadUpdate.disabled = blocked;
       openPrBuild.hidden = !v.canOpenPrBuild; openPrBuild.disabled = blocked;
       installUpdate.hidden = !v.canInstall; installUpdate.disabled = blocked;
       // Do not race a cancel against a not-yet-registered start command.
-      cancelUpdate.hidden = !v.canCancel; cancelUpdate.disabled = updateCommandPending;
+      cancelUpdate.hidden = !v.canCancel; cancelUpdate.disabled = updateCommandPending || reconcilingUpdater;
     }
     const accountLine=h('p',{class:'muted',role:'status','aria-live':'polite'});
     const accountDetail=h('p',{class:'muted'});
@@ -955,6 +957,7 @@
         mountedUpdater = async (diagnostic) => {
           const revision = beginUpdateAction();
           updateDiagnostic = diagnostic;
+          reconcilingUpdater = true;
           updateChannel.value = acceptedChannel;
           renderUpdate();
           await refreshUpdate(revision);
