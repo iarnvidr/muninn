@@ -29,26 +29,25 @@ function wiredHandler() {
   return { handler, tabs, document, M };
 }
 
-test('tabstrip Ctrl+Tab cycles from active tab and focuses/activates production target', () => {
-  const { handler, tabs, M, document } = wiredHandler();
-  let prevented = false;
-  handler({ key: 'Tab', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, preventDefault() { prevented = true; } });
-  assert.equal(prevented, true);
-  assert.equal(document.activeElement, tabs[2]);
-  assert.equal(M.activated, 3);
+test('Shift+H/K cycle backward and Shift+J/L cycle forward on the tab strip', () => {
+  for (const [key, index] of [['H', 0], ['K', 0], ['J', 2], ['L', 2]]) {
+    const { handler, tabs, M, document } = wiredHandler();
+    const ev = { key, shiftKey: true, preventDefault() { this.defaultPrevented = true; } };
+    handler(ev);
+    assert.equal(ev.defaultPrevented, true, key);
+    assert.equal(document.activeElement, tabs[index], key);
+    assert.equal(M.activated, index + 1, key);
+  }
 });
 
-test('Shift+Ctrl+Tab wraps backward; plain Tab is not intercepted', () => {
-  const { handler, tabs, M } = wiredHandler();
-  let prevented = false;
-  handler({ key: 'Tab', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true, preventDefault() { prevented = true; } });
-  assert.equal(prevented, true);
-  assert.equal(M.activated, 1);
-  prevented = false;
-  handler({ key: 'Tab', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault() { prevented = true; } });
-  assert.equal(prevented, false);
+test('tab strip leaves plain keys, Ctrl+Tab, and other modifiers alone', () => {
+  const { handler, M } = wiredHandler();
+  for (const input of [{ key: 'Tab' }, { key: 'Tab', ctrlKey: true }, { key: 'h' },
+    { key: 'J', shiftKey: true, ctrlKey: true }, { key: 'K', shiftKey: true, isComposing: true }]) {
+    handler({ ...input, preventDefault() { assert.fail(`unexpected interception of ${input.key}`); } });
+    assert.equal(M.activated, undefined);
+  }
 });
-
 
 test('player shortcuts on a focused tab pass through the strip without changing selection', () => {
   const { handler: stripHandler, tabs, document, M } = wiredHandler();
@@ -82,6 +81,13 @@ test('player shortcuts on a focused tab pass through the strip without changing 
     assert.equal(M.activated, undefined);
     assert.equal(M.tabs.active, 2);
   }
+  effects.length = 0;
+  const shiftJ = { key: 'J', shiftKey: true, target: focused,
+    preventDefault() { this.defaultPrevented = true; } };
+  stripHandler(shiftJ);
+  watchHandler(shiftJ);
+  assert.equal(M.activated, 3);
+  assert.deepEqual(effects, [], 'consumed tab shortcut does not also seek');
   const button = { tagName: 'BUTTON', type: 'button', closest: () => null };
   const space = { key: ' ', target: button, defaultPrevented: false,
     preventDefault() { this.defaultPrevented = true; } };

@@ -277,8 +277,8 @@
     switch (k) {
       case ',': return 'settings';
       case 'k': return 'search';
-      case 't': return 'new-tab';
-      case 'w': return 'close-tab';
+      case 't': return e.metaKey && !e.ctrlKey ? 'new-tab' : null;
+      case 'w': return e.metaKey && !e.ctrlKey ? 'close-tab' : null;
       case 'l': return 'focus-address';
       case 'r': return 'reload';
       case '[': return e.metaKey ? 'back' : null;
@@ -365,7 +365,7 @@
     // Keep native form controls and ordinary button activation available.
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) return null;
     const key = String(e.key || '');
-    if (tag === 'BUTTON' && !target.tabControl && [' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key)) return null;
+    if (tag === 'BUTTON' && !target.tabControl) return null;
     switch (key) {
       case ' ': case 'k': case 'K': return 'toggle';
       case 'j': case 'J': return { seek: -10 };

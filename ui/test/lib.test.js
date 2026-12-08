@@ -301,9 +301,9 @@ test('canHibernate only for live YouTube pages', () => {
 test('window shortcuts', () => {
   const k = (key, o) => L.shortcutAction(Object.assign({ key }, o));
   assert.equal(k('t', { metaKey: true }), 'new-tab');
-  assert.equal(k('T', { ctrlKey: true }), 'new-tab');
+  assert.equal(k('T', { ctrlKey: true }), null);
   assert.equal(k('w', { metaKey: true }), 'close-tab');
-  assert.equal(k('w', { ctrlKey: true }), 'close-tab');
+  assert.equal(k('w', { ctrlKey: true }), null);
   assert.equal(k('l', { ctrlKey: true }), 'focus-address');
   assert.equal(k('r', { metaKey: true }), 'reload');
   assert.equal(k(',', { metaKey: true }), 'settings');
@@ -371,6 +371,12 @@ test('YouTube-style player keys and protected editing/native contexts', () => {
   assert.equal(L.playerKeyAction({ key: 'k', isComposing: true }, div), null);
   assert.equal(L.playerKeyAction({ key: 'j', ctrlKey: true }, div), null);
   assert.equal(L.playerKeyAction({ key: 'j' }, { tag: 'BUTTON' }), null);
+});
+
+test('plain t on an ordinary button does not activate theatre; a tab button passes it through', () => {
+  const keydown = { key: 't' };
+  assert.equal(L.playerKeyAction(keydown, { tag: 'BUTTON' }), null);
+  assert.equal(L.playerKeyAction(keydown, { tag: 'BUTTON', tabControl: true }), 'theatre');
 });
 
 test('mediaUrl: files carry the token, HLS already has it in the path', () => {
