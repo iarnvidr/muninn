@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "muninn"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "block2",
  "bytes",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-capture"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "muninn-domain",
  "serde",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-cli"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "axum",
  "muninn-core",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-client"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "muninn-domain",
  "muninn-navigation",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-core"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "bytes",
  "flate2",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-domain"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "libc",
  "rusqlite",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-media"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "axum",
  "futures-util",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-navigation"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "muninn-capture",
  "muninn-domain",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-policy"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "muninn-domain",
  "serde",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-protocol"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "muninn-domain",
  "serde",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-server"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "axum",
  "futures-util",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-storage"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "flate2",
  "muninn-domain",
@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-ui-assets"
-version = "0.2.33"
+version = "0.2.34"
 
 [[package]]
 name = "ndk"

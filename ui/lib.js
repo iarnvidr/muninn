@@ -277,8 +277,8 @@
     switch (k) {
       case ',': return 'settings';
       case 'k': return 'search';
-      case 't': return 'new-tab';
-      case 'w': return 'close-tab';
+      case 't': return e.metaKey && !e.ctrlKey ? 'new-tab' : null;
+      case 'w': return e.metaKey && !e.ctrlKey ? 'close-tab' : null;
       case 'l': return 'focus-address';
       case 'r': return 'reload';
       case '[': return e.metaKey ? 'back' : null;
@@ -362,9 +362,10 @@
   function playerKeyAction(e, target) {
     if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(target)) return null;
     const tag = target && String(target.tag || '').toUpperCase();
-    // Native controls and buttons own their activation/navigation keys.
-    if (['BUTTON', 'SELECT', 'TEXTAREA'].includes(tag) || (tag === 'INPUT')) return null;
+    // Keep native form controls and ordinary button activation available.
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) return null;
     const key = String(e.key || '');
+    if (tag === 'BUTTON' && !target.tabControl) return null;
     switch (key) {
       case ' ': case 'k': case 'K': return 'toggle';
       case 'j': case 'J': return { seek: -10 };

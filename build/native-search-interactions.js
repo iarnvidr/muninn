@@ -45,10 +45,19 @@
         check(layout+' tab controls fit',nodes.length===2&&nodes.every(n=>{const a=n.getBoundingClientRect(),b=n.querySelector('.tab-close').getBoundingClientRect();return b.left>=a.left&&b.right<=a.right&&b.top>=a.top&&b.bottom<=a.bottom;}),nodes.length);
         if(layout==='vertical') check('vertical tabs stack',nodes[1].getBoundingClientRect().top>=nodes[0].getBoundingClientRect().bottom-1);
         await M.activateTab(tabs[0]);await settle();
-        const buttons=[...document.querySelectorAll('#tabstrip .tab-main')],active=buttons.findIndex(b=>Number(b.parentNode.dataset.id)===tabs[0]);
-        const expected=Number(buttons[(active+1)%buttons.length].parentNode.dataset.id);
-        buttons[active].focus();buttons[active].dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',ctrlKey:true,bubbles:true,cancelable:true}));await settle();
-        check(layout+' Ctrl+Tab activates adjacent tab',M.tabs.active===expected,{active:M.tabs.active,expected});
+        const buttons=[...document.querySelectorAll('#tabstrip .tab-main')].filter(b=>!b.parentNode.hidden);
+        for(const [key,delta] of [['H',-1],['K',-1],['J',1],['L',1]]) {
+          const index=buttons.findIndex(b=>Number(b.parentNode.dataset.id)===M.tabs.active);
+          const expected=Number(buttons[(index+delta+buttons.length)%buttons.length].parentNode.dataset.id);
+          buttons[index].focus();buttons[index].dispatchEvent(new KeyboardEvent('keydown',{key,shiftKey:true,bubbles:true,cancelable:true}));await settle();
+          check(layout+' Shift+'+key+' activates adjacent tab',M.tabs.active===expected,{active:M.tabs.active,expected});
+          await M.activateTab(tabs[0]);await settle();
+        }
+        for(const shiftKey of [false,true]) {
+          const before=M.tabs.active, button=buttons.find(b=>Number(b.parentNode.dataset.id)===before);
+          button.focus();button.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',ctrlKey:true,shiftKey,bubbles:true,cancelable:true}));await settle();
+          check(layout+' Ctrl+'+(shiftKey?'Shift+':'')+'Tab leaves active tab unchanged',M.tabs.active===before,{active:M.tabs.active,before});
+        }
       }
       window.muninnOpenSettings();
       M.settings.offline_mode=false;M.offline=false;

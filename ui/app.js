@@ -491,17 +491,18 @@
   window.addEventListener('resize', () => requestAnimationFrame(updateActiveJump));
   if (window.ResizeObserver) new ResizeObserver(updateActiveJump).observe($('#tabstrip'));
 
-  // Only Ctrl+Tab cycles tabs. Plain arrows/Home/End/Delete/Backspace belong to
-  // the player, native YouTube page, or focused control, never the tab strip.
+  // Modified tab navigation must not steal unmodified player or page keys.
   $('#tabstrip').addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Tab' || !ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.defaultPrevented || ev.isComposing || !ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const key = ev.key.toLowerCase();
+    if (!['h', 'j', 'k', 'l'].includes(key)) return;
     const mains = $$('.tab-main', $('#tabstrip')).filter((n) => !n.parentNode.hidden);
     if (!mains.length) return;
     const activeIndex = mains.findIndex((n) => Number(n.parentNode.dataset.id) === M.tabs.active);
     const i = activeIndex < 0 ? mains.indexOf(document.activeElement) : activeIndex;
     if (i < 0) return;
     ev.preventDefault();
-    const delta = ev.shiftKey ? -1 : 1;
+    const delta = key === 'h' || key === 'k' ? -1 : 1;
     const next = mains[(i + delta + mains.length) % mains.length];
     next.focus(); M.activateTab(Number(next.parentNode.dataset.id));
   });
