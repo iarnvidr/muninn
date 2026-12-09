@@ -32,7 +32,11 @@ On failure the outer runner emits one GitHub Actions error annotation titled `Na
 | `ready_download_transfer_rejected` | The existing one-shot proof read recorded a server rejection. It takes precedence over other download observations; no reason or proof fields enter the annotation. |
 | `ready_download_updater_failed` | An updater status reply explicitly reported terminal failure. |
 | `ready_download_early`, `ready_download_late` | Ready was observed at or below the minimum, or at or beyond the upper bound, respectively. |
-| `ready_download_deadline_no_ready` | The status wait or a download-phase bridge call exhausted the shared deadline without observing Ready. |
+| `ready_download_deadline_no_ready` | The status wait or a download-phase bridge call exhausted the shared deadline without observing Ready, and no usable transfer snapshot refined the label. |
+| `ready_download_deadline_no_initial` | The same deadline failure; the snapshot records no accepted initial archive request. |
+| `ready_download_deadline_initial_only` | The same deadline failure; the snapshot records the initial request but no accepted resume. It does not show whether the initial response reached the cut. |
+| `ready_download_deadline_resume_incomplete` | The same deadline failure; the snapshot records the accepted resume but not server completion. |
+| `ready_download_deadline_server_complete` | The same deadline failure; the snapshot records that the server finished sending the resumed body. |
 | `ready_download_bridge`, `ready_download` | The eval bridge reported an error, exhausted its own timeout budget, or returned a non-object status reply; the plain code is the fallback when no more specific observation is available. |
 | `resume_proof` | Verify the strict resume proof after an in-bounds Ready. |
 | `ready_offline_retention` | Keep the same Ready archive through re-check and Offline rejection. |
@@ -41,5 +45,7 @@ On failure the outer runner emits one GitHub Actions error annotation titled `Na
 | `audit_persistence` | Check the native audit, replacement and persisted settings/tab. |
 | `tamper`, `receipt` | Prove tamper rejection and continued usability, then validate and copy the boolean receipt. |
 | `healthy_driver`, `cleanup` | Healthy driver failed without a usable marker, or cleanup itself was the only failure. |
+
+The deadline refinements use the existing one-shot transfer-proof read after the deadline, not a record of what was true at the deadline. The server publishes a zero-request snapshot at startup before publishing its feed port; a missing, unreadable or inconsistent proof leaves the generic deadline label, not `ready_download_deadline_no_initial`. Server completion does not prove timely completion, client receipt, signature verification or Ready.
 
 Expected Offline and tamper rejection, the intentional transport cut, transient retries and success do not emit annotations. The private milestone marker is not part of the receipt. An annotation requires the wrapper to reach its exit handler; it cannot report a failure before the step starts or after a hard kill.

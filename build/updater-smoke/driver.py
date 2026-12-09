@@ -17,6 +17,10 @@ class _Milestone(Enum):
     READY_DOWNLOAD_EARLY = 'ready_download_early'
     READY_DOWNLOAD_LATE = 'ready_download_late'
     READY_DOWNLOAD_DEADLINE_NO_READY = 'ready_download_deadline_no_ready'
+    READY_DOWNLOAD_DEADLINE_NO_INITIAL = 'ready_download_deadline_no_initial'
+    READY_DOWNLOAD_DEADLINE_INITIAL_ONLY = 'ready_download_deadline_initial_only'
+    READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE = 'ready_download_deadline_resume_incomplete'
+    READY_DOWNLOAD_DEADLINE_SERVER_COMPLETE = 'ready_download_deadline_server_complete'
     READY_DOWNLOAD_BRIDGE = 'ready_download_bridge'
     RESUME_PROOF = 'resume_proof'
     READY_OFFLINE_RETENTION = 'ready_offline_retention'
@@ -132,7 +136,25 @@ def _note_download_failure(observation):
     global milestone
     milestone=observation
 
-def _wait_download_ready(proc,root,plan,note_failure):
+def _deadline_snapshot_milestone(proof, plan):
+    if (not isinstance(proof, dict) or proof.get('rejected') is not False
+            or proof.get('rejection_reason') is not None):
+        return None
+    size, cut, initial, resume, completed = (
+        proof.get(key) for key in ('size', 'cut', 'initial_requests', 'resume_requests', 'completed'))
+    if (any(type(value) is not int for value in (size, cut, initial, resume))
+            or (size, cut) != (plan.size, plan.cut) or type(completed) is not bool):
+        return None
+    return {
+        (0, 0, False): _Milestone.READY_DOWNLOAD_DEADLINE_NO_INITIAL,
+        (1, 0, False): _Milestone.READY_DOWNLOAD_DEADLINE_INITIAL_ONLY,
+        (1, 1, False): _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE,
+        (1, 1, True): _Milestone.READY_DOWNLOAD_DEADLINE_SERVER_COMPLETE,
+    }.get((initial, resume, completed))
+
+
+def _wait_download_ready(proc,root,plan):
+    note_failure=_note_download_failure
     download_started=time.monotonic()
     download_deadline=download_started+plan.deadline_seconds
     try:
@@ -150,13 +172,16 @@ def _wait_download_ready(proc,root,plan,note_failure):
             elif download_elapsed>=deadline_seconds: note_failure(_Milestone.READY_DOWNLOAD_LATE)
             raise RuntimeError(f'throttled download elapsed outside expected bounds: {download_elapsed:.2f}s')
     except (RuntimeError, OSError, ValueError):
-        # Read once for diagnostics only. This helper raises ProtocolError only
-        # for a recorded rejection; missing/unreadable proof leaves the observation alone.
+        # Read once for diagnostics only. A recorded rejection still wins.
         try:
-            diagnose_transfer_failure(root)
+            proof=diagnose_transfer_failure(root)
         except ProtocolError:
             note_failure(_Milestone.READY_DOWNLOAD_TRANSFER_REJECTED)
             raise
+        if milestone is _Milestone.READY_DOWNLOAD_DEADLINE_NO_READY:
+            refined=_deadline_snapshot_milestone(proof,plan)
+            if refined is not None:
+                note_failure(refined)
         raise
     return state,download_elapsed
 def wait_bridge(timeout=180):
@@ -198,7 +223,7 @@ try:
         invoke('updater_check'); state=wait_state(proc,{'available','current','unavailable','failed'})
         if state.get('state')!='available': raise RuntimeError('signed update unavailable')
         milestone=_Milestone.READY_DOWNLOAD
-        state,download_elapsed=_wait_download_ready(proc,root,plan,_note_download_failure)
+        state,download_elapsed=_wait_download_ready(proc,root,plan)
         milestone=_Milestone.RESUME_PROOF
         transfer=verify_transfer(root,plan,settle_seconds=5)
         milestone=_Milestone.READY_OFFLINE_RETENTION

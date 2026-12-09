@@ -59,6 +59,10 @@ class FailureAnnotationContract(unittest.TestCase):
   [patterns]=re.findall(r'case "\$child_milestone" in\n\s*([^)]*)\)',self.wrapper)
   self.assertEqual(set(re.sub(r'\\\n\s*','',patterns).split('|')),values)
   self.assertTrue(all(re.fullmatch(r'[a-z_]+',value) for value in values))
+  cap=int(re.search(r"read -r -d '' -n (\d+) child_milestone",self.wrapper)[1])
+  for value in values:
+   # The wrapper requires EOF before the read cap, including the newline.
+   self.assertLess(len(value.encode('ascii')+b'\n'),cap)
 
  def test_only_outer_exit_handler_emits_and_only_on_failure(self):
   sources=[self.wrapper]+[p.read_text() for p in HERE.glob('*.py') if not p.name.startswith('test_')]
@@ -185,6 +189,9 @@ class TransportProtocol(unittest.TestCase):
  def test_strict_resume_and_no_extra_request(self):
   with self.feed() as (root,port,plan):
    path='/'+ARCHIVE; proof=root/TRANSFER_PROOF
+   self.assertEqual(read_transfer(root),{'size':plan.size,'cut':plan.cut,
+                    'initial_requests':0,'resume_requests':0,'completed':False,'rejected':False,
+                    'rejection_reason':None})
    response,body,truncated=self.request(port,path)
    self.assertEqual((response.status,body,truncated),(200,PAYLOAD[:plan.cut],True))
    self.assertEqual(response.getheader('ETag'),ETAG)
@@ -357,8 +364,9 @@ class EvidenceProtocol(unittest.TestCase):
    self.assertIsNone(diagnose_transfer_failure(root))
    proof.write_text('broken JSON')
    self.assertIsNone(diagnose_transfer_failure(root))
-   proof.write_text(json.dumps({'rejected':False,'completed':False}))
-   self.assertIsNone(diagnose_transfer_failure(root))
+   snapshot={'rejected':False,'completed':False}
+   proof.write_text(json.dumps(snapshot))
+   self.assertEqual(diagnose_transfer_failure(root),snapshot)
    proof.write_text(json.dumps({'rejected':True,'completed':False,'rejection_reason':'wrong_resume_offset'}))
    with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: wrong_resume_offset$'):
     diagnose_transfer_failure(root)
@@ -579,28 +587,31 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
  def setUp(self):
   # Exercise the driver helpers without running the native driver entrypoint.
   tree=ast.parse((HERE/'driver.py').read_text())
-  names={'_Milestone','bridge','wait_state','_wait_download_ready'}
+  names={'_Milestone','bridge','wait_state','_note_download_failure',
+         '_deadline_snapshot_milestone','_wait_download_ready'}
   declarations=[node for node in tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
                 and node.name in names]
   self.clock=Mock(monotonic=Mock(return_value=0),time_ns=Mock(return_value=1))
   self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,
                    ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure)
   exec(compile(ast.Module(body=declarations,type_ignores=[]),'driver.py','exec'),self.driver)
+  self.enum=self.driver['_Milestone']
 
  def test_status_and_timing_use_only_existing_observations(self):
   for status,elapsed,label,sleeps in (
       ('failed',1,'ready_download_updater_failed',[]),
       ('ready_to_install',120,'ready_download_early',[]),
       ('ready_to_install',190,'ready_download_late',[]),
-      ('downloading',190,'ready_download_deadline_no_ready',[(0,)]),
+      ('downloading',190,'ready_download_deadline_server_complete',[(0,)]),
       (None,1,'ready_download_bridge',[]),
-      ('ready_to_install',130,None,[]),
+      ('ready_to_install',130,'ready_download',[]),
   ):
    with self.subTest(status=status,elapsed=elapsed), tempfile.TemporaryDirectory() as d:
     self.clock.reset_mock()
     self.clock.monotonic.return_value=0
+    self.driver['milestone']=self.enum.READY_DOWNLOAD
     reply={'state':status,'reason':'private updater data'} if status else None
-    calls=[]; observed=[]
+    calls=[]
     def invoke(name,*,deadline,note_failure):
      calls.append((name,deadline))
      if name=='updater_status':
@@ -608,48 +619,93 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
       return reply
     self.driver['invoke']=invoke
     proc=Mock(poll=Mock(return_value=None)); root=pathlib.Path(d)
-    with patch('smoke_protocol.read_transfer',wraps=read_transfer) as read:
+    proof={'size':100,'cut':50,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
+    with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      wait=self.driver['_wait_download_ready']
-     if label is None:
-      self.assertEqual(wait(proc,root,TransferPlan(100),observed.append),(reply,elapsed))
+     if label=='ready_download':
+      self.assertEqual(wait(proc,root,TransferPlan(100)),(reply,elapsed))
       read.assert_not_called()
      else:
-      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100),observed.append)
+      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100))
       read.assert_called_once_with(root)
-    self.assertEqual([code.value for code in observed],[label] if label else [])
+    self.assertEqual(self.driver['milestone'].value,label)
     self.assertEqual(calls,[('updater_download',190),('updater_status',190)])
     proc.poll.assert_called_once_with()
     self.assertEqual([call.args for call in self.clock.sleep.call_args_list],sleeps)
 
  def test_one_shot_rejection_precedence_and_original_exception_identity(self):
   root=pathlib.Path('unused')
-  for proof,rejection in (
-      (None,None),
-      ([],None),
-      ({'rejected':1,'rejection_reason':'wrong_resume_offset'},None),
-      ({'rejected':True,'rejection_reason':'wrong_resume_offset'},'wrong_resume_offset'),
-      ({'rejected':True,'rejection_reason':'private input'},'unknown_rejection'),
+  for observation,proof,reason in (
+      (None,{'size':100,'cut':50,'initial_requests':1,'resume_requests':1,
+             'completed':True,'rejected':False},None),
+      (self.enum.READY_DOWNLOAD_DEADLINE_NO_READY,
+       {'rejected':True,'rejection_reason':'wrong_resume_offset'},'wrong_resume_offset'),
+      (self.enum.READY_DOWNLOAD_BRIDGE,
+       {'rejected':True,'rejection_reason':'private input'},'unknown_rejection'),
   ):
-   with self.subTest(proof=proof):
+   with self.subTest(observation=observation):
+    self.driver['milestone']=self.enum.READY_DOWNLOAD
     original=RuntimeError('updater status timeout')  # Message alone proves nothing.
-    observations=[]
     def invoke(name,*,deadline,note_failure):
-     if rejection: note_failure(self.driver['_Milestone'].READY_DOWNLOAD_BRIDGE)
+     if observation is not None: note_failure(observation)
      raise original
     self.driver['invoke']=Mock(side_effect=invoke)
     with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      with self.assertRaises((RuntimeError,ProtocolError)) as caught:
-      self.driver['_wait_download_ready'](None,root,TransferPlan(100),observations.append)
+      self.driver['_wait_download_ready'](None,root,TransferPlan(100))
      read.assert_called_once_with(root)
     self.driver['invoke'].assert_called_once()  # No status poll after command failure.
-    if rejection:
+    if reason is not None:
      self.assertIsInstance(caught.exception,ProtocolError)
-     self.assertEqual(str(caught.exception),'transfer_rejected: '+rejection)
-     self.assertEqual([code.value for code in observations],
-                      ['ready_download_bridge','ready_download_transfer_rejected'])
+     self.assertEqual(str(caught.exception),'transfer_rejected: '+reason)
+     self.assertIs(self.driver['milestone'],self.enum.READY_DOWNLOAD_TRANSFER_REJECTED)
     else:
      self.assertIs(caught.exception,original)
-     self.assertEqual(observations,[])
+     self.assertIs(self.driver['milestone'],self.enum.READY_DOWNLOAD)
+
+ def test_deadline_refines_only_from_valid_snapshot_and_reraises_original(self):
+  base={'size':2,'cut':1,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
+  fallback='ready_download_deadline_no_ready'
+  for data,label in (
+      ({**base,'initial_requests':0,'resume_requests':0,'completed':False},'ready_download_deadline_no_initial'),
+      ({**base,'resume_requests':0,'completed':False},'ready_download_deadline_initial_only'),
+      ({**base,'completed':False},'ready_download_deadline_resume_incomplete'),
+      (base,'ready_download_deadline_server_complete'),
+      (None,fallback),  # No file, unlike a published zero-request snapshot.
+      (b'{broken JSON',fallback),
+      ([],fallback),
+      ({k:v for k,v in base.items() if k!='completed'},fallback),
+      ({**base,'size':3},fallback),
+      ({**base,'size':2.0},fallback),
+      ({**base,'cut':2},fallback),
+      ({**base,'cut':True},fallback),
+      ({**base,'initial_requests':True},fallback),
+      ({**base,'resume_requests':True},fallback),
+      ({**base,'completed':1},fallback),
+      ({**base,'rejected':0},fallback),
+      ({**base,'rejected':1,'rejection_reason':'extra_request'},fallback),
+      ({**base,'rejection_reason':'extra_request'},fallback),
+      ({**base,'initial_requests':0},fallback),
+      ({**base,'resume_requests':0},fallback),
+      ({**base,'resume_requests':2},fallback),
+  ):
+   with self.subTest(data=data), tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d)
+    if data is not None:
+     (root/TRANSFER_PROOF).write_bytes(data if isinstance(data,bytes) else json.dumps(data).encode())
+    self.driver['milestone']=self.enum.READY_DOWNLOAD
+    original=RuntimeError('native E2E bridge timed out')
+    def invoke(name,*,deadline,note_failure):
+     note_failure(self.enum.READY_DOWNLOAD_DEADLINE_NO_READY)
+     raise original
+    self.driver['invoke']=Mock(side_effect=invoke)
+    with patch('smoke_protocol.read_transfer',wraps=read_transfer) as read:
+     with self.assertRaises(RuntimeError) as caught:
+      self.driver['_wait_download_ready'](None,root,TransferPlan(2))
+     read.assert_called_once_with(root)
+    self.driver['invoke'].assert_called_once()
+    self.assertIs(caught.exception,original)
+    self.assertEqual(self.driver['milestone'].value,label)
 
  def test_bridge_distinguishes_its_cap_from_the_shared_deadline(self):
   for deadline,error,label in (
@@ -681,8 +737,13 @@ exit 17
   for marker,label in (
       (b'ready_download_transfer_rejected\n','ready_download_transfer_rejected'),
       (b'ready_download_deadline_no_ready\n','ready_download_deadline_no_ready'),
+      (b'ready_download_deadline_no_initial\n','ready_download_deadline_no_initial'),
+      (b'ready_download_deadline_initial_only\n','ready_download_deadline_initial_only'),
+      (b'ready_download_deadline_resume_incomplete\n','ready_download_deadline_resume_incomplete'),
+      (b'ready_download_deadline_server_complete\n','ready_download_deadline_server_complete'),
       (b'ready_download_transfer_rejected:private\n','healthy_driver'),
       (b'ready_download_deadline_no_ready\n\x00private','healthy_driver'),
+      (b'ready_download_deadline_resume_incomplete\n'+b'x'*64,'healthy_driver'),
   ):
    with self.subTest(marker=marker), tempfile.TemporaryDirectory() as d:
     (pathlib.Path(d)/'.failure-milestone').write_bytes(marker)

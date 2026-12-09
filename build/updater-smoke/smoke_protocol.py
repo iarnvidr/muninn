@@ -78,12 +78,13 @@ def read_transfer(root):
 
 
 def diagnose_transfer_failure(root):
-    """Report a known rejection without masking the original failure if proof is absent."""
+    """Read once, raising for a recorded rejection or returning the snapshot if readable."""
     try:
         proof = read_transfer(root)
     except ProtocolError:
         return
     require_no_transfer_rejection(proof)
+    return proof
 
 
 def verify_transfer(root, plan, settle_seconds=0):
