@@ -269,7 +269,8 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
     # that embeds app.js, HTML and the remaining base shell assets. A base-only
     # UI release must also install a new worker, even if sw.js is unchanged.
     # Never hash private runtime data.
-    if "muninn-pwa-shell-v2" not in text or "const SHELL = [" not in text:
+    cache_declaration = re.compile(r"(?m)^const CACHE = (['\"])muninn-pwa-shell-v[0-9]+\1;")
+    if len(cache_declaration.findall(text)) != 1 or "const SHELL = [" not in text:
         raise web.HTTPInternalServerError(text="PWA shell version mismatch")
     revision = hashlib.sha256(text.encode("utf-8"))
     revision.update(b"\x00embedded-shell\x00" + core_revision)
@@ -279,7 +280,7 @@ def browser_worker(text: str, core_revision: bytes, client_proxy: bool = False) 
         revision.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
     cache = ("muninn-pwa-shell-client-proxy-v1-" if client_proxy else "muninn-pwa-shell-browser-v5-") + revision.hexdigest()
     shell = "const SHELL = ['/app/discovery.js','/app/browser.css'," if client_proxy else "const SHELL = ['/app/discovery.js','/app/browser.js','/app/browser.css',"
-    return text.replace("muninn-pwa-shell-v2", cache).replace("const SHELL = [", shell)
+    return cache_declaration.sub(f"const CACHE = '{cache}';", text).replace("const SHELL = [", shell, 1)
 
 
 # Desktop is for metadata and thumbnails only. Playback stays on local Core.

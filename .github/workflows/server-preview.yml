@@ -181,6 +181,7 @@ jobs:
           with get('/app/sw.js') as r:
               worker=r.read(500000).decode()
               assert 'muninn-pwa-shell-client-proxy-v1-' in worker
+              assert '/app/comments.js' in worker and '/app/lib.js' in worker
               assert '/app/browser.js' not in worker
           with get('/capture/status') as r:
               assert json.load(r)=={'mode':'client-proxy','ready':True}

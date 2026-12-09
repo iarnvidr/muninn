@@ -11,6 +11,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  comment-browser-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run desktop and PWA comment fixture in Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/muninn-browser" --no-save playwright@1.58.2
+          "$RUNNER_TEMP/muninn-browser/node_modules/.bin/playwright" install --with-deps chromium
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/muninn-browser/node_modules/playwright" node --test e2e/comments.test.js
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

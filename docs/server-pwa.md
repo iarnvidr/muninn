@@ -122,7 +122,9 @@ hooks, captured browser cookies, or proxy/CA state.
 
 The PWA response contract does not forward upstream URL fields or emit
 upstream links. Media and thumbnail links point to this server. Video detail
-omits descriptions and comment documents; projected JSON replaces display
+omits descriptions and raw comment documents. Cached top-level comments include
+only author, publication text, body text, and like count; comment IDs and reply
+metadata are not sent. Projected JSON replaces display
 values containing explicit network URLs (including `//` and `www.` forms),
 including titles, channel names and feed queries. This is not a filter for
 obfuscated text or arbitrary domain names written as plain text.

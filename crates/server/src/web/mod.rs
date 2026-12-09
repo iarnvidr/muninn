@@ -381,6 +381,10 @@ fn asset(file: &str) -> Response {
             "text/javascript; charset=utf-8",
             include_bytes!("../../../../ui/pwa/store.js"),
         ),
+        "lib.js" | "comments.js" => {
+            let (mime, text) = muninn_ui_assets::asset(file).expect("shared UI script");
+            (mime, text.as_bytes())
+        }
         "hls.min.js" => (
             "text/javascript; charset=utf-8",
             muninn_ui_assets::HLS_JS.as_bytes(),

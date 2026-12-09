@@ -681,7 +681,7 @@
       id: c.id || null,
       author: c.author || 'Anonymous',
       text: c.text || '',
-      likes: c.likes ? fmtCount(c.likes) : '',
+      likes: fmtCount(c.likes),
       time: c.published_text || '',
       isReply: !!c.is_reply,
       replies: c.reply_count ? c.reply_count : 0,

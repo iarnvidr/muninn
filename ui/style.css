@@ -169,8 +169,6 @@ table.lib .c-expiry { width:130px; }
 .cache-row { align-items:center; }
 .saved-actions { grid-column: 1 / -1; }
 .cache-row .cbadge { white-space: normal; max-width: 240px; }
-.comment-expand summary { white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; color: var(--muted); }
-.comment-expand[open] summary { max-height: 3em; overflow: hidden; }
 #view-watch.theatre .watch-grid { grid-template-columns: minmax(0, 1fr); }
 #view-watch.theatre .watch-side { display: none; }
 #view-watch.theatre { padding: 0 0 32px; }
@@ -479,7 +477,8 @@ input[type="range"].pc-vol::-moz-range-thumb { width: 12px; height: 12px; border
 .comment { padding: 9px 0; border-bottom: 1px solid var(--border); }
 .comment.reply { margin-left: 22px; }
 .comment-head { display: flex; gap: 8px; align-items: baseline; font-size: 12.5px; }
-.comment-text { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.comment-text { margin: 2px 0 0; font: inherit; letter-spacing: normal; word-spacing: normal; white-space: pre-line; word-break: normal; overflow-wrap: anywhere; }
+.comment-toggle { margin-top: 4px; }
 .comment-foot { font-size: 12px; margin-top: 2px; }
 .comment-empty { padding: 10px 0; margin: 0; }
 .comments-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; min-height: 32px; }
