@@ -560,19 +560,21 @@ impl Core {
     /// `generation`. A stop from an older session (the job was reused or replaced
     /// since) is a no-op, so a late callback cannot end the current session.
     pub fn stop_local_playback_generation(&self, id: &str, generation: Option<u64>) -> Result<()> {
-        let running: Vec<_> = self
-            .local_playbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs
-            .iter()
-            .filter(|job| job.entry_id == id && !job.done.load(Ordering::SeqCst))
-            .filter(|job| generation.map_or(true, |g| job.generation.load(Ordering::SeqCst) == g))
-            .cloned()
-            .collect();
-        for job in &running {
-            job.cancel.store(true, Ordering::SeqCst);
-        }
+        let running: Vec<_> = {
+            let set = self
+                .local_playbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.jobs
+                .iter()
+                .filter(|job| job.entry_id == id && !job.done.load(Ordering::SeqCst))
+                .filter(|job| generation.map_or(true, |g| job.generation.load(Ordering::SeqCst) == g))
+                .map(|job| {
+                    job.cancel.store(true, Ordering::SeqCst);
+                    Arc::clone(job)
+                })
+                .collect()
+        };
         for job in &running {
             Self::wait_local_playback(job)?;
         }

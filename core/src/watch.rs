@@ -309,9 +309,7 @@ impl Core {
             if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
                 let playback = self.prepare_local_playback_at(&entry.id, None)?;
                 let _ = self.video.touch(&entry.id, self.now());
-                let mut status = self.watch_status(video_id);
-                status["playback"] = playback;
-                return Ok(status);
+                return Ok(self.watch_status_inner(video_id, false, Some(playback)));
             }
         }
         if self.best_complete_entry(video_id).is_none() {
@@ -328,6 +326,11 @@ impl Core {
             }
         } else if let Some(e) = self.best_complete_entry(video_id) {
             let _ = self.video.touch(&e.id, self.now());
+            return Ok(self.watch_status_inner(
+                video_id,
+                false,
+                Some(Self::cached_file(&e)),
+            ));
         }
         Ok(self.watch_status(video_id))
     }
@@ -505,7 +508,7 @@ impl Core {
         let local = if web {
             self.local_playback_status_for_web(&entry.id)
         } else {
-            self.local_playback_status(&entry.id)
+            None
         };
         local.unwrap_or_else(|| {
             if web && needs_web_compatibility(entry) {
@@ -514,10 +517,14 @@ impl Core {
                 return json!({"state": "error", "reason": "preparation_required", "retryable": true, "ready": false,
                     "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height});
             }
-            json!({
-                "state": "cached", "kind": "file", "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height, "ready": true,
-                "url_path": format!("/media/{}", entry.id), "progress": 1.0,
-            })
+            Self::cached_file(entry)
+        })
+    }
+
+    fn cached_file(entry: &EntryRow) -> Value {
+        json!({
+            "state": "cached", "kind": "file", "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height, "ready": true,
+            "url_path": format!("/media/{}", entry.id), "progress": 1.0,
         })
     }
 

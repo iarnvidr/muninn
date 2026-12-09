@@ -886,10 +886,15 @@
   function maybeResume() {
     const c = cur;
     if (!c || !c.sourceSet || c.resumeDone || c.manualSeek) return;
-    if (c.resumeTarget == null && c.backendResumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
+    if (c.resumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
     const pos = c.resumeTarget!=null ? Math.max(0,Math.min(c.resumeTarget,dur||Infinity)) : c.detail ? L.resumePosition(c.detail.position_seconds, dur) : (c.backendResumeTarget ?? 0);    // original time
+    if (c.win && c.localEntry && pos + 0.001 < c.win.offset && L.mayRestartLocal(c)) {
+      c.localRestarts = (c.localRestarts || 0) + 1;
+      prepareLocalPlayback(c, c.localEntry, pos);
+      return;
+    }
     // Zero is an intentional start too. Growing EVENT HLS may choose its live
     // edge; metadata alone does not prove the media has started at the beginning.
     if(pos===0&&video.readyState<2)return;
@@ -1011,8 +1016,9 @@
   }
 
   function ownsWindowStatus(c, pb) {
-    return !c.localPreparing && !c.windowOwnershipLost && (!c.acceptedWindow ||
-      (pb?.local && pb.job_id === c.acceptedWindow.job && pb.generation === c.acceptedWindow.generation));
+    if (c.localPreparing || c.windowOwnershipLost) return false;
+    if (!c.acceptedWindow) return !pb?.local;
+    return pb?.local && pb.job_id === c.acceptedWindow.job && pb.generation === c.acceptedWindow.generation;
   }
 
   function applyStatus(c, st) {
@@ -1116,7 +1122,10 @@
       await pendingStops.waitVideo(c.videoId);
       if(c!==cur||(c.sourceGeneration||0)!==selection)return;
       const st = await M.api('POST', '/api/watch/' + c.videoId);
-      if (c !== cur || (c.sourceGeneration||0)!==selection) return;
+      if (c !== cur || (c.sourceGeneration||0)!==selection) {
+        if (st.playback?.local) stopLocalPlayback(st.playback.entry_id, st.playback.generation);
+        return;
+      }
       c.openingWatch = false;
       if (st.playback?.local) {
         const pb = st.playback;
