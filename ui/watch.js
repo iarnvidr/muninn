@@ -379,7 +379,7 @@
     const seek = c.manualSeek;
     if (!seek) return;
     c.manualSeek = null;
-    if (outcome === 'applied') c.unconfirmedSeek = false;
+    if (outcome === 'applied') c.unconfirmedSeek = null;
     logManualSeek(c, seek, outcome, reason);
     if (message !== undefined) notice(message);
   }
@@ -392,6 +392,42 @@
     }
   }
 
+  function confirmedPosition(c) {
+    return c.unconfirmedSeek ?? mediaPos();
+  }
+
+  function refreshCompletedCopyForSeek(c, seek) {
+    if (!c.sourceSet || c.localEntry || c.attachedFinalFile) return false;
+    if (attachCompletedCopyForSeek(c, seek)) return true;
+    if (seek.statusUntil !== undefined) return Date.now() < seek.statusUntil;
+    seek.statusUntil = Date.now() + 2000;
+    const generation = c.sourceGeneration;
+    M.api('GET', '/api/watch/' + c.videoId).then(st => {
+      if (c !== cur || c.manualSeek !== seek || c.sourceGeneration !== generation || Date.now() >= seek.statusUntil) return;
+      if (st.playback?.entry_id === c.playbackEntry && st.playback.state === 'cached') applyStatus(c, st);
+    }).catch(() => {});
+    return true;
+  }
+
+  function expireSeek(c, seek, reason, message) {
+    const rollback = seek.ownsWindow ? seek.previousPosition : c.unconfirmedSeek;
+    finishSeek(c, 'ignored', reason, message);
+    if (rollback == null) return;
+    if (c.localEntry) {
+      prepareLocalPlayback(c, c.localEntry, rollback);
+    } else if (c.sourceSet && c.attachedPlayback) {
+      const playback = c.attachedPlayback;
+      c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
+      c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+      detachSource(c);
+      c.resumeDone = false;
+      c.resumeTarget = rollback;
+      setSource(c, { playback });
+      clearTimeout(c.pollTimer);
+      if (!L.watchSettled(c.status)) pollLoop(c);
+    }
+  }
+
   function attachCompletedCopyForSeek(c, pending) {
     const pb = c.status?.playback;
     if (pb && c.sourceSet
@@ -401,9 +437,12 @@
       // retroactively. Open the finished copy once, preserving pause and the pending seek.
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
       c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+      const rollback = c.unconfirmedSeek;
       delete pending.assignedAt;
+      delete pending.statusUntil;
       pending.deadline = Date.now() + SEEK_WAIT_MS;
       detachSource(c, pending);
+      if (rollback != null) c.unconfirmedSeek = rollback;
       setSource(c, c.status);
       return true;
     }
@@ -419,20 +458,16 @@
       return;
     }
     if (seek.assignedAt === undefined && Date.now() >= seek.deadline) {
-      finishSeek(c, 'ignored', seek.waitReason || 'readiness_timeout', 'Cannot seek to ' + L.fmtClock(seek.target) + ' yet.');
-      if (seek.ownsWindow && c.localEntry) prepareLocalPlayback(c, c.localEntry, seek.previousPosition);
+      if (refreshCompletedCopyForSeek(c, seek)) return;
+      expireSeek(c, seek, seek.waitReason || 'readiness_timeout', 'Cannot seek to ' + L.fmtClock(seek.target) + ' yet.');
       return;
     }
     if (seek.assignedAt !== undefined) {
       if (video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= seek.tolerance && (seek.alreadyThere || seek.nativeSeeking && video.currentTime !== seek.beforeTime)) {
         finishSeek(c, 'applied', 'position_confirmed', '');
       } else if (Date.now() - seek.assignedAt >= SEEK_SETTLE_MS) {
-        if (attachCompletedCopyForSeek(c, seek)) return;
-        finishSeek(c, 'ignored', 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
-        if (seek.ownsWindow && c.localEntry) {
-          c.resumeDone = false; // Do not save an unconfirmed seek as progress while detaching.
-          prepareLocalPlayback(c, c.localEntry, seek.previousPosition);
-        }
+        if (refreshCompletedCopyForSeek(c, seek)) return;
+        expireSeek(c, seek, 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
       }
       return;
     }
@@ -456,7 +491,10 @@
       attachCompletedCopyForSeek(c, seek);
       return waitForSeek(c, seek, readiness.reason);
     }
-    if (video.seeking) return waitForSeek(c, seek, 'previous_native_seek');
+    if (video.seeking) {
+      if (attachCompletedCopyForSeek(c, seek)) return;
+      return waitForSeek(c, seek, 'previous_native_seek');
+    }
     c.resumeDone = true;
     c.resumeTarget = null;
     c.resumePending = null;
@@ -468,7 +506,7 @@
       seek.tolerance = Math.min(SEEK_EPSILON, Math.max(0.001, delta / 2));
       seek.assignedAt = Date.now();
       c.lastProgressAt = seek.assignedAt;
-      c.unconfirmedSeek = true;
+      c.unconfirmedSeek ??= seek.previousPosition;
       video.currentTime = seek.mediaTarget;
       seek.nativeSeeking = video.seeking;
       advanceSeek(c);
@@ -485,7 +523,7 @@
     const previous = c.manualSeek;
     if (previous) finishSeek(c, 'ignored', 'superseded');
     clearTimeout(c.seekTimer);c.seekTarget=null;
-    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : mediaPos(), deadline: Date.now() + SEEK_WAIT_MS };
+    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : confirmedPosition(c), deadline: Date.now() + SEEK_WAIT_MS };
     logManualSeek(c, seek, 'issued', 'user_request');
     if (previous?.preparing && !c.sourceSet && c.localEntry) {
       seek.preparing = true;
@@ -589,7 +627,7 @@
   function detachSource(c, keepSeek) {
     if (c.manualSeek !== keepSeek) finishSeek(c, 'ignored', 'source_changed', '');
     report(); c.sourceSet = false;
-    c.unconfirmedSeek = false;
+    c.unconfirmedSeek = null;
     c.sourceInstance = null;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
     video.pause(); destroyHls(); video.removeAttribute('src'); video.load();
@@ -598,7 +636,7 @@
     const c = cur; if (!c) return;
     if(c.playbackEntry===entry.id&&c.sourceSet){startPlayback(c);return;}
     const attached=c.sourceSet&&!!video.currentSrc;
-    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? mediaPos() : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
+    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
@@ -682,13 +720,13 @@
 
   function report(extra) {
     const c = cur;
-    if (!c || !c.sourceSet || !c.resumeDone || c.unconfirmedSeek || video.readyState === 0) return;
+    if (!c || !c.sourceSet || !c.resumeDone || video.readyState === 0) return;
     const dur = duration();
     const pb = c.status && c.status.playback;
     const body = {
       video_id: c.videoId,
       started: !!c.started,
-      position_seconds: Math.floor(mediaPos()),
+      position_seconds: Math.floor(confirmedPosition(c)),
       duration_seconds: dur > 0 ? Math.round(dur) : null,
       watch_height: c.playbackHeight || video.videoHeight || (pb && pb.height) || null,
       paused: video.paused,
@@ -792,7 +830,7 @@
     c.acceptedWindow = null;
     clearTimeout(c.seekTimer);c.seekTarget=null;
     const attached=c.sourceSet&&!!video.currentSrc;
-    const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? mediaPos() : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
+    const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(attached&&!video.ended)c.playIntent=!video.paused;
     c.resumeTarget=keepSeek ? null : position;
     detachSource(c,keepSeek);c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
@@ -880,6 +918,7 @@
     }
     const url = L.mediaUrl(pb, M.origin, M.token);
     if (!url) return;
+    c.attachedPlayback = { ...pb };
     c.kind = pb.kind;
     c.attachedFinalFile = pb.kind === 'file' && pb.state === 'cached';
     c.lastProgressPosition=video.currentTime||0;c.lastProgressAt=Date.now();c.stallReported=false;
@@ -939,8 +978,13 @@
     });
   }
 
+  function ownsWindowStatus(c, pb) {
+    return !c.localPreparing && (!c.acceptedWindow ||
+      (pb?.local && pb.job_id === c.acceptedWindow.job && pb.generation === c.acceptedWindow.generation));
+  }
+
   function applyStatus(c, st) {
-    if (c !== cur || !st) return;
+    if (c !== cur || !st || !ownsWindowStatus(c, st.playback)) return;
     const prev = c.status;
     c.status = st;
     if (st.completion_policy) c.completionPolicy = st.completion_policy;
@@ -955,8 +999,6 @@
     } else {
       c.error = null;
       const pb = st.playback || {};
-      if (c.localPreparing || (pb.local && c.acceptedWindow && !failure
-          && (pb.job_id !== c.acceptedWindow.job || pb.generation !== c.acceptedWindow.generation))) return;
       if(pb.local && c.win && pb.job_id===c.win.job){          // keep the attached window's extent current
         c.win.until=pb.prepared_until;c.win.complete=!!pb.window_complete;c.localGeneration=pb.generation;
       }
@@ -995,6 +1037,11 @@
         if(c.localEntry)st.playback=await M.api('GET','/api/entries/'+encodeURIComponent(c.localEntry)+'/playback');
         else if(c.explicitPlayback)st.playback=c.explicitPlayback;
         if (c !== cur || c.localPreparing || (c.sourceGeneration||0)!==selection) return;
+        if (!ownsWindowStatus(c, st.playback)) {
+          c.pollDelayMs = 2000;
+          pollLoop(c);
+          return;
+        }
         applyStatus(c, st);
         const active = c.detail && (c.detail.entries || []).some((e) => L.isActiveEntry(e));
         if (c.detail && active && Date.now() - c.detailAt > 3000) fetchDetail(c);
@@ -1424,7 +1471,7 @@
     const c = cur;
     if (!c) return;
     const tab = { id: c.tabId, video_id: c.videoId };
-    const position=!c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : mediaPos();
+    const position=!c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : confirmedPosition(c);
     const playing=c.sourceSet&&video.currentSrc ? !video.paused : c.playIntent!==false;
     leave();
     begin(tab);
