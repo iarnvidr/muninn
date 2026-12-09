@@ -548,7 +548,7 @@
     clearTimeout(c.seekTimer);c.seekTarget=null;
     const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : confirmedPosition(c), deadline: Date.now() + SEEK_WAIT_MS };
     logManualSeek(c, seek, 'issued', 'user_request');
-    if (previous?.preparing && !c.sourceSet && c.localEntry) {
+    if (previous?.preparing && !c.sourceSet && c.localEntry && !seekPlaybackFailed(c)) {
       seek.preparing = true;
       prepareLocalPlayback(c, c.localEntry, seek.target, seek);
     }
@@ -896,17 +896,18 @@
 
   function maybeResume() {
     const c = cur;
-    if (!c || !c.sourceSet || c.manualSeek) return;
+    if (!c || !c.sourceSet || c.manualSeek || seekPlaybackFailed(c)) return;
     if (c.resumeFromFallback && c.detail) {
       c.resumeFromFallback = false;
       c.resumeDone = false;
       c.resumePending = null;
     }
     if (c.resumeDone) return;
-    if (c.resumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
+    const target = c.unconfirmedSeek ?? c.resumeTarget;
+    if (target == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
-    const pos = c.resumeTarget!=null ? Math.max(0,Math.min(c.resumeTarget,dur||Infinity)) : c.detail ? L.resumePosition(c.detail.position_seconds, dur) : (c.backendResumeTarget ?? 0);    // original time
+    const pos = target!=null ? Math.max(0,Math.min(target,dur||Infinity)) : c.detail ? L.resumePosition(c.detail.position_seconds, dur) : (c.backendResumeTarget ?? 0);    // original time
     if (c.win && c.localEntry && pos + 0.001 < c.win.offset && L.mayRestartLocal(c)) {
       c.localRestarts = (c.localRestarts || 0) + 1;
       prepareLocalPlayback(c, c.localEntry, pos);
@@ -914,8 +915,7 @@
     }
     // Zero is an intentional start too. Growing EVENT HLS may choose its live
     // edge; metadata alone does not prove the media has started at the beginning.
-    if(pos===0&&video.readyState<2)return;
-    if(!video.seeking&&Math.abs(mediaPos()-pos)<1){c.resumeFromFallback=c.resumeTarget==null&&!c.detail;c.resumeDone=true;c.resumePending=null;c.unconfirmedSeek=undefined;if(c.resumeFromFallback)pollKick(c);if(pos>0)notice('Resumed at '+L.fmtClock(pos));return;}
+    if(video.readyState>=2&&!video.seeking&&Math.abs(mediaPos()-pos)<1){c.resumeFromFallback=target==null&&!c.detail;c.resumeDone=true;c.resumePending=null;c.unconfirmedSeek=undefined;if(c.resumeFromFallback)pollKick(c);if(pos>0)notice('Resumed at '+L.fmtClock(pos));return;}
     if(c.resumePending&&(video.seeking||Date.now()-c.resumePending.at<3000))return;
     if(pos>limit())return;
     const windowPos=L.toWindow(c.win,pos), end=seekableEnd();
