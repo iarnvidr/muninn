@@ -937,6 +937,10 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
   base={'size':2,'cut':1,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
   fallback='ready_download_deadline_no_ready'
   incomplete={**base,'completed':False,'rejection_reason':None}
+  # The JSON decoder can use a separate C recursion limit.
+  deeply_nested=b'['*100_000+b'0'+b']'*100_000
+  with self.assertRaises(RecursionError):
+   json.loads(deeply_nested.decode())
   for data,label in (
       ({**base,'initial_requests':0,'resume_requests':0,'completed':False},'ready_download_deadline_no_initial'),
       ({**base,'resume_requests':0,'completed':False},'ready_download_deadline_initial_only'),
@@ -951,6 +955,7 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
       (base,'ready_download_deadline_server_complete'),
       (None,fallback),  # No file, unlike a published zero-request snapshot.
       (b'{broken JSON',fallback),
+      (deeply_nested,fallback),
       ([],fallback),
       ({k:v for k,v in base.items() if k!='completed'},fallback),
       ({**base,'size':3},fallback),
@@ -967,7 +972,8 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
       ({**base,'resume_requests':0},fallback),
       ({**base,'resume_requests':2},fallback),
   ):
-   with self.subTest(data=data), tempfile.TemporaryDirectory() as d:
+   case='deeply nested JSON' if data is deeply_nested else data
+   with self.subTest(data=case), tempfile.TemporaryDirectory() as d:
     root=pathlib.Path(d)
     if data is not None:
      (root/TRANSFER_PROOF).write_bytes(data if isinstance(data,bytes) else json.dumps(data).encode())

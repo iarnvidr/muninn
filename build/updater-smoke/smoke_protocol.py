@@ -76,7 +76,7 @@ def require_no_transfer_rejection(proof):
 def read_transfer(root):
     try:
         return json.loads((root / TRANSFER_PROOF).read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise ProtocolError('transfer_proof_unreadable') from None
 
 
