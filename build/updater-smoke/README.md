@@ -29,7 +29,12 @@ On failure the outer runner emits one GitHub Actions error annotation titled `Na
 | `bundle_setup`, `feed_setup` | Prepare the isolated app copies, then sign, verify and serve the fixtures. |
 | `first_authenticated_settings_reply` | Launch and wait for the first valid settings response, in either mode. |
 | `identity_discovery` | Check the original app identity, create persistence fixtures and discover the update. |
-| `ready_download`, `resume_proof` | Reach Ready within the existing timing bounds, then verify the strict resume proof. |
+| `ready_download_transfer_rejected` | The existing one-shot proof read recorded a server rejection. It takes precedence over other download observations; no reason or proof fields enter the annotation. |
+| `ready_download_updater_failed` | An updater status reply explicitly reported terminal failure. |
+| `ready_download_early`, `ready_download_late` | Ready was observed at or below the minimum, or at or beyond the upper bound, respectively. |
+| `ready_download_deadline_no_ready` | The status wait or a download-phase bridge call exhausted the shared deadline without observing Ready. |
+| `ready_download_bridge`, `ready_download` | The eval bridge reported an error, exhausted its own timeout budget, or returned a non-object status reply; the plain code is the fallback when no more specific observation is available. |
+| `resume_proof` | Verify the strict resume proof after an in-bounds Ready. |
 | `ready_offline_retention` | Keep the same Ready archive through re-check and Offline rejection. |
 | `install_exit` | Schedule install and observe the original app exit. |
 | `relaunch_response`, `relaunch_identity` | Get fresh bridge replies, then validate the relaunched process identity. |

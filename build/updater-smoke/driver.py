@@ -12,6 +12,12 @@ class _Milestone(Enum):
     FIRST_AUTHENTICATED_SETTINGS_REPLY = 'first_authenticated_settings_reply'
     IDENTITY_DISCOVERY = 'identity_discovery'
     READY_DOWNLOAD = 'ready_download'
+    READY_DOWNLOAD_TRANSFER_REJECTED = 'ready_download_transfer_rejected'
+    READY_DOWNLOAD_UPDATER_FAILED = 'ready_download_updater_failed'
+    READY_DOWNLOAD_EARLY = 'ready_download_early'
+    READY_DOWNLOAD_LATE = 'ready_download_late'
+    READY_DOWNLOAD_DEADLINE_NO_READY = 'ready_download_deadline_no_ready'
+    READY_DOWNLOAD_BRIDGE = 'ready_download_bridge'
     RESUME_PROOF = 'resume_proof'
     READY_OFFLINE_RETENTION = 'ready_offline_retention'
     INSTALL_EXIT = 'install_exit'
@@ -38,7 +44,7 @@ def executable(bundle):
     info=plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
     return (bundle/'Contents/MacOS'/info['CFBundleExecutable']).resolve()
 
-def bridge(expression, deadline=None):
+def bridge(expression, deadline=None, *, note_failure=None):
     end=time.monotonic()+40
     if deadline is not None: end=min(end,deadline)
     ident='updater-'+str(time.time_ns()); d=pathlib.Path(os.environ['MUNINN_E2E_DIR'])
@@ -56,13 +62,19 @@ def bridge(expression, deadline=None):
                     pass  # The native eval bridge writes the response directly.
                 else:
                     if isinstance(value,dict) and value.get('error'):
+                        if note_failure is not None: note_failure(_Milestone.READY_DOWNLOAD_BRIDGE)
                         raise RuntimeError('native E2E command failed')
                     return value
             time.sleep(max(0,min(.1,end-time.monotonic())))
+        if note_failure is not None:
+            # The elapsed cap may be the bridge's own, not the download's.
+            note_failure(_Milestone.READY_DOWNLOAD_DEADLINE_NO_READY
+                         if end==deadline else _Milestone.READY_DOWNLOAD_BRIDGE)
         raise RuntimeError('native E2E bridge timed out')
     finally:
         (d/(ident+'.cmd.json')).unlink(missing_ok=True); result.unlink(missing_ok=True)
-def invoke(name,args=None,deadline=None): return bridge(f'Muninn.invoke({json.dumps(name)},{json.dumps(args or {})})',deadline)
+def invoke(name,args=None,deadline=None,*,note_failure=None):
+    return bridge(f'Muninn.invoke({json.dumps(name)},{json.dumps(args or {})})',deadline,note_failure=note_failure)
 def native_state():
     ident='updater-state-'+str(time.time_ns()); d=pathlib.Path(os.environ['MUNINN_E2E_DIR'])
     command=d/(ident+'.cmd.json'); result=d/(ident+'.res.json')
@@ -103,15 +115,50 @@ def wait_settings(timeout=90):
 def launch(version):
     env=os.environ.copy(); env['MUNINN_UPDATER_SMOKE_CURRENT_VERSION']=version
     return subprocess.Popen([str(binary),'--native-ui-smoke','--updater-smoke'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-def wait_state(proc,wanted,deadline=None):
+def wait_state(proc,wanted,deadline=None,*,note_failure=None):
     end=deadline if deadline is not None else time.monotonic()+180
     while time.monotonic()<end:
         if proc.poll() is not None: raise RuntimeError('native app exited prematurely')
-        state=invoke('updater_status',deadline=end)
-        if not isinstance(state,dict): raise RuntimeError('invalid updater status response')
+        state=invoke('updater_status',deadline=end,note_failure=note_failure)
+        if not isinstance(state,dict):
+            if note_failure is not None: note_failure(_Milestone.READY_DOWNLOAD_BRIDGE)
+            raise RuntimeError('invalid updater status response')
         if state.get('state') in wanted: return state
         time.sleep(max(0,min(.25,end-time.monotonic())))
+    if note_failure is not None: note_failure(_Milestone.READY_DOWNLOAD_DEADLINE_NO_READY)
     raise RuntimeError('updater status timeout')
+
+def _note_download_failure(observation):
+    global milestone
+    milestone=observation
+
+def _wait_download_ready(proc,root,plan,note_failure):
+    download_started=time.monotonic()
+    download_deadline=download_started+plan.deadline_seconds
+    try:
+        invoke('updater_download',deadline=download_deadline,note_failure=note_failure)
+        state=wait_state(proc,{'ready_to_install','failed'},deadline=download_deadline,
+                         note_failure=note_failure)
+        status=state.get('state')
+        if status!='ready_to_install':
+            if status=='failed': note_failure(_Milestone.READY_DOWNLOAD_UPDATER_FAILED)
+            raise RuntimeError('signed archive download failed')
+        download_elapsed=time.monotonic()-download_started
+        deadline_seconds=plan.deadline_seconds
+        if not 120<download_elapsed<deadline_seconds:
+            if download_elapsed<=120: note_failure(_Milestone.READY_DOWNLOAD_EARLY)
+            elif download_elapsed>=deadline_seconds: note_failure(_Milestone.READY_DOWNLOAD_LATE)
+            raise RuntimeError(f'throttled download elapsed outside expected bounds: {download_elapsed:.2f}s')
+    except (RuntimeError, OSError, ValueError):
+        # Read once for diagnostics only. This helper raises ProtocolError only
+        # for a recorded rejection; missing/unreadable proof leaves the observation alone.
+        try:
+            diagnose_transfer_failure(root)
+        except ProtocolError:
+            note_failure(_Milestone.READY_DOWNLOAD_TRANSFER_REJECTED)
+            raise
+        raise
+    return state,download_elapsed
 def wait_bridge(timeout=180):
     end=time.monotonic()+timeout
     while time.monotonic()<end:
@@ -151,20 +198,7 @@ try:
         invoke('updater_check'); state=wait_state(proc,{'available','current','unavailable','failed'})
         if state.get('state')!='available': raise RuntimeError('signed update unavailable')
         milestone=_Milestone.READY_DOWNLOAD
-        download_started=time.monotonic()
-        download_deadline=download_started+plan.deadline_seconds
-        try:
-            invoke('updater_download',deadline=download_deadline)
-            state=wait_state(proc,{'ready_to_install','failed'},deadline=download_deadline)
-            if state.get('state')!='ready_to_install': raise RuntimeError('signed archive download failed')
-            download_elapsed=time.monotonic()-download_started
-            if not 120<download_elapsed<plan.deadline_seconds:
-                raise RuntimeError(f'throttled download elapsed outside expected bounds: {download_elapsed:.2f}s')
-        except (RuntimeError, OSError, ValueError):
-            # A rejected request may prevent Ready, so verify_transfer is never reached.
-            # Read once for diagnostics only; never wait or relax the download gate.
-            diagnose_transfer_failure(root)
-            raise
+        state,download_elapsed=_wait_download_ready(proc,root,plan,_note_download_failure)
         milestone=_Milestone.RESUME_PROOF
         transfer=verify_transfer(root,plan,settle_seconds=5)
         milestone=_Milestone.READY_OFFLINE_RETENTION

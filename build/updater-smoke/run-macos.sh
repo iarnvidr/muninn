@@ -15,7 +15,9 @@ cleanup() {
       child_milestone="${child_milestone%$'\n'}"
       shopt -u nocasematch
       case "$child_milestone" in
-        bundle_setup|first_authenticated_settings_reply|identity_discovery|ready_download|resume_proof|\
+        bundle_setup|first_authenticated_settings_reply|identity_discovery|ready_download|\
+        ready_download_transfer_rejected|ready_download_updater_failed|ready_download_early|ready_download_late|\
+        ready_download_deadline_no_ready|ready_download_bridge|resume_proof|\
         ready_offline_retention|install_exit|relaunch_response|relaunch_identity|audit_persistence|tamper|cleanup)
           milestone="$child_milestone" ;;
       esac
@@ -35,7 +37,7 @@ cleanup() {
     }
   fi
   if (( rc != 0 )); then
-    printf '::error title=Native signed updater smoke::%s\n' "$milestone" || true
+    (printf '::error title=Native signed updater smoke::%s\n' "$milestone") 2>/dev/null || :
   fi
   exit "$rc"
 }

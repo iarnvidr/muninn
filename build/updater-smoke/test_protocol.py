@@ -1,12 +1,13 @@
 """Host-independent checks for updater evidence contract and fail-closed negatives."""
-import ast,copy,io,json,pathlib,re,shutil,subprocess,sys,tempfile,threading,unittest
+import ast,copy,io,json,os,pathlib,re,shutil,subprocess,sys,tempfile,threading,unittest
 from contextlib import contextmanager
 from enum import Enum
 from http.client import HTTPConnection, IncompleteRead
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audit,
-                            diagnose_transfer_failure, failed_flags, verify_audit, verify_transfer,
+                            diagnose_transfer_failure, failed_flags, read_transfer, verify_audit, verify_transfer,
                             wait_install_exit)
 from throttle_server import ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, TRANSFER_PROOF, SmokeServer, TransferPlan, send_paced
 
@@ -63,7 +64,7 @@ class FailureAnnotationContract(unittest.TestCase):
   sources=[self.wrapper]+[p.read_text() for p in HERE.glob('*.py') if not p.name.startswith('test_')]
   self.assertEqual(sum(text.count('::error') for text in sources),1)
   self.assertIn('if (( rc != 0 )); then\n'
-                '    printf \'::error title=Native signed updater smoke::%s\\n\' "$milestone" || true\n'
+                '    (printf \'::error title=Native signed updater smoke::%s\\n\' "$milestone") 2>/dev/null || :\n'
                 '  fi\n  exit "$rc"\n}\ntrap cleanup EXIT',self.wrapper)
 
  def test_first_terminal_marker_wins(self):
@@ -97,19 +98,20 @@ class FailureAnnotationContract(unittest.TestCase):
  def test_exit_trap_preserves_status_and_sanitizes_marker(self):
   # Exercise only the wrapper's exit handler, not any native smoke command.
   handler=self.wrapper.split('\ntrap cleanup EXIT\n',1)[0]+'\ntrap cleanup EXIT\n'
-  for marker,rc,cleanup_rc,label in (
-      (b'resume_proof\n',2,0,'resume_proof'),
-      (b'install_exit\n',143,9,'install_exit'),
-      (None,2,0,'healthy_driver'),
-      (b'RESUME_PROOF\n',2,0,'healthy_driver'),
-      (b'resume_proof\n::error::private\n',2,0,'healthy_driver'),
-      (b'resume_proof\n\x00private',2,0,'healthy_driver'),
-      (b'resume_proof\n'+b'x'*64,2,0,'healthy_driver'),
-      (b'resume_proof',2,0,'healthy_driver'),
-      (b'resume_proof\n',0,0,None),
-      (b'resume_proof\n',0,9,'cleanup'),
+  for marker,rc,cleanup_rc,label,closed_stdout in (
+      (b'resume_proof\n',2,0,'resume_proof',False),
+      (b'install_exit\n',143,9,'install_exit',False),
+      (b'install_exit\n',143,9,'install_exit',True),
+      (None,2,0,'healthy_driver',False),
+      (b'RESUME_PROOF\n',2,0,'healthy_driver',False),
+      (b'resume_proof\n::error::private\n',2,0,'healthy_driver',False),
+      (b'resume_proof\n\x00private',2,0,'healthy_driver',False),
+      (b'resume_proof\n'+b'x'*64,2,0,'healthy_driver',False),
+      (b'resume_proof',2,0,'healthy_driver',False),
+      (b'resume_proof\n',0,0,None,False),
+      (b'resume_proof\n',0,9,'cleanup',False),
   ):
-   with self.subTest(marker=marker,rc=rc,cleanup_rc=cleanup_rc), tempfile.TemporaryDirectory() as d:
+   with self.subTest(marker=marker,rc=rc,cleanup_rc=cleanup_rc,closed_stdout=closed_stdout), tempfile.TemporaryDirectory() as d:
     path=pathlib.Path(d)/'.failure-milestone'
     if marker is not None: path.write_bytes(marker)
     script=handler+'''TMP=$1
@@ -121,11 +123,21 @@ fixture_cleanup_rc=$3
 rm() { command rm -f "$TMP/.failure-milestone"; return "$fixture_cleanup_rc"; }
 exit "$2"
 '''
-    result=subprocess.run(['bash','-c',script,'fixture',d,str(rc),str(cleanup_rc)],capture_output=True)
+    args=['bash','-c',script,'fixture',d,str(rc),str(cleanup_rc)]
+    if closed_stdout:
+     # Close the only reader before starting Bash so the write cannot race it.
+     reader,writer=os.pipe()
+     os.close(reader)
+     try:
+      result=subprocess.run(args,stdout=writer,stderr=subprocess.PIPE)
+     finally:
+      os.close(writer)
+    else:
+     result=subprocess.run(args,capture_output=True)
+     expected=b'' if label is None else f'::error title=Native signed updater smoke::{label}\n'.encode()
+     self.assertEqual(result.stdout,expected)
     self.assertEqual(result.stderr,b'')
     self.assertEqual(result.returncode,rc or cleanup_rc)
-    expected=b'' if label is None else f'::error title=Native signed updater smoke::{label}\n'.encode()
-    self.assertEqual(result.stdout,expected)
     self.assertFalse(path.exists())
 
 
@@ -562,5 +574,121 @@ class EvidenceProtocol(unittest.TestCase):
    for key in ('resume_206_observed','retry_observed','ready_to_install_observed','install_completed'):
     (root/'healthy-result.json').write_text(json.dumps({**h,key:1}))
     self.assertNotEqual(run(root).returncode,0)
+
+class ReadyDownloadDiagnostics(unittest.TestCase):
+ def setUp(self):
+  # Exercise the driver helpers without running the native driver entrypoint.
+  tree=ast.parse((HERE/'driver.py').read_text())
+  names={'_Milestone','bridge','wait_state','_wait_download_ready'}
+  declarations=[node for node in tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
+                and node.name in names]
+  self.clock=Mock(monotonic=Mock(return_value=0),time_ns=Mock(return_value=1))
+  self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,
+                   ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure)
+  exec(compile(ast.Module(body=declarations,type_ignores=[]),'driver.py','exec'),self.driver)
+
+ def test_status_and_timing_use_only_existing_observations(self):
+  for status,elapsed,label,sleeps in (
+      ('failed',1,'ready_download_updater_failed',[]),
+      ('ready_to_install',120,'ready_download_early',[]),
+      ('ready_to_install',190,'ready_download_late',[]),
+      ('downloading',190,'ready_download_deadline_no_ready',[(0,)]),
+      (None,1,'ready_download_bridge',[]),
+      ('ready_to_install',130,None,[]),
+  ):
+   with self.subTest(status=status,elapsed=elapsed), tempfile.TemporaryDirectory() as d:
+    self.clock.reset_mock()
+    self.clock.monotonic.return_value=0
+    reply={'state':status,'reason':'private updater data'} if status else None
+    calls=[]; observed=[]
+    def invoke(name,*,deadline,note_failure):
+     calls.append((name,deadline))
+     if name=='updater_status':
+      self.clock.monotonic.return_value=elapsed
+      return reply
+    self.driver['invoke']=invoke
+    proc=Mock(poll=Mock(return_value=None)); root=pathlib.Path(d)
+    with patch('smoke_protocol.read_transfer',wraps=read_transfer) as read:
+     wait=self.driver['_wait_download_ready']
+     if label is None:
+      self.assertEqual(wait(proc,root,TransferPlan(100),observed.append),(reply,elapsed))
+      read.assert_not_called()
+     else:
+      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100),observed.append)
+      read.assert_called_once_with(root)
+    self.assertEqual([code.value for code in observed],[label] if label else [])
+    self.assertEqual(calls,[('updater_download',190),('updater_status',190)])
+    proc.poll.assert_called_once_with()
+    self.assertEqual([call.args for call in self.clock.sleep.call_args_list],sleeps)
+
+ def test_one_shot_rejection_precedence_and_original_exception_identity(self):
+  root=pathlib.Path('unused')
+  for proof,rejection in (
+      (None,None),
+      ([],None),
+      ({'rejected':1,'rejection_reason':'wrong_resume_offset'},None),
+      ({'rejected':True,'rejection_reason':'wrong_resume_offset'},'wrong_resume_offset'),
+      ({'rejected':True,'rejection_reason':'private input'},'unknown_rejection'),
+  ):
+   with self.subTest(proof=proof):
+    original=RuntimeError('updater status timeout')  # Message alone proves nothing.
+    observations=[]
+    def invoke(name,*,deadline,note_failure):
+     if rejection: note_failure(self.driver['_Milestone'].READY_DOWNLOAD_BRIDGE)
+     raise original
+    self.driver['invoke']=Mock(side_effect=invoke)
+    with patch('smoke_protocol.read_transfer',return_value=proof) as read:
+     with self.assertRaises((RuntimeError,ProtocolError)) as caught:
+      self.driver['_wait_download_ready'](None,root,TransferPlan(100),observations.append)
+     read.assert_called_once_with(root)
+    self.driver['invoke'].assert_called_once()  # No status poll after command failure.
+    if rejection:
+     self.assertIsInstance(caught.exception,ProtocolError)
+     self.assertEqual(str(caught.exception),'transfer_rejected: '+rejection)
+     self.assertEqual([code.value for code in observations],
+                      ['ready_download_bridge','ready_download_transfer_rejected'])
+    else:
+     self.assertIs(caught.exception,original)
+     self.assertEqual(observations,[])
+
+ def test_bridge_distinguishes_its_cap_from_the_shared_deadline(self):
+  for deadline,error,label in (
+      (5,None,'ready_download_deadline_no_ready'),
+      (190,None,'ready_download_bridge'),
+      (190,{'error':'private bridge response'},'ready_download_bridge'),
+  ):
+   with self.subTest(deadline=deadline,error=error), tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d); result=root/'updater-1.res.json'
+    if error: result.write_text(json.dumps(error))
+    self.driver['os']=SimpleNamespace(environ={'MUNINN_E2E_DIR':d},replace=pathlib.Path.replace)
+    self.clock.monotonic.side_effect=[0,0] if error else [0,min(40,deadline)]
+    observed=[]
+    with self.assertRaisesRegex(RuntimeError,'command failed' if error else 'bridge timed out'):
+     self.driver['bridge']('unused',deadline,note_failure=observed.append)
+    self.assertEqual([code.value for code in observed],[label])
+    self.assertFalse(result.exists())
+    self.assertFalse((root/'updater-1.cmd.json').exists())
+
+ @unittest.skipUnless(shutil.which('bash'),'bash is unavailable')
+ def test_wrapper_accepts_refined_codes_but_not_payloads(self):
+  handler=(HERE/'run-macos.sh').read_text().split('\ntrap cleanup EXIT\n',1)[0]+'\ntrap cleanup EXIT\n'
+  script=handler+'''TMP=$1
+milestone=healthy_driver
+driver_active=1
+MUNINN_UPDATER_SMOKE_KEEP=1
+exit 17
+'''
+  for marker,label in (
+      (b'ready_download_transfer_rejected\n','ready_download_transfer_rejected'),
+      (b'ready_download_deadline_no_ready\n','ready_download_deadline_no_ready'),
+      (b'ready_download_transfer_rejected:private\n','healthy_driver'),
+      (b'ready_download_deadline_no_ready\n\x00private','healthy_driver'),
+  ):
+   with self.subTest(marker=marker), tempfile.TemporaryDirectory() as d:
+    (pathlib.Path(d)/'.failure-milestone').write_bytes(marker)
+    result=subprocess.run(['bash','-c',script,'fixture',d],capture_output=True)
+    self.assertEqual((result.returncode,result.stderr),(17,b''))
+    self.assertEqual(result.stdout,f'::error title=Native signed updater smoke::{label}\n'.encode())
+
 
 if __name__=='__main__': unittest.main()
