@@ -394,6 +394,7 @@
   }
 
   function confirmedPosition(c) {
+    if (c.resumeFromFallback) return null;
     if (c.unconfirmedSeek !== undefined || !c.resumeDone) {
       return c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? null;
     }
@@ -422,7 +423,7 @@
     const changedPosition = seek.ownsWindow || c.unconfirmedSeek !== undefined;
     const rollback = confirmedPosition(c);
     finishSeek(c, 'ignored', reason, message);
-    if (!changedPosition) return;
+    if (!changedPosition) { maybeResume(); return; }
     if (c.localEntry) {
       prepareLocalPlayback(c, c.localEntry, rollback);
     } else if (c.sourceSet && c.attachedPlayback) {
@@ -649,7 +650,7 @@
     const c = cur; if (!c) return;
     if(c.playbackEntry===entry.id&&c.sourceSet){startPlayback(c);return;}
     const attached=c.sourceSet&&!!video.currentSrc;
-    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? 0;
+    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? null;
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.windowOwnershipLost=false;c.openingWatch=false;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
@@ -657,7 +658,6 @@
     if(attached)c.playIntent=!video.paused;
     c.resumeTarget=position;
     detachSource(c); c.win = null; c.resumeDone = false; c.error = c.mediaError = null;
-    c.detail = Object.assign({}, c.detail, { position_seconds: position });
     c.status = Object.assign({}, c.status, { playback: { entry_id: entry.id, kind: 'file', state: 'cached', ready: true, height: entry.actual_height, variant: entry.variant, progress: 1, url_path: entry.media_url } });
     c.explicitPlayback=c.status.playback;
     setSource(c, c.status); updateControls();
@@ -856,7 +856,6 @@
     if (keepSeek) c.unconfirmedSeek = rollback;
     c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
-    if (!keepSeek && position != null) c.detail=Object.assign({},c.detail,{position_seconds:position});
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
     clearTimeout(c.pollTimer);
     c.pollTimer = null;
@@ -886,7 +885,13 @@
 
   function maybeResume() {
     const c = cur;
-    if (!c || !c.sourceSet || c.resumeDone || c.manualSeek) return;
+    if (!c || !c.sourceSet || c.manualSeek) return;
+    if (c.resumeFromFallback && c.detail) {
+      c.resumeFromFallback = false;
+      c.resumeDone = false;
+      c.resumePending = null;
+    }
+    if (c.resumeDone) return;
     if (c.resumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
@@ -1154,11 +1159,6 @@
       const d = await M.api('GET', '/api/video/' + c.videoId);
       if (c !== cur) return;
       c.detail = d; c.detailAt = Date.now();
-      if (c.resumeFromFallback && !c.manualSeek) {
-        c.resumeFromFallback = false;
-        c.resumeDone = false;
-        c.resumePending = null;
-      }
       renderDetail(c);
       maybeResume();
       pollKick(c);

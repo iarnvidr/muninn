@@ -111,7 +111,7 @@ pub struct LocalPlaybacks {
     next_job: u64,
     next_generation: u64,
     /// Newest prepare request seen per entry: (client session token, its sequence number).
-    last_request: std::collections::HashMap<String, (String, u64)>,
+    last_request: std::collections::HashMap<String, u64>,
 }
 
 /// Window progress derived from an HLS playlist.
@@ -222,8 +222,8 @@ impl Core {
 
     /// Like `prepare_local_playback_at`, for a UI session that numbers its requests
     /// (`client` = a token of the page, `seq` = its monotonic counter). Requests may be
-    /// handled out of order; one older than the newest already seen for the same entry
-    /// and client is refused without touching any session, so it cannot hand the UI
+    /// handled out of order; one older than the newest already seen for the same
+    /// client across all entries is refused without touching any session, so it cannot hand the UI
     /// a stale generation or cancel the newer request's window.
     pub fn prepare_local_playback_for(
         self: &Arc<Self>,
@@ -277,13 +277,12 @@ impl Core {
                 .local_playbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match set.last_request.get(id) {
-                Some((c, last)) if c == client && seq < *last => {
+            match set.last_request.get(client) {
+                Some(last) if seq < *last => {
                     return Err(Error::bad("superseded by a newer playback request"));
                 }
                 _ => {
-                    set.last_request
-                        .insert(id.to_string(), (client.to_string(), seq));
+                    set.last_request.insert(client.to_string(), seq);
                 }
             }
         }

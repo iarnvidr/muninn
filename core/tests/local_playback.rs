@@ -432,6 +432,28 @@ fn reopening_and_seeking_inside_the_window_reuse_it_and_seeking_outside_restarts
 
 #[cfg(unix)]
 #[test]
+fn a_delayed_watch_open_cannot_replace_a_newer_prepare_for_another_entry() {
+    let f = fixture(false, PROBE_VP9_OPUS);
+    let source = f.root.join("clip.webm");
+    std::fs::write(&source, b"not real media").unwrap();
+    import(&f.core, &source, VIDEO);
+    let other = import(&f.core, &source, "aaaaaaaaaaa");
+    let newer = f
+        .core
+        .prepare_local_playback_for(&other, Some(100.0), Some(("page", 2)))
+        .unwrap();
+    assert!(f
+        .core
+        .watch_open_for(VIDEO, false, Some(("page", 1)))
+        .is_err());
+    let active = f.core.local_playback_status(&other).unwrap();
+    assert_eq!(active["job_id"], newer["job_id"]);
+    assert_eq!(active["generation"], newer["generation"]);
+    f.core.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stale_stop_cannot_end_the_current_session() {
     let f = fixture(false, PROBE_VP9_OPUS);
     let source = f.root.join("clip.webm");
