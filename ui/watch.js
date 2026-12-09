@@ -215,7 +215,7 @@
   function seekDuration(c) {
     // Native HLS duration can be just the current edge, even when finite.
     return L.effectiveDuration(c?.status?.playback, c?.detail?.meta,
-      c?.attachedFinalFile || c?.win?.complete ? duration() : null);
+      c?.attachedFinalFile ? duration() : null);
   }
   function seekableEnd() {
     // Never touch video.seekable before the metadata is in: WebKitGTK's GStreamer player then
@@ -284,7 +284,7 @@
     const dur = duration();
     settleFrame(c);
     const pos = dragging ? Number(ctl.seek.value) : c?.manualSeek?.target ?? (has ? c.seekTarget ?? mediaPos() : c?.localEntry && c.resumeTarget || 0);
-    ctl.seek.disabled = !(c && dur > 0);
+    ctl.seek.disabled = !(c && seekDuration(c) > 0);
     setAttr(ctl.seek, 'title', ctl.seek.disabled ? 'Seeking is unavailable until the duration is known' : null);
     ctl.seek.max = String(dur > 0 ? dur : 1);
     if (!dragging) ctl.seek.value = String(Math.min(pos, dur > 0 ? dur : 1));
@@ -425,6 +425,10 @@
         finishSeek(c, 'applied', 'position_confirmed', '');
       } else if (Date.now() - seek.assignedAt >= SEEK_SETTLE_MS) {
         finishSeek(c, 'ignored', 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
+        if (seek.ownsWindow && c.localEntry) {
+          c.resumeDone = false; // Do not save an unconfirmed seek as progress while detaching.
+          prepareLocalPlayback(c, c.localEntry, seek.previousPosition);
+        }
       }
       return;
     }
@@ -443,7 +447,7 @@
       }, L.SEEK_DEBOUNCE_MS);
       return;
     }
-    const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile || c.win?.complete === true);
+    const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile);
     if (readiness.reason) {
       attachCompletedCopyForSeek(c, seek);
       return waitForSeek(c, seek, readiness.reason);
@@ -652,12 +656,12 @@
     else if (act === 'theatre') toggleTheatre();
     else if (act.seek) seekBy(act.seek);
     else if (act.percent != null) {
-      if (duration() > 0) commitSeek(duration() * act.percent / 100);
+      if (seekDuration(cur) > 0) commitSeek(seekDuration(cur) * act.percent / 100);
       else notice('Seeking is unavailable until the duration is known');
     }
     else if (act.start) commitSeek(0);
     else if (act.end) {
-      if (duration() > 0) commitSeek(duration());
+      if (seekDuration(cur) > 0) commitSeek(seekDuration(cur));
       else notice('Seeking is unavailable until the duration is known');
     }
     else if (act.volume) { video.volume = Math.max(0, Math.min(1, video.volume + act.volume / 100)); video.muted = false; updateControls(); }
