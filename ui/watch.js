@@ -463,10 +463,14 @@
     return false;
   }
 
+  function seekPlaybackFailed(c) {
+    return c.error || c.mediaError || (c.sourceSet && video.error);
+  }
+
   function advanceSeek(c) {
     const seek = c.manualSeek;
     if (!seek || c !== cur) return;
-    if (c.error || c.mediaError || (c.sourceSet && video.error)) {
+    if (seekPlaybackFailed(c)) {
       finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
       return;
     }
@@ -494,6 +498,10 @@
       waitForSeek(c, seek, 'preparing_window');
       c.seekTimer = setTimeout(() => {
         if (c === cur && c.manualSeek === seek && L.seekDue(c, cur, plan.target)) {
+          if (seekPlaybackFailed(c)) {
+            finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
+            return;
+          }
           prepareLocalPlayback(c, c.localEntry, plan.target, seek);
         }
       }, L.SEEK_DEBOUNCE_MS);
@@ -907,7 +915,7 @@
     // Zero is an intentional start too. Growing EVENT HLS may choose its live
     // edge; metadata alone does not prove the media has started at the beginning.
     if(pos===0&&video.readyState<2)return;
-    if(!video.seeking&&Math.abs(mediaPos()-pos)<1){c.resumeFromFallback=c.resumeTarget==null&&!c.detail;c.resumeDone=true;c.resumePending=null;if(c.resumeFromFallback)pollKick(c);if(pos>0)notice('Resumed at '+L.fmtClock(pos));return;}
+    if(!video.seeking&&Math.abs(mediaPos()-pos)<1){c.resumeFromFallback=c.resumeTarget==null&&!c.detail;c.resumeDone=true;c.resumePending=null;c.unconfirmedSeek=undefined;if(c.resumeFromFallback)pollKick(c);if(pos>0)notice('Resumed at '+L.fmtClock(pos));return;}
     if(c.resumePending&&(video.seeking||Date.now()-c.resumePending.at<3000))return;
     if(pos>limit())return;
     const windowPos=L.toWindow(c.win,pos), end=seekableEnd();
