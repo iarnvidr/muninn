@@ -84,6 +84,8 @@
   }
   function stopPlayer() {
     state.playingDeviceId=null;watchVideoId=null;
+    $('#player-comments').hidden=true;
+    $('#player-comments .comments').replaceChildren();
     const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
     if(state.playerURL)URL.revokeObjectURL(state.playerURL);
@@ -182,6 +184,17 @@
     // Once media is attached, navigation should leave playback alone.
     if(state.watchController&&watchVideoId===null)stopPlayer();
   }
+  async function loadWatchComments(id, controller) {
+    try {
+      const detail=await api('/api/video/'+id,{signal:controller.signal});
+      if(!isCurrentWatch(controller))return;
+      const comments=(detail.comments?.comments||[]).filter(comment=>!comment.is_reply);
+      if(!comments.length)return;
+      $('#player-comments .comments').replaceChildren(...comments.map(comment=>
+        window.MuninnComments.render(window.MuninnLib.commentView(comment))));
+      $('#player-comments').hidden=false;
+    }catch{ /* Cached comments are optional; don't interrupt playback. */ }
+  }
   async function playWatch(videoId,title) {
     stopPlayer();
     const controller=new AbortController();state.watchController=controller;
@@ -220,6 +233,7 @@
       } else player.src=url;
       $('#playing-title').textContent=title||videoId;
       $('#player-panel').hidden=false;watchVideoId=videoId;
+      void loadWatchComments(id,controller);
       let autoplayBlocked=false;
       try{await player.play();}catch{autoplayBlocked=true;}
       if(!isCurrentWatch(controller))return;

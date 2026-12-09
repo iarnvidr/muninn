@@ -7,6 +7,7 @@ pub const INDEX_HTML: &str = include_str!("../../../ui/index.html");
 pub const APP_JS: &str = include_str!("../../../ui/app.js");
 pub const LIB_JS: &str = include_str!("../../../ui/lib.js");
 pub const QUEUE_JS: &str = include_str!("../../../ui/queue.js");
+pub const COMMENTS_JS: &str = include_str!("../../../ui/comments.js");
 pub const WATCH_JS: &str = include_str!("../../../ui/watch.js");
 pub const FEED_GRAPH_JS: &str = include_str!("../../../ui/feed-graph.js");
 /// Offline graph engine shared with Chat Hub; loaded on demand by Feeds.
@@ -43,6 +44,7 @@ pub fn asset(name: &str) -> Option<(&'static str, &'static str)> {
         "app.js" => Some((JS, APP_JS)),
         "lib.js" => Some((JS, LIB_JS)),
         "queue.js" => Some((JS, QUEUE_JS)),
+        "comments.js" => Some((JS, COMMENTS_JS)),
         "watch.js" => Some((JS, WATCH_JS)),
         "feed-graph.js" => Some((JS, FEED_GRAPH_JS)),
         "vendor/cytoscape.esm.min.mjs" => Some((JS, CYTOSCAPE_MJS)),

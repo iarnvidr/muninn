@@ -103,6 +103,8 @@ async fn shell_is_public_and_api_and_media_are_not() {
         "/app/manifest.webmanifest",
         "/app/sw.js",
         "/app/desktop.css",
+        "/app/lib.js",
+        "/app/comments.js",
         "/app/raven.png",
         "/ui/Cinzel.ttf",
         "/ui/Inter.ttf",
