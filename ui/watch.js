@@ -442,13 +442,17 @@
       // retroactively. Open the finished copy once, preserving pause and the pending seek.
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
       c.sourceGeneration = (c.sourceGeneration || 0) + 1;
-      const rollback = c.unconfirmedSeek;
+      const rollback = c.unconfirmedSeek ?? pending.previousPosition;
       delete pending.assignedAt;
       delete pending.statusUntil;
       pending.deadline = Date.now() + SEEK_WAIT_MS;
       detachSource(c, pending);
-      if (rollback != null) c.unconfirmedSeek = rollback;
+      c.unconfirmedSeek = rollback;
       setSource(c, { playback: pb });
+      clearTimeout(c.pollTimer);
+      c.pollTimer = null;
+      const active = c.detail?.entries?.some(L.isActiveEntry);
+      if (!L.watchSettled(c.status) || active) pollLoop(c);
       return true;
     }
     return false;
@@ -641,7 +645,7 @@
     const c = cur; if (!c) return;
     if(c.playbackEntry===entry.id&&c.sourceSet){startPlayback(c);return;}
     const attached=c.sourceSet&&!!video.currentSrc;
-    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
+    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
@@ -836,7 +840,7 @@
     c.windowMismatchSince = null;
     clearTimeout(c.seekTimer);c.seekTarget=null;
     const attached=c.sourceSet&&!!video.currentSrc;
-    const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
+    const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(attached&&!video.ended)c.playIntent=!video.paused;
     c.resumeTarget=keepSeek ? null : position;
     detachSource(c,keepSeek);
@@ -1044,8 +1048,14 @@
       if (c !== cur || c.localPreparing || (c.sourceGeneration || 0) !== selection) return;
       try {
         const st = await M.api('GET', '/api/watch/' + c.videoId);
-        if(c.localEntry)st.playback=await M.api('GET','/api/entries/'+encodeURIComponent(c.localEntry)+'/playback');
-        else if(c.explicitPlayback)st.playback=c.explicitPlayback;
+        if (c.localEntry) {
+          try {
+            st.playback = await M.api('GET', '/api/entries/' + encodeURIComponent(c.localEntry) + '/playback');
+          } catch (e) {
+            if (e.status !== 404 || !c.acceptedWindow) throw e;
+            st.playback = null; // No window remains for this entry; use the ownership watchdog.
+          }
+        } else if (c.explicitPlayback) st.playback = c.explicitPlayback;
         if (c !== cur || c.localPreparing || (c.sourceGeneration||0)!==selection) return;
         if (!ownsWindowStatus(c, st.playback)) {
           c.windowMismatchSince ??= Date.now();
