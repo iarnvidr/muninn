@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audit,
                             diagnose_transfer_failure, failed_flags, read_transfer, verify_audit, verify_transfer,
                             wait_install_exit)
-from throttle_server import ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, TRANSFER_PROOF, SmokeServer, TransferPlan, send_paced
+from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, TRANSFER_PROOF,
+                             SmokeServer, TransferPlan, send_paced)
 
 HERE=pathlib.Path(__file__).resolve().parent
 BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_observed',
@@ -145,12 +146,64 @@ exit "$2"
     self.assertFalse(path.exists())
 
 
+class PacingClock:
+ def __init__(self, oversleeps=()):
+  self.now=0
+  self.oversleeps=iter(oversleeps)
+
+ def monotonic(self): return self.now
+
+ def sleep(self, delay): self.now+=delay+next(self.oversleeps,0)
+
+
+class PacingProtocol(unittest.TestCase):
+ def send(self, clock, data, rate, *, read_cost=0, write_cost=0, flush_costs=()):
+  archive=io.BytesIO(data)
+  writes=[]
+  flush_costs=iter(flush_costs)
+  def read(size):
+   clock.now+=read_cost
+   return archive.read(size)
+  def write(chunk):
+   writes.append((clock.now,chunk))
+   clock.now+=write_cost
+   return len(chunk)
+  def flush(): clock.now+=next(flush_costs,0)
+  with patch('throttle_server.time',clock):
+   send_paced(SimpleNamespace(read=read),SimpleNamespace(write=write,flush=flush),len(data),rate)
+  return writes
+
+ def test_service_cost_is_charged_and_first_and_final_writes_are_paced(self):
+  writes=self.send(PacingClock(),b'abcde',8,
+                   read_cost=.0625,write_cost=.03125,flush_costs=(.015625,)*3)
+  self.assertEqual(writes,[(.25,b'ab'),(.5,b'cd'),(.625,b'e')])
+
+ def test_oversleep_recovers_on_nominal_schedule_without_bursting(self):
+  # Nominal releases are .25, .5, .75; the second write hits the cap floor.
+  writes=self.send(PacingClock(oversleeps=(.1875,)),b'x'*112_500,150_000)
+  self.assertEqual([at for at,_ in writes],[.4375,.5625,.75])
+
+ def test_stalled_release_at_cap_including_short_tail(self):
+  # The first chunk may not be released until its flush returns at 1.25.
+  writes=self.send(PacingClock(),b'x'*187_500,MAX_RATE,flush_costs=(1,))
+  self.assertEqual([(at,len(chunk)) for at,chunk in writes],[(.25,75_000),(1.5,75_000),(1.625,37_500)])
+
+ def test_resume_starts_a_fresh_schedule_without_retry_credit(self):
+  clock=PacingClock()
+  plan=TransferPlan(1040)
+  initial=self.send(clock,b'x'*plan.cut,plan.rate)
+  self.assertEqual((initial[0][0],initial[-1][0]),(.25,65))
+  clock.now+=100
+  resumed=self.send(clock,b'x'*(plan.size-plan.cut),plan.rate)
+  self.assertEqual((resumed[0][0],resumed[-1][0]),(165.25,230))
+
+
 class TransportProtocol(unittest.TestCase):
  @contextmanager
  def feed(self):
   with tempfile.TemporaryDirectory() as directory:
    root=pathlib.Path(directory); make_feed(root)
-   with SmokeServer(('127.0.0.1',0),root) as server, patch('throttle_server.time.sleep'):
+   with SmokeServer(('127.0.0.1',0),root) as server, patch('throttle_server.time',PacingClock()):
     thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True); thread.start()
     try: yield root,server.server_port,server.plan
     finally: server.shutdown(); thread.join()
@@ -176,15 +229,6 @@ class TransportProtocol(unittest.TestCase):
     self.assertLess(p.deadline_seconds,960)
   for bad in (0,1,MAX_ARCHIVE_BYTES+1):
    with self.assertRaises(ValueError): TransferPlan(bad)
-
- def test_final_short_chunk_is_paced_before_write(self):
-  calls=[]
-  class Output:
-   def write(self, data): calls.append(('write',data)); return len(data)
-   def flush(self): pass
-  with patch('throttle_server.time.sleep',side_effect=lambda n:calls.append(('sleep',n))):
-   send_paced(io.BytesIO(b'abcde'),Output(),5,8)
-  self.assertEqual(calls,[('sleep',.25),('write',b'ab'),('sleep',.25),('write',b'cd'),('sleep',.125),('write',b'e')])
 
  def test_strict_resume_and_no_extra_request(self):
   with self.feed() as (root,port,plan):

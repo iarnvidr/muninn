@@ -30,10 +30,10 @@ bytes = "1"
 # Share tauri-plugin-updater's reqwest/TLS features. Use Ring, already used by core.
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "time", "sync"] }
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

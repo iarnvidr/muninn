@@ -199,6 +199,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def send_paced(archive, output, remaining, rate):
     chunk_size = max(1, int(rate / 4))
+    # Start a fresh schedule for each response; retry time earns no credit.
+    due = released = time.monotonic()
     while remaining:
         try:
             chunk = archive.read(min(remaining, chunk_size))
@@ -206,11 +208,17 @@ def send_paced(archive, output, remaining, rate):
             raise ArchiveReadError from error
         if not chunk:
             raise ArchiveReadError
-        # Wait before each write, including the final (possibly short) chunk.
-        time.sleep(len(chunk) / rate)
+        # Charge service time and wakeup delays against the nominal schedule,
+        # but don't catch up faster than the cap, even for a short tail.
+        due += len(chunk) / rate
+        not_before = max(due, released + len(chunk) / MAX_RATE)
+        while (delay := not_before - time.monotonic()) > 0:
+            time.sleep(delay)
         if output.write(chunk) != len(chunk):
             raise OSError('short archive socket write')
         output.flush()
+        # A blocked write or flush may release bytes only at the end.
+        released = time.monotonic()
         remaining -= len(chunk)
 
 
