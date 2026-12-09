@@ -315,7 +315,7 @@
     const c = cur;
     const entry = c?.detail?.entries?.find(e => e.id === c.playbackEntry);
     const point = c?.sourceSet && c.resumeDone && entry && !entry.protected && !c.keptEntries?.has(entry.id)
-      ? L.cleanupPoint(c.completionPolicy, duration(), mediaPos()) : null;
+      ? L.cleanupPoint(c.completionPolicy, duration(), confirmedPosition(c) ?? 0) : null;
     setHidden(ctl.cleanupPoint, !point);
     setAttr(ctl.seek, 'aria-describedby', point ? 'player-cleanup-point' : null);
     if (point) {
@@ -379,7 +379,7 @@
     const seek = c.manualSeek;
     if (!seek) return;
     c.manualSeek = null;
-    if (outcome === 'applied') c.unconfirmedSeek = null;
+    if (outcome === 'applied') c.unconfirmedSeek = undefined;
     logManualSeek(c, seek, outcome, reason);
     if (message !== undefined) notice(message);
   }
@@ -393,7 +393,10 @@
   }
 
   function confirmedPosition(c) {
-    return c.unconfirmedSeek ?? (!c.resumeDone ? c.resumeTarget ?? c.detail?.position_seconds : null) ?? mediaPos();
+    if (c.unconfirmedSeek !== undefined || !c.resumeDone) {
+      return c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? null;
+    }
+    return mediaPos();
   }
 
   function refreshCompletedCopyForSeek(c, seek) {
@@ -415,11 +418,12 @@
   }
 
   function expireSeek(c, seek, reason, message) {
-    const rollback = seek.ownsWindow ? seek.previousPosition : c.unconfirmedSeek;
+    const changedPosition = seek.ownsWindow || c.unconfirmedSeek !== undefined;
+    const rollback = confirmedPosition(c);
     finishSeek(c, 'ignored', reason, message);
-    if (rollback == null) return;
+    if (!changedPosition) return;
     if (c.localEntry) {
-      prepareLocalPlayback(c, c.localEntry, rollback);
+      prepareLocalPlayback(c, c.localEntry, rollback ?? 0);
     } else if (c.sourceSet && c.attachedPlayback) {
       const playback = c.attachedPlayback;
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
@@ -500,6 +504,7 @@
       if (attachCompletedCopyForSeek(c, seek)) return;
       return waitForSeek(c, seek, 'previous_native_seek');
     }
+    c.unconfirmedSeek = confirmedPosition(c);
     c.resumeDone = true;
     c.resumeTarget = null;
     c.resumePending = null;
@@ -511,7 +516,6 @@
       seek.tolerance = Math.min(SEEK_EPSILON, Math.max(0.001, delta / 2));
       seek.assignedAt = Date.now();
       c.lastProgressAt = seek.assignedAt;
-      c.unconfirmedSeek ??= seek.previousPosition;
       video.currentTime = seek.mediaTarget;
       seek.nativeSeeking = video.seeking;
       advanceSeek(c);
@@ -632,7 +636,7 @@
   function detachSource(c, keepSeek) {
     if (c.manualSeek !== keepSeek) finishSeek(c, 'ignored', 'source_changed', '');
     report(); c.sourceSet = false;
-    c.unconfirmedSeek = null;
+    c.unconfirmedSeek = undefined;
     c.sourceInstance = null;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
     video.pause(); destroyHls(); video.removeAttribute('src'); video.load();
@@ -726,12 +730,14 @@
   function report(extra) {
     const c = cur;
     if (!c || !c.sourceSet || !c.resumeDone || video.readyState === 0) return;
+    const position = confirmedPosition(c);
+    if (position == null) return;
     const dur = duration();
     const pb = c.status && c.status.playback;
     const body = {
       video_id: c.videoId,
       started: !!c.started,
-      position_seconds: Math.floor(confirmedPosition(c)),
+      position_seconds: Math.floor(position),
       duration_seconds: dur > 0 ? Math.round(dur) : null,
       watch_height: c.playbackHeight || video.videoHeight || (pb && pb.height) || null,
       paused: video.paused,
@@ -837,15 +843,17 @@
     clearTimeout(c.seekTimer);c.seekTarget=null;
     const attached=c.sourceSet&&!!video.currentSrc;
     const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? 0;
+    const rollback = keepSeek ? confirmedPosition(c) : undefined;
     if(attached&&!video.ended)c.playIntent=!video.paused;
     c.resumeTarget=keepSeek ? null : position;
     detachSource(c,keepSeek);
-    if (keepSeek) c.unconfirmedSeek = keepSeek.previousPosition;
+    if (keepSeek) c.unconfirmedSeek = rollback;
     c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
     if (!keepSeek) c.detail=Object.assign({},c.detail,{position_seconds:position});
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
     clearTimeout(c.pollTimer);
+    c.pollTimer = null;
     try {
       await awaitLocalStop(entryId);
       if(c!==cur||c.sourceGeneration!==selection)return;
@@ -855,7 +863,7 @@
       c.acceptedWindow = { job: playback.job_id, generation: playback.generation };
       c.localGeneration=playback.generation;
       applyStatus(c,Object.assign({},c.status,{playback}));pollLoop(c);
-    }catch(error){if(c===cur&&c.sourceGeneration===selection){c.localPreparing=false;c.error=L.failureView('media_error');logFailureDetail(c,'local_prepare',c.error,M.errText(error));updateOverlay();}}
+    }catch(error){if(c===cur&&c.sourceGeneration===selection){c.localPreparing=false;c.error=L.failureView('media_error');logFailureDetail(c,'local_prepare',c.error,M.errText(error));updateOverlay();restartWatchPoll(c);}}
   }
 
   /* ------------------------------------------------------------------ resume */
@@ -1101,6 +1109,7 @@
       c.detail = d; c.detailAt = Date.now();
       renderDetail(c);
       maybeResume();
+      pollKick(c);
     } catch (e) {
       if (c !== cur) return;
       c.detailAt = Date.now();
@@ -1264,7 +1273,7 @@
     return !!c.detail?.entries?.some(L.isActiveEntry) || !!c.status && !L.watchSettled(c.status);
   }
   function pollKick(c) {
-    if (c === cur && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
+    if (c === cur && !c.localPreparing && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
   }
   function restartWatchPoll(c) {
     clearTimeout(c.pollTimer);
