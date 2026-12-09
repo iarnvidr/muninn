@@ -167,7 +167,7 @@ def _deadline_snapshot_milestone(proof, plan):
     }.get((initial, resume, completed))
 
 
-def _wait_download_ready(proc,root,plan,logs):
+def _wait_download_ready(proc,root,plan,home,bundle_id):
     note_failure=_note_download_failure
     download_started=time.monotonic()
     download_deadline=download_started+plan.deadline_seconds
@@ -199,7 +199,7 @@ def _wait_download_ready(proc,root,plan,logs):
                     'resumed': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_RESUMED,
                     'progress': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS,
                     'complete': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE,
-                }.get(diagnose_client_resume(logs,plan),refined)
+                }.get(diagnose_client_resume(home,bundle_id,plan),refined)
             if refined is not None:
                 note_failure(refined)
         raise
@@ -220,8 +220,10 @@ try:
         # Isolated, pristine starting app. Installation replaces only this copy.
         plan=healthy_plan(root)
         bundle_id=plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']
+        # Resolve the fixture root, but let diagnostic opens reject a symlink at HOME itself.
+        healthy_home=root.resolve()/'home'
         home=pathlib.Path(os.environ['HOME']).resolve()
-        if home!=(root/'home').resolve(): raise RuntimeError('healthy app HOME is not isolated')
+        if home!=healthy_home.resolve(): raise RuntimeError('healthy app HOME is not isolated')
         logs=app_logs(home,bundle_id)
         if logs.exists(): raise RuntimeError('healthy app log directory is not pristine')
     milestone=_Milestone.FIRST_AUTHENTICATED_SETTINGS_REPLY
@@ -243,7 +245,7 @@ try:
         invoke('updater_check'); state=wait_state(proc,{'available','current','unavailable','failed'})
         if state.get('state')!='available': raise RuntimeError('signed update unavailable')
         milestone=_Milestone.READY_DOWNLOAD
-        state,download_elapsed=_wait_download_ready(proc,root,plan,logs)
+        state,download_elapsed=_wait_download_ready(proc,root,plan,healthy_home,bundle_id)
         milestone=_Milestone.RESUME_PROOF
         transfer=verify_transfer(root,plan,settle_seconds=5)
         milestone=_Milestone.READY_OFFLINE_RETENTION

@@ -2,7 +2,7 @@
 import json
 import os
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import zip_longest
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -110,11 +110,15 @@ def verify_transfer(root, plan, settle_seconds=0):
         sleep(min(.05, remaining))
 
 
-def app_logs(home, bundle_id):
+def _app_logs_relative(bundle_id):
     require(isinstance(bundle_id, str) and bundle_id not in ('', '.', '..')
             and Path(bundle_id).name == bundle_id, 'invalid app bundle identifier')
     # Native setup uses Tauri app_data_dir; Core writes app_data_dir/logs/muninn.jsonl.
-    return home / 'Library' / 'Application Support' / bundle_id / 'logs'
+    return Path('Library') / 'Application Support' / bundle_id / 'logs'
+
+
+def app_logs(home, bundle_id):
+    return home / _app_logs_relative(bundle_id)
 
 
 _AUDIT_LINE_LIMIT = 64 * 1024
@@ -123,9 +127,29 @@ _AUDIT_FILE_LIMIT = 2 * 1024 * 1024 + _AUDIT_LINE_LIMIT
 _AUDIT_FILES = ('muninn.previous.jsonl', 'muninn.jsonl')
 
 
-def _deadline_log_snapshot(logs):
-    directory = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
+@contextmanager
+def _open_deadline_log_dir(home, bundle_id):
+    parts = _app_logs_relative(bundle_id).parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        directory = None
+        # Open each component relative to the pinned parent; O_NOFOLLOW on
+        # a whole path would only protect its last component.
+        for part in (home, *parts):
+            # Refuse a link or replacement before descending into the child.
+            live = os.stat(part, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISDIR(live.st_mode):
+                raise ValueError
+            child = os.open(part, flags, dir_fd=directory)
+            stack.callback(os.close, child)
+            if not os.path.samestat(os.fstat(child), live):
+                raise ValueError
+            directory = child
+        yield directory
+
+
+def _deadline_log_snapshot(home, bundle_id):
+    with _open_deadline_log_dir(home, bundle_id) as directory:
         def open_log(name, flags):
             return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
 
@@ -160,11 +184,9 @@ def _deadline_log_snapshot(logs):
                             or live.st_size < info.st_size):
                         raise ValueError
             return snapshots
-    finally:
-        os.close(directory)
 
 
-def _deadline_audit_entries(logs):
+def _deadline_audit_entries(home, bundle_id):
     def unique_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -174,7 +196,7 @@ def _deadline_audit_entries(logs):
     def invalid_constant(_):
         raise ValueError
 
-    for name, (_, blob) in _deadline_log_snapshot(logs).items():
+    for name, (_, blob) in _deadline_log_snapshot(home, bundle_id).items():
         start = 0
         while (end := blob.find(b'\n', start)) != -1:
             if end - start >= _AUDIT_LINE_LIMIT:
@@ -187,10 +209,10 @@ def _deadline_audit_entries(logs):
             raise ValueError
 
 
-def diagnose_client_resume(logs, plan):
-    """Return a fixed positive observation, or None without exposing log data."""
+def diagnose_client_resume(home, bundle_id, plan):
+    """Read under the verified healthy HOME; return a fixed observation or None."""
     try:
-        return _match_client_resume(_deadline_audit_entries(logs), plan)
+        return _match_client_resume(_deadline_audit_entries(home, bundle_id), plan)
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -210,7 +232,7 @@ def _match_client_resume(entries, plan):
                ('download_attempt', 2))
     fresh_response = prelude.index(('download_response', 1))
     marker = -1
-    generation = observation = tail = None
+    generation = observation = tail = failed = None
     last_check = downloaded = 0
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(name := entry.get('event'), str):
@@ -292,6 +314,20 @@ def _match_client_resume(entries, plan):
             if type(value) is not int or not downloaded <= value <= size:
                 return None
             # An unsampled failed-attempt byte count is not a progress sample.
+            failed = data
+        elif stage == 'download_retrying' and tail == 'download_attempt_failed':
+            # Native labels the backoff with the failed attempt, not the next
+            # attempt. It logs the same pre-reset progress even when discarding
+            # the partial. Only body failures can follow a validated 206, which
+            # also establishes the strong validator used for retention.
+            reason, value = failed['reason'], failed['downloaded']
+            if (reason not in ('network_error', 'no_bytes_timeout', 'invalid_content_range', 'incomplete_body')
+                    or (reason == 'incomplete_body' and value == size)
+                    or 'http_status' not in failed or failed['http_status'] is not None
+                    or not fields(attempt=2, reason=reason, downloaded=value, content_length=size,
+                                  max_attempts=4, delay_ms=4000,
+                                  retain_partial=(reason != 'invalid_content_range' and value < size))):
+                return None
         elif stage == 'download_completed' and tail is None and fields(downloaded=size):
             observation = 'complete'
         elif (stage in ('verification_succeeded', 'verification_failed')

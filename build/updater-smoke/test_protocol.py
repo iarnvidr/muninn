@@ -20,6 +20,7 @@ BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_obs
 BASE_H['restart_identity']={'before_pid':101,'after_pid':202,'expected_executable':'/tmp/Muninn.app/Contents/MacOS/muninn','actual_executable':'/tmp/Muninn.app/Contents/MacOS/muninn'}
 BASE_T={'native_app':True,'tamper_rejected':True,'tamper_status':{'state':'failed','reason':'signature_verification_failed'},'old_version_retained':True,'app_usable':True}
 PAYLOAD=b'the synthetic archive'
+BUNDLE_ID='io.github.iarnvidr.muninn'
 
 def make_feed(root):
  for folder, payload in [('new',PAYLOAD),('feed',b'alt'+PAYLOAD[3:])]:
@@ -41,6 +42,14 @@ def audit_events(plan):
          event('download_completed',downloaded=plan.size),event('verification_succeeded'),event('ready_to_install'),
          event('install_started','install'),event('verification_succeeded','install'),
          event('install_completed','install',restart_requested=True)]
+
+def attempt2_retry(plan, downloaded, reason='no_bytes_timeout', retain_partial=True):
+ fields={'operation':'download','generation':2,'attempt':2,'reason':reason,
+         'downloaded':downloaded,'content_length':plan.size}
+ return ({'event':'updater.download_attempt_failed','data':{**fields,'http_status':None}},
+         {'event':'updater.download_retrying','data':{
+          **fields,'max_attempts':4,'delay_ms':4000,'retain_partial':retain_partial}})
+
 
 def write_jsonl(path, events):
  path.write_text(''.join(json.dumps(event)+'\n' for event in events))
@@ -664,7 +673,9 @@ class EvidenceProtocol(unittest.TestCase):
 class ClientResumeDiagnostics(unittest.TestCase):
  def setUp(self):
   directory=tempfile.TemporaryDirectory(); self.addCleanup(directory.cleanup)
-  self.logs=pathlib.Path(directory.name)
+  self.home=pathlib.Path(directory.name)/'home'
+  self.logs=app_logs(self.home,BUNDLE_ID)
+  self.logs.mkdir(parents=True)
   self.previous=self.logs/'muninn.previous.jsonl'
   self.current=self.logs/'muninn.jsonl'
   self.plan=TransferPlan(100)
@@ -679,7 +690,7 @@ class ClientResumeDiagnostics(unittest.TestCase):
    'operation':'download','generation':2,'downloaded':downloaded,'content_length':self.plan.size}}
 
  def observe(self):
-  return diagnose_client_resume(self.logs,self.plan)
+  return diagnose_client_resume(self.home,BUNDLE_ID,self.plan)
 
  def test_strongest_positive_observation_across_rotation(self):
   write_jsonl(self.previous,[{'event':'core.started'},
@@ -700,6 +711,52 @@ class ClientResumeDiagnostics(unittest.TestCase):
    with self.subTest(suffix=suffix):
     write_jsonl(self.current,[*self.prefix[5:],*suffix])
     self.assertEqual(self.observe(),expected)
+
+ def test_attempt2_backoff_preserves_only_the_pre_failure_observation(self):
+  cut,size=self.plan.cut,self.plan.size
+  for samples,value,reason,retain,expected in (
+      ([],cut,'no_bytes_timeout',True,'resumed'),
+      ([],cut+5,'network_error',True,'resumed'),  # The failed byte count is not a sample.
+      ([self.progress],cut+5,'incomplete_body',True,'progress'),
+      ([self.progress],cut+5,'invalid_content_range',False,'progress'),
+      ([self.progress],size,'network_error',False,'progress'),
+  ):
+   with self.subTest(reason=reason,value=value):
+    failed,retry=attempt2_retry(self.plan,value,reason,retain)
+    write_jsonl(self.previous,[self.start,self.resume,*samples,failed])
+    write_jsonl(self.current,[retry])
+    self.assertEqual(self.observe(),expected)
+
+ def test_attempt2_backoff_requires_a_matching_retry_and_no_later_transfer(self):
+  failed,retry=attempt2_retry(self.plan,self.plan.cut+1)
+  before_retry=[self.start,self.resume,self.progress,failed]
+  third,third_response=({**entry,'data':{**entry['data'],'attempt':3,'downloaded':self.plan.cut+1}}
+                        for entry in (self.second,self.resume))
+  for records in (
+      [*before_retry[:-1],retry], [*before_retry,retry,retry],
+      *([*before_retry,retry,event] for event in (third,third_response,self.progress,self.complete,self.ready)),
+      [*before_retry[:-1],{**failed,'data':{k:v for k,v in failed['data'].items() if k!='http_status'}},retry],
+      *([*before_retry[:-1],{**failed,'data':{**failed['data'],key:value}},retry]
+        for key,value in (('http_status',503),('attempt',1),('downloaded',self.plan.cut))),
+      [*before_retry[:-1],*attempt2_retry(self.plan,self.plan.cut+1,reason='http_status')],
+      [*before_retry[:-1],*attempt2_retry(self.plan,self.plan.size,reason='incomplete_body',retain_partial=False)],
+  ):
+   with self.subTest(records=records):
+    write_jsonl(self.current,records)
+    self.assertIsNone(self.observe())
+  for key,value in (
+      ('generation',3),('operation','install'),('attempt',3),('attempt',2.0),
+      ('downloaded',0),('downloaded',self.plan.cut+2),('content_length',None),
+      ('reason','network_error'),('reason',[]),('max_attempts',3),('delay_ms',2000),
+      ('delay_ms',4000.0),('retain_partial',1),('retain_partial',False),
+  ):
+   with self.subTest(key=key,value=value):
+    write_jsonl(self.current,[*before_retry,{**retry,'data':{**retry['data'],key:value}}])
+    self.assertIsNone(self.observe())
+  for key in ('downloaded','content_length','max_attempts','delay_ms','retain_partial'):
+   with self.subTest(missing=key):
+    write_jsonl(self.current,[*before_retry,{**retry,'data':{k:v for k,v in retry['data'].items() if k!=key}}])
+    self.assertIsNone(self.observe())
 
  def test_only_started_and_exact_resumed_response_are_required(self):
   for prelude in ([], self.prefix[1:3], self.prefix[3:5], [self.second],
@@ -834,10 +891,10 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      wait=self.driver['_wait_download_ready']
      if label=='ready_download':
-      self.assertEqual(wait(proc,root,TransferPlan(100),root/'logs'),(reply,elapsed))
+      self.assertEqual(wait(proc,root,TransferPlan(100),root/'home',BUNDLE_ID),(reply,elapsed))
       read.assert_not_called()
      else:
-      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100),root/'logs')
+      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100),root/'home',BUNDLE_ID)
       read.assert_called_once_with(root)
     self.assertEqual(self.driver['milestone'].value,label)
     self.assertEqual(calls,[('updater_download',190),('updater_status',190)])
@@ -864,7 +921,7 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     self.driver['invoke']=Mock(side_effect=invoke)
     with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      with self.assertRaises((RuntimeError,ProtocolError)) as caught:
-      self.driver['_wait_download_ready'](None,root,TransferPlan(100),root/'logs')
+      self.driver['_wait_download_ready'](None,root,TransferPlan(100),root/'home',BUNDLE_ID)
      read.assert_called_once_with(root)
     self.driver['invoke'].assert_called_once()  # No status poll after command failure.
     self.driver['diagnose_client_resume'].assert_not_called()
@@ -922,7 +979,7 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     self.driver['invoke']=Mock(side_effect=invoke)
     with patch('smoke_protocol.read_transfer',wraps=read_transfer) as read:
      with self.assertRaises(RuntimeError) as caught:
-      self.driver['_wait_download_ready'](None,root,TransferPlan(2),root/'logs')
+      self.driver['_wait_download_ready'](None,root,TransferPlan(2),root/'home',BUNDLE_ID)
      read.assert_called_once_with(root)
     self.driver['invoke'].assert_called_once()
     self.assertIs(caught.exception,original)
@@ -934,19 +991,26 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
   prefix=[audit[0],audit[6]]  # Started and exact resumed response; no attempt prelude.
   proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,
          'completed':False,'rejected':False,'rejection_reason':None,'resume_checkpoint':'headers'}
-  for server,events,label,reads_app in (
-      (proof, [], 'resume_headers', True),
-      (proof, prefix, 'client_resumed', True),
+  for server,events,label,reads_app,linked_parent in (
+      (proof, [], 'resume_headers', True, False),
+      (proof, prefix, 'resume_headers', True, True),
+      (proof, prefix, 'client_resumed', True, False),
+      (proof, [*prefix,*attempt2_retry(plan,plan.cut+1)], 'client_resumed', True, False),
       (proof, [*prefix,{'event':'updater.download_progress','data':{
-        'operation':'download','generation':2,'downloaded':plan.cut+1,'content_length':plan.size}}],
-       'client_progress', True),
-      (proof, [*prefix,audit[7]], 'client_complete', True),
-      ({**proof,'completed':True}, prefix, 'server_complete', False),
-      ({**proof,'resume_checkpoint':'flushed'}, prefix, 'resume_flushed', False),
+        'operation':'download','generation':2,'downloaded':plan.cut+1,'content_length':plan.size}},
+        *attempt2_retry(plan,plan.cut+1)], 'client_progress', True, False),
+      (proof, [*prefix,audit[7]], 'client_complete', True, False),
+      ({**proof,'completed':True}, prefix, 'server_complete', False, False),
+      ({**proof,'resume_checkpoint':'flushed'}, prefix, 'resume_flushed', False, False),
   ):
-   with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
-    root=pathlib.Path(d); logs=root/'logs'; logs.mkdir()
+   with self.subTest(label=label,linked_parent=linked_parent), tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d); home=root/'home'; logs=app_logs(home,BUNDLE_ID)
+    logs.mkdir(parents=True)
     write_jsonl(logs/'muninn.jsonl',events)
+    if linked_parent:
+     # The final logs directory and files are real and valid, but outside HOME.
+     library=home/'Library'; outside=library.rename(root/'outside')
+     library.symlink_to(outside,target_is_directory=True)
     original=RuntimeError('updater status timeout')
     def invoke(name,*,deadline,note_failure):
      note_failure(self.enum.READY_DOWNLOAD_DEADLINE_NO_READY)
@@ -955,12 +1019,12 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     inspect=self.driver['diagnose_client_resume']; inspect.reset_mock()
     with patch('smoke_protocol.read_transfer',return_value=server) as read:
      with self.assertRaises(RuntimeError) as caught:
-      self.driver['_wait_download_ready'](None,root,plan,logs)
+      self.driver['_wait_download_ready'](None,root,plan,home,BUNDLE_ID)
      read.assert_called_once_with(root)
     self.assertIs(caught.exception,original)
     self.assertEqual(self.driver['milestone'].value,'ready_download_deadline_'+label)
     self.driver['invoke'].assert_called_once()
-    if reads_app: inspect.assert_called_once_with(logs,plan)
+    if reads_app: inspect.assert_called_once_with(home,BUNDLE_ID,plan)
     else: inspect.assert_not_called()
     self.assertEqual(list(logs.iterdir()),[logs/'muninn.jsonl'])
     self.assertFalse((root/AUDIT_CAPTURE).exists())
