@@ -16,6 +16,7 @@ MESSAGES = {
     'feed-controls': 'Native UI feed controls phase failed.',
     'settings': 'Native UI Settings, sidebar or appearance phase failed.',
     'tab-keyboard': 'Native UI tab setup or keyboard checks failed.',
+    'search-install': 'Native UI search fixture installation failed.',
     'search-fixture': 'Native UI search fixture phase failed.',
     'player-fixture': 'Native UI player fixture phase failed.',
     'driver-capture': 'Native UI driver screenshot capture failed.',
@@ -42,19 +43,33 @@ class DriverMilestones(unittest.TestCase):
             'feed-controls': 'click(\'#sidebar [data-page="feeds"]\')',
             'settings': 'click(\'#sidebar [data-page="library"]\')',
             'tab-keyboard': 'tabs = []',
-            'search-fixture': "fixture = pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()",
+            'search-install': "fixture = pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()",
+            'search-fixture': (
+                "search = send({'op': 'eval', 'target': 'chrome', 'js': 'return await "
+                "window.__muninnNativeSearchInteractions(' + json.dumps(tabs) + ');'}, timeout=60)"
+            ),
             'player-fixture': "media = os.environ.get('NATIVE_SMOKE_MEDIA_FILE')",
         }
         seen = []
-        for previous, node, following in zip(main.body, main.body[1:], main.body[2:]):
+        for index, node in enumerate(main.body[1:-1], 1):
             if not isinstance(node, ast.Assign) or ast.unparse(node.targets[0]) != 'milestone':
                 continue
             phase = ast.literal_eval(node.value)
             if phase in boundaries:
-                self.assertEqual(ast.unparse(following), boundaries[phase])
+                self.assertEqual(ast.unparse(main.body[index + 1]), boundaries[phase])
                 seen.append(phase)
             if phase == 'feed-graph':
-                self.assertIn("session.get('ok') is True", ast.unparse(previous))
+                self.assertIn("session.get('ok') is True", ast.unparse(main.body[index - 1]))
+            if phase == 'search-fixture':
+                self.assertEqual([ast.unparse(stmt) for stmt in main.body[index - 2:index]], [
+                    "install = ev('(()=>{' + fixture + ';return typeof window.__muninnNativeSearchInteractions})()')",
+                    "check('search fixture installed', install == 'function', install)",
+                ])
+            if phase == 'player-fixture':
+                self.assertEqual([ast.unparse(stmt) for stmt in main.body[index - 2:index]], [
+                    "check('search fixture complete', search.get('passed') is True, search)",
+                    "screenshot('search')",
+                ])
         self.assertEqual(seen, list(boundaries))
 
     def test_driver_capture_restores_phase_only_on_success(self):
@@ -118,7 +133,8 @@ if [[ "$5" == closed ]]; then exec 1>&-; fi
     def test_bad_marker_uses_fixed_fallback(self):
         for marker in (None, b'', b'chrome', b'feed-grap', b'FEED-GRAPH', b'feed-graph ',
                        b'feed-graph\n', b'feed-graph\xff', b'feed-graph\0', b'feed-graph\0private',
-                       b'feed-graph\n::error::private', b'feed-graph' + b'x' * 64):
+                       b'feed-graph\n::error::private', b'feed-graph' + b'x' * 64,
+                       b'SEARCH-INSTALL', b'search-install-extra'):
             with self.subTest(marker=marker):
                 self.assert_exit(marker, (17, 0, 0), 17, FALLBACK)
 

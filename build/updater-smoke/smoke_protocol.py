@@ -1,5 +1,8 @@
 """Private transport/audit proof used to derive the boolean smoke evidence."""
 import json
+import os
+import stat
+from contextlib import ExitStack
 from itertools import zip_longest
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -112,6 +115,197 @@ def app_logs(home, bundle_id):
             and Path(bundle_id).name == bundle_id, 'invalid app bundle identifier')
     # Native setup uses Tauri app_data_dir; Core writes app_data_dir/logs/muninn.jsonl.
     return home / 'Library' / 'Application Support' / bundle_id / 'logs'
+
+
+_AUDIT_LINE_LIMIT = 64 * 1024
+# Core rotates at 2 MiB before a write; allow one last line past that mark.
+_AUDIT_FILE_LIMIT = 2 * 1024 * 1024 + _AUDIT_LINE_LIMIT
+_AUDIT_FILES = ('muninn.previous.jsonl', 'muninn.jsonl')
+
+
+def _deadline_log_snapshot(logs):
+    directory = os.open(logs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        def open_log(name, flags):
+            return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+
+        with ExitStack() as stack:
+            snapshots = {}
+            for name in _AUDIT_FILES:
+                try:
+                    source = stack.enter_context(open(name, 'rb', buffering=0, opener=open_log))
+                except FileNotFoundError:
+                    if name == 'muninn.jsonl':
+                        raise
+                    snapshots[name] = None, b''
+                    continue
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _AUDIT_FILE_LIMIT:
+                    raise ValueError
+                blob = source.read(info.st_size)
+                if len(blob) != info.st_size:
+                    raise ValueError
+                snapshots[name] = info, blob
+
+            # Keep both inodes pinned until checked. Do not mix files across a
+            # rotation, or seek past a limit and risk hiding another generation.
+            for name, (info, _) in snapshots.items():
+                try:
+                    live = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    if info is not None:
+                        raise
+                else:
+                    if (info is None or not os.path.samestat(info, live)
+                            or live.st_size < info.st_size):
+                        raise ValueError
+            return snapshots
+    finally:
+        os.close(directory)
+
+
+def _deadline_audit_entries(logs):
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def invalid_constant(_):
+        raise ValueError
+
+    for name, (_, blob) in _deadline_log_snapshot(logs).items():
+        start = 0
+        while (end := blob.find(b'\n', start)) != -1:
+            if end - start >= _AUDIT_LINE_LIMIT:
+                raise ValueError
+            yield json.loads(blob[start:end].decode('utf-8'), object_pairs_hook=unique_object,
+                             parse_constant=invalid_constant)
+            start = end + 1
+        # Only the current file can have an in-flight write at the snapshot end.
+        if start != len(blob) and (name != 'muninn.jsonl' or len(blob) - start >= _AUDIT_LINE_LIMIT):
+            raise ValueError
+
+
+def diagnose_client_resume(logs, plan):
+    """Return a fixed positive observation, or None without exposing log data."""
+    try:
+        return _match_client_resume(_deadline_audit_entries(logs), plan)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _match_client_resume(entries, plan):
+    def fields(**expected):
+        return all(key in data and type(data[key]) is type(value) and data[key] == value
+                   for key, value in expected.items())
+
+    cut, size = plan.cut, plan.size
+    manifest = ('listing_started', 'listing_completed',
+                'manifest_check_started', 'manifest_check_completed')
+    # Optional ordering markers, not required slots. The exact resumed
+    # response, not a reconstruction of the first attempt, is the anchor.
+    prelude = (('download_attempt', 1), ('download_response', 1),
+               ('download_attempt_failed', 1), ('download_retrying', 1),
+               ('download_attempt', 2))
+    fresh_response = prelude.index(('download_response', 1))
+    marker = -1
+    generation = observation = tail = None
+    last_check = downloaded = 0
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(name := entry.get('event'), str):
+            return None
+        if not name.startswith('updater.'):
+            continue
+        stage, data = name.removeprefix('updater.'), entry.get('data')
+        if not isinstance(data, dict):
+            return None
+        g, operation = data.get('generation'), data.get('operation')
+        if type(g) is not int or not 0 < g < 2**64:
+            return None
+        if operation == 'check' and generation is None and (
+                stage in manifest or stage in ('check_started', 'check_finished', 'cancelled')):
+            if g < last_check:
+                return None
+            last_check = g
+            continue
+        if operation != 'download':
+            return None
+        if stage == 'download_started':
+            if generation is not None or g <= last_check:
+                return None
+            generation = g
+            continue
+        if g != generation:
+            return None
+        if (stage in ('download_attempt_failed', 'download_retrying', 'download_failed', 'verification_failed')
+                and not isinstance(data.get('reason'), str)):
+            return None
+
+        if stage == 'download_progress':
+            # Progress has no attempt number. Only samples in the body interval
+            # opened by the exact resumed response can refine the label.
+            value = data.get('downloaded')
+            if (tail is not None or not fields(content_length=size) or type(value) is not int
+                    or (observation is None and marker > fresh_response)
+                    or not downloaded <= value <= (cut if observation is None else size)):
+                return None
+            downloaded = value
+            if observation is not None and value > cut:
+                observation = 'progress'
+            continue
+
+        if observation is None:
+            if stage == 'download_response' and fields(attempt=2, mode='resumed',
+                                                       downloaded=cut, content_length=size):
+                # Native emits this only after validating the actual HTTP 206.
+                downloaded, observation = cut, 'resumed'
+                continue
+            if stage in manifest and marker < 0 and downloaded == 0:
+                continue
+            attempt = data.get('attempt')
+            key = (stage, attempt)
+            if type(attempt) is not int or key not in prelude:
+                return None
+            next_marker = prelude.index(key)
+            if next_marker <= marker or (downloaded > 0 and next_marker <= fresh_response):
+                return None
+            marker = next_marker
+            # Optional markers cannot prove a resume, but a conflicting
+            # byte count or transfer mode would make attribution ambiguous.
+            initial = next_marker <= fresh_response
+            expected_size = None if key == ('download_attempt', 1) else size
+            if (('downloaded' in data and not fields(downloaded=0 if initial else cut))
+                    or ('content_length' in data and not fields(content_length=expected_size))):
+                return None
+            if stage == 'download_response' and not fields(mode='fresh'):
+                return None
+            if stage == 'download_attempt' and not fields(range_requested=(attempt == 2)):
+                return None
+            if stage == 'download_retrying' and not fields(retain_partial=True):
+                return None
+            continue
+
+        # Any new attempt or response makes later samples/completion ambiguous.
+        if stage == 'download_attempt_failed' and tail is None and fields(attempt=2, content_length=size):
+            value = data.get('downloaded')
+            if type(value) is not int or not downloaded <= value <= size:
+                return None
+            # An unsampled failed-attempt byte count is not a progress sample.
+        elif stage == 'download_completed' and tail is None and fields(downloaded=size):
+            observation = 'complete'
+        elif (stage in ('verification_succeeded', 'verification_failed')
+              and tail in (None, 'download_completed')):
+            pass  # Verification alone is not a classification.
+        elif stage == 'ready_to_install' and tail in (None, 'download_completed', 'verification_succeeded'):
+            observation = 'complete'
+        elif stage == 'download_failed' and tail in (
+                None, 'download_attempt_failed', 'download_completed', 'verification_succeeded', 'verification_failed'):
+            pass  # A later terminal failure does not erase the positive observation.
+        else:
+            return None
+        tail = stage
+    return observation
 
 
 def capture_audit(logs, capture):

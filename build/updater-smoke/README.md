@@ -37,7 +37,10 @@ On failure the outer runner emits one GitHub Actions error annotation titled `Na
 | `ready_download_deadline_initial_only` | The same deadline failure; the snapshot records the initial request but no accepted resume. It does not show whether the initial response reached the cut. |
 | `ready_download_deadline_resume_incomplete` | The snapshot records the accepted resume but neither server completion nor a usable checkpoint. |
 | `ready_download_deadline_resume_accepted` | The snapshot records acceptance of the valid resume request. |
-| `ready_download_deadline_resume_headers` | The last recorded checkpoint is the successful return of the `206` header send. It does not show how much of the body was sent. |
+| `ready_download_deadline_resume_headers` | The server snapshot records the `206` header send returning, with no usable client audit refinement. It does not show how much of the body was sent. |
+| `ready_download_deadline_client_resumed` | The matching client download accepted the resumed `206` response. This does not establish receipt of the body. |
+| `ready_download_deadline_client_progress` | The matching client download sampled cumulative progress beyond the cut after accepting the resumed response. |
+| `ready_download_deadline_client_complete` | The matching client download recorded completion or Ready. This does not establish that the driver saw Ready in time. |
 | `ready_download_deadline_resume_flushed` | The server's final resumed-body flush returned, but the snapshot does not yet record authoritative completion. |
 | `ready_download_deadline_server_complete` | The same deadline failure; the snapshot records that the server finished sending the resumed body. |
 | `ready_download_bridge`, `ready_download` | The eval bridge reported an error, exhausted its own timeout budget, or returned a non-object status reply; the plain code is the fallback when no more specific observation is available. |
@@ -52,5 +55,7 @@ On failure the outer runner emits one GitHub Actions error annotation titled `Na
 The deadline refinements use the existing one-shot transfer-proof read after the deadline, not a record of what was true at the deadline. The server publishes a zero-request snapshot at startup before publishing its feed port; a missing, unreadable or inconsistent proof leaves the generic deadline label, not `ready_download_deadline_no_initial`. Server completion does not prove timely completion, client receipt, signature verification or Ready.
 
 Resume acceptance uses the existing atomic proof write. The `206` header send and the final resumed-body flush each add at most one best-effort write to that same private snapshot. There are no checkpoint timestamps, per-chunk writes or heartbeats. A checkpoint may lag the actual transfer if its write fails; it does not count as completion or enter the receipt.
+
+The client refinements run only for the headers checkpoint. Before cleanup, the driver reads bounded complete lines from the isolated log pair. It requires one started download generation and that generation's validated attempt-2 `resumed` response at the planned cut and total size. It does not require the full success-audit sequence. Only later progress or completion from that same attempt can strengthen the label; unusable or ambiguous logs leave the headers label unchanged. Progress is sampled, so no sample beyond the cut is not evidence of a stall. The diagnostic can see events written after the deadline, does not change the failure, and does not capture or export audit data.
 
 Expected Offline and tamper rejection, the intentional transport cut, transient retries and success do not emit annotations. The private milestone marker is not part of the receipt. An annotation requires the wrapper to reach its exit handler; it cannot report a failure before the step starts or after a hard kill.

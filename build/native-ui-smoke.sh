@@ -24,6 +24,7 @@ annotate_failure() {
         feed-controls) message='Native UI feed controls phase failed.' ;;
         settings) message='Native UI Settings, sidebar or appearance phase failed.' ;;
         tab-keyboard) message='Native UI tab setup or keyboard checks failed.' ;;
+        search-install) message='Native UI search fixture installation failed.' ;;
         search-fixture) message='Native UI search fixture phase failed.' ;;
         player-fixture) message='Native UI player fixture phase failed.' ;;
         driver-capture) message='Native UI driver screenshot capture failed.' ;;

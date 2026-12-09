@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audit,
-                            diagnose_transfer_failure, failed_flags, read_transfer, verify_audit, verify_transfer,
-                            wait_install_exit)
+                            diagnose_client_resume, diagnose_transfer_failure, failed_flags, read_transfer,
+                            verify_audit, verify_transfer, wait_install_exit)
 from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, TRANSFER_PROOF,
                              SmokeServer, TransferPlan, atomic_json, send_paced)
 
@@ -661,6 +661,137 @@ class EvidenceProtocol(unittest.TestCase):
     (root/'healthy-result.json').write_text(json.dumps({**h,key:1}))
     self.assertNotEqual(run(root).returncode,0)
 
+class ClientResumeDiagnostics(unittest.TestCase):
+ def setUp(self):
+  directory=tempfile.TemporaryDirectory(); self.addCleanup(directory.cleanup)
+  self.logs=pathlib.Path(directory.name)
+  self.previous=self.logs/'muninn.previous.jsonl'
+  self.current=self.logs/'muninn.jsonl'
+  self.plan=TransferPlan(100)
+  events=audit_events(self.plan)
+  self.prefix=events[:7]
+  self.start,self.second,self.resume=events[0],events[5],events[6]
+  self.complete,self.verified,self.ready=events[7:10]
+  self.progress=self.sample(self.plan.cut+1)
+
+ def sample(self,downloaded):
+  return {'event':'updater.download_progress','data':{
+   'operation':'download','generation':2,'downloaded':downloaded,'content_length':self.plan.size}}
+
+ def observe(self):
+  return diagnose_client_resume(self.logs,self.plan)
+
+ def test_strongest_positive_observation_across_rotation(self):
+  write_jsonl(self.previous,[{'event':'core.started'},
+    {'event':'updater.check_finished','data':{'operation':'check','generation':1}},
+    self.start,{'event':'updater.manifest_check_completed','data':{
+      'operation':'download','generation':2,'update_available':True}},
+    *self.prefix[1:3],self.sample(self.plan.cut),*self.prefix[3:5]])
+  failed_attempt={'event':'updater.download_attempt_failed','data':{
+   **self.progress['data'],'attempt':2,'reason':'no_bytes_timeout'}}
+  terminal={'event':'updater.download_failed','data':{
+   **self.start['data'],'reason':'no_bytes_timeout'}}
+  for suffix,expected in (
+      ([], 'resumed'),([self.sample(self.plan.cut)], 'resumed'),([failed_attempt], 'resumed'),
+      ([self.progress], 'progress'),([self.progress,self.verified], 'progress'),
+      ([self.progress,failed_attempt,terminal], 'progress'),
+      ([self.complete], 'complete'),([self.ready], 'complete'),
+      ([self.progress,self.complete,self.verified,self.ready], 'complete')):
+   with self.subTest(suffix=suffix):
+    write_jsonl(self.current,[*self.prefix[5:],*suffix])
+    self.assertEqual(self.observe(),expected)
+
+ def test_only_started_and_exact_resumed_response_are_required(self):
+  for prelude in ([], self.prefix[1:3], self.prefix[3:5], [self.second],
+                  [self.sample(self.plan.cut)], self.prefix[1:6]):
+   with self.subTest(prelude=prelude):
+    write_jsonl(self.current,[self.start,*prelude,self.resume])
+    self.assertEqual(self.observe(),'resumed')
+    write_jsonl(self.current,[self.start,*prelude,self.resume,self.progress])
+    self.assertEqual(self.observe(),'progress')
+    write_jsonl(self.current,[self.start,*prelude,self.resume,self.complete])
+    self.assertEqual(self.observe(),'complete')
+
+ def test_missing_inconsistent_or_ambiguous_generation_falls_back(self):
+  for records in (
+      self.prefix[:-1],self.prefix[1:],
+      [*self.prefix,self.start],  # Duplicate anchor, even with the same generation.
+      [*self.prefix,{**self.start,'data':{'operation':'download','generation':3}}],
+      [*self.prefix,self.second],  # An additional attempt cannot be attributed to the fixture.
+      [self.start,self.resume,self.resume],
+      [self.start,self.second,self.prefix[2],self.resume],
+      [self.start,self.complete,self.resume],
+      [self.start,self.resume,{**self.second,'data':{**self.second['data'],'attempt':3}},self.progress],
+      [self.start,self.resume,{**self.progress,'event':'updater.download_failed',
+                             'data':{**self.progress['data'],'reason':'offline'}},self.progress],
+      [*self.prefix,{'event':'updater.check_started','data':{'operation':'check','generation':3}}],
+      [*self.prefix[:-1],self.progress,self.resume],
+      [*self.prefix[:3],self.progress,*self.prefix[3:]],
+      [*self.prefix,self.progress,self.sample(self.plan.cut)],
+      [*self.prefix,self.sample(self.plan.size+1)],
+      [*self.prefix,self.sample(True)],
+      [*self.prefix,self.ready,self.complete],
+      [*self.prefix,{**self.ready,'event':'updater.cancelled'}],
+  ):
+   with self.subTest(records=records):
+    write_jsonl(self.current,records)
+    self.assertIsNone(self.observe())
+  for index,record,key,value in (
+      (6,self.resume,'generation',3),(0,self.start,'generation',True),
+      (5,self.second,'range_requested',1),(5,self.second,'downloaded',self.plan.cut-1),
+      (4,self.prefix[4],'retain_partial',False),(3,self.prefix[3],'reason',[]),
+      (6,self.resume,'attempt',2.0),
+      (6,self.resume,'downloaded',self.plan.cut-1),(6,self.resume,'mode','restarted'),
+      (6,self.resume,'attempt',1),(6,self.resume,'content_length',self.plan.size+1),
+      (7,self.progress,'operation','install'),(7,self.progress,'generation',3),
+      (7,self.progress,'content_length',self.plan.size+1),
+      (7,self.complete,'downloaded',self.plan.size-1),(7,self.ready,'generation',3),
+  ):
+   with self.subTest(record=record,key=key,value=value):
+    corrupt={**record,'data':{**record['data'],key:value}}
+    write_jsonl(self.current,[*self.prefix[:index],corrupt,*self.prefix[index+1:]])
+    self.assertIsNone(self.observe())
+
+ def test_missing_malformed_and_partial_jsonl(self):
+  self.assertIsNone(self.observe())
+  for suffix,expected in (
+      (json.dumps(self.progress).encode(),'resumed'),  # Valid JSON, but not a full line.
+      (b'{"event":','resumed'),
+      (b'{"event":\n',None),(b'{\xff}\n',None),(b'[]\n',None),
+      (b'{"event":"updater.download_progress","data":[]}\n',None),
+      (b'{"event":"updater.download_started","event":"other"}\n',None),
+      (b'{"event":"other","data":NaN}\n',None),
+  ):
+   with self.subTest(suffix=suffix):
+    write_jsonl(self.current,self.prefix)
+    self.current.write_bytes(self.current.read_bytes()+suffix)
+    self.assertEqual(self.observe(),expected)
+  self.previous.write_bytes(b'{"event":')  # Never splice or skip a torn rotated line.
+  self.assertIsNone(self.observe())
+
+ def test_bounded_scan_does_not_skip_over_limit_or_follow_links(self):
+  write_jsonl(self.current,self.prefix)
+  self.previous.write_bytes(b'{"event":"other","data":"'+b'x'*65536+b'"}\n')
+  self.assertIsNone(self.observe())
+  with self.previous.open('wb') as log: log.truncate(3*1024*1024)
+  self.assertIsNone(self.observe())
+  self.previous.unlink()
+  elsewhere=self.logs/'not-a-log'; write_jsonl(elsewhere,self.prefix)
+  self.current.unlink(); self.current.symlink_to(elsewhere)
+  self.assertIsNone(self.observe())
+
+ def test_rotation_during_snapshot_falls_back(self):
+  write_jsonl(self.previous,self.prefix[:5]); write_jsonl(self.current,self.prefix[5:])
+  stat_log=os.stat
+  def rotate_then_stat(path,**kwargs):
+   if path==self.previous.name:
+    self.current.replace(self.previous)
+    write_jsonl(self.current,[self.progress])
+   return stat_log(path,**kwargs)
+  with patch('smoke_protocol.os.stat',side_effect=rotate_then_stat):
+   self.assertIsNone(self.observe())
+
+
 class ReadyDownloadDiagnostics(unittest.TestCase):
  def setUp(self):
   # Exercise the driver helpers without running the native driver entrypoint.
@@ -671,7 +802,8 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
                 and node.name in names]
   self.clock=Mock(monotonic=Mock(return_value=0),time_ns=Mock(return_value=1))
   self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,
-                   ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure)
+                   ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure,
+                   diagnose_client_resume=Mock(side_effect=diagnose_client_resume))
   exec(compile(ast.Module(body=declarations,type_ignores=[]),'driver.py','exec'),self.driver)
   self.enum=self.driver['_Milestone']
 
@@ -702,14 +834,15 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      wait=self.driver['_wait_download_ready']
      if label=='ready_download':
-      self.assertEqual(wait(proc,root,TransferPlan(100)),(reply,elapsed))
+      self.assertEqual(wait(proc,root,TransferPlan(100),root/'logs'),(reply,elapsed))
       read.assert_not_called()
      else:
-      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100))
+      with self.assertRaises(RuntimeError): wait(proc,root,TransferPlan(100),root/'logs')
       read.assert_called_once_with(root)
     self.assertEqual(self.driver['milestone'].value,label)
     self.assertEqual(calls,[('updater_download',190),('updater_status',190)])
     proc.poll.assert_called_once_with()
+    self.driver['diagnose_client_resume'].assert_not_called()
     self.assertEqual([call.args for call in self.clock.sleep.call_args_list],sleeps)
 
  def test_one_shot_rejection_precedence_and_original_exception_identity(self):
@@ -731,9 +864,10 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     self.driver['invoke']=Mock(side_effect=invoke)
     with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      with self.assertRaises((RuntimeError,ProtocolError)) as caught:
-      self.driver['_wait_download_ready'](None,root,TransferPlan(100))
+      self.driver['_wait_download_ready'](None,root,TransferPlan(100),root/'logs')
      read.assert_called_once_with(root)
     self.driver['invoke'].assert_called_once()  # No status poll after command failure.
+    self.driver['diagnose_client_resume'].assert_not_called()
     if reason is not None:
      self.assertIsInstance(caught.exception,ProtocolError)
      self.assertEqual(str(caught.exception),'transfer_rejected: '+reason)
@@ -788,11 +922,48 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     self.driver['invoke']=Mock(side_effect=invoke)
     with patch('smoke_protocol.read_transfer',wraps=read_transfer) as read:
      with self.assertRaises(RuntimeError) as caught:
-      self.driver['_wait_download_ready'](None,root,TransferPlan(2))
+      self.driver['_wait_download_ready'](None,root,TransferPlan(2),root/'logs')
      read.assert_called_once_with(root)
     self.driver['invoke'].assert_called_once()
     self.assertIs(caught.exception,original)
     self.assertEqual(self.driver['milestone'].value,label)
+
+ def test_only_header_deadline_reads_client_logs_and_preserves_original_error(self):
+  plan=TransferPlan(100)
+  audit=audit_events(plan)
+  prefix=[audit[0],audit[6]]  # Started and exact resumed response; no attempt prelude.
+  proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,
+         'completed':False,'rejected':False,'rejection_reason':None,'resume_checkpoint':'headers'}
+  for server,events,label,reads_app in (
+      (proof, [], 'resume_headers', True),
+      (proof, prefix, 'client_resumed', True),
+      (proof, [*prefix,{'event':'updater.download_progress','data':{
+        'operation':'download','generation':2,'downloaded':plan.cut+1,'content_length':plan.size}}],
+       'client_progress', True),
+      (proof, [*prefix,audit[7]], 'client_complete', True),
+      ({**proof,'completed':True}, prefix, 'server_complete', False),
+      ({**proof,'resume_checkpoint':'flushed'}, prefix, 'resume_flushed', False),
+  ):
+   with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
+    root=pathlib.Path(d); logs=root/'logs'; logs.mkdir()
+    write_jsonl(logs/'muninn.jsonl',events)
+    original=RuntimeError('updater status timeout')
+    def invoke(name,*,deadline,note_failure):
+     note_failure(self.enum.READY_DOWNLOAD_DEADLINE_NO_READY)
+     raise original
+    self.driver['invoke']=Mock(side_effect=invoke)
+    inspect=self.driver['diagnose_client_resume']; inspect.reset_mock()
+    with patch('smoke_protocol.read_transfer',return_value=server) as read:
+     with self.assertRaises(RuntimeError) as caught:
+      self.driver['_wait_download_ready'](None,root,plan,logs)
+     read.assert_called_once_with(root)
+    self.assertIs(caught.exception,original)
+    self.assertEqual(self.driver['milestone'].value,'ready_download_deadline_'+label)
+    self.driver['invoke'].assert_called_once()
+    if reads_app: inspect.assert_called_once_with(logs,plan)
+    else: inspect.assert_not_called()
+    self.assertEqual(list(logs.iterdir()),[logs/'muninn.jsonl'])
+    self.assertFalse((root/AUDIT_CAPTURE).exists())
 
  def test_bridge_distinguishes_its_cap_from_the_shared_deadline(self):
   for deadline,error,label in (
@@ -829,6 +1000,9 @@ exit 17
       (b'ready_download_deadline_resume_incomplete\n','ready_download_deadline_resume_incomplete'),
       (b'ready_download_deadline_resume_accepted\n','ready_download_deadline_resume_accepted'),
       (b'ready_download_deadline_resume_headers\n','ready_download_deadline_resume_headers'),
+      (b'ready_download_deadline_client_resumed\n','ready_download_deadline_client_resumed'),
+      (b'ready_download_deadline_client_progress\n','ready_download_deadline_client_progress'),
+      (b'ready_download_deadline_client_complete\n','ready_download_deadline_client_complete'),
       (b'ready_download_deadline_resume_flushed\n','ready_download_deadline_resume_flushed'),
       (b'ready_download_deadline_server_complete\n','ready_download_deadline_server_complete'),
       (b'ready_download_transfer_rejected:private\n','healthy_driver'),

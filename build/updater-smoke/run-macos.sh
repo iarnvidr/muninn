@@ -20,6 +20,7 @@ cleanup() {
         ready_download_deadline_no_ready|ready_download_deadline_no_initial|ready_download_deadline_initial_only|\
         ready_download_deadline_resume_incomplete|ready_download_deadline_resume_accepted|\
         ready_download_deadline_resume_headers|ready_download_deadline_resume_flushed|ready_download_deadline_server_complete|\
+        ready_download_deadline_client_resumed|ready_download_deadline_client_progress|ready_download_deadline_client_complete|\
         ready_download_bridge|resume_proof|\
         ready_offline_retention|install_exit|relaunch_response|relaunch_identity|audit_persistence|tamper|cleanup)
           milestone="$child_milestone" ;;

@@ -4,7 +4,7 @@ import json, os, pathlib, plistlib, subprocess, sys, time
 from enum import Enum
 
 from smoke_protocol import (AUDIT_CAPTURE, HEALTHY_FLAGS, ProtocolError, app_logs, capture_audit,
-                            diagnose_transfer_failure, failed_flags, healthy_plan,
+                            diagnose_client_resume, diagnose_transfer_failure, failed_flags, healthy_plan,
                             verify_audit, verify_transfer, wait_install_exit)
 
 class _Milestone(Enum):
@@ -22,6 +22,9 @@ class _Milestone(Enum):
     READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE = 'ready_download_deadline_resume_incomplete'
     READY_DOWNLOAD_DEADLINE_RESUME_ACCEPTED = 'ready_download_deadline_resume_accepted'
     READY_DOWNLOAD_DEADLINE_RESUME_HEADERS = 'ready_download_deadline_resume_headers'
+    READY_DOWNLOAD_DEADLINE_CLIENT_RESUMED = 'ready_download_deadline_client_resumed'
+    READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS = 'ready_download_deadline_client_progress'
+    READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE = 'ready_download_deadline_client_complete'
     READY_DOWNLOAD_DEADLINE_RESUME_FLUSHED = 'ready_download_deadline_resume_flushed'
     READY_DOWNLOAD_DEADLINE_SERVER_COMPLETE = 'ready_download_deadline_server_complete'
     READY_DOWNLOAD_BRIDGE = 'ready_download_bridge'
@@ -164,7 +167,7 @@ def _deadline_snapshot_milestone(proof, plan):
     }.get((initial, resume, completed))
 
 
-def _wait_download_ready(proc,root,plan):
+def _wait_download_ready(proc,root,plan,logs):
     note_failure=_note_download_failure
     download_started=time.monotonic()
     download_deadline=download_started+plan.deadline_seconds
@@ -191,6 +194,12 @@ def _wait_download_ready(proc,root,plan):
             raise
         if milestone is _Milestone.READY_DOWNLOAD_DEADLINE_NO_READY:
             refined=_deadline_snapshot_milestone(proof,plan)
+            if refined is _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_HEADERS:
+                refined={
+                    'resumed': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_RESUMED,
+                    'progress': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS,
+                    'complete': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE,
+                }.get(diagnose_client_resume(logs,plan),refined)
             if refined is not None:
                 note_failure(refined)
         raise
@@ -234,7 +243,7 @@ try:
         invoke('updater_check'); state=wait_state(proc,{'available','current','unavailable','failed'})
         if state.get('state')!='available': raise RuntimeError('signed update unavailable')
         milestone=_Milestone.READY_DOWNLOAD
-        state,download_elapsed=_wait_download_ready(proc,root,plan)
+        state,download_elapsed=_wait_download_ready(proc,root,plan,logs)
         milestone=_Milestone.RESUME_PROOF
         transfer=verify_transfer(root,plan,settle_seconds=5)
         milestone=_Milestone.READY_OFFLINE_RETENTION

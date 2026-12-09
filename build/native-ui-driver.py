@@ -247,10 +247,11 @@ return await (async()=>{
         time.sleep(.3)
         focus=ev("({page:window.Muninn.page,focused:document.activeElement?.id,count:window.Muninn.tabs.list.length})")
         check('native Cmd+'+key+' opens and focuses search without adding tabs',focus['page']=='search' and focus['focused']=='universal-query' and focus['count']==before,focus)
-    milestone = 'search-fixture'
+    milestone = 'search-install'
     fixture=pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()
     install=ev('(()=>{'+fixture+';return typeof window.__muninnNativeSearchInteractions})()')
     check('search fixture installed',install=='function',install)
+    milestone = 'search-fixture'
     search=send({'op':'eval','target':'chrome','js':'return await window.__muninnNativeSearchInteractions('+json.dumps(tabs)+');'},timeout=60)
     report['search']=search
     for row in search.get('results',[]): check('search '+row['name'],row.get('passed') is True,row.get('detail'))
