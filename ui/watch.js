@@ -168,6 +168,7 @@
   // `generation` names the viewing session being stopped: the backend ignores a stop for a
   // session that a newer prepare has since replaced or reused, so it cannot end the new one.
   function stopLocalPlayback(entryId,generation) {
+    if (generation == null) return;
     const stop=pendingStops.queue(entryId,generation);
     stop.catch(e=>M.flashError(e));
     return stop;
@@ -649,7 +650,7 @@
     const attached=c.sourceSet&&!!video.currentSrc;
     const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
-    c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.windowOwnershipLost=false;
+    c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.windowOwnershipLost=false;c.openingWatch=false;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
     clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
     if(attached)c.playIntent=!video.paused;
@@ -885,10 +886,10 @@
   function maybeResume() {
     const c = cur;
     if (!c || !c.sourceSet || c.resumeDone || c.manualSeek) return;
-    if (c.resumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
+    if (c.resumeTarget == null && c.backendResumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
-    const pos = c.resumeTarget!=null ? Math.max(0,Math.min(c.resumeTarget,dur||Infinity)) : L.resumePosition(c.detail?.position_seconds, dur);    // original time
+    const pos = c.resumeTarget!=null ? Math.max(0,Math.min(c.resumeTarget,dur||Infinity)) : c.detail ? L.resumePosition(c.detail.position_seconds, dur) : (c.backendResumeTarget ?? 0);    // original time
     // Zero is an intentional start too. Growing EVENT HLS may choose its live
     // edge; metadata alone does not prove the media has started at the beginning.
     if(pos===0&&video.readyState<2)return;
@@ -1010,7 +1011,7 @@
   }
 
   function ownsWindowStatus(c, pb) {
-    return !c.localPreparing && (!c.acceptedWindow ||
+    return !c.localPreparing && !c.windowOwnershipLost && (!c.acceptedWindow ||
       (pb?.local && pb.job_id === c.acceptedWindow.job && pb.generation === c.acceptedWindow.generation));
   }
 
@@ -1039,7 +1040,7 @@
         const detailPosition = c.detail ? L.resumePosition(c.detail.position_seconds, duration()) : null;
         const saved = seek?.target ?? c.resumeTarget ?? detailPosition ?? backendTarget;
         // A backend-selected target is authoritative until saved detail is available.
-        if (!seek && c.resumeTarget == null && detailPosition == null && backendTarget != null) c.resumeTarget = backendTarget;
+        c.backendResumeTarget = backendTarget;
         if (saved == null) pb.ready = false;
         else if(!L.localFits(pb,saved) && pb.entry_id && L.mayRestartLocal(c)){
           c.localRestarts=(c.localRestarts||0)+1;
@@ -1116,13 +1117,24 @@
       if(c!==cur||(c.sourceGeneration||0)!==selection)return;
       const st = await M.api('POST', '/api/watch/' + c.videoId);
       if (c !== cur || (c.sourceGeneration||0)!==selection) return;
+      c.openingWatch = false;
+      if (st.playback?.local) {
+        const pb = st.playback;
+        c.localEntry = pb.entry_id;
+        c.localAttempted = true;
+        c.localGeneration = pb.generation;
+        c.acceptedWindow = { job: pb.job_id, generation: pb.generation };
+      }
       applyStatus(c, st);
       if ((c.sourceGeneration||0) === selection && needsWatchPoll(c)) pollLoop(c);
     } catch (e) {
       if (c !== cur || (c.sourceGeneration||0)!==selection) return;
+      c.openingWatch = false;
+      c.windowOwnershipLost = true;
       c.error = L.failureView('unknown');
       logFailureDetail(c, 'status_poll', c.error, M.errText(e));
       updateOverlay();
+      pollKick(c);
     }
   }
 
@@ -1300,7 +1312,7 @@
       (c.status.playback?.local && !c.sourceSet && !c.error));
   }
   function pollKick(c) {
-    if (c === cur && !c.localPreparing && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
+    if (c === cur && !c.openingWatch && !c.localPreparing && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
   }
   function restartWatchPoll(c) {
     clearTimeout(c.pollTimer);
@@ -1486,7 +1498,7 @@
   function begin(tab) {
     const c = {
       key: tab.id + ':' + tab.video_id, tabId: tab.id, videoId: tab.video_id || null, playlistOnly: !tab.video_id, gen: ++gen,
-      status: null, detail: null, detailAt: 0, detailFailed: false, error: null, mediaError: null,
+      status: null, openingWatch: !!tab.video_id, detail: null, detailAt: 0, detailFailed: false, error: null, mediaError: null,
       sourceSet: false, sourceKey: '', kind: null, hlsOk: true, resumeDone: false, needsClick: false, buffering: false,
       pollTimer: null, pollDelayMs: 700, noneSince: 0, beganAt: Date.now(), retrying: false, cacheBusy: false,
     };

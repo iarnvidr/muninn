@@ -305,9 +305,13 @@ impl Core {
         let cached = self.best_complete_entry(video_id);
         self.log_event("info", "watch.open", json!({"video_id":video_id,"cached":cached.is_some(),"entry_id":cached.as_ref().map(|e|&e.id),"container":cached.as_ref().and_then(|e|e.ext.as_ref()),"bytes":cached.as_ref().map(|e|e.size_bytes)}));
         self.ensure_meta(video_id);
-        if let Some(entry) = self.best_complete_entry(video_id) {
+        if let Some(entry) = cached.as_ref() {
             if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
-                self.prepare_local_playback_at(&entry.id, None)?;
+                let playback = self.prepare_local_playback_at(&entry.id, None)?;
+                let _ = self.video.touch(&entry.id, self.now());
+                let mut status = self.watch_status(video_id);
+                status["playback"] = playback;
+                return Ok(status);
             }
         }
         if self.best_complete_entry(video_id).is_none() {
