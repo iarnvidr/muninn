@@ -264,4 +264,13 @@ jobs:
           ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=15 \
             -t 45 -c:v libx264 -pix_fmt yuv420p -g 15 -movflags +faststart "$RUNNER_TEMP/seek.mp4"
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/seek-pw/node_modules/playwright" \
-            SEEK_MP4_FIXTURE="$RUNNER_TEMP/seek.mp4" node --test e2e/seek-readiness.test.js
+            SEEK_MP4_FIXTURE="$RUNNER_TEMP/seek.mp4" node --test e2e/seek-readiness.test.js 2>&1 | tee "$RUNNER_TEMP/seek-fixture.log"
+      - name: Surface browser fixture error
+        if: ${{ failure() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/seek-fixture.log" ]; then
+            msg=$(tail -c 2500 "$RUNNER_TEMP/seek-fixture.log")
+            msg=${msg//'%'/'%25'}
+            msg=${msg//$'\n'/'%0A'}
+            echo "::error::$msg"
+          fi

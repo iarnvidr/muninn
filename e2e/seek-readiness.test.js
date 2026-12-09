@@ -70,6 +70,7 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
     await media.evaluate(el => el.muted = true);
     await page.waitForFunction(() => document.querySelector('.pv-video')?.currentSrc);
     assert.equal(await media.evaluate(el => el.readyState), 0);
+    while (!firstBody) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(mediaRequests[0], 200);
     await page.keyboard.press('l');
     await notice.filter({ hasText: 'Will seek to 0:10' }).waitFor();
@@ -106,7 +107,11 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
     assert.ok(issued);
     assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied' && e.source_instance === issued.source_instance));
     assert.ok(events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied'));
+  } catch (error) {
+    console.error('Seek fixture state:', { events, mediaRequests });
+    throw error;
   } finally {
+    firstBody?.destroy();
     await browser?.close();
     server.close();
   }

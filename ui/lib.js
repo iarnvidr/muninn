@@ -490,9 +490,9 @@
   }
 
   /** A known duration is not a native seekable range (e.g. growing or linear media). */
-  function manualSeekReadiness(video, target) {
+  function manualSeekReadiness(video, target, finalTimeline = false) {
     if (video.readyState < 1) return { reason: 'metadata_not_ready' };
-    const time = Number.isFinite(video.duration) ? Math.min(target, video.duration) : target;
+    const time = finalTimeline && Number.isFinite(video.duration) ? Math.min(target, video.duration) : target;
     const ranges = video.seekable;
     if (!ranges.length) return { reason: 'no_seekable_range' };
     for (let i = 0; i < ranges.length; i++) {

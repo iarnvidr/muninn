@@ -391,32 +391,29 @@
   function advanceSeek(c) {
     const seek = c.manualSeek;
     if (!seek || c !== cur) return;
-    if (c.error || c.mediaError || video.error) {
+    if (c.error || c.mediaError || (c.sourceSet && video.error)) {
       finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
+      if (seek.preparing) { c.resumeTarget = null; c.resumeDone = true; }
       return;
     }
-    if (seek.preparing) {
-      // The compatibility path applies the target via its existing window/resume flow.
-      if (c.sourceSet && c.resumeDone && !video.seeking && Math.abs(mediaPos() - seek.target) < 1) {
-        finishSeek(c, 'applied', 'window_prepared', '');
-      } else if (Date.now() >= seek.deadline) {
-        finishSeek(c, 'ignored', 'window_not_ready', 'The requested playback position is not available yet.');
-      }
+    if (seek.assignedAt === undefined && Date.now() >= seek.deadline) {
+      finishSeek(c, 'ignored', seek.waitReason || 'readiness_timeout', 'Cannot seek to ' + L.fmtClock(seek.target) + ' yet.');
+      if (seek.preparing && c.localEntry) prepareLocalPlayback(c, c.localEntry, seek.previousPosition);
       return;
     }
     if (seek.assignedAt !== undefined) {
-      if (video.readyState >= 1 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= SEEK_EPSILON) {
+      if (video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= seek.tolerance && (seek.alreadyThere || video.currentTime !== seek.beforeTime)) {
         finishSeek(c, 'applied', 'position_confirmed', '');
       } else if (Date.now() - seek.assignedAt >= SEEK_SETTLE_MS) {
         finishSeek(c, 'ignored', 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
       }
       return;
     }
-    if (!c.sourceSet) return waitForSeek(c, seek, 'source_not_attached');
+    if (!c.sourceSet) return waitForSeek(c, seek, seek.preparing ? 'preparing_window' : 'source_not_attached');
     const plan = L.seekPlan(c.win, seek.target, duration());
     if (plan.kind === 'prepare') {
+      if (seek.preparing) return waitForSeek(c, seek, 'preparing_window');
       seek.preparing = true;
-      seek.deadline = Date.now() + SEEK_WAIT_MS;
       c.seekTarget = plan.target; c.buffering = true; c.awaitingFrame = true; updateOverlay();
       waitForSeek(c, seek, 'preparing_window');
       c.seekTimer = setTimeout(() => {
@@ -426,13 +423,17 @@
       }, L.SEEK_DEBOUNCE_MS);
       return;
     }
-    const readiness = L.manualSeekReadiness(video, plan.time);
+    const readiness = L.manualSeekReadiness(video, plan.time, c.kind === 'file' && c.status?.playback?.state === 'cached' || c.win?.complete === true);
     if (readiness.reason) return waitForSeek(c, seek, readiness.reason);
     c.resumeDone = true;
     c.resumeTarget = null;
     c.resumePending = null;
     try {
       seek.mediaTarget = readiness.time;
+      seek.beforeTime = video.currentTime;
+      const delta = Math.abs(seek.mediaTarget - seek.beforeTime);
+      seek.alreadyThere = delta <= 0.001;
+      seek.tolerance = Math.min(SEEK_EPSILON, Math.max(0.001, delta / 2));
       seek.assignedAt = Date.now();
       c.lastProgressAt = seek.assignedAt;
       video.currentTime = seek.mediaTarget;
@@ -446,10 +447,15 @@
   function commitSeek(t) {
     const c = cur;
     if (!c) return;
-    if (c.manualSeek) finishSeek(c, 'ignored', 'superseded');
+    const previous = c.manualSeek;
+    if (previous) finishSeek(c, 'ignored', 'superseded');
     clearTimeout(c.seekTimer);c.seekTarget=null;
-    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, duration()).original, deadline: Date.now() + SEEK_WAIT_MS };
+    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, duration()).original, previousPosition: previous?.preparing ? previous.previousPosition : mediaPos(), deadline: Date.now() + SEEK_WAIT_MS };
     logManualSeek(c, seek, 'issued', 'user_request');
+    if (previous?.preparing && !c.sourceSet && c.localEntry) {
+      seek.preparing = true;
+      prepareLocalPlayback(c, c.localEntry, seek.target, seek);
+    }
     advanceSeek(c);
     updateControls();
   }
@@ -750,7 +756,7 @@
     c.resumeTarget=position;
     detachSource(c,keepSeek);c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
-    c.detail=Object.assign({},c.detail,{position_seconds:position});
+    if (!keepSeek) c.detail=Object.assign({},c.detail,{position_seconds:position});
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
     clearTimeout(c.pollTimer);
     try {
@@ -767,7 +773,7 @@
 
   function maybeResume() {
     const c = cur;
-    if (!c || !c.sourceSet || c.resumeDone || (c.manualSeek && !c.manualSeek.preparing)) return;
+    if (!c || !c.sourceSet || c.resumeDone || c.manualSeek) return;
     if (!c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
