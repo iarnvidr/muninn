@@ -212,6 +212,11 @@
     const videoDuration = video.readyState >= 1 && Number.isFinite(video.duration) ? L.toOriginal(c && c.win, video.duration) : null;
     return L.effectiveDuration(c && c.status && c.status.playback, c && c.detail && c.detail.meta, videoDuration);
   }
+  function seekDuration(c) {
+    // Native HLS duration can be just the current edge, even when finite.
+    return L.effectiveDuration(c?.status?.playback, c?.detail?.meta,
+      c?.attachedFinalFile || c?.win?.complete ? duration() : null);
+  }
   function seekableEnd() {
     // Never touch video.seekable before the metadata is in: WebKitGTK's GStreamer player then
     // decides the stream is live and never learns the real duration of a finished file.
@@ -391,12 +396,12 @@
     if (!seek || c !== cur) return;
     if (c.error || c.mediaError || (c.sourceSet && video.error)) {
       finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
-      if (seek.preparing) { c.resumeTarget = null; c.resumeDone = true; }
+      if (seek.ownsWindow) { c.resumeTarget = null; c.resumeDone = true; }
       return;
     }
     if (seek.assignedAt === undefined && Date.now() >= seek.deadline) {
       finishSeek(c, 'ignored', seek.waitReason || 'readiness_timeout', 'Cannot seek to ' + L.fmtClock(seek.target) + ' yet.');
-      if (seek.preparing && c.localEntry) prepareLocalPlayback(c, c.localEntry, seek.previousPosition);
+      if (seek.ownsWindow && c.localEntry) prepareLocalPlayback(c, c.localEntry, seek.previousPosition);
       return;
     }
     if (seek.assignedAt !== undefined) {
@@ -408,10 +413,11 @@
       return;
     }
     if (!c.sourceSet) return waitForSeek(c, seek, seek.preparing ? 'preparing_window' : 'source_not_attached');
-    const plan = L.seekPlan(c.win, seek.target, duration());
+    const plan = L.seekPlan(c.win, seek.target, seekDuration(c));
     if (plan.kind === 'prepare') {
       if (seek.preparing) return waitForSeek(c, seek, 'preparing_window');
       seek.preparing = true;
+      seek.ownsWindow = true;
       c.seekTarget = plan.target; c.buffering = true; c.awaitingFrame = true; updateOverlay();
       waitForSeek(c, seek, 'preparing_window');
       c.seekTimer = setTimeout(() => {
@@ -448,7 +454,7 @@
     const previous = c.manualSeek;
     if (previous) finishSeek(c, 'ignored', 'superseded');
     clearTimeout(c.seekTimer);c.seekTarget=null;
-    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, duration()).original, previousPosition: previous?.preparing ? previous.previousPosition : mediaPos(), deadline: Date.now() + SEEK_WAIT_MS };
+    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : mediaPos(), deadline: Date.now() + SEEK_WAIT_MS };
     logManualSeek(c, seek, 'issued', 'user_request');
     if (previous?.preparing && !c.sourceSet && c.localEntry) {
       seek.preparing = true;
@@ -751,7 +757,7 @@
     const attached=c.sourceSet&&!!video.currentSrc;
     const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? mediaPos() : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(attached&&!video.ended)c.playIntent=!video.paused;
-    c.resumeTarget=position;
+    c.resumeTarget=keepSeek ? null : position;
     detachSource(c,keepSeek);c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
     if (!keepSeek) c.detail=Object.assign({},c.detail,{position_seconds:position});
@@ -828,7 +834,9 @@
     const ext = pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext;
     if (pb.kind === 'file' && ['mkv','webm'].includes(ext) && !c.localAttempted) {
       c.playbackEntry = pb.entry_id;
-      prepareLocalPlayback(c, pb.entry_id);
+      const seek = c.manualSeek;
+      if (seek) { seek.preparing = true; seek.ownsWindow = true; }
+      prepareLocalPlayback(c, pb.entry_id, seek?.target, seek);
       return;
     }
     const url = L.mediaUrl(pb, M.origin, M.token);
@@ -912,14 +920,15 @@
         c.win.until=pb.prepared_until;c.win.complete=!!pb.window_complete;c.localGeneration=pb.generation;
       }
       if(pb.local && !c.sourceSet && pb.state!=='error'){
-        const saved=c.resumeTarget!=null ? c.resumeTarget : L.resumePosition(c.detail?.position_seconds,duration());
+        const seek = c.manualSeek?.ownsWindow ? c.manualSeek : null;
+        const saved=seek?.target ?? c.resumeTarget ?? L.resumePosition(c.detail?.position_seconds,duration());
         // The window is chosen around the resume position, so it must be known before attaching.
-        if(c.resumeTarget==null && !c.detail && !c.detailFailed)pb.ready=false;
+        if(!seek && c.resumeTarget==null && !c.detail && !c.detailFailed)pb.ready=false;
         else if(!L.localFits(pb,saved) && pb.entry_id && L.mayRestartLocal(c)){
           c.localRestarts=(c.localRestarts||0)+1;
           // The backend prepared another window (for example from the saved position of an
           // earlier session): ask for one that covers where this session resumes.
-          c.localRestarting=true;prepareLocalPlayback(c,pb.entry_id,saved,c.manualSeek?.preparing ? c.manualSeek : undefined).finally(()=>{c.localRestarting=false;});return;
+          c.localRestarting=true;prepareLocalPlayback(c,pb.entry_id,saved,seek || undefined).finally(()=>{c.localRestarting=false;});return;
         }
         if(pb.ready && !L.localReady(pb,saved))pb.ready=false;
       }
