@@ -445,6 +445,7 @@ test('playbackError and watchSettled', () => {
   assert.equal(L.playbackError({ playback: { state: 'streaming' } }), null);
   assert.equal(L.watchSettled({ meta_state: 'loading', playback: { state: 'cached' } }), false);
   assert.equal(L.watchSettled({ meta_state: 'ready', playback: { state: 'streaming', kind: 'hls', progress: 0.5 } }), false);
+  assert.equal(L.watchSettled({ meta_state: 'ready', playback: { state: 'streaming', kind: 'hls', progress: 0.999 } }), false);
   assert.equal(L.watchSettled({ meta_state: 'ready', playback: { state: 'cached' } }), true);
   assert.equal(L.watchSettled({ meta_state: 'error', playback: { state: 'error' } }), true);
   assert.equal(L.pollDelay({ playback: { ready: false } }), 700);

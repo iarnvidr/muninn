@@ -639,7 +639,7 @@
     if (!status) return false;
     const p = status.playback || {};
     const metaDone = status.meta_state === 'ready' || status.meta_state === 'error';
-    const playDone = p.state === 'cached' || p.state === 'error' || (p.kind === 'hls' && p.progress >= 0.999);
+    const playDone = p.state === 'cached' || p.state === 'error';
     return metaDone && playDone && !status.comments_loading;
   }
 

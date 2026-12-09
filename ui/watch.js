@@ -379,6 +379,7 @@
     const seek = c.manualSeek;
     if (!seek) return;
     c.manualSeek = null;
+    if (outcome === 'applied') c.unconfirmedSeek = false;
     logManualSeek(c, seek, outcome, reason);
     if (message !== undefined) notice(message);
   }
@@ -400,6 +401,8 @@
       // retroactively. Open the finished copy once, preserving pause and the pending seek.
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
       c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+      delete pending.assignedAt;
+      pending.deadline = Date.now() + SEEK_WAIT_MS;
       detachSource(c, pending);
       setSource(c, c.status);
       return true;
@@ -424,6 +427,7 @@
       if (video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= seek.tolerance && (seek.alreadyThere || seek.nativeSeeking && video.currentTime !== seek.beforeTime)) {
         finishSeek(c, 'applied', 'position_confirmed', '');
       } else if (Date.now() - seek.assignedAt >= SEEK_SETTLE_MS) {
+        if (attachCompletedCopyForSeek(c, seek)) return;
         finishSeek(c, 'ignored', 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
         if (seek.ownsWindow && c.localEntry) {
           c.resumeDone = false; // Do not save an unconfirmed seek as progress while detaching.
@@ -452,6 +456,7 @@
       attachCompletedCopyForSeek(c, seek);
       return waitForSeek(c, seek, readiness.reason);
     }
+    if (video.seeking) return waitForSeek(c, seek, 'previous_native_seek');
     c.resumeDone = true;
     c.resumeTarget = null;
     c.resumePending = null;
@@ -463,11 +468,13 @@
       seek.tolerance = Math.min(SEEK_EPSILON, Math.max(0.001, delta / 2));
       seek.assignedAt = Date.now();
       c.lastProgressAt = seek.assignedAt;
+      c.unconfirmedSeek = true;
       video.currentTime = seek.mediaTarget;
       seek.nativeSeeking = video.seeking;
       advanceSeek(c);
     } catch (_) {
       delete seek.assignedAt;
+      if (attachCompletedCopyForSeek(c, seek)) return;
       waitForSeek(c, seek, 'position_assignment_failed');
     }
   }
@@ -582,6 +589,7 @@
   function detachSource(c, keepSeek) {
     if (c.manualSeek !== keepSeek) finishSeek(c, 'ignored', 'source_changed', '');
     report(); c.sourceSet = false;
+    c.unconfirmedSeek = false;
     c.sourceInstance = null;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
     video.pause(); destroyHls(); video.removeAttribute('src'); video.load();
@@ -592,7 +600,7 @@
     const attached=c.sourceSet&&!!video.currentSrc;
     const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? mediaPos() : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
-    c.localEntry=null;c.localAttempted=false;c.localGeneration=null;
+    c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
     clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
     if(attached)c.playIntent=!video.paused;
@@ -674,7 +682,7 @@
 
   function report(extra) {
     const c = cur;
-    if (!c || !c.sourceSet || !c.resumeDone || video.readyState === 0) return;
+    if (!c || !c.sourceSet || !c.resumeDone || c.unconfirmedSeek || video.readyState === 0) return;
     const dur = duration();
     const pb = c.status && c.status.playback;
     const body = {
@@ -780,6 +788,8 @@
     const seq=++prepareSeq;
     const selection=c.sourceGeneration=(c.sourceGeneration||0)+1;
     c.localAttempted=true;c.localEntry=entryId;
+    c.localPreparing = true;
+    c.acceptedWindow = null;
     clearTimeout(c.seekTimer);c.seekTarget=null;
     const attached=c.sourceSet&&!!video.currentSrc;
     const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? mediaPos() : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
@@ -795,9 +805,11 @@
       if(c!==cur||c.sourceGeneration!==selection)return;
       const playback=await M.api('POST','/api/entries/'+encodeURIComponent(entryId)+'/playback?position='+encodeURIComponent(Math.max(0,Math.floor(position*1000)/1000))+'&client='+prepareClient+'&seq='+seq,{});
       if(c!==cur||c.sourceGeneration!==selection){stopLocalPlayback(entryId,playback.generation);return;}
+      c.localPreparing = false;
+      c.acceptedWindow = { job: playback.job_id, generation: playback.generation };
       c.localGeneration=playback.generation;
       applyStatus(c,Object.assign({},c.status,{playback}));pollLoop(c);
-    }catch(error){if(c===cur&&c.sourceGeneration===selection){c.error=L.failureView('media_error');logFailureDetail(c,'local_prepare',c.error,M.errText(error));updateOverlay();}}
+    }catch(error){if(c===cur&&c.sourceGeneration===selection){c.localPreparing=false;c.error=L.failureView('media_error');logFailureDetail(c,'local_prepare',c.error,M.errText(error));updateOverlay();}}
   }
 
   /* ------------------------------------------------------------------ resume */
@@ -943,11 +955,13 @@
     } else {
       c.error = null;
       const pb = st.playback || {};
+      if (c.localPreparing || (pb.local && c.acceptedWindow && !failure
+          && (pb.job_id !== c.acceptedWindow.job || pb.generation !== c.acceptedWindow.generation))) return;
       if(pb.local && c.win && pb.job_id===c.win.job){          // keep the attached window's extent current
         c.win.until=pb.prepared_until;c.win.complete=!!pb.window_complete;c.localGeneration=pb.generation;
       }
       if(pb.local && !c.sourceSet && pb.state!=='error'){
-        const seek = c.manualSeek?.ownsWindow ? c.manualSeek : null;
+        const seek = c.manualSeek;
         const saved=seek?.target ?? c.resumeTarget ?? L.resumePosition(c.detail?.position_seconds,duration());
         // The window is chosen around the resume position, so it must be known before attaching.
         if(!seek && c.resumeTarget==null && !c.detail && !c.detailFailed)pb.ready=false;
@@ -955,6 +969,7 @@
           c.localRestarts=(c.localRestarts||0)+1;
           // The backend prepared another window (for example from the saved position of an
           // earlier session): ask for one that covers where this session resumes.
+          if (seek) { seek.ownsWindow = true; seek.preparing = true; }
           c.localRestarting=true;prepareLocalPlayback(c,pb.entry_id,saved,seek || undefined).finally(()=>{c.localRestarting=false;});return;
         }
         if(pb.ready && !L.localReady(pb,saved))pb.ready=false;
@@ -973,13 +988,13 @@
   function pollLoop(c) {
     if (c !== cur) return;
     c.pollTimer = setTimeout(async () => {
-      if (c !== cur) return;
+      if (c !== cur || c.localPreparing) return;
       const selection=c.sourceGeneration||0;
       try {
         const st = await M.api('GET', '/api/watch/' + c.videoId);
         if(c.localEntry)st.playback=await M.api('GET','/api/entries/'+encodeURIComponent(c.localEntry)+'/playback');
         else if(c.explicitPlayback)st.playback=c.explicitPlayback;
-        if (c !== cur || (c.sourceGeneration||0)!==selection) return;
+        if (c !== cur || c.localPreparing || (c.sourceGeneration||0)!==selection) return;
         applyStatus(c, st);
         const active = c.detail && (c.detail.entries || []).some((e) => L.isActiveEntry(e));
         if (c.detail && active && Date.now() - c.detailAt > 3000) fetchDetail(c);
