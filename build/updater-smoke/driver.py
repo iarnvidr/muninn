@@ -20,6 +20,9 @@ class _Milestone(Enum):
     READY_DOWNLOAD_DEADLINE_NO_INITIAL = 'ready_download_deadline_no_initial'
     READY_DOWNLOAD_DEADLINE_INITIAL_ONLY = 'ready_download_deadline_initial_only'
     READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE = 'ready_download_deadline_resume_incomplete'
+    READY_DOWNLOAD_DEADLINE_RESUME_ACCEPTED = 'ready_download_deadline_resume_accepted'
+    READY_DOWNLOAD_DEADLINE_RESUME_HEADERS = 'ready_download_deadline_resume_headers'
+    READY_DOWNLOAD_DEADLINE_RESUME_FLUSHED = 'ready_download_deadline_resume_flushed'
     READY_DOWNLOAD_DEADLINE_SERVER_COMPLETE = 'ready_download_deadline_server_complete'
     READY_DOWNLOAD_BRIDGE = 'ready_download_bridge'
     RESUME_PROOF = 'resume_proof'
@@ -63,7 +66,7 @@ def bridge(expression, deadline=None, *, note_failure=None):
                 try:
                     value=json.loads(result.read_text())
                 except json.JSONDecodeError:
-                    pass  # The native eval bridge writes the response directly.
+                    pass  # Defensively retry malformed replies; the bridge publishes atomically.
                 else:
                     if isinstance(value,dict) and value.get('error'):
                         if note_failure is not None: note_failure(_Milestone.READY_DOWNLOAD_BRIDGE)
@@ -145,10 +148,18 @@ def _deadline_snapshot_milestone(proof, plan):
     if (any(type(value) is not int for value in (size, cut, initial, resume))
             or (size, cut) != (plan.size, plan.cut) or type(completed) is not bool):
         return None
+    if (initial, resume, completed) == (1, 1, False):
+        checkpoint = proof.get('resume_checkpoint')
+        if 'rejection_reason' in proof and type(checkpoint) is str:
+            return {
+                'accepted': _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_ACCEPTED,
+                'headers': _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_HEADERS,
+                'flushed': _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_FLUSHED,
+            }.get(checkpoint, _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE)
+        return _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE
     return {
         (0, 0, False): _Milestone.READY_DOWNLOAD_DEADLINE_NO_INITIAL,
         (1, 0, False): _Milestone.READY_DOWNLOAD_DEADLINE_INITIAL_ONLY,
-        (1, 1, False): _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_INCOMPLETE,
         (1, 1, True): _Milestone.READY_DOWNLOAD_DEADLINE_SERVER_COMPLETE,
     }.get((initial, resume, completed))
 

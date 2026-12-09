@@ -9,17 +9,24 @@ annotate_failure() {
     bundle) message='Debug bundle preparation or verification failed.' ;;
     media) message='Native media fixture preparation or validation failed.' ;;
     driver)
-      # Accept only a short, complete token at EOF, not a NUL or length limit.
+      # Accept only a short, complete ASCII token at EOF, not a NUL or length limit.
       stage_file="$scratch/driver-stage"
       if [[ -f "$stage_file" ]] &&
-         IFS= read -r -d '' -n 32 milestone 2>/dev/null < "$stage_file"; then
+         LC_ALL=C IFS= read -r -d '' -n 32 milestone 2>/dev/null < "$stage_file"; then
         milestone=
       fi
+      shopt -u nocasematch  # The private token must match exactly.
       case "$milestone" in
         cookie-write) message='First cookie fixture bridge request could not be written.' ;;
         cookie-reply) message='First cookie fixture bridge reply handling failed.' ;;
         cookie-fixture) message='First cookie fixture assertion failed.' ;;
-        chrome) message='JS chrome interaction phase failed after the cookie fixture passed.' ;;
+        feed-graph) message='Native UI feed graph fixture phase failed.' ;;
+        feed-controls) message='Native UI feed controls phase failed.' ;;
+        settings) message='Native UI Settings, sidebar or appearance phase failed.' ;;
+        tab-keyboard) message='Native UI tab setup or keyboard checks failed.' ;;
+        search-fixture) message='Native UI search fixture phase failed.' ;;
+        player-fixture) message='Native UI player fixture phase failed.' ;;
+        driver-capture) message='Native UI driver screenshot capture failed.' ;;
         *) message='Native UI driver failed without a recognized milestone.' ;;
       esac
       ;;

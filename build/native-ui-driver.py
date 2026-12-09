@@ -34,17 +34,21 @@ def check(name, condition, detail=None):
     if not condition: raise AssertionError(f'{name}: {detail!r}')
 def click(selector): return ev(f"(()=>{{let e=document.querySelector({json.dumps(selector)}); if(!e) throw Error('missing '+{json.dumps(selector)}); e.click(); return true}})()")
 def screenshot(name):
+    global milestone
+    previous_milestone = milestone
+    milestone = 'driver-capture'
     path=SHOTDIR/(name+'.png')
     p=subprocess.run(['screencapture','-x',str(path)],capture_output=True,text=True)
     if p.returncode or not path.exists(): raise RuntimeError(f'screencapture {name} failed: {p.stderr}')
     report['screenshots'][name]=str(path)
+    milestone = previous_milestone  # Only a failed capture keeps the capture milestone.
 
 try:
     milestone = 'cookie-write'
     session = send({'op':'youtube_cookie_fixture'})
     milestone = 'cookie-fixture'
     check('native downloader reads shared cookies before page observation and follows rotation/sign-out', session.get('ok') is True, session)
-    milestone = 'chrome'
+    milestone = 'feed-graph'
     # Hide the separate native YouTube WKWebView before painting an HTML overlay.
     click('#sidebar [data-page="library"]')
     time.sleep(.35)
@@ -92,11 +96,13 @@ return await (async()=>{
           and feed_evidence.get('height',0)>=390,feed_evidence)
     screenshot('feed-network-102-videos')
     ev("(()=>{window.__muninnNativeFeeds?.destroy();document.querySelector('#muninn-native-feeds-fixture')?.remove();return true})()")
+    milestone = 'feed-controls'
     # Feeds category choice must be visible; the former native dropdown hid
     # the choices and obscured the capture list.
     click('#sidebar [data-page="feeds"]')
     feed_filters=ev("(()=>({chips:[...document.querySelectorAll('.feed-kind-chip')].map(b=>b.textContent),dropdown:document.querySelectorAll('select[aria-label=\\\"Feed kind\\\"]').length,copyTab:!!document.querySelector('#copy-tab-url')}))()")
     check('feeds expose category chips and accessible copy-tab URL',feed_filters.get('chips')==['All','Home','Subscriptions','Search','Channels','Related','Other'] and feed_filters.get('dropdown')==0 and feed_filters.get('copyTab'),feed_filters)
+    milestone = 'settings'
     click('#sidebar [data-page="library"]')
     ev("(()=>{window.dispatchEvent(new KeyboardEvent('keydown',{key:',',metaKey:true,bubbles:true,cancelable:true}));return true})()")
     opened=ev("window.Muninn.page")=='settings'
@@ -176,6 +182,7 @@ return await (async()=>{
     for theme in ('dark','light'):
         state=ev(f"(()=>{{window.Muninn.settings.theme={json.dumps(theme)};window.Muninn.applyAppearance();return {{theme:document.documentElement.dataset.theme,computed:getComputedStyle(document.documentElement).colorScheme}}}})()")
         check('appearance '+theme,state['theme']==theme,state)
+    milestone = 'tab-keyboard'
     tabs=[]
     # Distinct canonical destinations exercise production find-or-open
     # deduplication: each query is meaningful (not stripped tracking), and the
@@ -240,6 +247,7 @@ return await (async()=>{
         time.sleep(.3)
         focus=ev("({page:window.Muninn.page,focused:document.activeElement?.id,count:window.Muninn.tabs.list.length})")
         check('native Cmd+'+key+' opens and focuses search without adding tabs',focus['page']=='search' and focus['focused']=='universal-query' and focus['count']==before,focus)
+    milestone = 'search-fixture'
     fixture=pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()
     install=ev('(()=>{'+fixture+';return typeof window.__muninnNativeSearchInteractions})()')
     check('search fixture installed',install=='function',install)
@@ -248,6 +256,7 @@ return await (async()=>{
     for row in search.get('results',[]): check('search '+row['name'],row.get('passed') is True,row.get('detail'))
     check('search fixture complete',search.get('passed') is True,search)
     screenshot('search')
+    milestone = 'player-fixture'
     media=os.environ.get('NATIVE_SMOKE_MEDIA_FILE')
     if not media or not pathlib.Path(media).is_file(): raise RuntimeError('NATIVE_SMOKE_MEDIA_FILE missing; workflow must generate a synthetic playable media file')
     payload=base64.b64encode(pathlib.Path(media).read_bytes()).decode('ascii')

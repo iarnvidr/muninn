@@ -78,8 +78,8 @@ class SmokeServer(http.server.HTTPServer):
             self.rejection_reason = reason
         self.record()
 
-    def record(self):
-        atomic_json(self.root / TRANSFER_PROOF, {
+    def record(self, *, resume_checkpoint=None):
+        proof = {
             'size': self.plan.size,
             'cut': self.plan.cut,
             'initial_requests': self.initial_requests,
@@ -87,7 +87,16 @@ class SmokeServer(http.server.HTTPServer):
             'completed': self.phase == 'complete',
             'rejected': self.rejected,
             'rejection_reason': self.rejection_reason,
-        })
+        }
+        if resume_checkpoint is not None:
+            proof['resume_checkpoint'] = resume_checkpoint
+        atomic_json(self.root / TRANSFER_PROOF, proof)
+
+    def record_resume_checkpoint(self, stage):
+        try:
+            self.record(resume_checkpoint=stage)
+        except OSError:
+            pass  # The previous atomic proof remains; this is not transport I/O.
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -169,7 +178,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             server.initial_requests += 1
             start, stop = 0, plan.cut
 
-        server.record()
+        # Reuse the existing required request-counter write for acceptance.
+        server.record(resume_checkpoint='accepted' if resumed else None)
         self.close_connection = True
         io_reason = 'archive_read_failed'
         try:
@@ -184,7 +194,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # The initial 200 promises the whole archive but closes at the cut.
                 self.send_header('Content-Length', str(plan.size - start))
                 self.end_headers()
+                if resumed:
+                    server.record_resume_checkpoint('headers')
                 send_paced(archive, self.wfile, stop - start, plan.rate)
+                if resumed:
+                    server.record_resume_checkpoint('flushed')
                 io_reason = 'archive_read_failed'  # Closing the input file.
         except OSError as error:
             # A failed write/read is not the intentional cut or a completed resume.

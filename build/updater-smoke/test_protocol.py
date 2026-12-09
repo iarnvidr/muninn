@@ -10,7 +10,7 @@ from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audi
                             diagnose_transfer_failure, failed_flags, read_transfer, verify_audit, verify_transfer,
                             wait_install_exit)
 from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, TRANSFER_PROOF,
-                             SmokeServer, TransferPlan, send_paced)
+                             SmokeServer, TransferPlan, atomic_json, send_paced)
 
 HERE=pathlib.Path(__file__).resolve().parent
 BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_observed',
@@ -241,16 +241,25 @@ class TransportProtocol(unittest.TestCase):
    self.assertEqual(response.getheader('ETag'),ETAG)
    self.assertFalse(json.loads(proof.read_text())['completed'])
    headers={'Range':f'bytes={plan.cut}-','If-Range':ETAG}
+   checkpoints=[]
+   def publish(dest,snapshot):
+    if 'resume_checkpoint' in snapshot:
+     self.assertFalse(snapshot['completed'])
+     checkpoints.append(snapshot['resume_checkpoint'])
+    atomic_json(dest,snapshot)
    # Observe the proof from inside the paced body send, before completion.
    def verify_before_send(*args):
-    self.assertFalse(json.loads(proof.read_text())['completed'])
+    self.assertEqual(read_transfer(root)['resume_checkpoint'],'headers')
     send_paced(*args)
-   with patch('throttle_server.send_paced',side_effect=verify_before_send):
+    self.assertEqual(read_transfer(root)['resume_checkpoint'],'headers')
+   with patch('throttle_server.send_paced',side_effect=verify_before_send), \
+        patch('throttle_server.atomic_json',side_effect=publish):
     response,body,truncated=self.request(port,path,headers)
     self.assertEqual((response.status,body,truncated),(206,PAYLOAD[plan.cut:],False))
     self.assertEqual(response.getheader('Content-Range'),f'bytes {plan.cut}-{plan.size-1}/{plan.size}')
     # The next request is serialized after the resume proof is written.
     self.request(port,'/latest.json')
+   self.assertEqual(checkpoints,['accepted','headers','flushed'])
    self.assertEqual(json.loads(proof.read_text()),{'size':plan.size,'cut':plan.cut,
                     'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False,
                     'rejection_reason':None})
@@ -258,6 +267,24 @@ class TransportProtocol(unittest.TestCase):
    self.assertEqual(json.loads(proof.read_text())['rejection_reason'],'extra_request')
    with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: extra_request$'):
     verify_transfer(root,plan)
+
+ def test_checkpoint_write_errors_keep_previous_proof_and_do_not_reject(self):
+  with self.feed() as (root,port,plan):
+   path='/'+ARCHIVE; failed=[]
+   self.request(port,path)
+   def publish(dest,snapshot):
+    stage=snapshot.get('resume_checkpoint')
+    if stage in ('headers','flushed'):
+     self.assertEqual(read_transfer(root)['resume_checkpoint'],'accepted')
+     failed.append(stage)
+     raise OSError('private diagnostic write error')
+    atomic_json(dest,snapshot)
+   with patch('throttle_server.atomic_json',side_effect=publish):
+    response,body,truncated=self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})
+    self.request(port,'/latest.json')  # Serialize after publication of completion.
+   self.assertEqual((response.status,body,truncated),(206,PAYLOAD[plan.cut:],False))
+   self.assertEqual(failed,['headers','flushed'])
+   self.assertEqual(verify_transfer(root,plan),{'strict_resume_completed':True})
 
  def test_wrong_resume_invalidates_run_and_rejects_fallback(self):
   private_validator='https://example.invalid/private-validator'
@@ -316,13 +343,18 @@ class TransportProtocol(unittest.TestCase):
   with self.feed() as (root,port,plan):
    path='/'+ARCHIVE
    self.request(port,path)
-   with patch('throttle_server.send_paced',side_effect=BrokenPipeError('private write details')):
+   with patch('throttle_server.send_paced',side_effect=BrokenPipeError('private write details')), \
+        patch.object(SmokeServer,'record_resume_checkpoint',autospec=True,
+                     side_effect=SmokeServer.record_resume_checkpoint) as checkpoints:
     self.assertTrue(self.request(port,path,{'Range':f'bytes={plan.cut}-','If-Range':ETAG})[2])
+    self.request(port,'/latest.json')
+   self.assertEqual([call.args[1] for call in checkpoints.call_args_list],['headers'])
    self.assertEqual(self.request(port,path)[0].status,409)
    proof=json.loads((root/TRANSFER_PROOF).read_text())
    self.assertEqual(proof['resume_requests'],1)
    self.assertTrue(proof['rejected']); self.assertFalse(proof['completed'])
    self.assertEqual(proof['rejection_reason'],'socket_write_failed')
+   self.assertNotIn('resume_checkpoint',proof)
    with self.assertRaisesRegex(ProtocolError,'^transfer_rejected: socket_write_failed$'):
     verify_transfer(root,plan)
 
@@ -448,9 +480,11 @@ class EvidenceProtocol(unittest.TestCase):
  def test_driver_waits_for_server_post_write_record(self):
   with tempfile.TemporaryDirectory() as directory:
    root=pathlib.Path(directory); plan=TransferPlan(len(PAYLOAD)); path=root/TRANSFER_PROOF
-   proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,'completed':False,'rejected':False}
-   path.write_text(json.dumps(proof))
-   with self.assertRaises(ValueError): verify_transfer(root,plan)
+   proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,
+          'rejected':False,'rejection_reason':None}
+   path.write_text(json.dumps({**proof,'completed':False,'resume_checkpoint':'flushed'}))
+   with self.assertRaisesRegex(ProtocolError,'^healthy server did not complete the resumed response$'):
+    verify_transfer(root,plan)
    def publish_after_write(_): path.write_text(json.dumps({**proof,'completed':True}))
    with patch('smoke_protocol.sleep',side_effect=publish_after_write) as wait:
     self.assertEqual(verify_transfer(root,plan,settle_seconds=5),{'strict_resume_completed':True})
@@ -663,7 +697,8 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
       return reply
     self.driver['invoke']=invoke
     proc=Mock(poll=Mock(return_value=None)); root=pathlib.Path(d)
-    proof={'size':100,'cut':50,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
+    proof={'size':100,'cut':50,'initial_requests':1,'resume_requests':1,'rejected':False,
+           'completed':status=='downloading','rejection_reason':None,'resume_checkpoint':'flushed'}
     with patch('smoke_protocol.read_transfer',return_value=proof) as read:
      wait=self.driver['_wait_download_ready']
      if label=='ready_download':
@@ -683,7 +718,7 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
       (None,{'size':100,'cut':50,'initial_requests':1,'resume_requests':1,
              'completed':True,'rejected':False},None),
       (self.enum.READY_DOWNLOAD_DEADLINE_NO_READY,
-       {'rejected':True,'rejection_reason':'wrong_resume_offset'},'wrong_resume_offset'),
+       {'rejected':True,'rejection_reason':'wrong_resume_offset','resume_checkpoint':'headers'},'wrong_resume_offset'),
       (self.enum.READY_DOWNLOAD_BRIDGE,
        {'rejected':True,'rejection_reason':'private input'},'unknown_rejection'),
   ):
@@ -710,10 +745,18 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
  def test_deadline_refines_only_from_valid_snapshot_and_reraises_original(self):
   base={'size':2,'cut':1,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
   fallback='ready_download_deadline_no_ready'
+  incomplete={**base,'completed':False,'rejection_reason':None}
   for data,label in (
       ({**base,'initial_requests':0,'resume_requests':0,'completed':False},'ready_download_deadline_no_initial'),
       ({**base,'resume_requests':0,'completed':False},'ready_download_deadline_initial_only'),
-      ({**base,'completed':False},'ready_download_deadline_resume_incomplete'),
+      ({**base,'completed':False,'resume_checkpoint':'headers'},'ready_download_deadline_resume_incomplete'),
+      (incomplete,'ready_download_deadline_resume_incomplete'),
+      *(({**incomplete,'resume_checkpoint':stage},'ready_download_deadline_resume_'+stage)
+        for stage in ('accepted','headers','flushed')),
+      *(({**incomplete,'resume_checkpoint':bad},'ready_download_deadline_resume_incomplete')
+        for bad in ('private','Headers',None,[],{'stage':'flushed'},True)),
+      ({**incomplete,'resume_requests':0,'resume_checkpoint':'flushed'},'ready_download_deadline_initial_only'),
+      ({**incomplete,'completed':True,'resume_checkpoint':'flushed'},'ready_download_deadline_server_complete'),
       (base,'ready_download_deadline_server_complete'),
       (None,fallback),  # No file, unlike a published zero-request snapshot.
       (b'{broken JSON',fallback),
@@ -784,6 +827,9 @@ exit 17
       (b'ready_download_deadline_no_initial\n','ready_download_deadline_no_initial'),
       (b'ready_download_deadline_initial_only\n','ready_download_deadline_initial_only'),
       (b'ready_download_deadline_resume_incomplete\n','ready_download_deadline_resume_incomplete'),
+      (b'ready_download_deadline_resume_accepted\n','ready_download_deadline_resume_accepted'),
+      (b'ready_download_deadline_resume_headers\n','ready_download_deadline_resume_headers'),
+      (b'ready_download_deadline_resume_flushed\n','ready_download_deadline_resume_flushed'),
       (b'ready_download_deadline_server_complete\n','ready_download_deadline_server_complete'),
       (b'ready_download_transfer_rejected:private\n','healthy_driver'),
       (b'ready_download_deadline_no_ready\n\x00private','healthy_driver'),
