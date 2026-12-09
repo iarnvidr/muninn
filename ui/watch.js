@@ -380,7 +380,7 @@
     const seek = c.manualSeek;
     if (!seek) return;
     c.manualSeek = null;
-    if (outcome === 'applied') { c.unconfirmedSeek = undefined; c.resumeFromFallback = false; }
+    if (outcome === 'applied') { c.unconfirmedSeek = undefined; c.resumeFromFallback = false; c.resumeDone = true; }
     logManualSeek(c, seek, outcome, reason);
     if (message !== undefined) notice(message);
   }
@@ -396,7 +396,7 @@
   function confirmedPosition(c) {
     if (c.resumeFromFallback) return null;
     if (c.unconfirmedSeek !== undefined || !c.resumeDone) {
-      return c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? null;
+      return c.unconfirmedSeek !== undefined ? c.unconfirmedSeek : c.resumeTarget ?? null;
     }
     return mediaPos();
   }
@@ -451,7 +451,10 @@
       delete pending.assignedAt;
       delete pending.statusUntil;
       pending.deadline = Date.now() + SEEK_WAIT_MS;
+      const provisional = c.resumeFromFallback;
       detachSource(c, pending);
+      c.resumeFromFallback = provisional;
+      if (rollback == null) c.resumeDone = false;
       c.unconfirmedSeek = rollback;
       setSource(c, { playback: pb });
       restartWatchPoll(c);
@@ -465,7 +468,6 @@
     if (!seek || c !== cur) return;
     if (c.error || c.mediaError || (c.sourceSet && video.error)) {
       finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
-      if (seek.ownsWindow) { c.resumeTarget = null; c.resumeDone = true; }
       return;
     }
     if (seek.assignedAt === undefined && Date.now() >= seek.deadline) {
@@ -650,14 +652,15 @@
     const c = cur; if (!c) return;
     if(c.playbackEntry===entry.id&&c.sourceSet){startPlayback(c);return;}
     const attached=c.sourceSet&&!!video.currentSrc;
-    const position = !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.unconfirmedSeek ?? c.resumeTarget ?? c.detail?.position_seconds ?? null;
+    const position = confirmedPosition(c);
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.windowOwnershipLost=false;c.openingWatch=false;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
     clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
     if(attached)c.playIntent=!video.paused;
+    detachSource(c);
     c.resumeTarget=position;
-    detachSource(c); c.win = null; c.resumeDone = false; c.error = c.mediaError = null;
+    c.win = null; c.resumeDone = false; c.error = c.mediaError = null;
     c.status = Object.assign({}, c.status, { playback: { entry_id: entry.id, kind: 'file', state: 'cached', ready: true, height: entry.actual_height, variant: entry.variant, progress: 1, url_path: entry.media_url } });
     c.explicitPlayback=c.status.playback;
     setSource(c, c.status); updateControls();
