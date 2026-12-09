@@ -25,7 +25,14 @@ annotate_failure() {
         settings) message='Native UI Settings, sidebar or appearance phase failed.' ;;
         tab-keyboard) message='Native UI tab setup or keyboard checks failed.' ;;
         search-install) message='Native UI search fixture installation failed.' ;;
-        search-fixture) message='Native UI search fixture phase failed.' ;;
+        search-reply) message='Native UI search fixture did not yield a decoded reply.' ;;
+        search-fixture) message='Native UI search fixture returned an error or failed reply validation.' ;;
+        search-layout-keyboard) message='Native UI search fixture layout or keyboard assertion failed.' ;;
+        search-local-navigation) message='Native UI search fixture local navigation assertion failed.' ;;
+        search-online-navigation) message='Native UI search fixture online navigation assertion failed.' ;;
+        search-stale-cache) message='Native UI search fixture stale response or cache assertion failed.' ;;
+        search-offline) message='Native UI search fixture offline assertion failed.' ;;
+        search-tabs) message='Native UI search fixture tabs assertion failed.' ;;
         player-fixture) message='Native UI player fixture phase failed.' ;;
         driver-capture) message='Native UI driver screenshot capture failed.' ;;
         *) message='Native UI driver failed without a recognized milestone.' ;;

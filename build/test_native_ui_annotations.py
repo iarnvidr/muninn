@@ -1,6 +1,8 @@
 """Exercise native UI failure annotations without launching the native app."""
 import ast
+import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +19,14 @@ MESSAGES = {
     'settings': 'Native UI Settings, sidebar or appearance phase failed.',
     'tab-keyboard': 'Native UI tab setup or keyboard checks failed.',
     'search-install': 'Native UI search fixture installation failed.',
-    'search-fixture': 'Native UI search fixture phase failed.',
+    'search-reply': 'Native UI search fixture did not yield a decoded reply.',
+    'search-fixture': 'Native UI search fixture returned an error or failed reply validation.',
+    'search-layout-keyboard': 'Native UI search fixture layout or keyboard assertion failed.',
+    'search-local-navigation': 'Native UI search fixture local navigation assertion failed.',
+    'search-online-navigation': 'Native UI search fixture online navigation assertion failed.',
+    'search-stale-cache': 'Native UI search fixture stale response or cache assertion failed.',
+    'search-offline': 'Native UI search fixture offline assertion failed.',
+    'search-tabs': 'Native UI search fixture tabs assertion failed.',
     'player-fixture': 'Native UI player fixture phase failed.',
     'driver-capture': 'Native UI driver screenshot capture failed.',
 }
@@ -32,7 +41,11 @@ class DriverMilestones(unittest.TestCase):
         values = [node.value for node in ast.walk(self.tree) if isinstance(node, ast.Assign)
                   and any(isinstance(t, ast.Name) and t.id == 'milestone' for t in node.targets)]
         literals = [value.value for value in values if isinstance(value, ast.Constant)]
-        self.assertCountEqual(literals, MESSAGES.keys())
+        scope = self.search_scope()
+        groups = scope['SEARCH_ASSERTION_MILESTONES']
+        self.assertCountEqual(literals + list(groups.values()) + [scope['classify_search_reply'](None)[0]], MESSAGES)
+        fixture = (BUILD / 'native-search-interactions.js').read_text()
+        self.assertEqual(set(re.findall(r"\bgroup='([a-z-]+)'", fixture)), groups.keys())
         [restore] = [value for value in values if not isinstance(value, ast.Constant)]
         self.assertEqual(ast.unparse(restore), 'previous_milestone')
 
@@ -44,7 +57,7 @@ class DriverMilestones(unittest.TestCase):
             'settings': 'click(\'#sidebar [data-page="library"]\')',
             'tab-keyboard': 'tabs = []',
             'search-install': "fixture = pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()",
-            'search-fixture': (
+            'search-reply': (
                 "search = send({'op': 'eval', 'target': 'chrome', 'js': 'return await "
                 "window.__muninnNativeSearchInteractions(' + json.dumps(tabs) + ');'}, timeout=60)"
             ),
@@ -60,7 +73,7 @@ class DriverMilestones(unittest.TestCase):
                 seen.append(phase)
             if phase == 'feed-graph':
                 self.assertIn("session.get('ok') is True", ast.unparse(main.body[index - 1]))
-            if phase == 'search-fixture':
+            if phase == 'search-reply':
                 self.assertEqual([ast.unparse(stmt) for stmt in main.body[index - 2:index]], [
                     "install = ev('(()=>{' + fixture + ';return typeof window.__muninnNativeSearchInteractions})()')",
                     "check('search fixture installed', install == 'function', install)",
@@ -71,6 +84,93 @@ class DriverMilestones(unittest.TestCase):
                     "screenshot('search')",
                 ])
         self.assertEqual(seen, list(boundaries))
+
+    def search_scope(self):
+        definitions = [node for node in self.tree.body
+                       if (isinstance(node, ast.FunctionDef) and node.name in ('classify_search_reply', 'check'))
+                       or (isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == 'SEARCH_ASSERTION_MILESTONES')]
+        scope = {'json': json, 'tabs': [1, 2], 'report': {'results': []}, 'print': Mock(), 'screenshot': Mock()}
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), 'native-ui-driver.py', 'exec'), scope)
+        return scope
+
+    def test_search_reply_classification_preserves_validation(self):
+        body = next(node.body for node in self.tree.body if isinstance(node, ast.Try))
+        start = next(i for i, stmt in enumerate(body) if ast.unparse(stmt) == "milestone = 'search-reply'")
+        end = next(i for i, stmt in enumerate(body) if ast.unparse(stmt) == "screenshot('search')")
+        code = compile(ast.Module(body=body[start:end + 1], type_ignores=[]), 'native-ui-driver.py', 'exec')
+        error = 'Error: private fixture detail\n::error::not an annotation'
+        plain = {'error': error}
+        failed = {'passed': True, 'results': [{'name': 'failed row', 'passed': False, 'detail': 'original'}]}
+        cases = [
+            (TimeoutError(), 'search-reply', TimeoutError, None),
+            (json.JSONDecodeError('bad reply', '', 0), 'search-reply', ValueError, None),
+            (None, 'search-fixture', AttributeError, None),
+            (plain, 'search-fixture', AssertionError, plain),
+            (failed, 'search-fixture', AssertionError, failed),
+            ({'searchAssertion': 'search-offline\n::error::private', **plain}, 'search-fixture', AssertionError, plain),
+            ({'searchAssertion': ['offline'], **plain}, 'search-fixture', AssertionError,
+             {'searchAssertion': ['offline'], **plain}),
+            ({'searchAssertion': 'offline', **failed}, 'search-fixture', AssertionError,
+             {'searchAssertion': 'offline', **failed}),
+        ] + [({'searchAssertion': group, **plain}, 'search-' + group, AssertionError, plain)
+             for group in ('layout-keyboard', 'local-navigation', 'online-navigation', 'stale-cache', 'offline', 'tabs')]
+        for reply, milestone, exc, evidence in cases:
+            with self.subTest(reply=reply):
+                scope = self.search_scope()
+                scope['send'] = Mock(side_effect=reply) if isinstance(reply, Exception) else Mock(return_value=reply)
+                with self.assertRaises(exc) as raised:
+                    exec(code, scope)
+                self.assertEqual(scope['milestone'], milestone)
+                self.assertEqual(scope['report'].get('search'), evidence)
+                if evidence == plain:
+                    self.assertEqual(str(raised.exception), f'search fixture complete: {plain!r}')
+                scope['screenshot'].assert_not_called()
+        scope = self.search_scope()
+        scope['send'] = Mock(return_value={'passed': True, 'results': [{'name': 'row', 'passed': True}]})
+        exec(code, scope)
+        self.assertEqual([row['name'] for row in scope['report']['results']], ['search row', 'search fixture complete'])
+        scope['screenshot'].assert_called_once_with('search')
+
+    def test_search_fixture_tags_only_its_own_check_error(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const detail = 'Error: vertical preference applied: {"layout":"horizontal"}';
+async function evalReply(mode) {
+  const api = () => {}, state = {}, settings = {tab_layout: 'horizontal'};
+  const layouts = [];
+  const M = {api, searchState: state, settings, applyAppearance() {},
+    async setTabLayout(layout) {
+      layouts.push(layout);
+      if (mode === 'runtime' && layout === 'vertical') throw Error(detail.slice(7));
+      if (mode === 'undefined' && layout === 'vertical') throw undefined;
+      if (mode === 'cleanup' && layout === 'horizontal') throw Error('cleanup failed');
+    }};
+  const rect = {getBoundingClientRect: () => ({})};
+  const document = {querySelector: selector => selector === '#app' ? {dataset: {tabsLayout: 'horizontal'}} : rect,
+    querySelectorAll: () => []};
+  const window = {Muninn: M};
+  new Function('window', 'document', 'setTimeout', fs.readFileSync(process.argv[1], 'utf8'))(
+    window, document, resolve => resolve());
+  let reply;
+  try { reply = await window.__muninnNativeSearchInteractions([]); }
+  catch (error) { reply = {error: String(error)}; } // Debug eval bridge behavior.
+  assert.deepEqual(layouts, ['vertical', 'horizontal']);
+  assert.equal(M.api, api);
+  assert.equal(M.searchState, state);
+  assert.deepEqual(M.settings, settings);
+  return reply;
+}
+(async () => {
+  assert.deepEqual(await evalReply('check'), {searchAssertion: 'layout-keyboard', error: detail});
+  assert.deepEqual(await evalReply('runtime'), {error: detail});
+  assert.deepEqual(await evalReply('undefined'), {error: 'undefined'});
+  assert.deepEqual(await evalReply('cleanup'), {error: 'Error: cleanup failed'});
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '-e', script, str(BUILD / 'native-search-interactions.js')],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_driver_capture_restores_phase_only_on_success(self):
         capture = next(node for node in self.tree.body
@@ -134,19 +234,19 @@ if [[ "$5" == closed ]]; then exec 1>&-; fi
         for marker in (None, b'', b'chrome', b'feed-grap', b'FEED-GRAPH', b'feed-graph ',
                        b'feed-graph\n', b'feed-graph\xff', b'feed-graph\0', b'feed-graph\0private',
                        b'feed-graph\n::error::private', b'feed-graph' + b'x' * 64,
-                       b'SEARCH-INSTALL', b'search-install-extra'):
+                       b'SEARCH-INSTALL', b'search-install-extra', b'search-offline\n::error::private'):
             with self.subTest(marker=marker):
                 self.assert_exit(marker, (17, 0, 0), 17, FALLBACK)
 
     def test_exit_precedence_and_success(self):
         for statuses, code, message in (
-            ((17, 18, 19), 17, MESSAGES['feed-graph']),
+            ((17, 18, 19), 17, MESSAGES['search-layout-keyboard']),
             ((0, 18, 19), 18, 'System Events key attempt failed.'),
             ((0, 0, 19), 19, 'Wrapper screenshot capture failed.'),
             ((0, 0, 0), 0, None),
         ):
             with self.subTest(statuses=statuses):
-                self.assert_exit(b'feed-graph', statuses, code, message)
+                self.assert_exit(b'search-layout-keyboard', statuses, code, message)
 
     def test_annotation_write_failure_does_not_change_exit_or_skip_cleanup(self):
         self.assert_exit(b'feed-graph', (17, 18, 19), 17, None, stdout='closed')

@@ -27,6 +27,28 @@ def ev(js):
     r=send({'op':'evalsync','target':'chrome','js':'return ('+js+');'})
     if isinstance(r,dict) and (r.get('ok') is False or 'error' in r): raise RuntimeError(r)
     return r
+
+
+SEARCH_ASSERTION_MILESTONES = {
+    'layout-keyboard': 'search-layout-keyboard',
+    'local-navigation': 'search-local-navigation',
+    'online-navigation': 'search-online-navigation',
+    'stale-cache': 'search-stale-cache',
+    'offline': 'search-offline',
+    'tabs': 'search-tabs',
+}
+
+
+def classify_search_reply(reply):
+    phase = 'search-fixture'
+    if (isinstance(reply, dict) and reply.keys() == {'searchAssertion', 'error'}
+            and isinstance(reply['searchAssertion'], str) and isinstance(reply['error'], str)):
+        phase = SEARCH_ASSERTION_MILESTONES.get(reply['searchAssertion'], phase)
+        # Match the debug eval bridge's plain error, even for an unknown group.
+        reply = {'error': reply['error']}
+    return phase, reply
+
+
 def check(name, condition, detail=None):
     row={'name':name,'passed':bool(condition),'detail':detail}
     report['results'].append(row)
@@ -251,8 +273,9 @@ return await (async()=>{
     fixture=pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()
     install=ev('(()=>{'+fixture+';return typeof window.__muninnNativeSearchInteractions})()')
     check('search fixture installed',install=='function',install)
-    milestone = 'search-fixture'
+    milestone = 'search-reply'
     search=send({'op':'eval','target':'chrome','js':'return await window.__muninnNativeSearchInteractions('+json.dumps(tabs)+');'},timeout=60)
+    milestone, search = classify_search_reply(search)
     report['search']=search
     for row in search.get('results',[]): check('search '+row['name'],row.get('passed') is True,row.get('detail'))
     check('search fixture complete',search.get('passed') is True,search)
