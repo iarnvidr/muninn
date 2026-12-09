@@ -9,11 +9,13 @@ EVIDENCE = pathlib.Path(os.environ.get('NATIVE_UI_EVIDENCE_DIR', '/tmp/muninn-de
 SHOTDIR = EVIDENCE / 'screenshots'
 SHOTDIR.mkdir(parents=True, exist_ok=True)
 def send(cmd, timeout=30):
-    global seq
+    global seq, milestone
     seq += 1
     cid = f'native{seq:04d}'; cmd['id'] = cid
     tmp, final = D / (cid+'.tmp'), D / (cid+'.cmd.json')
     tmp.write_text(json.dumps(cmd)); tmp.replace(final)
+    if seq == 1:  # The first request is the cookie fixture.
+        milestone = 'cookie-reply'
     result = D / (cid+'.res.json'); end = time.monotonic()+timeout
     while time.monotonic() < end:
         if result.exists():
@@ -38,8 +40,11 @@ def screenshot(name):
     report['screenshots'][name]=str(path)
 
 try:
+    milestone = 'cookie-write'
     session = send({'op':'youtube_cookie_fixture'})
+    milestone = 'cookie-fixture'
     check('native downloader reads shared cookies before page observation and follows rotation/sign-out', session.get('ok') is True, session)
+    milestone = 'chrome'
     # Hide the separate native YouTube WKWebView before painting an HTML overlay.
     click('#sidebar [data-page="library"]')
     time.sleep(.35)
@@ -258,6 +263,13 @@ return await (async()=>{
     screenshot('player')
     report['status']='complete'
 except Exception as exc:
+    # Keep milestones in memory until terminal failure, off the bridge's I/O path.
+    stage_file = os.environ.get('MUNINN_NATIVE_UI_STAGE_FILE')
+    if stage_file:
+        try:
+            pathlib.Path(stage_file).write_text(milestone, encoding='ascii')
+        except OSError:
+            pass  # A diagnostic write must not mask the original failure.
     report['status']='failed'; report['error']=str(exc)
     print('ERROR',str(exc),file=sys.stderr)
 finally:

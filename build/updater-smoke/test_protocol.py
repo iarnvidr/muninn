@@ -1,6 +1,7 @@
 """Host-independent checks for updater evidence contract and fail-closed negatives."""
-import ast,copy,io,json,pathlib,shutil,subprocess,sys,tempfile,threading,unittest
+import ast,copy,io,json,pathlib,re,shutil,subprocess,sys,tempfile,threading,unittest
 from contextlib import contextmanager
+from enum import Enum
 from http.client import HTTPConnection, IncompleteRead
 from unittest.mock import patch
 
@@ -43,6 +44,89 @@ def write_jsonl(path, events):
  path.write_text(''.join(json.dumps(event)+'\n' for event in events))
 
 def run(root): return subprocess.run([sys.executable,str(HERE/'verify_evidence.py'),str(root)],capture_output=True)
+
+
+class FailureAnnotationContract(unittest.TestCase):
+ @classmethod
+ def setUpClass(cls):
+  cls.tree=ast.parse((HERE/'driver.py').read_text())
+  cls.wrapper=(HERE/'run-macos.sh').read_text()
+
+ def test_wrapper_accepts_only_the_driver_enum(self):
+  enum=next(n for n in self.tree.body if isinstance(n,ast.ClassDef) and n.name=='_Milestone')
+  values={ast.literal_eval(n.value) for n in enum.body if isinstance(n,ast.Assign)}
+  [patterns]=re.findall(r'case "\$child_milestone" in\n\s*([^)]*)\)',self.wrapper)
+  self.assertEqual(set(re.sub(r'\\\n\s*','',patterns).split('|')),values)
+  self.assertTrue(all(re.fullmatch(r'[a-z_]+',value) for value in values))
+
+ def test_only_outer_exit_handler_emits_and_only_on_failure(self):
+  sources=[self.wrapper]+[p.read_text() for p in HERE.glob('*.py') if not p.name.startswith('test_')]
+  self.assertEqual(sum(text.count('::error') for text in sources),1)
+  self.assertIn('if (( rc != 0 )); then\n'
+                '    printf \'::error title=Native signed updater smoke::%s\\n\' "$milestone" || true\n'
+                '  fi\n  exit "$rc"\n}\ntrap cleanup EXIT',self.wrapper)
+
+ def test_first_terminal_marker_wins(self):
+  # Load just the enum and writer, without starting the driver.
+  declarations=[node for node in self.tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
+                and node.name in ('_Milestone','_record_failure')]
+  scope={'Enum':Enum}
+  exec(compile(ast.Module(body=declarations,type_ignores=[]),'driver.py','exec'),scope)
+  record, milestone=scope['_record_failure'], scope['_Milestone']
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d)
+   record(root,milestone.INSTALL_EXIT)
+   record(root,milestone.CLEANUP)
+   self.assertEqual((root/'.failure-milestone').read_bytes(),b'install_exit\n')
+   record(root/'missing',milestone.INSTALL_EXIT)  # Best effort; must not raise.
+
+ def test_marker_is_exclusive_and_written_only_in_terminal_handlers(self):
+  def writes(node):
+   return {id(n) for n in ast.walk(node) if isinstance(n,ast.Call)
+           and isinstance(n.func,ast.Name) and n.func.id=='_record_failure'}
+  terminal=[n for n in ast.walk(self.tree) if isinstance(n,ast.ExceptHandler)
+            and isinstance(n.type,ast.Name) and n.type.id=='BaseException']
+  self.assertEqual(len(writes(self.tree)),2)
+  self.assertEqual(writes(self.tree),set().union(*(writes(n) for n in terminal)))
+  record=next(n for n in self.tree.body if isinstance(n,ast.FunctionDef) and n.name=='_record_failure')
+  [opened]=[n for n in ast.walk(record) if isinstance(n,ast.Call)
+            and isinstance(n.func,ast.Attribute) and n.func.attr=='open']
+  self.assertEqual(ast.literal_eval(opened.args[0]),'x')
+
+ @unittest.skipUnless(shutil.which('bash'),'bash is unavailable')
+ def test_exit_trap_preserves_status_and_sanitizes_marker(self):
+  # Exercise only the wrapper's exit handler, not any native smoke command.
+  handler=self.wrapper.split('\ntrap cleanup EXIT\n',1)[0]+'\ntrap cleanup EXIT\n'
+  for marker,rc,cleanup_rc,label in (
+      (b'resume_proof\n',2,0,'resume_proof'),
+      (b'install_exit\n',143,9,'install_exit'),
+      (None,2,0,'healthy_driver'),
+      (b'RESUME_PROOF\n',2,0,'healthy_driver'),
+      (b'resume_proof\n::error::private\n',2,0,'healthy_driver'),
+      (b'resume_proof\n\x00private',2,0,'healthy_driver'),
+      (b'resume_proof\n'+b'x'*64,2,0,'healthy_driver'),
+      (b'resume_proof',2,0,'healthy_driver'),
+      (b'resume_proof\n',0,0,None),
+      (b'resume_proof\n',0,9,'cleanup'),
+  ):
+   with self.subTest(marker=marker,rc=rc,cleanup_rc=cleanup_rc), tempfile.TemporaryDirectory() as d:
+    path=pathlib.Path(d)/'.failure-milestone'
+    if marker is not None: path.write_bytes(marker)
+    script=handler+'''TMP=$1
+milestone=healthy_driver
+driver_active=1
+MUNINN_UPDATER_SMOKE_KEEP=0
+shopt -s nocasematch
+fixture_cleanup_rc=$3
+rm() { command rm -f "$TMP/.failure-milestone"; return "$fixture_cleanup_rc"; }
+exit "$2"
+'''
+    result=subprocess.run(['bash','-c',script,'fixture',d,str(rc),str(cleanup_rc)],capture_output=True)
+    self.assertEqual(result.stderr,b'')
+    self.assertEqual(result.returncode,rc or cleanup_rc)
+    expected=b'' if label is None else f'::error title=Native signed updater smoke::{label}\n'.encode()
+    self.assertEqual(result.stdout,expected)
+    self.assertFalse(path.exists())
 
 
 class TransportProtocol(unittest.TestCase):

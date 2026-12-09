@@ -1,17 +1,42 @@
 #!/usr/bin/env python3
 """Exercise the registered updater and application APIs in a real native app."""
 import json, os, pathlib, plistlib, subprocess, sys, time
+from enum import Enum
 
 from smoke_protocol import (AUDIT_CAPTURE, HEALTHY_FLAGS, ProtocolError, app_logs, capture_audit,
                             diagnose_transfer_failure, failed_flags, healthy_plan,
                             verify_audit, verify_transfer, wait_install_exit)
+
+class _Milestone(Enum):
+    BUNDLE_SETUP = 'bundle_setup'
+    FIRST_AUTHENTICATED_SETTINGS_REPLY = 'first_authenticated_settings_reply'
+    IDENTITY_DISCOVERY = 'identity_discovery'
+    READY_DOWNLOAD = 'ready_download'
+    RESUME_PROOF = 'resume_proof'
+    READY_OFFLINE_RETENTION = 'ready_offline_retention'
+    INSTALL_EXIT = 'install_exit'
+    RELAUNCH_RESPONSE = 'relaunch_response'
+    RELAUNCH_IDENTITY = 'relaunch_identity'
+    AUDIT_PERSISTENCE = 'audit_persistence'
+    TAMPER = 'tamper'
+    CLEANUP = 'cleanup'
+
+
+def _record_failure(root, milestone):
+    # Only the outer wrapper emits an annotation. Keep the first terminal
+    # milestone, not exception text or anything read from the app or feed.
+    try:
+        with (root / '.failure-milestone').open('x', encoding='ascii') as marker:
+            marker.write(milestone.value + '\n')
+    except OSError:
+        pass  # The diagnostic must not replace the original exit status.
+
 
 mode, root_arg, app_arg = sys.argv[1:]
 root, app = pathlib.Path(root_arg), pathlib.Path(app_arg)
 def executable(bundle):
     info=plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
     return (bundle/'Contents/MacOS'/info['CFBundleExecutable']).resolve()
-binary=executable(app)
 
 def bridge(expression, deadline=None):
     end=time.monotonic()+40
@@ -93,19 +118,25 @@ def wait_bridge(timeout=180):
         try: return invoke('updater_status',deadline=end)
         except (RuntimeError, OSError, ValueError): time.sleep(.25)
     raise RuntimeError('updater relaunch bridge timeout')
-old=json.loads((root/'old.json').read_text())['version']; new=json.loads((root/'new.json').read_text())['version']
-if mode=='healthy':
-    # Isolated, pristine starting app. Installation replaces only this copy.
-    plan=healthy_plan(root)
-    bundle_id=plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']
-    home=pathlib.Path(os.environ['HOME']).resolve()
-    if home!=(root/'home').resolve(): raise RuntimeError('healthy app HOME is not isolated')
-    logs=app_logs(home,bundle_id)
-    if logs.exists(): raise RuntimeError('healthy app log directory is not pristine')
-proc=launch(old)
+milestone=_Milestone.BUNDLE_SETUP
+proc=None
+failed_before_cleanup=False
 try:
+    binary=executable(app)
+    old=json.loads((root/'old.json').read_text())['version']; new=json.loads((root/'new.json').read_text())['version']
+    if mode=='healthy':
+        # Isolated, pristine starting app. Installation replaces only this copy.
+        plan=healthy_plan(root)
+        bundle_id=plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']
+        home=pathlib.Path(os.environ['HOME']).resolve()
+        if home!=(root/'home').resolve(): raise RuntimeError('healthy app HOME is not isolated')
+        logs=app_logs(home,bundle_id)
+        if logs.exists(): raise RuntimeError('healthy app log directory is not pristine')
+    milestone=_Milestone.FIRST_AUTHENTICATED_SETTINGS_REPLY
+    proc=launch(old)
     wait_settings()
     if mode=='healthy':
+        milestone=_Milestone.IDENTITY_DISCOVERY
         before=native_state()
         before_pid=before.get('process_id'); before_exe=before.get('executable_path')
         if type(before_pid) is not int or before_pid!=proc.pid or not before_exe or pathlib.Path(before_exe).resolve()!=binary:
@@ -119,6 +150,7 @@ try:
         if not matching: raise RuntimeError('unique synthetic tab fixture failed')
         invoke('updater_check'); state=wait_state(proc,{'available','current','unavailable','failed'})
         if state.get('state')!='available': raise RuntimeError('signed update unavailable')
+        milestone=_Milestone.READY_DOWNLOAD
         download_started=time.monotonic()
         download_deadline=download_started+plan.deadline_seconds
         try:
@@ -133,7 +165,9 @@ try:
             # Read once for diagnostics only; never wait or relax the download gate.
             diagnose_transfer_failure(root)
             raise
+        milestone=_Milestone.RESUME_PROOF
         transfer=verify_transfer(root,plan,settle_seconds=5)
+        milestone=_Milestone.READY_OFFLINE_RETENTION
         ready=state
         if invoke('updater_check')!=ready or invoke('updater_status')!=ready:
             raise RuntimeError('checking again discarded the verified archive')
@@ -147,16 +181,20 @@ try:
         if api('PUT','/api/settings',{'offline_mode':False}).get('offline_mode') is not False:
             raise RuntimeError('could not reconnect for updater regression')
         # Do not download again: installation must consume the same verified bytes.
+        milestone=_Milestone.INSTALL_EXIT
         accepted=schedule_install()
         if not isinstance(accepted,dict) or not accepted.get('scheduled'): raise RuntimeError('updater install was not scheduled')
         wait_install_exit(proc,probe_install_rejection)
         # Only the updater may relaunch. Require a fresh native state response and identity.
+        milestone=_Milestone.RELAUNCH_RESPONSE
         after=wait_bridge(); after_state=native_state()
+        milestone=_Milestone.RELAUNCH_IDENTITY
         after_pid=after_state.get('process_id'); after_exe=after_state.get('executable_path')
         expected_executable=str(executable(app))
         if type(after_pid) is not int or after_pid<=0 or after_pid==before_pid: raise RuntimeError('post-install process is not a fresh PID')
         if not after_exe or str(pathlib.Path(after_exe).resolve())!=expected_executable: raise RuntimeError('post-install executable does not match installed bundle')
         owned_pid=after_pid
+        milestone=_Milestone.AUDIT_PERSISTENCE
         post_settings=api('GET','/api/settings'); post_tabs=invoke('tabs_state')
         tabs=post_tabs.get('tabs') if isinstance(post_tabs,dict) else None
         post_matching=[t for t in tabs if marker in json.dumps(t)] if isinstance(tabs,list) else []
@@ -174,8 +212,12 @@ try:
           'restart_identity':{'before_pid':before_pid,'after_pid':after_pid,'expected_executable':expected_executable,'actual_executable':str(pathlib.Path(after_exe).resolve())}}
         (root/'healthy-result.json').write_text(json.dumps(evidence,sort_keys=True)+'\n')
         failed=failed_flags(evidence,(*HEALTHY_FLAGS,*transfer,*stages))
+        # The existing combined gate checks response truthiness only here.
+        if 'restart_observed' in failed:
+            milestone=_Milestone.RELAUNCH_RESPONSE
         if failed: raise ProtocolError('post_install_assertions_failed: '+', '.join(failed))
     elif mode=='tampered':
+        milestone=_Milestone.TAMPER
         invoke('updater_check'); state=wait_state(proc,{'available','current','unavailable','failed'})
         if state.get('state')!='available': raise RuntimeError('tamper candidate was not offered as newer')
         invoke('updater_download'); state=wait_state(proc,{'failed','ready_to_install'})
@@ -195,20 +237,32 @@ try:
         failed=[name for name,passed in (('native_app',evidence['native_app']),('signature_rejected',rejected),('old_version_retained',evidence['old_version_retained']),('app_usable',usable)) if not passed]
         if failed: raise RuntimeError('tamper rejection assertions failed: '+', '.join(failed))
     else: raise RuntimeError('mode must be healthy or tampered')
-except ProtocolError as error:
-    raise SystemExit(f'FAIL: {error}') from None
+except BaseException as error:
+    failed_before_cleanup=True
+    _record_failure(root, milestone)
+    # Keep the existing ProtocolError handling for the running app only.
+    if proc is not None and isinstance(error, ProtocolError):
+        raise SystemExit(f'FAIL: {error}') from None
+    raise
 finally:
-    # Relaunch is owned only after native state attests its executable identity.
-    # Never signal an unverified PID (or a PID reused by an unrelated process).
-    if locals().get('owned_pid') is not None:
-        try:
-            observed=subprocess.run(['ps','-p',str(owned_pid),'-o','comm='],capture_output=True,text=True,check=True).stdout.strip()
-            expected=executable(app)
-            if pathlib.Path(observed).resolve()==expected.resolve():
-                os.kill(owned_pid,15)
-                end=time.monotonic()+10
-                while time.monotonic()<end and subprocess.run(['kill','-0',str(owned_pid)],capture_output=True).returncode==0: time.sleep(.1)
-        except (OSError,ValueError,subprocess.CalledProcessError): pass
-    if proc.poll() is None: proc.terminate()
-    try: proc.wait(timeout=10)
-    except subprocess.TimeoutExpired: proc.kill()
+    try:
+        # Relaunch is owned only after native state attests its executable identity.
+        # Never signal an unverified PID (or a PID reused by an unrelated process).
+        if locals().get('owned_pid') is not None:
+            try:
+                observed=subprocess.run(['ps','-p',str(owned_pid),'-o','comm='],capture_output=True,text=True,check=True).stdout.strip()
+                expected=executable(app)
+                if pathlib.Path(observed).resolve()==expected.resolve():
+                    os.kill(owned_pid,15)
+                    end=time.monotonic()+10
+                    while time.monotonic()<end and subprocess.run(['kill','-0',str(owned_pid)],capture_output=True).returncode==0: time.sleep(.1)
+            except (OSError,ValueError,subprocess.CalledProcessError): pass
+        if proc is not None:
+            if proc.poll() is None: proc.terminate()
+            try: proc.wait(timeout=10)
+            except subprocess.TimeoutExpired: proc.kill()
+    except BaseException:
+        # Do not let a secondary cleanup failure mask the terminal failure.
+        if not failed_before_cleanup:
+            _record_failure(root, _Milestone.CLEANUP)
+            raise

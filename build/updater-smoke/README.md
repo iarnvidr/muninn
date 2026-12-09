@@ -21,3 +21,20 @@ The driver captures updater JSONL from the healthy app's Core log at `$HOME/Libr
 During the existing 120-second exit wait, short bridge probes can report `scheduled_install_rejected` while the original app is live. A missing bridge response is inconclusive, not proof of restart. Transfer failures report the first fixed rejection code from the private server proof (for example `wrong_resume_offset`, `wrong_resume_validator`, `extra_request` or `socket_write_failed`), even if the updater never became ready. Audit order failures identify the first mismatched slot using known stage names, and late assertion failures name the failed boolean checks.
 
 Only after both cases pass are allowlisted boolean results copied to `MUNINN_UPDATER_SMOKE_EVIDENCE_DIR`. Raw JSONL, server records, identity, status, signatures and keys stay private. Set `MUNINN_UPDATER_SMOKE_KEEP=1` to retain the private workspace for diagnosis.
+
+On failure the outer runner emits one GitHub Actions error annotation titled `Native signed updater smoke`. Its text is a fixed code for the milestone being attempted when the run failed, not a root-cause claim:
+
+| Code | Boundary |
+| --- | --- |
+| `bundle_setup`, `feed_setup` | Prepare the isolated app copies, then sign, verify and serve the fixtures. |
+| `first_authenticated_settings_reply` | Launch and wait for the first valid settings response, in either mode. |
+| `identity_discovery` | Check the original app identity, create persistence fixtures and discover the update. |
+| `ready_download`, `resume_proof` | Reach Ready within the existing timing bounds, then verify the strict resume proof. |
+| `ready_offline_retention` | Keep the same Ready archive through re-check and Offline rejection. |
+| `install_exit` | Schedule install and observe the original app exit. |
+| `relaunch_response`, `relaunch_identity` | Get fresh bridge replies, then validate the relaunched process identity. |
+| `audit_persistence` | Check the native audit, replacement and persisted settings/tab. |
+| `tamper`, `receipt` | Prove tamper rejection and continued usability, then validate and copy the boolean receipt. |
+| `healthy_driver`, `cleanup` | Healthy driver failed without a usable marker, or cleanup itself was the only failure. |
+
+Expected Offline and tamper rejection, the intentional transport cut, transient retries and success do not emit annotations. The private milestone marker is not part of the receipt. An annotation requires the wrapper to reach its exit handler; it cannot report a failure before the step starts or after a hard kill.

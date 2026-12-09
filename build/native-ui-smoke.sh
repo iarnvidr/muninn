@@ -1,12 +1,46 @@
 #!/usr/bin/env bash
 # Hosted macOS WKWebView interaction smoke; requires a DEBUG .app bundle.
 set -euo pipefail
+stage=wrapper
+annotate_failure() {
+  [[ "$1" != 0 ]] || return 0
+  local message milestone= stage_file
+  case "$stage" in
+    bundle) message='Debug bundle preparation or verification failed.' ;;
+    media) message='Native media fixture preparation or validation failed.' ;;
+    driver)
+      # Accept only a short, complete token at EOF, not a NUL or length limit.
+      stage_file="$scratch/driver-stage"
+      if [[ -f "$stage_file" ]] &&
+         IFS= read -r -d '' -n 32 milestone 2>/dev/null < "$stage_file"; then
+        milestone=
+      fi
+      case "$milestone" in
+        cookie-write) message='First cookie fixture bridge request could not be written.' ;;
+        cookie-reply) message='First cookie fixture bridge reply handling failed.' ;;
+        cookie-fixture) message='First cookie fixture assertion failed.' ;;
+        chrome) message='JS chrome interaction phase failed after the cookie fixture passed.' ;;
+        *) message='Native UI driver failed without a recognized milestone.' ;;
+      esac
+      ;;
+    system-events) message='System Events key attempt failed.' ;;
+    capture) message='Wrapper screenshot capture failed.' ;;
+    *) message='Native UI smoke wrapper failed outside a classified stage.' ;;
+  esac
+  # Diagnostics must not change the exit status or prevent app cleanup.
+  (printf '::error title=Native UI smoke::%s\n' "$message") 2>/dev/null || :
+}
+trap 'annotate_failure "$?"' EXIT
+
 app="${1:?usage: native-ui-smoke.sh /path/to/release/Muninn.app [evidence-dir]}"
 evidence="${2:-${NATIVE_UI_EVIDENCE_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/muninn-debug-ui-evidence}}"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo 'requires hosted Apple Silicon macOS' >&2; exit 2; }
+stage=bundle
 [[ -d "$app/Contents/MacOS" ]] || { echo "debug app bundle missing: $app" >&2; exit 2; }
+stage=wrapper
 mkdir -p "$evidence/reports" "$evidence/screenshots" "$evidence/logs"
 evidence="$(cd "$evidence" && pwd)"
+stage=bundle
 app="$(cd "$(dirname "$app")" && pwd)/$(basename "$app")"
 # e2e.rs is cfg(debug_assertions)-only. Fail closed if the bridge marker is absent.
 exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
@@ -23,6 +57,7 @@ if ! python3 -c 'import subprocess,sys; sys.exit(0 if b"native-ui-smoke" in subp
   exit 2
 fi
 # Keep this run isolated from the developer/runner account's application data.
+stage=wrapper
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/muninn-native-ui-smoke.XXXXXX")"
 export HOME="$scratch/home"
 export MUNINN_DATA_DIR="$scratch/data"
@@ -31,6 +66,7 @@ export MUNINN_E2E_DIR="$scratch/e2e"
 export MUNINN_NATIVE_UI_SMOKE=1
 # AVFoundation generates the synthetic fixture: bundled FFmpeg builds may omit
 # lavfi/testsrc/sine. Keep the pinned bundled FFmpeg solely for decode validation.
+stage=media
 export NATIVE_SMOKE_MEDIA_FILE="$scratch/native-smoke-30s.mp4"
 xcrun swiftc -parse-as-library build/generate-native-fixture.swift -o "$scratch/fixture-generator"
 "$scratch/fixture-generator" "$NATIVE_SMOKE_MEDIA_FILE" | tee "$evidence/reports/media-fixture.txt"
@@ -42,13 +78,15 @@ if ! "$ffmpeg" -hide_banner -loglevel error -v error -i "$NATIVE_SMOKE_MEDIA_FIL
   exit 2
 fi
 # Invoke directly so the controlled environment reaches the app process.
+stage=wrapper
 "$binary" --native-ui-smoke >"$evidence/logs/open.log" 2>&1 &
 app_pid=$!
 cleanup() { kill "$app_pid" >/dev/null 2>&1 || true; wait "$app_pid" >/dev/null 2>&1 || true; rm -rf "$scratch"; }
-trap cleanup EXIT
+trap 'annotate_failure "$?"; cleanup' EXIT
 sleep 5
+# The driver's private milestone goes in scratch, not the uploaded evidence.
 set +e
-python3 build/native-ui-driver.py >"$evidence/reports/interactions.txt" 2>&1
+MUNINN_NATIVE_UI_STAGE_FILE="$scratch/driver-stage" python3 build/native-ui-driver.py >"$evidence/reports/interactions.txt" 2>&1
 interaction_status=$?
 set -e
 cat "$evidence/reports/interactions.txt"
@@ -67,6 +105,7 @@ screenshot_status=$?
 set -e
 printf 'Screenshot status=%s\n' "$screenshot_status" > "$evidence/reports/screenshot.txt"
 printf 'Debug bundle: %s\n' "$app" | tee "$evidence/reports/run.txt"
-if [[ "$interaction_status" != 0 ]]; then exit "$interaction_status"; fi
-if [[ "$key_status" != 0 ]]; then exit "$key_status"; fi
-if [[ "$screenshot_status" != 0 ]]; then exit "$screenshot_status"; fi
+# Select the annotation using the same precedence as the exit status.
+if [[ "$interaction_status" != 0 ]]; then stage=driver; exit "$interaction_status"; fi
+if [[ "$key_status" != 0 ]]; then stage=system-events; exit "$key_status"; fi
+if [[ "$screenshot_status" != 0 ]]; then stage=capture; exit "$screenshot_status"; fi
