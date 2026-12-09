@@ -33,7 +33,7 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
         res.end(mp4.subarray(start, end + 1));
       } else {
         mediaRequests.push(200);
-        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': mp4.length,
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', 'Content-Length': mp4.length,
           'Accept-Ranges': filled ? 'bytes' : 'none' });
         res.flushHeaders();
         if (filled) res.end(mp4);
@@ -44,11 +44,26 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
     }
     if (pathname.startsWith('/ui/')) {
       const asset = path.join(ui, pathname.slice(4));
-      try { res.writeHead(200, { 'Content-Type': types[path.extname(asset)] || 'application/octet-stream' }).end(fs.readFileSync(asset)); }
+      try {
+        let source = fs.readFileSync(asset);
+        if (pathname === '/ui/mock.js') {
+          // Hold a growing file attachment until this HTTP server marks its cache complete.
+          source = source.toString().replace('statusFor(m[1])', 'await fixtureStatus(m[1])')
+            .replace('window.fetch = function (input, init)', `async function fixtureStatus(id) {
+              const status = statusFor(id);
+              if (status.playback.ready && !(await realFetch('/fixture/filled').then(r => r.json()))) {
+                Object.assign(status.playback, { state: 'streaming', progress: 0.1, duration_seconds: 45 });
+              }
+              return status;
+            }
+            window.fetch = async function (input, init)`);
+        }
+        res.writeHead(200, { 'Content-Type': types[path.extname(asset)] || 'application/octet-stream' }).end(source);
+      }
       catch (_) { res.end(); }
       return;
     }
-    const body = pathname === '/api/video/' + videoId
+    const body = pathname === '/fixture/filled' ? filled : pathname === '/api/video/' + videoId
       ? { meta: { title: 'Seek fixture', duration_seconds: 45 }, entries: [] } : {};
     if (pathname === '/api/logs' && req.method === 'POST') {
       let input = '';
@@ -88,15 +103,14 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
     await notice.filter({ hasText: 'Will seek to 0:32' }).waitFor();
     assert.ok(await media.evaluate(el => el.currentTime < 10));
     filled = true;
-    firstBody.end(mp4.subarray(32_768));
+    // Leave the original 200 response incomplete. The new attachment must get a 206.
     await page.waitForFunction(() => {
       const el = document.querySelector('.pv-video');
       return !el.seeking && Math.abs(el.currentTime - 32) < 0.1;
     });
     await page.keyboard.press('ArrowLeft');
     await page.waitForFunction(() => Math.abs(document.querySelector('.pv-video').currentTime - 27) < 0.1);
-    const probe = await page.evaluate(async url => (await fetch(url, { headers: { Range: 'bytes=0-31' } })).status, mediaPath);
-    assert.equal(probe, 206);
+    assert.ok(mediaRequests.includes(206), 'media element must fetch the completed file with Range');
     const deadline = Date.now() + 3000;
     while (!events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied') && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 25));
@@ -105,10 +119,10 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
     assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'ignored' && e.reason === 'superseded'));
     const issued = events.find(e => e.seek_target === 32 && e.seek_outcome === 'issued');
     assert.ok(issued);
-    assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied' && e.source_instance === issued.source_instance));
+    assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied' && e.source_instance !== issued.source_instance));
     assert.ok(events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied'));
   } catch (error) {
-    console.error('Seek fixture state:', { events, mediaRequests });
+    console.error('Seek fixture state:', JSON.stringify({ events, mediaRequests }));
     throw error;
   } finally {
     firstBody?.destroy();

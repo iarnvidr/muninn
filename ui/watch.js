@@ -379,9 +379,7 @@
   }
 
   function waitForSeek(c, seek, reason) {
-    if (Date.now() >= seek.deadline) {
-      finishSeek(c, 'ignored', reason, 'Cannot seek to ' + L.fmtClock(seek.target) + ' yet. Try again when more of the video is available.');
-    } else if (seek.waitReason !== reason) {
+    if (seek.waitReason !== reason) {
       seek.waitReason = reason;
       logManualSeek(c, seek, 'queued', reason);
       notice('Will seek to ' + L.fmtClock(seek.target) + ' when available', SEEK_WAIT_MS);
@@ -423,7 +421,7 @@
       }, L.SEEK_DEBOUNCE_MS);
       return;
     }
-    const readiness = L.manualSeekReadiness(video, plan.time, c.kind === 'file' && c.status?.playback?.state === 'cached' || c.win?.complete === true);
+    const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile || c.win?.complete === true);
     if (readiness.reason) return waitForSeek(c, seek, readiness.reason);
     c.resumeDone = true;
     c.resumeTarget = null;
@@ -836,6 +834,7 @@
     const url = L.mediaUrl(pb, M.origin, M.token);
     if (!url) return;
     c.kind = pb.kind;
+    c.attachedFinalFile = pb.kind === 'file' && pb.state === 'cached';
     c.lastProgressPosition=video.currentTime||0;c.lastProgressAt=Date.now();c.stallReported=false;
     const nextSourceKey = pb.kind + ':' + pb.url_path;
     if (!c.sourceSet || c.sourceKey !== nextSourceKey) c.sourceInstance=Date.now().toString(36)+Math.random().toString(36).slice(2);
@@ -929,6 +928,16 @@
         if (Date.now() - c.noneSince > 6000) c.error = L.failureView('start_stalled');
       } else c.noneSince = 0;
       if (!c.error && !c.sourceSet && L.startStalled(c.beganAt, Date.now(), st)) c.error = L.failureView('start_stalled');
+      const pending = c.manualSeek;
+      if (pending && pending.assignedAt === undefined && Date.now() < pending.deadline && c.sourceSet
+          && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
+          && pb.entry_id === c.playbackEntry && !['mkv', 'webm'].includes(pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext)) {
+        // A linear response already opened by the media engine cannot gain range support
+        // retroactively. Open the finished copy once, preserving pause and the pending seek.
+        c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
+        c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+        detachSource(c, pending);
+      }
       if (pb.ready && !c.sourceSet) setSource(c, st);
     }
     updateOverlay();
