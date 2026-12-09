@@ -868,7 +868,16 @@
       c.acceptedWindow = { job: playback.job_id, generation: playback.generation };
       c.localGeneration=playback.generation;
       applyStatus(c,Object.assign({},c.status,{playback}));pollLoop(c);
-    }catch(error){if(c===cur&&c.sourceGeneration===selection){c.localPreparing=false;c.error=L.failureView('media_error');logFailureDetail(c,'local_prepare',c.error,M.errText(error));updateOverlay();restartWatchPoll(c);}}
+    } catch (error) {
+      if (c === cur && c.sourceGeneration === selection) {
+        c.localPreparing = false;
+        c.windowOwnershipLost = true;
+        c.error = L.failureView('media_error');
+        logFailureDetail(c, 'local_prepare', c.error, M.errText(error));
+        updateOverlay();
+        restartWatchPoll(c);
+      }
+    }
   }
 
   /* ------------------------------------------------------------------ resume */
@@ -876,7 +885,7 @@
   function maybeResume() {
     const c = cur;
     if (!c || !c.sourceSet || c.resumeDone || c.manualSeek) return;
-    if (!c.detail && !c.detailFailed) return;            // wait for the saved position
+    if (c.resumeTarget == null && !c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
     const pos = c.resumeTarget!=null ? Math.max(0,Math.min(c.resumeTarget,dur||Infinity)) : L.resumePosition(c.detail?.position_seconds, dur);    // original time
@@ -1026,9 +1035,12 @@
       }
       if(pb.local && !c.sourceSet && pb.state!=='error'){
         const seek = c.manualSeek;
-        const saved=seek?.target ?? c.resumeTarget ?? L.resumePosition(c.detail?.position_seconds,duration());
-        // The window is chosen around the resume position, so it must be known before attaching.
-        if(!seek && c.resumeTarget==null && !c.detail && !c.detailFailed)pb.ready=false;
+        const backendTarget = Number.isFinite(pb.target_seconds) ? pb.target_seconds : null;
+        const detailPosition = c.detail ? L.resumePosition(c.detail.position_seconds, duration()) : null;
+        const saved = seek?.target ?? c.resumeTarget ?? detailPosition ?? backendTarget;
+        // A backend-selected target is authoritative until saved detail is available.
+        if (!seek && c.resumeTarget == null && detailPosition == null && backendTarget != null) c.resumeTarget = backendTarget;
+        if (saved == null) pb.ready = false;
         else if(!L.localFits(pb,saved) && pb.entry_id && L.mayRestartLocal(c)){
           c.localRestarts=(c.localRestarts||0)+1;
           // The backend prepared another window (for example from the saved position of an
@@ -1090,7 +1102,7 @@
         c.windowMismatchSince = null;
         applyStatus(c, st);
         if ((c.sourceGeneration || 0) !== selection) return;
-        if (L.watchSettled(st) && !active) { c.pollTimer = null; return; }
+        if (!needsWatchPoll(c) && !active) { c.pollTimer = null; return; }
         c.pollDelayMs = L.pollDelay(st);
       } catch (e) { if(c!==cur||(c.sourceGeneration||0)!==selection)return;c.pollDelayMs = 2000; }
       pollLoop(c);
@@ -1105,7 +1117,7 @@
       const st = await M.api('POST', '/api/watch/' + c.videoId);
       if (c !== cur || (c.sourceGeneration||0)!==selection) return;
       applyStatus(c, st);
-      if (!(L.watchSettled(st))) pollLoop(c);
+      if ((c.sourceGeneration||0) === selection && needsWatchPoll(c)) pollLoop(c);
     } catch (e) {
       if (c !== cur || (c.sourceGeneration||0)!==selection) return;
       c.error = L.failureView('unknown');
@@ -1282,7 +1294,10 @@
     return cacheRequest('Saving to library (480p)', null, (_b, meta) => M.api('POST', '/api/cache', cacheBody(meta, { quality: '480', protect: true })));
   }
   function needsWatchPoll(c) {
-    return !!c.detail?.entries?.some(L.isActiveEntry) || !!c.status && !L.watchSettled(c.status);
+    const active = !!c.detail?.entries?.some(L.isActiveEntry);
+    if (c.windowOwnershipLost) return active;
+    return active || !!c.status && (!L.watchSettled(c.status) ||
+      (c.status.playback?.local && !c.sourceSet && !c.error));
   }
   function pollKick(c) {
     if (c === cur && !c.localPreparing && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
