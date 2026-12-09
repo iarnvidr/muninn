@@ -93,7 +93,7 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
     // Supply metadata and some frames, not the requested part of the linear body.
     firstBody.write(mp4.subarray(0, 32_768));
     await page.waitForFunction(() => document.querySelector('.pv-video').readyState >= 1);
-    await media.evaluate(el => el.pause());
+    await page.getByRole('button', { name: 'Pause', exact: true }).click();
     // A newer scrub supersedes the pending keyboard seek.
     await page.locator('.pc-seek-input').evaluate(el => {
       el.value = '32';
@@ -108,6 +108,8 @@ test('Watch retains an early seek and a seek beyond linear media until cache fil
       const el = document.querySelector('.pv-video');
       return !el.seeking && Math.abs(el.currentTime - 32) < 0.1;
     });
+    assert.equal(await media.evaluate(el => el.paused), true);
+    await page.locator('.player').focus();
     await page.keyboard.press('ArrowLeft');
     await page.waitForFunction(() => Math.abs(document.querySelector('.pv-video').currentTime - 27) < 0.1);
     assert.ok(mediaRequests.includes(206), 'media element must fetch the completed file with Range');

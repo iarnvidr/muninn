@@ -391,6 +391,22 @@
     }
   }
 
+  function attachCompletedCopyForSeek(c, pending) {
+    const pb = c.status?.playback;
+    if (pb && c.sourceSet
+        && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
+        && pb.entry_id === c.playbackEntry && !['mkv', 'webm'].includes(pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext)) {
+      // A linear response already opened by the media engine cannot gain range support
+      // retroactively. Open the finished copy once, preserving pause and the pending seek.
+      c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
+      c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+      detachSource(c, pending);
+      setSource(c, c.status);
+      return true;
+    }
+    return false;
+  }
+
   function advanceSeek(c) {
     const seek = c.manualSeek;
     if (!seek || c !== cur) return;
@@ -405,7 +421,7 @@
       return;
     }
     if (seek.assignedAt !== undefined) {
-      if (video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= seek.tolerance && (seek.alreadyThere || video.currentTime !== seek.beforeTime)) {
+      if (video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= seek.tolerance && (seek.alreadyThere || seek.nativeSeeking && video.currentTime !== seek.beforeTime)) {
         finishSeek(c, 'applied', 'position_confirmed', '');
       } else if (Date.now() - seek.assignedAt >= SEEK_SETTLE_MS) {
         finishSeek(c, 'ignored', 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
@@ -428,7 +444,10 @@
       return;
     }
     const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile || c.win?.complete === true);
-    if (readiness.reason) return waitForSeek(c, seek, readiness.reason);
+    if (readiness.reason) {
+      attachCompletedCopyForSeek(c, seek);
+      return waitForSeek(c, seek, readiness.reason);
+    }
     c.resumeDone = true;
     c.resumeTarget = null;
     c.resumePending = null;
@@ -441,6 +460,7 @@
       seek.assignedAt = Date.now();
       c.lastProgressAt = seek.assignedAt;
       video.currentTime = seek.mediaTarget;
+      seek.nativeSeeking = video.seeking;
       advanceSeek(c);
     } catch (_) {
       delete seek.assignedAt;
@@ -686,6 +706,9 @@
 
   video.addEventListener('ended', () => { if(cur)cur.buffering=false;stopReporter(); report({ ended: true }); if(cur) advanceQueue(1, true); updateControls();updateOverlay(); });
 
+  video.addEventListener('seeking', () => {
+    if (cur?.manualSeek?.assignedAt !== undefined) cur.manualSeek.nativeSeeking = true;
+  });
   video.addEventListener('seeked', () => { if(cur?.manualSeek)advanceSeek(cur);maybeResume();report(); settleFrame(cur); updateControls(); updateOverlay(); });
   video.addEventListener('waiting', () => { if (cur && cur.sourceSet) { cur.buffering = true; updateOverlay(); } });
   video.addEventListener('canplay', () => { if (cur) { if(!cur.awaitingFrame)cur.buffering = false; maybeResume(); settleFrame(cur); updateOverlay(); } });
@@ -937,16 +960,6 @@
         if (Date.now() - c.noneSince > 6000) c.error = L.failureView('start_stalled');
       } else c.noneSince = 0;
       if (!c.error && !c.sourceSet && L.startStalled(c.beganAt, Date.now(), st)) c.error = L.failureView('start_stalled');
-      const pending = c.manualSeek;
-      if (pending && pending.assignedAt === undefined && Date.now() < pending.deadline && c.sourceSet
-          && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
-          && pb.entry_id === c.playbackEntry && !['mkv', 'webm'].includes(pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext)) {
-        // A linear response already opened by the media engine cannot gain range support
-        // retroactively. Open the finished copy once, preserving pause and the pending seek.
-        c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
-        c.sourceGeneration = (c.sourceGeneration || 0) + 1;
-        detachSource(c, pending);
-      }
       if (pb.ready && !c.sourceSet) setSource(c, st);
     }
     updateOverlay();
