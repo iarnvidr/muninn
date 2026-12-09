@@ -380,7 +380,7 @@
     const seek = c.manualSeek;
     if (!seek) return;
     c.manualSeek = null;
-    if (outcome === 'applied') c.unconfirmedSeek = undefined;
+    if (outcome === 'applied') { c.unconfirmedSeek = undefined; c.resumeFromFallback = false; }
     logManualSeek(c, seek, outcome, reason);
     if (message !== undefined) notice(message);
   }
@@ -640,6 +640,7 @@
     if (c.manualSeek !== keepSeek) finishSeek(c, 'ignored', 'source_changed', '');
     report(); c.sourceSet = false;
     c.unconfirmedSeek = undefined;
+    c.resumeFromFallback = false;
     c.sourceInstance = null;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
     video.pause(); destroyHls(); video.removeAttribute('src'); video.load();
@@ -732,7 +733,7 @@
 
   function report(extra) {
     const c = cur;
-    if (!c || !c.sourceSet || !c.resumeDone || video.readyState === 0) return;
+    if (!c || !c.sourceSet || !c.resumeDone || c.resumeFromFallback || video.readyState === 0) return;
     const position = confirmedPosition(c);
     if (position == null) return;
     const dur = duration();
@@ -898,7 +899,7 @@
     // Zero is an intentional start too. Growing EVENT HLS may choose its live
     // edge; metadata alone does not prove the media has started at the beginning.
     if(pos===0&&video.readyState<2)return;
-    if(!video.seeking&&Math.abs(mediaPos()-pos)<1){c.resumeDone=true;c.resumePending=null;if(pos>0)notice('Resumed at '+L.fmtClock(pos));return;}
+    if(!video.seeking&&Math.abs(mediaPos()-pos)<1){c.resumeFromFallback=c.resumeTarget==null&&!c.detail;c.resumeDone=true;c.resumePending=null;if(c.resumeFromFallback)pollKick(c);if(pos>0)notice('Resumed at '+L.fmtClock(pos));return;}
     if(c.resumePending&&(video.seeking||Date.now()-c.resumePending.at<3000))return;
     if(pos>limit())return;
     const windowPos=L.toWindow(c.win,pos), end=seekableEnd();
@@ -1075,7 +1076,7 @@
     c.pollTimer = setTimeout(async () => {
       if (c !== cur || c.localPreparing || (c.sourceGeneration || 0) !== selection) return;
       const active = c.detail?.entries?.some(L.isActiveEntry);
-      if (active && Date.now() - c.detailAt > 3000) fetchDetail(c);
+      if ((active || c.resumeFromFallback) && Date.now() - c.detailAt > 3000) fetchDetail(c);
       if (c.windowOwnershipLost) {
         if (active) pollLoop(c);
         else c.pollTimer = null;
@@ -1118,10 +1119,11 @@
 
   async function startWatch(c) {
     const selection=c.sourceGeneration||0;
+    const seq = ++prepareSeq;
     try {
       await pendingStops.waitVideo(c.videoId);
       if(c!==cur||(c.sourceGeneration||0)!==selection)return;
-      const st = await M.api('POST', '/api/watch/' + c.videoId);
+      const st = await M.api('POST', '/api/watch/' + c.videoId + '?client=' + prepareClient + '&seq=' + seq);
       if (c !== cur || (c.sourceGeneration||0)!==selection) {
         if (st.playback?.local) stopLocalPlayback(st.playback.entry_id, st.playback.generation);
         return;
@@ -1152,6 +1154,11 @@
       const d = await M.api('GET', '/api/video/' + c.videoId);
       if (c !== cur) return;
       c.detail = d; c.detailAt = Date.now();
+      if (c.resumeFromFallback && !c.manualSeek) {
+        c.resumeFromFallback = false;
+        c.resumeDone = false;
+        c.resumePending = null;
+      }
       renderDetail(c);
       maybeResume();
       pollKick(c);
@@ -1317,7 +1324,7 @@
   function needsWatchPoll(c) {
     const active = !!c.detail?.entries?.some(L.isActiveEntry);
     if (c.windowOwnershipLost) return active;
-    return active || !!c.status && (!L.watchSettled(c.status) ||
+    return active || c.resumeFromFallback || !!c.status && (!L.watchSettled(c.status) ||
       (c.status.playback?.local && !c.sourceSet && !c.error));
   }
   function pollKick(c) {

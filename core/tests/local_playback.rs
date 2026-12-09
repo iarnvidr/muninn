@@ -756,12 +756,15 @@ fn check_local_copy(ext: &str, codec: &str) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let entry = core.video.get_entry(id).unwrap().unwrap();
-    let playback = core.watch_status("dQw4w9WgXcQ");
-    assert_eq!(playback["playback"]["local"], true);
-    assert_eq!(playback["playback"]["kind"], "hls");
+    let status = core.watch_status("dQw4w9WgXcQ");
+    assert!(status["playback"]["local"].is_null());
+    assert_eq!(status["playback"]["kind"], "file");
+    let playback = core.local_playback_status(id).unwrap();
+    assert_eq!(playback["local"], true);
+    assert_eq!(playback["kind"], "hls");
     assert_eq!(std::fs::read(entry.file_path.unwrap()).unwrap(), original);
     assert_eq!(std::fs::read(source).unwrap(), original);
-    let playlist = hls_playlist(&core, &playback["playback"]);
+    let playlist = hls_playlist(&core, &playback);
     assert!(Command::new("ffmpeg")
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(playlist)

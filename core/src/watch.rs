@@ -298,6 +298,15 @@ impl Core {
 
     /// Starts whatever is missing and returns the current status.
     pub fn watch_open(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Result<Value> {
+        self.watch_open_for(video_id, audio_only, None)
+    }
+
+    pub fn watch_open_for(
+        self: &Arc<Self>,
+        video_id: &str,
+        audio_only: bool,
+        request: Option<(&str, u64)>,
+    ) -> Result<Value> {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -307,7 +316,7 @@ impl Core {
         self.ensure_meta(video_id);
         if let Some(entry) = cached.as_ref() {
             if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
-                let playback = self.prepare_local_playback_at(&entry.id, None)?;
+                let playback = self.prepare_local_playback_for(&entry.id, None, request)?;
                 let _ = self.video.touch(&entry.id, self.now());
                 return Ok(self.watch_status_inner(video_id, false, Some(playback)));
             }

@@ -9,7 +9,7 @@
 pub mod backend;
 pub mod web;
 pub use backend::EmbeddedBackend;
-use muninn_protocol::{WatchBackend, WatchRequest};
+use muninn_protocol::WatchBackend;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -987,14 +987,16 @@ async fn watch_open(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let audio = q.get("audio").is_some_and(|v| v == "1");
-    let backend = EmbeddedBackend::new(core);
-    let request = WatchRequest {
-        video_id: id,
-        audio_only: audio,
-    };
-    let out = tokio::task::spawn_blocking(move || backend.open_watch(&request))
-        .await
-        .map_err(|e| Error::other(e.to_string()))??;
+    let seq = q
+        .get("seq")
+        .map(|s| s.parse::<u64>().map_err(|_| Error::bad("invalid seq")))
+        .transpose()?;
+    let client = q.get("client").cloned().unwrap_or_default();
+    let out = tokio::task::spawn_blocking(move || {
+        core.watch_open_for(&id, audio, seq.map(|s| (client.as_str(), s)))
+    })
+    .await
+    .map_err(|e| Error::other(e.to_string()))??;
     Ok(Json(out))
 }
 
