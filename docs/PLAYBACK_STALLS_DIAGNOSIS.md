@@ -64,3 +64,13 @@ valid single-range request receiving `200` in the reported session. A full-body
 `200` with no logged Range is not proof the proxy dropped it, and the export's
 last-response join is not a request ID. Keep the range handler unchanged unless
 wire or exact-entry evidence demonstrates a delivery defect.
+
+In new exports, filter `ui.playback.seek` and parse `data.message`. A seek ID
+pairs `issued` with `queued` and a terminal `applied` or `ignored`; `reason`
+separates missing metadata, missing/excluding ranges, playback/source changes,
+and requests that did not land. `seek_target` is original seconds and
+`seek_media_target` (if assigned directly) is element time. Check
+`source_instance` and `entry_id` before comparing against native samples and
+`media.served`; the `last_range_response` annotation is still only the latest
+preceding candidate. A queued seek expires if the source cannot honor it; the
+player reports that rather than silently seeking to the current download edge.

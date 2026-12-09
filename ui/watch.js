@@ -207,7 +207,6 @@
   // seek bar, progress, resume, cleanup point) is original time; only video.currentTime
   // is window time. c.win is null for every other kind of source.
   function mediaPos() { return L.toOriginal(cur && cur.win, video.currentTime); }
-  function setMediaPos(t) { video.currentTime = L.toWindow(cur && cur.win, t); }
   function duration() {
     const c = cur;
     const videoDuration = video.readyState >= 1 && Number.isFinite(video.duration) ? L.toOriginal(c && c.win, video.duration) : null;
@@ -262,6 +261,7 @@
   function updateControls() {
     updateNowPlaying();
     const c = cur;
+    if(c?.manualSeek) advanceSeek(c);
     if(c&&!c.resumeDone&&c.sourceSet)maybeResume();
     if(c?.sourceSet&&!video.paused){
       const position=video.currentTime||0;
@@ -269,7 +269,7 @@
         c.lastProgressPosition=position;c.lastProgressAt=Date.now();
         if(c.buffering&&!c.awaitingFrame&&video.readyState>=2&&!video.seeking){c.buffering=false;updateOverlay();}
       }
-      else if(!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
+      else if(!c.manualSeek?.assignedAt&&!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
         c.stallReported=true;
         logPlaybackState(c,'stall');
         if(c.kind==='file'&&!c.localAttempted&&c.playbackEntry)prepareLocalPlayback(c,c.playbackEntry);
@@ -278,8 +278,9 @@
     const has = !!(c && c.sourceSet);
     const dur = duration();
     settleFrame(c);
-    const pos = dragging ? Number(ctl.seek.value) : has ? (c.seekTarget != null ? c.seekTarget : mediaPos()) : (c && c.localEntry && c.resumeTarget) || 0;
-    ctl.seek.disabled = !(has && dur > 0);
+    const pos = dragging ? Number(ctl.seek.value) : c?.manualSeek?.target ?? (has ? c.seekTarget ?? mediaPos() : c?.localEntry && c.resumeTarget || 0);
+    ctl.seek.disabled = !(c && dur > 0);
+    setAttr(ctl.seek, 'title', ctl.seek.disabled ? 'Seeking is unavailable until the duration is known' : null);
     ctl.seek.max = String(dur > 0 ? dur : 1);
     if (!dragging) ctl.seek.value = String(Math.min(pos, dur > 0 ? dur : 1));
     const lim = has ? limit() : 0;
@@ -363,30 +364,96 @@
       });
     } else {cur.playIntent=false;video.pause();}
   }
-  function commitSeek(t) {
-    if (!cur || !cur.sourceSet) return;
-    cur.resumeDone = true;     // a manual seek beats a pending resume
-    cur.resumeTarget=null;
-    clearTimeout(cur.seekTimer);cur.seekTarget=null;
-    if (cur.win) {
-      // Local window: a seek inside the prepared window is a plain seek. Anywhere else a
-      // window near the target is prepared (debounced; the backend runs one job at a time).
-      const plan = L.seekPlan(cur.win, t, duration());
-      if (plan.kind === 'window') { try { video.currentTime = plan.time; } catch (e) { /* not seekable yet */ } }
-      else {
-        const c = cur;
-        c.seekTarget = plan.target; c.buffering = true; c.awaitingFrame = true; updateOverlay();
-        c.seekTimer = setTimeout(() => { if (L.seekDue(c, cur, plan.target)) prepareLocalPlayback(c, c.localEntry, plan.target); }, L.SEEK_DEBOUNCE_MS);
-      }
-      updateControls();
+  const SEEK_WAIT_MS = 30_000;
+  const SEEK_SETTLE_MS = 12_000;
+  // Allow for sub-frame rounding, without counting an ordinary clock tick as a 5s/10s seek.
+  const SEEK_EPSILON = 0.08;
+  let seekSequence = 0;
+
+  function finishSeek(c, outcome, reason, message) {
+    const seek = c.manualSeek;
+    if (!seek) return;
+    c.manualSeek = null;
+    logManualSeek(c, seek, outcome, reason);
+    if (message !== undefined) notice(message);
+  }
+
+  function waitForSeek(c, seek, reason) {
+    if (Date.now() >= seek.deadline) {
+      finishSeek(c, 'ignored', reason, 'Cannot seek to ' + L.fmtClock(seek.target) + ' yet. Try again when more of the video is available.');
+    } else if (seek.waitReason !== reason) {
+      seek.waitReason = reason;
+      logManualSeek(c, seek, 'queued', reason);
+      notice('Will seek to ' + L.fmtClock(seek.target) + ' when available', SEEK_WAIT_MS);
+    }
+  }
+
+  function advanceSeek(c) {
+    const seek = c.manualSeek;
+    if (!seek || c !== cur) return;
+    if (c.error || c.mediaError || video.error) {
+      finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
       return;
     }
-    const r = L.clampSeek(t, { duration: duration(), limit: limit() });
-    try { video.currentTime = r.time; } catch (e) { /* not seekable yet */ }
-    if (r.clamped) notice(L.clampNoticeText(r.limit));
+    if (seek.preparing) {
+      // The compatibility path applies the target via its existing window/resume flow.
+      if (c.sourceSet && c.resumeDone && !video.seeking && Math.abs(mediaPos() - seek.target) < 1) {
+        finishSeek(c, 'applied', 'window_prepared', '');
+      } else if (Date.now() >= seek.deadline) {
+        finishSeek(c, 'ignored', 'window_not_ready', 'The requested playback position is not available yet.');
+      }
+      return;
+    }
+    if (seek.assignedAt !== undefined) {
+      if (video.readyState >= 1 && !video.seeking && Math.abs(video.currentTime - seek.mediaTarget) <= SEEK_EPSILON) {
+        finishSeek(c, 'applied', 'position_confirmed', '');
+      } else if (Date.now() - seek.assignedAt >= SEEK_SETTLE_MS) {
+        finishSeek(c, 'ignored', 'position_not_reached', 'The player could not seek to ' + L.fmtClock(seek.target) + '.');
+      }
+      return;
+    }
+    if (!c.sourceSet) return waitForSeek(c, seek, 'source_not_attached');
+    const plan = L.seekPlan(c.win, seek.target, duration());
+    if (plan.kind === 'prepare') {
+      seek.preparing = true;
+      seek.deadline = Date.now() + SEEK_WAIT_MS;
+      c.seekTarget = plan.target; c.buffering = true; c.awaitingFrame = true; updateOverlay();
+      waitForSeek(c, seek, 'preparing_window');
+      c.seekTimer = setTimeout(() => {
+        if (c === cur && c.manualSeek === seek && L.seekDue(c, cur, plan.target)) {
+          prepareLocalPlayback(c, c.localEntry, plan.target, seek);
+        }
+      }, L.SEEK_DEBOUNCE_MS);
+      return;
+    }
+    const readiness = L.manualSeekReadiness(video, plan.time);
+    if (readiness.reason) return waitForSeek(c, seek, readiness.reason);
+    c.resumeDone = true;
+    c.resumeTarget = null;
+    c.resumePending = null;
+    try {
+      seek.mediaTarget = readiness.time;
+      seek.assignedAt = Date.now();
+      c.lastProgressAt = seek.assignedAt;
+      video.currentTime = seek.mediaTarget;
+      advanceSeek(c);
+    } catch (_) {
+      delete seek.assignedAt;
+      waitForSeek(c, seek, 'position_assignment_failed');
+    }
+  }
+
+  function commitSeek(t) {
+    const c = cur;
+    if (!c) return;
+    if (c.manualSeek) finishSeek(c, 'ignored', 'superseded');
+    clearTimeout(c.seekTimer);c.seekTarget=null;
+    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, duration()).original, deadline: Date.now() + SEEK_WAIT_MS };
+    logManualSeek(c, seek, 'issued', 'user_request');
+    advanceSeek(c);
     updateControls();
   }
-  function seekBy(d) { commitSeek(mediaPos() + d); }
+  function seekBy(d) { commitSeek((cur?.manualSeek?.target ?? mediaPos()) + d); }
   function toggleMute() { video.muted = !video.muted; prefs.muted = video.muted; savePref('muted', video.muted ? '1' : '0'); updateControls(); }
   loop.addEventListener('click', () => { video.loop = !video.loop; setAttr(loop, 'aria-pressed', String(video.loop)); });
   function sizeTheatre() {
@@ -478,7 +545,8 @@
   video.addEventListener('leavepictureinpicture', pipChanged);
   video.addEventListener('webkitpresentationmodechanged', pipChanged);
   pip.addEventListener('click', togglePip);
-  function detachSource(c) {
+  function detachSource(c, keepSeek) {
+    if (c.manualSeek !== keepSeek) finishSeek(c, 'ignored', 'source_changed', '');
     report(); c.sourceSet = false;
     c.sourceInstance = null;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
@@ -553,9 +621,15 @@
     else if (act === 'mute') toggleMute();
     else if (act === 'theatre') toggleTheatre();
     else if (act.seek) seekBy(act.seek);
-    else if (act.percent != null && duration() > 0) commitSeek(duration() * act.percent / 100);
+    else if (act.percent != null) {
+      if (duration() > 0) commitSeek(duration() * act.percent / 100);
+      else notice('Seeking is unavailable until the duration is known');
+    }
     else if (act.start) commitSeek(0);
-    else if (act.end && duration() > 0) commitSeek(duration());
+    else if (act.end) {
+      if (duration() > 0) commitSeek(duration());
+      else notice('Seeking is unavailable until the duration is known');
+    }
     else if (act.volume) { video.volume = Math.max(0, Math.min(1, video.volume + act.volume / 100)); video.muted = false; updateControls(); }
     else if (act.speed) { const rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]; const i = rates.indexOf(video.playbackRate); const next = rates[Math.max(0, Math.min(rates.length - 1, i + act.speed))]; video.playbackRate = next; video.defaultPlaybackRate = next; ctl.speed.value = String(next); savePref('speed', next); }
     else if (act === 'pip') togglePip();
@@ -602,7 +676,7 @@
 
   video.addEventListener('ended', () => { if(cur)cur.buffering=false;stopReporter(); report({ ended: true }); if(cur) advanceQueue(1, true); updateControls();updateOverlay(); });
 
-  video.addEventListener('seeked', () => { maybeResume();report(); settleFrame(cur); updateControls(); updateOverlay(); });
+  video.addEventListener('seeked', () => { if(cur?.manualSeek)advanceSeek(cur);maybeResume();report(); settleFrame(cur); updateControls(); updateOverlay(); });
   video.addEventListener('waiting', () => { if (cur && cur.sourceSet) { cur.buffering = true; updateOverlay(); } });
   video.addEventListener('canplay', () => { if (cur) { if(!cur.awaitingFrame)cur.buffering = false; maybeResume(); settleFrame(cur); updateOverlay(); } });
   video.addEventListener('timeupdate', updateControls);
@@ -639,13 +713,18 @@
     M.api('POST', '/api/logs', { event: 'ui.playback.error', message: JSON.stringify({ video_id: c.videoId, failure: source, reason: failure && failure.reason, detail: text, version: M.boot?.version }) }).catch(() => {});
   }
 
-  function logPlaybackState(c,event,reason) {
+  function logManualSeek(c, seek, outcome, reason) {
+    logPlaybackState(c, 'seek', reason, {
+      seek_id: seek.id, seek_outcome: outcome, seek_target: seek.target, seek_media_target: seek.mediaTarget ?? null,
+    });
+  }
+  function logPlaybackState(c,event,reason,extra) {
     const entry=c.detail?.entries?.find(e=>e.id===c.playbackEntry);
     const fields={video_id:c.videoId,entry_id:c.playbackEntry,container:entry?.ext,kind:c.kind,source_instance:c.sourceInstance,
       window_offset:c.win?c.win.offset:0,original_time:()=>mediaPos(),local_compatibility:!!c.localEntry,reason,version:M.boot?.version,
       resume_target:c.resumeTarget,resume_pending:c.resumePending?.target,resume_done:c.resumeDone};
     const sample=L.playbackStallSample(video,fields);
-    M.api('POST','/api/logs',{event:'ui.playback.'+event,message:JSON.stringify(sample)}).catch(()=>{});
+    M.api('POST','/api/logs',{event:'ui.playback.'+event,message:JSON.stringify(Object.assign(sample, extra))}).catch(()=>{});
   }
   for(const event of ['play','pause','loadstart','loadedmetadata','waiting','stalled','seeking','seeked','canplay','ratechange'])video.addEventListener(event,()=>{
     const c=cur;if(!c?.sourceSet)return;
@@ -660,7 +739,7 @@
   // is handled after a newer one (it would otherwise hand back, and act on, a stale session).
   const prepareClient=Date.now().toString(36)+Math.random().toString(36).slice(2,8);
   let prepareSeq=0;
-  async function prepareLocalPlayback(c,entryId,target) {
+  async function prepareLocalPlayback(c,entryId,target,keepSeek) {
     const seq=++prepareSeq;
     const selection=c.sourceGeneration=(c.sourceGeneration||0)+1;
     c.localAttempted=true;c.localEntry=entryId;
@@ -669,7 +748,7 @@
     const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? mediaPos() : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(attached&&!video.ended)c.playIntent=!video.paused;
     c.resumeTarget=position;
-    detachSource(c);c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
+    detachSource(c,keepSeek);c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
     c.detail=Object.assign({},c.detail,{position_seconds:position});
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
@@ -688,7 +767,7 @@
 
   function maybeResume() {
     const c = cur;
-    if (!c || !c.sourceSet || c.resumeDone) return;
+    if (!c || !c.sourceSet || c.resumeDone || (c.manualSeek && !c.manualSeek.preparing)) return;
     if (!c.detail && !c.detailFailed) return;            // wait for the saved position
     if (video.readyState < 1) return;                     // metadata not there yet
     const dur = duration();
@@ -835,7 +914,7 @@
           c.localRestarts=(c.localRestarts||0)+1;
           // The backend prepared another window (for example from the saved position of an
           // earlier session): ask for one that covers where this session resumes.
-          c.localRestarting=true;prepareLocalPlayback(c,pb.entry_id,saved).finally(()=>{c.localRestarting=false;});return;
+          c.localRestarting=true;prepareLocalPlayback(c,pb.entry_id,saved,c.manualSeek?.preparing ? c.manualSeek : undefined).finally(()=>{c.localRestarting=false;});return;
         }
         if(pb.ready && !L.localReady(pb,saved))pb.ready=false;
       }
@@ -1257,6 +1336,7 @@
     const c = cur;
     if (!c) return;
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
+    finishSeek(c, 'ignored', 'watch_closed');
     clearTimeout(c.seekTimer);
     stopReporter();
     if (c.sourceSet) report();           // while the position is still there

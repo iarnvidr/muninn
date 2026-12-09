@@ -248,3 +248,20 @@ jobs:
       - name: Publication boundary checks (Git metadata required)
         if: ${{ always() && !cancelled() }}
         run: python3 build/check_publication.py
+  seek-browser-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run Watch seek fixture in Chromium
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/seek-pw" --no-save playwright@1.58.2
+          "$RUNNER_TEMP/seek-pw/node_modules/.bin/playwright" install --with-deps chromium
+          command -v ffmpeg >/dev/null || sudo apt-get install -y ffmpeg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=15 \
+            -t 45 -c:v libx264 -pix_fmt yuv420p -g 15 -movflags +faststart "$RUNNER_TEMP/seek.mp4"
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/seek-pw/node_modules/playwright" \
+            SEEK_MP4_FIXTURE="$RUNNER_TEMP/seek.mp4" node --test e2e/seek-readiness.test.js

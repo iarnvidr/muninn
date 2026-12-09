@@ -878,3 +878,14 @@ test('media availability is refreshed even when tab revision does not change', (
   assert.equal(snapshot,L.tabMediaFingerprint([tab]));
   assert.equal(L.tabMediaFingerprint([{id:4,face:'yt',state:'sleeping'}]), '');
 });
+
+test('manual seek waits for metadata and for the specific target, not just a duration', () => {
+  assert.deepEqual(L.manualSeekReadiness({ readyState: 0, get seekable() { throw Error('too early'); } }, 20),
+    { reason: 'metadata_not_ready' });
+  const media = { readyState: 1, duration: 30, seekable: { length: 0 } };
+  assert.deepEqual(L.manualSeekReadiness(media, 20), { reason: 'no_seekable_range' });
+  media.seekable = { length: 2, start: i => [0, 23][i], end: i => [10, 30][i] };
+  assert.deepEqual(L.manualSeekReadiness(media, 20), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(media, 27), { time: 27 });
+  assert.deepEqual(L.manualSeekReadiness(media, 35), { time: 30 });
+});

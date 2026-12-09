@@ -412,6 +412,7 @@ async fn client_log(State(core): S, body: Bytes) -> ApiResult {
             | "ui.playback.stall"
             | "ui.playback.playing"
             | "ui.playback.state"
+            | "ui.playback.seek"
             | "ui.player.theatre"
             | "player.pip"
     ) {

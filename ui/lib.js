@@ -489,6 +489,18 @@
     return result;
   }
 
+  /** A known duration is not a native seekable range (e.g. growing or linear media). */
+  function manualSeekReadiness(video, target) {
+    if (video.readyState < 1) return { reason: 'metadata_not_ready' };
+    const time = Number.isFinite(video.duration) ? Math.min(target, video.duration) : target;
+    const ranges = video.seekable;
+    if (!ranges.length) return { reason: 'no_seekable_range' };
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= time && time <= ranges.end(i)) return { time };
+    }
+    return { reason: 'target_outside_seekable_ranges' };
+  }
+
   /** How far into the video playback can go right now. */
   function seekLimit({ kind, seekableEnd, duration, progress }) {
     if (kind !== 'hls') return duration > 0 ? duration : Infinity;
@@ -1087,7 +1099,7 @@
     observedAccountState, youtubeSessionLabel, settingsReadiness,
     fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
     chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, feedCapturedAt, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
-    SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, seekLimit, clampSeek, clampNoticeText,
+    SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, manualSeekReadiness, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,
     cacheBadge, itemView, commentView, viewsLine, entryView, promotableEntry, inLibrary, cleanupPoint, pickSnapshot,
     statusBanner, roundRect, sameRect,

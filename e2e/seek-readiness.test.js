@@ -1,0 +1,113 @@
+'use strict';
+// Chromium uses the real Watch UI and a locally generated, fast-start MP4.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+
+const videoId = 'aaaaaaaaaaa';
+const mediaPath = '/media/' + videoId + '.360';
+const ui = path.join(__dirname, '..', 'ui');
+const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
+
+test('Watch retains an early seek and a seek beyond linear media until cache fill', { timeout: 35_000 }, async () => {
+  const mp4 = fs.readFileSync(process.env.SEEK_MP4_FIXTURE);
+  assert.ok(mp4.length > 32_768);
+  const events = [];
+  const mediaRequests = [];
+  let firstBody;
+  let filled = false;
+  const server = http.createServer(async (req, res) => {
+    const { pathname } = new URL(req.url, 'http://localhost');
+    if (pathname === mediaPath) {
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
+      if (filled && range) {
+        const start = Number(range[1]);
+        const end = range[2] ? Math.min(Number(range[2]), mp4.length - 1) : mp4.length - 1;
+        if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${mp4.length}` }).end(); return; }
+        mediaRequests.push(206);
+        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${mp4.length}`, 'Content-Length': end - start + 1 });
+        res.end(mp4.subarray(start, end + 1));
+      } else {
+        mediaRequests.push(200);
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': mp4.length,
+          'Accept-Ranges': filled ? 'bytes' : 'none' });
+        res.flushHeaders();
+        if (filled) res.end(mp4);
+        else if (!firstBody) firstBody = res;
+        else res.end();
+      }
+      return;
+    }
+    if (pathname.startsWith('/ui/')) {
+      const asset = path.join(ui, pathname.slice(4));
+      try { res.writeHead(200, { 'Content-Type': types[path.extname(asset)] || 'application/octet-stream' }).end(fs.readFileSync(asset)); }
+      catch (_) { res.end(); }
+      return;
+    }
+    const body = pathname === '/api/video/' + videoId
+      ? { meta: { title: 'Seek fixture', duration_seconds: 45 }, entries: [] } : {};
+    if (pathname === '/api/logs' && req.method === 'POST') {
+      let input = '';
+      for await (const chunk of req) input += chunk;
+      const record = JSON.parse(input);
+      if (record.event === 'ui.playback.seek') events.push(JSON.parse(record.message));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  let browser;
+  try {
+    browser = await chromium.launch();
+    const page = await browser.newPage();
+    const base = `http://127.0.0.1:${server.address().port}`;
+    await page.goto(base + '/ui/index.html?mock=1&active=5&watch=file#token=test', { waitUntil: 'domcontentloaded' });
+    const media = page.locator('.pv-video');
+    const notice = page.locator('.pn-notice');
+    await media.evaluate(el => el.muted = true);
+    await page.waitForFunction(() => document.querySelector('.pv-video')?.currentSrc);
+    assert.equal(await media.evaluate(el => el.readyState), 0);
+    assert.equal(mediaRequests[0], 200);
+    await page.keyboard.press('l');
+    await notice.filter({ hasText: 'Will seek to 0:10' }).waitFor();
+    assert.equal(await media.evaluate(el => el.currentTime), 0);
+    // Supply metadata and some frames, not the requested part of the linear body.
+    firstBody.write(mp4.subarray(0, 32_768));
+    await page.waitForFunction(() => document.querySelector('.pv-video').readyState >= 1);
+    await media.evaluate(el => el.pause());
+    // A newer scrub supersedes the pending keyboard seek.
+    await page.locator('.pc-seek-input').evaluate(el => {
+      el.value = '32';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await notice.filter({ hasText: 'Will seek to 0:32' }).waitFor();
+    assert.ok(await media.evaluate(el => el.currentTime < 10));
+    filled = true;
+    firstBody.end(mp4.subarray(32_768));
+    await page.waitForFunction(() => {
+      const el = document.querySelector('.pv-video');
+      return !el.seeking && Math.abs(el.currentTime - 32) < 0.1;
+    });
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForFunction(() => Math.abs(document.querySelector('.pv-video').currentTime - 27) < 0.1);
+    const probe = await page.evaluate(async url => (await fetch(url, { headers: { Range: 'bytes=0-31' } })).status, mediaPath);
+    assert.equal(probe, 206);
+    const deadline = Date.now() + 3000;
+    while (!events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied') && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'queued' && e.reason === 'metadata_not_ready'));
+    assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'ignored' && e.reason === 'superseded'));
+    const issued = events.find(e => e.seek_target === 32 && e.seek_outcome === 'issued');
+    assert.ok(issued);
+    assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied' && e.source_instance === issued.source_instance));
+    assert.ok(events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied'));
+  } finally {
+    await browser?.close();
+    server.close();
+  }
+});
