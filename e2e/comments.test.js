@@ -9,7 +9,7 @@ const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const video = 'aaaaaaaaaaa';
-const start = "My Q1 battery is shot. The 12-oz headset has scratched lenses and stick-drift.\n";
+const start = "My Q1 battery is shot. The    12-oz headset has scratched lenses and stick-drift.\n";
 const text = start + 'I still use it for Virtual Desktop. '.repeat(9) + 'That is all.';
 const preview = text.slice(0, 250).trimEnd() + '…';
 const comments = [
@@ -56,7 +56,14 @@ for (const client of ['desktop', 'PWA']) {
     try {
       const page = await browser.newPage({ serviceWorkers: 'block' });
       await page.goto(base + (client === 'desktop' ? '/ui/index.html?mock=1&active=5&watch=file' : '/app/'));
-      if (client === 'PWA') await page.getByRole('button', { name: 'Play from server', exact: true }).click({ timeout: 8000 });
+      if (client === 'PWA') {
+        await page.route('**/api/watch/' + video, route => route.fulfill({ json: {
+          ...routes['/api/watch/' + video], comments_loading: route.request().method() === 'POST',
+        } }));
+        const polled = page.waitForRequest(request => request.url().endsWith('/api/watch/' + video) && request.method() === 'GET');
+        await page.getByRole('button', { name: 'Play from server', exact: true }).click({ timeout: 8000 });
+        await polled;
+      }
       const article = page.locator('article.comment').filter({ hasText: 'Fixture author' });
       await article.waitFor({ timeout: 8000 });
       const button = article.getByRole('button', { name: 'Show more', exact: true });
@@ -66,7 +73,7 @@ for (const client of ['desktop', 'PWA']) {
         assert.equal(await body.textContent(), expected);
         const rendered = await article.innerText();
         assert.equal(rendered.split('My Q1 battery is shot.').length - 1, 1);
-        assert.ok(rendered.includes('12-oz') && rendered.includes('stick-drift'));
+        assert.ok(rendered.includes('The 12-oz') && rendered.includes('stick-drift.\nI still use'));
         assert.equal(await article.locator('details, summary').count(), 0);
       };
       await singleBody(preview);
@@ -77,6 +84,7 @@ for (const client of ['desktop', 'PWA']) {
       const collapse = article.getByRole('button', { name: 'Show less', exact: true });
       await singleBody(text);
       assert.equal(await collapse.getAttribute('aria-expanded'), 'true');
+      assert.equal(await collapse.evaluate(el => el === document.activeElement), true);
       await collapse.click();
       await singleBody(preview);
       assert.equal(await button.getAttribute('aria-expanded'), 'false');
