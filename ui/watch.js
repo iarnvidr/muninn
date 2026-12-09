@@ -402,9 +402,14 @@
     if (seek.statusUntil !== undefined) return Date.now() < seek.statusUntil;
     seek.statusUntil = Date.now() + 2000;
     const generation = c.sourceGeneration;
-    M.api('GET', '/api/watch/' + c.videoId).then(st => {
+    const entryId = c.playbackEntry;
+    if (!entryId) return true;
+    M.api('GET', '/api/entries/' + encodeURIComponent(entryId)).then(entry => {
       if (c !== cur || c.manualSeek !== seek || c.sourceGeneration !== generation || Date.now() >= seek.statusUntil) return;
-      if (st.playback?.entry_id === c.playbackEntry && st.playback.state === 'cached') applyStatus(c, st);
+      if (entry.id !== entryId || entry.status !== 'complete' || !entry.media_url) return;
+      const playback = { entry_id: entry.id, kind: 'file', state: 'cached', ready: true,
+        ext: entry.ext, height: entry.actual_height, variant: entry.variant, progress: 1, url_path: entry.media_url };
+      attachCompletedCopyForSeek(c, seek, playback);
     }).catch(() => {});
     return true;
   }
@@ -428,11 +433,11 @@
     }
   }
 
-  function attachCompletedCopyForSeek(c, pending) {
-    const pb = c.status?.playback;
+  function attachCompletedCopyForSeek(c, pending, pb = c.status?.playback) {
     if (pb && c.sourceSet
         && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
-        && pb.entry_id === c.playbackEntry && !['mkv', 'webm'].includes(pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext)) {
+        && pb.entry_id === c.playbackEntry && !['mkv', 'webm'].includes(pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext)
+        && L.mediaUrl(pb, M.origin, M.token)) {
       // A linear response already opened by the media engine cannot gain range support
       // retroactively. Open the finished copy once, preserving pause and the pending seek.
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
@@ -443,7 +448,7 @@
       pending.deadline = Date.now() + SEEK_WAIT_MS;
       detachSource(c, pending);
       if (rollback != null) c.unconfirmedSeek = rollback;
-      setSource(c, c.status);
+      setSource(c, { playback: pb });
       return true;
     }
     return false;
@@ -828,12 +833,15 @@
     c.localAttempted=true;c.localEntry=entryId;
     c.localPreparing = true;
     c.acceptedWindow = null;
+    c.windowMismatchSince = null;
     clearTimeout(c.seekTimer);c.seekTarget=null;
     const attached=c.sourceSet&&!!video.currentSrc;
     const position=target!=null ? target : !c.resumeDone&&c.resumeTarget!=null ? c.resumeTarget : attached ? confirmedPosition(c) : c.resumeTarget ?? c.detail?.position_seconds ?? 0;
     if(attached&&!video.ended)c.playIntent=!video.paused;
     c.resumeTarget=keepSeek ? null : position;
-    detachSource(c,keepSeek);c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
+    detachSource(c,keepSeek);
+    if (keepSeek) c.unconfirmedSeek = keepSeek.previousPosition;
+    c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
     if (!keepSeek) c.detail=Object.assign({},c.detail,{position_seconds:position});
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
@@ -933,6 +941,7 @@
     sourceChoice.value=pb.entry_id||'';
     if(pb.local){
       c.localEntry=pb.entry_id;c.localAttempted=true;c.localGeneration=pb.generation;
+      c.acceptedWindow = { job: pb.job_id, generation: pb.generation };
       c.win={job:pb.job_id,offset:pb.offset_seconds||0,until:pb.prepared_until,complete:!!pb.window_complete};
       // Attaching is not playing: keep the loading feedback until a frame is decoded.
       c.awaitingFrame=true;c.buffering=true;updateOverlay();
@@ -1029,20 +1038,30 @@
 
   function pollLoop(c) {
     if (c !== cur) return;
+    clearTimeout(c.pollTimer);
+    const selection = c.sourceGeneration || 0;
     c.pollTimer = setTimeout(async () => {
-      if (c !== cur || c.localPreparing) return;
-      const selection=c.sourceGeneration||0;
+      if (c !== cur || c.localPreparing || (c.sourceGeneration || 0) !== selection) return;
       try {
         const st = await M.api('GET', '/api/watch/' + c.videoId);
         if(c.localEntry)st.playback=await M.api('GET','/api/entries/'+encodeURIComponent(c.localEntry)+'/playback');
         else if(c.explicitPlayback)st.playback=c.explicitPlayback;
         if (c !== cur || c.localPreparing || (c.sourceGeneration||0)!==selection) return;
         if (!ownsWindowStatus(c, st.playback)) {
+          c.windowMismatchSince ??= Date.now();
+          if (Date.now() - c.windowMismatchSince >= 4000) {
+            c.error = L.failureView('media_error');
+            c.pollTimer = null;
+            updateOverlay();
+            return;
+          }
           c.pollDelayMs = 2000;
           pollLoop(c);
           return;
         }
+        c.windowMismatchSince = null;
         applyStatus(c, st);
+        if ((c.sourceGeneration || 0) !== selection) return;
         const active = c.detail && (c.detail.entries || []).some((e) => L.isActiveEntry(e));
         if (c.detail && active && Date.now() - c.detailAt > 3000) fetchDetail(c);
         if (L.watchSettled(st) && !active) { c.pollTimer = null; return; }
