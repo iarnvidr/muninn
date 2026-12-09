@@ -393,7 +393,7 @@
   }
 
   function confirmedPosition(c) {
-    return c.unconfirmedSeek ?? mediaPos();
+    return c.unconfirmedSeek ?? (!c.resumeDone ? c.resumeTarget ?? c.detail?.position_seconds : null) ?? mediaPos();
   }
 
   function refreshCompletedCopyForSeek(c, seek) {
@@ -428,8 +428,7 @@
       c.resumeDone = false;
       c.resumeTarget = rollback;
       setSource(c, { playback });
-      clearTimeout(c.pollTimer);
-      if (!L.watchSettled(c.status)) pollLoop(c);
+      restartWatchPoll(c);
     }
   }
 
@@ -442,17 +441,14 @@
       // retroactively. Open the finished copy once, preserving pause and the pending seek.
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
       c.sourceGeneration = (c.sourceGeneration || 0) + 1;
-      const rollback = c.unconfirmedSeek ?? pending.previousPosition;
+      const rollback = confirmedPosition(c);
       delete pending.assignedAt;
       delete pending.statusUntil;
       pending.deadline = Date.now() + SEEK_WAIT_MS;
       detachSource(c, pending);
       c.unconfirmedSeek = rollback;
       setSource(c, { playback: pb });
-      clearTimeout(c.pollTimer);
-      c.pollTimer = null;
-      const active = c.detail?.entries?.some(L.isActiveEntry);
-      if (!L.watchSettled(c.status) || active) pollLoop(c);
+      restartWatchPoll(c);
       return true;
     }
     return false;
@@ -1264,7 +1260,17 @@
     if (ent) return cacheRequest('Saved to library', null, () => M.api('POST', '/api/entries/' + encodeURIComponent(ent.id) + '/promote'));
     return cacheRequest('Saving to library (480p)', null, (_b, meta) => M.api('POST', '/api/cache', cacheBody(meta, { quality: '480', protect: true })));
   }
-  function pollKick(c) { if (c === cur && !c.pollTimer && c.status && !L.watchSettled(c.status)) { c.pollDelayMs = 700; pollLoop(c); } }
+  function needsWatchPoll(c) {
+    return !!c.detail?.entries?.some(L.isActiveEntry) || !!c.status && !L.watchSettled(c.status);
+  }
+  function pollKick(c) {
+    if (c === cur && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
+  }
+  function restartWatchPoll(c) {
+    clearTimeout(c.pollTimer);
+    c.pollTimer = null;
+    pollKick(c);
+  }
 
   let commentsSig = '';
   function commentBody(cm) {
