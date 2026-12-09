@@ -118,8 +118,26 @@ fn scrub(value: &mut Value) {
     }
 }
 
-/// Descriptions and comment documents are upstream free text and may embed
-/// URLs. Do not copy them into the PWA detail response.
+/// Only display fields from cached top-level comments; never send the raw
+/// document, reply metadata, or unfiltered upstream links to the PWA.
+fn project_comments(detail: &Value) -> Vec<Value> {
+    detail["comments"]["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|comment| comment["is_reply"].as_bool() != Some(true))
+        .filter_map(|comment| {
+            Some(json!({
+                "author": comment["author"].as_str(),
+                "published_text": comment["published_text"].as_str(),
+                "text": comment["text"].as_str()?,
+                "likes": comment["likes"].as_u64(),
+            }))
+        })
+        .collect()
+}
+
+/// Descriptions may embed upstream URLs; omit them entirely.
 fn project_detail(detail: &Value) -> Value {
     let meta = detail["meta"].as_object().map(|meta| {
         [
@@ -141,6 +159,7 @@ fn project_detail(detail: &Value) -> Value {
     let mut projected = json!({
         "video_id": detail["video_id"], "meta": meta,
         "has_more_comments": detail["has_more_comments"], "related": detail["related"],
+        "comments": {"comments": project_comments(detail)},
         "entries": detail["entries"], "position_seconds": detail["position_seconds"],
         "watch_height": detail["watch_height"], "serves": detail["serves"],
     });
