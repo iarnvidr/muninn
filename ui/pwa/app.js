@@ -84,6 +84,8 @@
   }
   function stopPlayer() {
     state.playingDeviceId=null;watchVideoId=null;
+    $('#player-comments').hidden=true;
+    $('#player-comments .comments').replaceChildren();
     const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
     if(state.playerURL)URL.revokeObjectURL(state.playerURL);
@@ -182,13 +184,42 @@
     // Once media is attached, navigation should leave playback alone.
     if(state.watchController&&watchVideoId===null)stopPlayer();
   }
+  function waitForWatchPoll(signal) {
+    return new Promise(resolve=>{
+      if(signal.aborted){resolve();return;}
+      const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};
+      const timer=setTimeout(finish,1000);
+      signal.addEventListener('abort',finish,{once:true});
+    });
+  }
+  async function loadWatchComments(id, controller, loading) {
+    try {
+      const signal=controller.signal;
+      const options={signal};
+      for(let attempts=0;loading&&attempts<30;attempts++){
+        await waitForWatchPoll(signal);
+        if(!isCurrentWatch(controller))return;
+        const status=await api('/api/watch/'+id,options);
+        if(!isCurrentWatch(controller))return;
+        loading=status.comments_loading===true;
+      }
+      const detail=await api('/api/video/'+id,options);
+      if(!isCurrentWatch(controller))return;
+      const comments=(detail.comments?.comments||[]).filter(comment=>!comment.is_reply);
+      if(!comments.length)return;
+      $('#player-comments .comments').replaceChildren(...comments.map(comment=>
+        window.MuninnComments.render(window.MuninnLib.commentView(comment))));
+      $('#player-comments').hidden=false;
+    }catch{ /* Cached comments are optional; don't interrupt playback. */ }
+  }
   async function playWatch(videoId,title) {
     stopPlayer();
     const controller=new AbortController();state.watchController=controller;
     const player=$('#player'), id=encodeURIComponent(videoId);
     try{
-      const status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
+      let status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
       if(!isCurrentWatch(controller))return;
+      const initialPlaybackUrl=status.playback_url;
       let playback=status.playback||status;
       const readWatchMetadata=value=>{
         const details=value.playback||value;
@@ -204,13 +235,13 @@
         if(playback.ready===true||phase==='ready')break;
         if(['failed','error','canceled','cancelled'].includes(phase)||playback.error)throw new Error(playback.error||'Playback failed.');
         if(Date.now()>=deadline)throw new Error('Playback is taking too long to become ready.');
-        await new Promise(resolve=>{const timer=setTimeout(resolve,1000);controller.signal.addEventListener('abort',()=>{clearTimeout(timer);resolve();},{once:true});});
+        await waitForWatchPoll(controller.signal);
         if(!isCurrentWatch(controller))return;
-        const current=await api('/api/watch/'+id,{signal:controller.signal});
+        status=await api('/api/watch/'+id,{signal:controller.signal});
         if(!isCurrentWatch(controller))return;
-        playback=current.playback||current;readWatchMetadata(current);
+        playback=status.playback||status;readWatchMetadata(status);
       }
-      const url=playback.url||playback.url_path||status.playback_url;
+      const url=playback.url||playback.url_path||status.playback_url||initialPlaybackUrl;
       if(!url)throw new Error('Playback is not ready yet.');
       if(url.startsWith('/media/'))player.src=url;
       else if(/\.m3u8(?:$|\?)/i.test(url)) {
@@ -220,6 +251,7 @@
       } else player.src=url;
       $('#playing-title').textContent=title||videoId;
       $('#player-panel').hidden=false;watchVideoId=videoId;
+      void loadWatchComments(id,controller,status.comments_loading===true);
       let autoplayBlocked=false;
       try{await player.play();}catch{autoplayBlocked=true;}
       if(!isCurrentWatch(controller))return;

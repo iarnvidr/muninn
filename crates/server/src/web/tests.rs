@@ -103,6 +103,8 @@ async fn shell_is_public_and_api_and_media_are_not() {
         "/app/manifest.webmanifest",
         "/app/sw.js",
         "/app/desktop.css",
+        "/app/lib.js",
+        "/app/comments.js",
         "/app/raven.png",
         "/ui/Cinzel.ttf",
         "/ui/Inter.ttf",
@@ -2342,7 +2344,12 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
         .put_json(
             muninn_core::content::KIND_COMMENTS,
             "aaaaaaaaaaa",
-            &json!({"comments":[{"text":format!("See {PRIVATE_URL}/comment")}]}),
+            &json!({"comments":[
+                {"author": "Fixture author", "text": "My 12-oz headset", "likes": 1,
+                    "published_text": "2 days ago", "id": "upstream-comment"},
+                {"text":format!("See {PRIVATE_URL}/comment")},
+                {"text": "A reply", "is_reply": true}
+            ]}),
             None,
             h.core.now(),
         )
@@ -2373,7 +2380,14 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     .await;
     let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(detail["meta"].get("description").is_none());
-    assert!(detail.get("comments").is_none());
+    assert_eq!(
+        detail["comments"]["comments"],
+        json!([
+            {"author": "Fixture author", "text": "My 12-oz headset", "likes": 1,
+                "published_text": "2 days ago"},
+            {"author": null, "text": "[link omitted]", "likes": null, "published_text": null}
+        ])
+    );
     for (item, expected) in [
         (&detail["meta"], "/thumb/aaaaaaaaaaa"),
         (&detail["related"][0], "/thumb/bbbbbbbbbbb"),
@@ -2463,7 +2477,7 @@ async fn non_watch_projection_keeps_local_links_and_hides_native_diagnostics() {
     assert!(native["meta"]["description"]
         .as_str()
         .is_some_and(|text| text.contains(PRIVATE_URL)));
-    assert!(native["comments"]["comments"][0]["text"]
+    assert!(native["comments"]["comments"][1]["text"]
         .as_str()
         .is_some_and(|text| text.contains(PRIVATE_URL)));
     assert!(native["entries"][0]["error"]
@@ -2578,7 +2592,7 @@ async fn non_watch_projection_redacts_paths_and_bare_urls_in_display_fields() {
         assert_eq!(detail["entries"][0]["thumb_url"], "/thumb/aaaaaaaaaaa");
         assert_eq!(detail["entries"][0]["media_url"], "/media/aaaaaaaaaaa.360");
         assert!(detail["meta"].get("description").is_none());
-        assert!(detail.get("comments").is_none());
+        assert_eq!(detail["comments"]["comments"][0]["text"], expected);
 
         let (_, bytes) = private_body(&h, get("/api/feeds/latest"), StatusCode::OK).await;
         let feed: Value = serde_json::from_slice(&bytes).unwrap();

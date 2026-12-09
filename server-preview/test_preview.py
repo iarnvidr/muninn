@@ -117,6 +117,11 @@ class PolicyTests(unittest.TestCase):
                     self.assertNotEqual(initial, browser_worker(worker, core_revision))
                     (root / name).write_text("initial " + name)
                     self.assertEqual(initial, browser_worker(worker, core_revision))
+            next_worker = worker.replace("shell-v2", "shell-v3")
+            for client_proxy in (True, False):
+                updated = browser_worker(next_worker, core_revision, client_proxy)
+                self.assertNotIn("muninn-pwa-shell-v3", updated)
+                self.assertIn("/app/discovery.js", updated)
             self.assertNotEqual(initial, browser_worker(worker + "\n// upstream change", core_revision))
             # #113 changed embedded app.js but not the gateway assets or sw.js.
             # An updated core must still produce a new worker and shell cache.

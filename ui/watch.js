@@ -1056,14 +1056,9 @@
   function pollKick(c) { if (c === cur && !c.pollTimer && c.status && !L.watchSettled(c.status)) { c.pollDelayMs = 700; pollLoop(c); } }
 
   let commentsSig = '';
-  function commentBody(cm) {
-    if (cm.text.length <= 280) return h('p', { class: 'comment-text', text: cm.text });
-    return h('details', { class: 'comment-expand' }, h('summary', { text: cm.text.slice(0, 250) + '… Show more' }), h('p', { class: 'comment-text', text: cm.text }));
-  }
   function commentNode(cm, c, withReplies) {
-    const article = h('article', { class: 'comment' + (withReplies ? '' : ' reply') },
-      h('header', { class: 'comment-head' }, h('b', { text: cm.author }), cm.time ? h('span', { class: 'muted', text: cm.time }) : null), commentBody(cm),
-      cm.likes ? h('footer', { class: 'comment-foot muted', text: cm.likes + ' likes' }) : null);
+    const article = window.MuninnComments.render(cm);
+    if (!withReplies) article.classList.add('reply');
     if (withReplies && cm.replies && cm.id) {
       const replies = h('div', { hidden: true });
       const message = h('span', { class: 'muted', role: 'status' });

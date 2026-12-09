@@ -19,6 +19,8 @@
   <script src="./model.js" defer></script>
   <script src="./store.js" defer></script>
   <script src="./hls.min.js" defer></script>
+  <script src="./lib.js" defer></script>
+  <script src="./comments.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -129,6 +131,10 @@
         <div class="section-heading"><h2 id="playing-title">Player</h2><button type="button" id="close-player">Close</button></div>
         <div class="player"><div class="pv-stage"><video id="player" class="pv-video" controls playsinline preload="metadata"></video></div></div>
         <p class="small-note muted">Play a completed server copy immediately, or save a video on this device for offline playback.</p>
+        <section id="player-comments" class="comments-sec" aria-labelledby="player-comments-title" hidden>
+          <h3 id="player-comments-title">Comments</h3>
+          <div class="comments"></div>
+        </section>
       </section>
       <section id="transfer-panel" class="pwa-panel" hidden>
         <div class="section-heading"><h2>Saving on this device</h2><button type="button" id="cancel-transfer">Cancel</button></div>
