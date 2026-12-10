@@ -415,10 +415,10 @@
 
   function refreshCompletedCopyForSeek(c, seek) {
     if (!c.sourceSet || c.localEntry || c.attachedFinalFile) return false;
-    if (attachCompletedCopyForSeek(c, seek)) return true;
     const now = Date.now();
     const retainedHlsEnd = seek.toEnd && !c.win && c.kind === 'hls';
     if (retainedHlsEnd && now >= seek.deadline) return false;
+    if (attachCompletedCopyForSeek(c, seek)) return true;
     if (seek.statusUntil !== undefined && (!retainedHlsEnd || now < seek.statusUntil)) {
       return now < seek.statusUntil;
     }
