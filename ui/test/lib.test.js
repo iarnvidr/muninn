@@ -896,7 +896,9 @@ test('manual seek waits for metadata and for the specific target, not just a dur
   assert.deepEqual(L.manualSeekReadiness(completed, 10, false, 9.9), { time: 9.89 });
   assert.deepEqual(L.manualSeekReadiness(completed, 10, false, 10), { reason: 'target_outside_seekable_ranges' });
   assert.deepEqual(L.manualSeekReadiness(completed, 10), { reason: 'target_outside_seekable_ranges' });
-  assert.deepEqual(L.manualSeekReadiness(completed, 4, false, 9.9), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(completed, 9.8, false, 10.25), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(completed, 9.8, false, 9.9), { time: 9.89 });
+  assert.deepEqual(L.manualSeekReadiness(completed, 4), { reason: 'target_outside_seekable_ranges' });
   assert.deepEqual(L.manualSeekReadiness({ ...completed, duration: 11 }, 11, false, 11),
     { reason: 'target_outside_seekable_ranges' });
 });

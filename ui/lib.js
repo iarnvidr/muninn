@@ -498,9 +498,14 @@
     // Only an explicit end request on a completed window may use its native endpoint.
     // Require the final native range to reach the declared end (allow frame rounding).
     const nativeEnd = ranges.end(ranges.length - 1);
-    if (time > nativeEnd && completedWindowExtent > 0 && Number.isFinite(video.duration)
-        && Math.abs(video.duration - nativeEnd) <= 0.1
-        && Math.abs(completedWindowExtent - nativeEnd) <= 0.1) time = nativeEnd;
+    if (completedWindowExtent !== null) {
+      if (!(completedWindowExtent > 0) || !Number.isFinite(video.duration)
+          || Math.abs(video.duration - nativeEnd) > 0.1
+          || Math.abs(completedWindowExtent - nativeEnd) > 0.1) {
+        return { reason: 'target_outside_seekable_ranges' };
+      }
+      time = nativeEnd;
+    }
     for (let i = 0; i < ranges.length; i++) {
       if (ranges.start(i) <= time && time <= ranges.end(i)) return { time };
     }

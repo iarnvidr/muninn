@@ -503,7 +503,14 @@
             finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
             return;
           }
-          prepareLocalPlayback(c, c.localEntry, plan.target, seek);
+          const latest = L.seekPlan(c.win, seek.target, seekDuration(c));
+          if (latest.kind !== 'prepare') {
+            seek.preparing = false;
+            c.seekTarget = null;
+            advanceSeek(c);
+            return;
+          }
+          prepareLocalPlayback(c, c.localEntry, latest.target, seek);
         }
       }, L.SEEK_DEBOUNCE_MS);
       return;
