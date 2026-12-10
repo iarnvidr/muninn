@@ -218,6 +218,13 @@
     return L.effectiveDuration(c?.status?.playback, c?.detail?.meta,
       c?.attachedFinalFile ? duration() : null);
   }
+  function finalFileDuration(c) {
+    return c?.attachedFinalFile && video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration : null;
+  }
+  function endTarget(c) {
+    return finalFileDuration(c) ?? (c?.win?.complete && c.win.until > 0 ? c.win.until : seekDuration(c));
+  }
   function seekableEnd() {
     // Never touch video.seekable before the metadata is in: WebKitGTK's GStreamer player then
     // decides the stream is live and never learns the real duration of a finished file.
@@ -278,7 +285,10 @@
       else if(!c.manualSeek?.assignedAt&&!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
         c.stallReported=true;
         logPlaybackState(c,'stall');
-        if(c.kind==='file'&&!c.localAttempted&&c.playbackEntry)prepareLocalPlayback(c,c.playbackEntry);
+        if(c.kind==='file'&&!c.localAttempted&&c.playbackEntry){
+          const seek = c.manualSeek;
+          prepareLocalPlayback(c, c.playbackEntry, seek?.target, seek || undefined);
+        }
       }
     }
     const has = !!(c && c.sourceSet);
@@ -491,7 +501,12 @@
       return;
     }
     if (!c.sourceSet) return waitForSeek(c, seek, seek.preparing ? 'preparing_window' : 'source_not_attached');
-    const plan = L.seekPlan(c.win, seek.target, seekDuration(c));
+    if (seek.toEnd && !c.win && c.kind === 'hls' && attachCompletedCopyForSeek(c, seek)) return;
+    if (seek.toEnd && c.attachedFinalFile && finalFileDuration(c) == null) {
+      return waitForSeek(c, seek, 'metadata_not_ready');
+    }
+    const target = seek.toEnd ? endTarget(c) || seek.target : seek.target;
+    const plan = L.seekPlan(c.win, target, seek.toEnd ? target : seekDuration(c));
     if (plan.kind === 'prepare') {
       if (seek.preparing) return waitForSeek(c, seek, 'preparing_window');
       seek.preparing = true;
@@ -557,7 +572,7 @@
     const previous = c.manualSeek;
     if (previous) finishSeek(c, 'ignored', 'superseded');
     clearTimeout(c.seekTimer);c.seekTarget=null;
-    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, toEnd, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : confirmedPosition(c), deadline: Date.now() + SEEK_WAIT_MS };
+    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, toEnd ? t : seekDuration(c)).original, toEnd, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : confirmedPosition(c), deadline: Date.now() + SEEK_WAIT_MS };
     logManualSeek(c, seek, 'issued', 'user_request');
     if (previous?.preparing && !c.sourceSet && c.localEntry && !seekPlaybackFailed(c)) {
       seek.preparing = true;
@@ -742,7 +757,8 @@
     }
     else if (act === 'start') commitSeek(0);
     else if (act === 'end') {
-      if (seekDuration(cur) > 0) commitSeek(seekDuration(cur), true);
+      const end = endTarget(cur);
+      if (end > 0 || cur.attachedFinalFile) commitSeek(end, true);
       else notice('Seeking is unavailable until the duration is known');
     }
     else if (act.volume) { video.volume = Math.max(0, Math.min(1, video.volume + act.volume / 100)); video.muted = false; updateControls(); }
