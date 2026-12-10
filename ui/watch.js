@@ -416,13 +416,19 @@
   function refreshCompletedCopyForSeek(c, seek) {
     if (!c.sourceSet || c.localEntry || c.attachedFinalFile) return false;
     if (attachCompletedCopyForSeek(c, seek)) return true;
-    if (seek.statusUntil !== undefined) return Date.now() < seek.statusUntil;
-    seek.statusUntil = Date.now() + 2000;
+    const now = Date.now();
+    const retainedHlsEnd = seek.toEnd && !c.win && c.kind === 'hls';
+    if (retainedHlsEnd && now >= seek.deadline) return false;
+    if (seek.statusUntil !== undefined && (!retainedHlsEnd || now < seek.statusUntil)) {
+      return now < seek.statusUntil;
+    }
+    const statusUntil = retainedHlsEnd ? Math.min(now + 2000, seek.deadline) : now + 2000;
+    seek.statusUntil = statusUntil;
     const generation = c.sourceGeneration;
     const entryId = c.playbackEntry;
     if (!entryId) return true;
     M.api('GET', '/api/entries/' + encodeURIComponent(entryId)).then(entry => {
-      if (c !== cur || c.manualSeek !== seek || c.sourceGeneration !== generation || Date.now() >= seek.statusUntil) return;
+      if (c !== cur || c.manualSeek !== seek || c.sourceGeneration !== generation || seek.statusUntil !== statusUntil || Date.now() >= statusUntil) return;
       if (entry.id !== entryId || entry.status !== 'complete' || !entry.media_url) return;
       const playback = { entry_id: entry.id, kind: 'file', state: 'cached', ready: true,
         ext: entry.ext, height: entry.actual_height, variant: entry.variant, progress: 1, url_path: entry.media_url };
@@ -450,6 +456,18 @@
     }
   }
 
+  function resetSeekAssignment(seek) {
+    delete seek.assignedAt;
+    delete seek.mediaTarget;
+    delete seek.beforeTime;
+    delete seek.nativeSeeking;
+    delete seek.alreadyThere;
+    delete seek.tolerance;
+    delete seek.statusUntil;
+    seek.waitReason = null;
+    seek.deadline = Date.now() + SEEK_WAIT_MS;
+  }
+
   function attachCompletedCopyForSeek(c, pending, pb = c.status?.playback) {
     if (pb && c.sourceSet && !seekPlaybackFailed(c)
         && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
@@ -460,9 +478,7 @@
       c.playIntent = c.playIntent !== false && (!video.paused || !c.started);
       c.sourceGeneration = (c.sourceGeneration || 0) + 1;
       const rollback = confirmedPosition(c);
-      delete pending.assignedAt;
-      delete pending.statusUntil;
-      pending.deadline = Date.now() + SEEK_WAIT_MS;
+      resetSeekAssignment(pending);
       const provisional = c.resumeFromFallback;
       detachSource(c, pending);
       c.resumeFromFallback = provisional;
@@ -883,7 +899,11 @@
   const prepareClient=Date.now().toString(36)+Math.random().toString(36).slice(2,8);
   let prepareSeq=0;
   async function prepareLocalPlayback(c,entryId,target,keepSeek) {
-    if (keepSeek) keepSeek.ownsWindow = true;
+    if (keepSeek) {
+      resetSeekAssignment(keepSeek);
+      keepSeek.preparing = true;
+      keepSeek.ownsWindow = true;
+    }
     const seq=++prepareSeq;
     const selection=c.sourceGeneration=(c.sourceGeneration||0)+1;
     c.localAttempted=true;c.localEntry=entryId;
