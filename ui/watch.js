@@ -517,8 +517,10 @@
       return;
     }
     if (!c.sourceSet) return waitForSeek(c, seek, seek.preparing ? 'preparing_window' : 'source_not_attached');
-    if (seek.toEnd && !c.win && c.kind === 'hls' && refreshCompletedCopyForSeek(c, seek)) {
-      return waitForSeek(c, seek, 'checking_completed_copy');
+    if (seek.toEnd && !c.win && c.kind === 'hls' && !c.localEntry) {
+      if (refreshCompletedCopyForSeek(c, seek)) return waitForSeek(c, seek, 'checking_completed_copy');
+      expireSeek(c, seek, 'readiness_timeout', 'The end of the stream is not ready to seek yet.');
+      return;
     }
     if (seek.toEnd && !(endTarget(c) > 0)) return waitForSeek(c, seek, 'metadata_not_ready');
     if (seek.toEnd && c.attachedFinalFile && finalFileDuration(c) == null) {
