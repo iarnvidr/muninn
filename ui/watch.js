@@ -439,7 +439,7 @@
   }
 
   function attachCompletedCopyForSeek(c, pending, pb = c.status?.playback) {
-    if (pb && c.sourceSet
+    if (pb && c.sourceSet && !seekPlaybackFailed(c)
         && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
         && pb.entry_id === c.playbackEntry && !['mkv', 'webm'].includes(pb.ext || c.detail?.entries?.find(e => e.id === pb.entry_id)?.ext)
         && L.mediaUrl(pb, M.origin, M.token)) {
@@ -507,7 +507,8 @@
       }, L.SEEK_DEBOUNCE_MS);
       return;
     }
-    const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile);
+    const endOfCompletedWindow = !!c.win?.complete && seekDuration(c) > 0 && plan.original >= seekDuration(c);
+    const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile, endOfCompletedWindow);
     if (readiness.reason) {
       attachCompletedCopyForSeek(c, seek);
       return waitForSeek(c, seek, readiness.reason);
