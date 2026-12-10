@@ -146,6 +146,11 @@ for (const completeFirst of [false, true]) {
       assert.ok(issued);
       assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied' && e.source_instance !== issued.source_instance));
       assert.ok(events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied'));
+      await page.keyboard.press('End');
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.pv-video');
+        return !el.seeking && Math.abs(el.currentTime - el.duration) < 0.1;
+      });
     } catch (error) {
       console.error('Seek fixture state:', JSON.stringify({ events, mediaRequests }));
       throw error;

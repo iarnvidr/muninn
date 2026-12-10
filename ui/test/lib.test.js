@@ -893,9 +893,10 @@ test('manual seek waits for metadata and for the specific target, not just a dur
   const completed = { readyState: 1, duration: 9.9, seekable: {
     length: 2, start: i => [0, 5][i], end: i => [3, 9.89][i],
   } };
-  assert.deepEqual(L.manualSeekReadiness(completed, 10, false, true), { time: 9.89 });
+  assert.deepEqual(L.manualSeekReadiness(completed, 10, false, 9.9), { time: 9.89 });
+  assert.deepEqual(L.manualSeekReadiness(completed, 10, false, 10), { reason: 'target_outside_seekable_ranges' });
   assert.deepEqual(L.manualSeekReadiness(completed, 10), { reason: 'target_outside_seekable_ranges' });
-  assert.deepEqual(L.manualSeekReadiness(completed, 4, false, true), { reason: 'target_outside_seekable_ranges' });
-  assert.deepEqual(L.manualSeekReadiness({ ...completed, duration: 11 }, 11, false, true),
+  assert.deepEqual(L.manualSeekReadiness(completed, 4, false, 9.9), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness({ ...completed, duration: 11 }, 11, false, 11),
     { reason: 'target_outside_seekable_ranges' });
 });

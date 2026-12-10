@@ -81,7 +81,7 @@
   const nowReturn=miniButton('Open full player','fullscreen',()=>returnToPlayer(),true);
   const nowDetail=h('button',{type:'button',class:'mini-detail-toggle',text:'Less','aria-label':'Collapse mini player','aria-expanded':'true',onclick:()=>toggleMiniDetail()});
   const nowStop=miniButton('Stop playback','close',()=>leave());
-  const nowSeek=h('input',{type:'range',class:'mini-seek',min:'0',max:'1',step:'any',value:'0','aria-label':'Seek background video',onchange:()=>commitSeek(Number(nowSeek.value))});
+  const nowSeek=h('input',{type:'range',class:'mini-seek',min:'0',max:'1',step:'any',value:'0','aria-label':'Seek background video',onchange:()=>commitSeek(Number(nowSeek.value), Number(nowSeek.value) === seekDuration(cur))});
   const nowPlaying=h('section',{class:'now-playing',hidden:true,'aria-label':'Background player'},
     h('div',{class:'mini-head'},nowPreview,h('div',{class:'mini-copy'},nowTitle,nowChannel),nowDetail),
     nowSeek,h('div',{class:'mini-bottom'},nowTime,h('div',{class:'mini-controls'},nowToggle,nowPip,nowReturn,nowStop)));
@@ -380,6 +380,8 @@
     const seek = c.manualSeek;
     if (!seek) return;
     c.manualSeek = null;
+    clearTimeout(c.seekTimer);
+    c.seekTarget = null;
     if (outcome === 'applied') { c.unconfirmedSeek = undefined; c.resumeFromFallback = false; c.resumeDone = true; }
     logManualSeek(c, seek, outcome, reason);
     if (message !== undefined) notice(message);
@@ -493,11 +495,10 @@
     if (plan.kind === 'prepare') {
       if (seek.preparing) return waitForSeek(c, seek, 'preparing_window');
       seek.preparing = true;
-      seek.ownsWindow = true;
       c.seekTarget = plan.target; c.buffering = true; c.awaitingFrame = true; updateOverlay();
       waitForSeek(c, seek, 'preparing_window');
       c.seekTimer = setTimeout(() => {
-        if (c === cur && c.manualSeek === seek && L.seekDue(c, cur, plan.target)) {
+        if (c === cur && c.manualSeek === seek && seek.assignedAt === undefined && L.seekDue(c, cur, plan.target)) {
           if (seekPlaybackFailed(c)) {
             finishSeek(c, 'ignored', 'playback_error', 'Cannot seek because playback failed.');
             return;
@@ -507,7 +508,7 @@
       }, L.SEEK_DEBOUNCE_MS);
       return;
     }
-    const endOfCompletedWindow = !!c.win?.complete && seekDuration(c) > 0 && plan.original >= seekDuration(c);
+    const endOfCompletedWindow = seek.toEnd && c.win?.complete ? c.win.until - c.win.offset : null;
     const readiness = L.manualSeekReadiness(video, plan.time, c.attachedFinalFile, endOfCompletedWindow);
     if (readiness.reason) {
       attachCompletedCopyForSeek(c, seek);
@@ -531,6 +532,8 @@
       seek.assignedAt = Date.now();
       c.lastProgressAt = seek.assignedAt;
       video.currentTime = seek.mediaTarget;
+      clearTimeout(c.seekTimer);
+      c.seekTarget = null;
       seek.nativeSeeking = video.seeking;
     } catch (_) {
       Object.assign(c, resume);
@@ -541,13 +544,13 @@
     advanceSeek(c);
   }
 
-  function commitSeek(t) {
+  function commitSeek(t, toEnd = false) {
     const c = cur;
     if (!c) return;
     const previous = c.manualSeek;
     if (previous) finishSeek(c, 'ignored', 'superseded');
     clearTimeout(c.seekTimer);c.seekTarget=null;
-    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : confirmedPosition(c), deadline: Date.now() + SEEK_WAIT_MS };
+    const seek = c.manualSeek = { id: ++seekSequence, target: L.seekPlan(null, t, seekDuration(c)).original, toEnd, ownsWindow: !!previous?.ownsWindow, previousPosition: previous?.ownsWindow ? previous.previousPosition : confirmedPosition(c), deadline: Date.now() + SEEK_WAIT_MS };
     logManualSeek(c, seek, 'issued', 'user_request');
     if (previous?.preparing && !c.sourceSet && c.localEntry && !seekPlaybackFailed(c)) {
       seek.preparing = true;
@@ -707,7 +710,7 @@
   const endDrag = () => { dragging = false; };
   window.addEventListener('pointerup', endDrag);
   ctl.seek.addEventListener('input', () => { setText(ctl.time, `${L.fmtClock(Number(ctl.seek.value))} / ${duration() > 0 ? L.fmtClock(duration()) : '--:--'}`); });
-  ctl.seek.addEventListener('change', () => { commitSeek(Number(ctl.seek.value)); dragging = false; });
+  ctl.seek.addEventListener('change', () => { commitSeek(Number(ctl.seek.value), Number(ctl.seek.value) === seekDuration(cur)); dragging = false; });
   ov.retry.addEventListener('click', () => retry());
   ov.ext.addEventListener('click', () => { if (cur) M.invoke('open_external', { url: 'https://www.youtube.com/watch?v=' + cur.videoId }).catch((e) => M.flash('error', M.errText(e))); });
 
@@ -730,9 +733,9 @@
       if (seekDuration(cur) > 0) commitSeek(seekDuration(cur) * act.percent / 100);
       else notice('Seeking is unavailable until the duration is known');
     }
-    else if (act.start) commitSeek(0);
-    else if (act.end) {
-      if (seekDuration(cur) > 0) commitSeek(seekDuration(cur));
+    else if (act === 'start') commitSeek(0);
+    else if (act === 'end') {
+      if (seekDuration(cur) > 0) commitSeek(seekDuration(cur), true);
       else notice('Seeking is unavailable until the duration is known');
     }
     else if (act.volume) { video.volume = Math.max(0, Math.min(1, video.volume + act.volume / 100)); video.muted = false; updateControls(); }
@@ -850,6 +853,7 @@
   const prepareClient=Date.now().toString(36)+Math.random().toString(36).slice(2,8);
   let prepareSeq=0;
   async function prepareLocalPlayback(c,entryId,target,keepSeek) {
+    if (keepSeek) keepSeek.ownsWindow = true;
     const seq=++prepareSeq;
     const selection=c.sourceGeneration=(c.sourceGeneration||0)+1;
     c.localAttempted=true;c.localEntry=entryId;
