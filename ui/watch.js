@@ -501,7 +501,10 @@
       return;
     }
     if (!c.sourceSet) return waitForSeek(c, seek, seek.preparing ? 'preparing_window' : 'source_not_attached');
-    if (seek.toEnd && !c.win && c.kind === 'hls' && attachCompletedCopyForSeek(c, seek)) return;
+    if (seek.toEnd && !c.win && c.kind === 'hls' && refreshCompletedCopyForSeek(c, seek)) {
+      return waitForSeek(c, seek, 'checking_completed_copy');
+    }
+    if (seek.toEnd && !(endTarget(c) > 0)) return waitForSeek(c, seek, 'metadata_not_ready');
     if (seek.toEnd && c.attachedFinalFile && finalFileDuration(c) == null) {
       return waitForSeek(c, seek, 'metadata_not_ready');
     }
@@ -758,7 +761,7 @@
     else if (act === 'start') commitSeek(0);
     else if (act === 'end') {
       const end = endTarget(cur);
-      if (end > 0 || cur.attachedFinalFile) commitSeek(end, true);
+      if (end > 0 || cur.attachedFinalFile || (cur.kind === 'hls' && !cur.win && cur.playbackEntry)) commitSeek(end, true);
       else notice('Seeking is unavailable until the duration is known');
     }
     else if (act.volume) { video.volume = Math.max(0, Math.min(1, video.volume + act.volume / 100)); video.muted = false; updateControls(); }
@@ -829,7 +832,11 @@
     const err = video.error;
     const code = err ? err.code : 0;
     logPlaybackState(c,'error');
-    if(c.kind==='file' && (code===3||code===4) && !c.localAttempted && c.playbackEntry){prepareLocalPlayback(c,c.playbackEntry);return;}
+    if(c.kind==='file' && (code===3||code===4) && !c.localAttempted && c.playbackEntry){
+      const seek = c.manualSeek;
+      prepareLocalPlayback(c, c.playbackEntry, seek?.target, seek || undefined);
+      return;
+    }
     c.mediaError = c.kind === 'hls' && !c.hlsOk
       ? L.failureView('engine_unsupported')
       : L.failureView('media_error');

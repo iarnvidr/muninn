@@ -159,6 +159,13 @@ jobs:
           while IFS= read -r -d '' log; do
             echo "::group::$(basename "$log") (last 100 lines)"
             tail -n 100 "$log"
+            msg=$(grep -m 5 -E '^error(\[E[0-9]+\])?:|^test .* FAILED$|^test result: FAILED' "$log" | cut -c1-240 || true)
+            if [[ -n "$msg" ]]; then
+              msg=${msg//'%'/'%25'}
+              msg=${msg//$'\r'/'%0D'}
+              msg=${msg//$'\n'/'%0A'}
+              echo "::error::$(basename "$log"): $msg"
+            fi
             echo '::endgroup::'
           done < <(find "$dir" -maxdepth 1 -type f -name '*.log' -print0 | sort -z)
       # Secondary host diagnostics only. The Dagger check remains authoritative;
