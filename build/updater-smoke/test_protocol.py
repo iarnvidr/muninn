@@ -704,28 +704,39 @@ class ClientResumeDiagnostics(unittest.TestCase):
    **self.start['data'],'reason':'no_bytes_timeout'}}
   for suffix,expected in (
       ([], 'resumed'),([self.sample(self.plan.cut)], 'resumed'),([failed_attempt], 'resumed'),
-      ([self.progress], 'progress'),([self.progress,self.verified], 'progress'),
-      ([self.progress,failed_attempt,terminal], 'progress'),
+      ([self.progress], 'progress_early'),([self.progress,self.verified], 'progress_early'),
+      ([self.progress,failed_attempt,terminal], 'progress_early'),
       ([self.complete], 'complete'),([self.ready], 'complete'),
       ([self.progress,self.complete,self.verified,self.ready], 'complete')):
    with self.subTest(suffix=suffix):
     write_jsonl(self.current,[*self.prefix[5:],*suffix])
     self.assertEqual(self.observe(),expected)
 
- def test_attempt2_backoff_preserves_only_the_pre_failure_observation(self):
+ def test_latest_client_sample_splits_at_resumed_body_midpoint(self):
+  cut,size=self.plan.cut,self.plan.size
+  midpoint=cut+(size-cut+1)//2
+  for value,expected in ((cut,'resumed'),(midpoint-1,'progress_early'),
+                         (midpoint,'progress_late'),(size,'progress_late')):
+   with self.subTest(value=value):
+    write_jsonl(self.current,[self.start,self.resume,self.sample(cut),self.sample(value)])
+    self.assertEqual(self.observe(),expected)
+
+ def test_attempt2_backoff_requires_matching_retry(self):
   cut,size=self.plan.cut,self.plan.size
   for samples,value,reason,retain,expected in (
       ([],cut,'no_bytes_timeout',True,'resumed'),
       ([],cut+5,'network_error',True,'resumed'),  # The failed byte count is not a sample.
-      ([self.progress],cut+5,'incomplete_body',True,'progress'),
-      ([self.progress],cut+5,'invalid_content_range',False,'progress'),
-      ([self.progress],size,'network_error',False,'progress'),
+      ([self.progress],cut+5,'incomplete_body',True,'progress_early'),
+      ([self.progress],cut+5,'invalid_content_range',False,'progress_early'),
+      ([self.progress],size,'network_error',False,'progress_early'),
   ):
    with self.subTest(reason=reason,value=value):
     failed,retry=attempt2_retry(self.plan,value,reason,retain)
     write_jsonl(self.previous,[self.start,self.resume,*samples,failed])
-    write_jsonl(self.current,[retry])
+    write_jsonl(self.current,[])
     self.assertEqual(self.observe(),expected)
+    write_jsonl(self.current,[retry])
+    self.assertEqual(self.observe(),'backoff')
 
  def test_attempt2_backoff_requires_a_matching_retry_and_no_later_transfer(self):
   failed,retry=attempt2_retry(self.plan,self.plan.cut+1)
@@ -765,7 +776,7 @@ class ClientResumeDiagnostics(unittest.TestCase):
     write_jsonl(self.current,[self.start,*prelude,self.resume])
     self.assertEqual(self.observe(),'resumed')
     write_jsonl(self.current,[self.start,*prelude,self.resume,self.progress])
-    self.assertEqual(self.observe(),'progress')
+    self.assertEqual(self.observe(),'progress_early')
     write_jsonl(self.current,[self.start,*prelude,self.resume,self.complete])
     self.assertEqual(self.observe(),'complete')
 
@@ -1001,10 +1012,10 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
       (proof, [], 'resume_headers', True, False),
       (proof, prefix, 'resume_headers', True, True),
       (proof, prefix, 'client_resumed', True, False),
-      (proof, [*prefix,*attempt2_retry(plan,plan.cut+1)], 'client_resumed', True, False),
+      (proof, [*prefix,*attempt2_retry(plan,plan.cut+1)], 'client_backoff', True, False),
       (proof, [*prefix,{'event':'updater.download_progress','data':{
         'operation':'download','generation':2,'downloaded':plan.cut+1,'content_length':plan.size}},
-        *attempt2_retry(plan,plan.cut+1)], 'client_progress', True, False),
+        *attempt2_retry(plan,plan.cut+1)], 'client_backoff', True, False),
       (proof, [*prefix,audit[7]], 'client_complete', True, False),
       ({**proof,'completed':True}, prefix, 'server_complete', False, False),
       ({**proof,'resume_checkpoint':'flushed'}, prefix, 'resume_flushed', False, False),
@@ -1071,7 +1082,9 @@ exit 17
       (b'ready_download_deadline_resume_accepted\n','ready_download_deadline_resume_accepted'),
       (b'ready_download_deadline_resume_headers\n','ready_download_deadline_resume_headers'),
       (b'ready_download_deadline_client_resumed\n','ready_download_deadline_client_resumed'),
-      (b'ready_download_deadline_client_progress\n','ready_download_deadline_client_progress'),
+      (b'ready_download_deadline_client_progress_early\n','ready_download_deadline_client_progress_early'),
+      (b'ready_download_deadline_client_progress_late\n','ready_download_deadline_client_progress_late'),
+      (b'ready_download_deadline_client_backoff\n','ready_download_deadline_client_backoff'),
       (b'ready_download_deadline_client_complete\n','ready_download_deadline_client_complete'),
       (b'ready_download_deadline_resume_flushed\n','ready_download_deadline_resume_flushed'),
       (b'ready_download_deadline_server_complete\n','ready_download_deadline_server_complete'),

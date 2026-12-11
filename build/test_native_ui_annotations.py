@@ -19,6 +19,11 @@ MESSAGES = {
     'settings': 'Native UI Settings, sidebar or appearance phase failed.',
     'tab-keyboard': 'Native UI tab setup or keyboard checks failed.',
     'search-install': 'Native UI search fixture installation failed.',
+    'search-publish': 'Native UI search command could not be published.',
+    'search-deadline-command-present': 'Native UI search reply deadline expired; command file was still present.',
+    'search-deadline-command-absent': 'Native UI search reply deadline expired; command file was absent.',
+    'search-reply-io': 'Native UI search reply file could not be checked, read or removed.',
+    'search-reply-decode': 'Native UI search reply file could not be decoded.',
     'search-reply': 'Native UI search fixture did not yield a decoded reply.',
     'search-fixture': 'Native UI search fixture returned an error or failed reply validation.',
     'search-layout-keyboard': 'Native UI search fixture layout or keyboard assertion failed.',
@@ -48,6 +53,26 @@ class DriverMilestones(unittest.TestCase):
         self.assertEqual(set(re.findall(r"\bgroup='([a-z-]+)'", fixture)), groups.keys())
         [restore] = [value for value in values if not isinstance(value, ast.Constant)]
         self.assertEqual(ast.unparse(restore), 'previous_milestone')
+
+    def test_search_file_results_use_fixed_failure_milestones(self):
+        send = next(node for node in self.tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'send')
+        code = compile(ast.Module(body=[send], type_ignores=[]), 'native-ui-driver.py', 'exec')
+        for reply, phase, error in ((b'not-json', 'search-reply-decode', json.JSONDecodeError),
+                                    (None, 'search-deadline-command-present', TimeoutError)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if reply is not None:
+                    (root / 'native0002.res.json').write_bytes(reply)
+                clock = Mock()
+                clock.monotonic.side_effect = [0, 0] if reply is not None else [0, 60]
+                scope = {'D': root, 'seq': 1, 'milestone': 'search-reply', 'json': json, 'time': clock}
+                exec(code, scope)
+                with self.assertRaises(error):
+                    scope['send']({'op': 'eval'}, timeout=60)
+                self.assertEqual(scope['milestone'], phase)
+                self.assertEqual(scope['seq'], 2)
+                clock.sleep.assert_not_called()
 
     def test_post_cookie_phases_start_at_the_intended_boundaries(self):
         main = next(node for node in self.tree.body if isinstance(node, ast.Try))

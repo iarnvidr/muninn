@@ -25,6 +25,11 @@ annotate_failure() {
         settings) message='Native UI Settings, sidebar or appearance phase failed.' ;;
         tab-keyboard) message='Native UI tab setup or keyboard checks failed.' ;;
         search-install) message='Native UI search fixture installation failed.' ;;
+        search-publish) message='Native UI search command could not be published.' ;;
+        search-deadline-command-present) message='Native UI search reply deadline expired; command file was still present.' ;;
+        search-deadline-command-absent) message='Native UI search reply deadline expired; command file was absent.' ;;
+        search-reply-io) message='Native UI search reply file could not be checked, read or removed.' ;;
+        search-reply-decode) message='Native UI search reply file could not be decoded.' ;;
         search-reply) message='Native UI search fixture did not yield a decoded reply.' ;;
         search-fixture) message='Native UI search fixture returned an error or failed reply validation.' ;;
         search-layout-keyboard) message='Native UI search fixture layout or keyboard assertion failed.' ;;

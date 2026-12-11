@@ -341,6 +341,12 @@ def _match_client_resume(entries, plan):
         else:
             return None
         tail = stage
+    if tail == 'download_retrying':
+        # A matched failure/retry pair does not prove backoff is still active.
+        return 'backoff'
+    if observation == 'progress':
+        # Use the last actual progress sample, not the failed attempt byte count.
+        return 'progress_late' if 2 * (downloaded - cut) >= size - cut else 'progress_early'
     return observation
 
 

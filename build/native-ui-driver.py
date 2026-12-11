@@ -13,15 +13,41 @@ def send(cmd, timeout=30):
     seq += 1
     cid = f'native{seq:04d}'; cmd['id'] = cid
     tmp, final = D / (cid+'.tmp'), D / (cid+'.cmd.json')
-    tmp.write_text(json.dumps(cmd)); tmp.replace(final)
+    search_reply = milestone == 'search-reply'
+    try:
+        tmp.write_text(json.dumps(cmd)); tmp.replace(final)
+    except (OSError, ValueError):
+        if search_reply:
+            milestone = 'search-publish'
+        raise
     if seq == 1:  # The first request is the cookie fixture.
         milestone = 'cookie-reply'
     result = D / (cid+'.res.json'); end = time.monotonic()+timeout
     while time.monotonic() < end:
-        if result.exists():
-            raw=result.read_text(); result.unlink()
-            return json.loads(raw)
+        try:
+            if result.exists():
+                raw = result.read_text(); result.unlink()
+                return json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if search_reply:
+                milestone = 'search-reply-decode'
+            raise
+        except OSError:
+            if search_reply:
+                milestone = 'search-reply-io'
+            raise
         time.sleep(.1)
+    if search_reply:
+        # Observe once: command removal does not prove dispatch.
+        try:
+            final.lstat()
+        except FileNotFoundError:
+            milestone = 'search-deadline-command-absent'
+        except OSError:
+            pass
+        else:
+            milestone = 'search-deadline-command-present'
+        raise TimeoutError('native UI search reply deadline expired')
     raise TimeoutError(f'no result for {cmd!r}')
 def ev(js):
     r=send({'op':'evalsync','target':'chrome','js':'return ('+js+');'})
@@ -303,8 +329,12 @@ except Exception as exc:
             pathlib.Path(stage_file).write_text(milestone, encoding='ascii')
         except OSError:
             pass  # A diagnostic write must not mask the original failure.
-    report['status']='failed'; report['error']=str(exc)
-    print('ERROR',str(exc),file=sys.stderr)
+    protocol_failure = milestone in ('search-publish', 'search-reply', 'search-reply-io',
+                                     'search-reply-decode', 'search-deadline-command-absent',
+                                     'search-deadline-command-present')
+    error = 'native UI search file protocol failed' if protocol_failure else str(exc)
+    report['status']='failed'; report['error']=error
+    print('ERROR',error,file=sys.stderr)
 finally:
     out=EVIDENCE/'reports'/'interactions.json'; out.parent.mkdir(parents=True,exist_ok=True)
     out.write_text(json.dumps(report,indent=2,default=str)+'\n')

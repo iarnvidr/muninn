@@ -23,7 +23,9 @@ class _Milestone(Enum):
     READY_DOWNLOAD_DEADLINE_RESUME_ACCEPTED = 'ready_download_deadline_resume_accepted'
     READY_DOWNLOAD_DEADLINE_RESUME_HEADERS = 'ready_download_deadline_resume_headers'
     READY_DOWNLOAD_DEADLINE_CLIENT_RESUMED = 'ready_download_deadline_client_resumed'
-    READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS = 'ready_download_deadline_client_progress'
+    READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_EARLY = 'ready_download_deadline_client_progress_early'
+    READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_LATE = 'ready_download_deadline_client_progress_late'
+    READY_DOWNLOAD_DEADLINE_CLIENT_BACKOFF = 'ready_download_deadline_client_backoff'
     READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE = 'ready_download_deadline_client_complete'
     READY_DOWNLOAD_DEADLINE_RESUME_FLUSHED = 'ready_download_deadline_resume_flushed'
     READY_DOWNLOAD_DEADLINE_SERVER_COMPLETE = 'ready_download_deadline_server_complete'
@@ -197,7 +199,9 @@ def _wait_download_ready(proc,root,plan,home,bundle_id):
             if refined is _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_HEADERS:
                 refined={
                     'resumed': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_RESUMED,
-                    'progress': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS,
+                    'progress_early': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_EARLY,
+                    'progress_late': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_LATE,
+                    'backoff': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_BACKOFF,
                     'complete': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE,
                 }.get(diagnose_client_resume(home,bundle_id,plan),refined)
             if refined is not None:
