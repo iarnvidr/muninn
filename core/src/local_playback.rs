@@ -119,7 +119,8 @@ impl LocalPlaybacks {
         let Some((client, seq)) = request else {
             return Ok(());
         };
-        if self.last_request.get(client).is_some_and(|last| seq < *last) {
+        let latest = self.last_request.get(client);
+        if latest.is_some_and(|last| seq < *last) {
             return Err(Error::bad("superseded by a newer playback request"));
         }
         Ok(())

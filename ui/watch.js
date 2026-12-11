@@ -1403,9 +1403,8 @@
     if (exact?.eofRetryEntry && c.attachedFinalFile && c.playbackEntry === exact.eofRetryEntry) {
       const endpoint = nativeEndpoint(video, RESTORE_EPSILON);
       if (endpoint == null) return;
-      // Retry an unverified EOF as a fresh play if the exact completed copy
-      // ends there. A longer copy still needs to settle at the original edge.
-      if (endpoint <= target && sameEndpoint(endpoint, target, RESTORE_EPSILON)) target = 0;
+      // Range verification allows rounding; the duration must match exactly.
+      if (endpoint === target) target = 0;
     }
     const pos = requestedResumePosition(c, target);
     const completedWindow = c.win?.complete && ownsAttachedWindow(c);
@@ -1798,15 +1797,44 @@
     }, c.pollDelayMs || 700);
   }
 
+  async function completedPlaybackForRetry(c, entryId) {
+    let timer;
+    try {
+      const entry = await Promise.race([
+        M.api('GET', '/api/entries/' + encodeURIComponent(entryId)),
+        new Promise(resolve => { timer = setTimeout(resolve, 2000); }),
+      ]);
+      if (!isCompletedEntry(c, entryId, entry) || entry.streamable === false) return;
+      const playback = filePlayback(entry);
+      if (L.mediaUrl(playback, M.origin, M.token)) return playback;
+    } catch (_) {
+      // A lookup failure must not block the ordinary Watch reopen.
+    } finally { clearTimeout(timer); }
+  }
+
   async function startWatch(c) {
     const selection=c.sourceGeneration||0;
+    const current = () => c === cur && (c.sourceGeneration || 0) === selection;
     const seq = ++prepareSeq;
     try {
       await pendingStops.waitVideo(c.videoId);
-      if(c!==cur||(c.sourceGeneration||0)!==selection)return;
+      if (!current()) return;
+      const eofRetryEntry = c.exactResume?.eofRetryEntry;
+      if (eofRetryEntry) {
+        // Generic Watch may select a higher quality than the copy whose EOF we saw.
+        const playback = await completedPlaybackForRetry(c, eofRetryEntry);
+        if (!current()) return;
+        if (playback) {
+          c.openingWatch = false;
+          c.explicitPlayback = playback;
+          applyStatus(c, { playback });
+          pollKick(c);
+          return;
+        }
+      }
       const commentsRevision = c.commentsRevision;
       const st = await M.api('POST', '/api/watch/' + c.videoId + '?client=' + prepareClient + '&seq=' + seq);
-      if (c !== cur || (c.sourceGeneration||0)!==selection) {
+      if (!current()) {
         if (st.playback?.local) stopLocalPlayback(st.playback.entry_id, st.playback.generation);
         return;
       }
@@ -1820,9 +1848,9 @@
       }
       applyMetadataStatus(c, st, commentsRevision);
       applyStatus(c, { playback: st.playback, completion_policy: st.completion_policy });
-      if ((c.sourceGeneration||0) === selection && needsWatchPoll(c)) pollLoop(c);
+      if (current() && needsWatchPoll(c)) pollLoop(c);
     } catch (e) {
-      if (c !== cur || (c.sourceGeneration||0)!==selection) return;
+      if (!current()) return;
       c.openingWatch = false;
       c.windowOwnershipLost = true;
       c.error = L.failureView('unknown');

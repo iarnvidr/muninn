@@ -446,6 +446,7 @@ for (const [entry, replacementEnd] of [
   [{ ...exactEntry, id: 'abcdefghijk.360' }],
   [exactEntry, 45.25],
   [exactEntry, 45.254],
+  [exactEntry, 45.246],
   [exactEntry, 44],
 ]) {
   test(`unproven retained HLS EOF offers bounded Retry (${entry.id}, ${entry.status}, ${replacementEnd ?? 'no file'})`, async () => {
@@ -496,7 +497,7 @@ for (const [entry, replacementEnd] of [
     assert.equal(replacement.paused, true, 'duration alone does not verify the replacement');
     h.pagehide();
     assert.deepEqual(h.reports(), []);
-    replacement.seekable = range(replacementEnd);
+    replacement.seekable = range(replacementEnd === edge ? 45.246 : replacementEnd);
     replacement.emit('canplay');
     if (replacementEnd < edge) {
       assert.match(h.state.recoveryError.detail, /completed copy.*Retry/);
@@ -532,6 +533,49 @@ for (const [entry, replacementEnd] of [
       assert.deepEqual(h.reports().filter(r => r.ended).map(r => r.position_seconds), [45]);
       assert.equal(h.queueMoves().length, 1, 'only a new EOF can advance');
     }
+  });
+}
+
+for (const exactAvailable of [true, false]) {
+  test(`EOF Retry selects the original completed copy when available (${exactAvailable})`, async () => {
+    const higher = { ...finished, entry_id: 'abcdefghijk.1080', url_path: '/media/abcdefghijk.1080' };
+    let playback = growing, entry = exactEntry;
+    const h = await openGrowing({ entry: () => entry, status: () => ({ playback }) });
+    const old = h.video, edge = 45.25;
+    metadata(old, edge);
+    reachEOF(old);
+    await flush();
+    h.elapse(10_001);
+    assert.equal(h.state.recoveryPosition, edge);
+    playback = higher;
+    if (!exactAvailable) entry = { ...exactEntry, streamable: false };
+
+    h.M.watch.retry();
+    await flush();
+    const replacement = h.video;
+    queue(h);
+    assert.notEqual(replacement, old);
+    const path = exactAvailable ? finishedPath : higher.url_path;
+    assert.equal(replacement.src, ORIGIN + path + '?token=TOKEN');
+    await h.poll();
+    assert.equal(replacement.src, ORIGIN + path + '?token=TOKEN');
+    metadata(replacement, edge);
+    if (exactAvailable) {
+      assert.deepEqual(replacement.assignments, []);
+      assert.equal(replacement.currentTime, 0);
+      assert.equal(h.state.resumeDone, true);
+      assert.equal(replacement.paused, false);
+    } else {
+      assert.deepEqual(replacement.assignments, [edge]);
+      reachEOF(replacement);
+      seeked(replacement);
+      assert.equal(replacement.mediaOperations.includes('play'), false);
+      assert.equal(h.state.resumeDone, false);
+    }
+    reachEOF(old);
+    await flush();
+    assert.deepEqual(h.reports(), []);
+    assert.equal(h.queueMoves().length, 0);
   });
 }
 
