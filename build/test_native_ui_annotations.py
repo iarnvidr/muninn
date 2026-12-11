@@ -250,6 +250,69 @@ async function evalReply(mode) {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'fixture tests completed')
 
+    def test_search_fixture_emits_timer_lag_once_at_threshold(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const cut = 'M.openSearch();observeTimerLag();await settle();';
+assert.ok(source.includes(cut));
+// Replay the first cut after another settle, without mocking the entire search page.
+const fixture = new Function('window', 'document', 'setTimeout', 'performance', 'KeyboardEvent',
+  source.replace(cut, cut + 'observeTimerLag();'));
+
+async function run(excess, reject) {
+  const state = {}, tabs = [1, 2], writes = [];
+  const M = {api() {}, searchState: state, settings: {tab_layout: 'vertical'}, tabs: {active: 1},
+    async setTabLayout(layout) { M.settings.tab_layout = layout; },
+    async activateTab(id) { M.tabs.active = id; },
+    openSearch() {}, // Leave legacy state unchanged to trigger the real local-navigation check.
+    applyAppearance() {}};
+  const rect = {getBoundingClientRect: () => ({left: 0, right: 0, top: 0, bottom: 0, toJSON: () => ({})})};
+  const nodes = tabs.map(id => ({...rect, dataset: {id}, querySelector: () => rect}));
+  const buttons = nodes.map((parentNode, i) => ({parentNode, focus() {},
+    dispatchEvent(event) { if (event.key !== 'Tab') M.tabs.active = tabs[1 - i]; }}));
+  const document = {
+    querySelector: selector => selector === '#app' ? {dataset: {tabsLayout: M.settings.tab_layout}} : rect,
+    querySelectorAll: selector => selector === '#tabstrip .tab' ? nodes : buttons,
+  };
+  const window = {Muninn: M, muninnOpenSettings() {}, __TAURI_INTERNALS__: {invoke(command, payload) {
+    writes.push([command, payload]);
+    return reject && payload.id === 'native0042-search-timer-lag'
+      ? Promise.reject(Error('checkpoint write failed')) : Promise.resolve();
+  }}};
+  let now = 0;
+  const extraWaits = [2500, excess - 2500]; // Cumulative, not one late timer.
+  const setTimeout = (resolve, ms) => queueMicrotask(() => {
+    now += ms + (extraWaits.shift() ?? 0);
+    resolve();
+  });
+  fixture(window, document, setTimeout, {now: () => now},
+    function KeyboardEvent(_, props) { Object.assign(this, props); });
+  const reply = await window.__muninnNativeSearchInteractions(tabs, 'native0042');
+  assert.deepEqual(reply, {
+    searchAssertion: 'local-navigation', error: 'Error: legacy all-types state becomes Videos: undefined',
+  });
+  assert.equal(M.searchState, state);
+  assert.equal(M.settings.tab_layout, 'vertical');
+  assert.deepEqual(writes, [
+    'entered', 'vertical', 'horizontal', 'keyboard',
+    ...(excess === 5000 ? ['timer-lag'] : []), 'restore', 'settled',
+  ].map(phase => ['e2e_result', {id: 'native0042-search-' + phase, value: ''}]));
+}
+(async () => {
+  await run(4999, false);
+  await run(5000, false);
+  await run(5000, true);
+  console.log('fixture tests completed');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '--unhandled-rejections=strict', '-e', script,
+                                 str(BUILD / 'native-search-interactions.js')],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'fixture tests completed')
+
     def test_driver_capture_restores_phase_only_on_success(self):
         capture = next(node for node in self.tree.body
                        if isinstance(node, ast.FunctionDef) and node.name == 'screenshot')

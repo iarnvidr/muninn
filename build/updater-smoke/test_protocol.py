@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audit,
                             diagnose_client_resume, diagnose_transfer_failure, failed_flags, read_transfer,
                             verify_audit, verify_transfer, wait_install_exit)
-from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, TRANSFER_PROOF,
-                             SmokeServer, TransferPlan, atomic_json, send_paced)
+from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, RESUME_HEADERS_MONOTONIC,
+                             TRANSFER_PROOF, SmokeServer, TransferPlan, atomic_json, send_paced)
 
 HERE=pathlib.Path(__file__).resolve().parent
 BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_observed',
@@ -878,12 +878,13 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
   # Exercise the driver helpers without running the native driver entrypoint.
   tree=ast.parse((HERE/'driver.py').read_text())
   names={'_Milestone','_ClientDeadlineProgress','_DownloadPollProgress','bridge','wait_state','_note_download_failure',
-         '_deadline_snapshot_milestone','_wait_download_ready','_ResumeFloor','_classify_resume_floor'}
+         '_deadline_snapshot_milestone','_wait_download_ready','_ResumeFloor','_classify_resume_floor',
+         '_record_failure'}
   declarations=[node for node in tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
                 and node.name in names]
   self.clock=Mock(monotonic=Mock(return_value=0),time_ns=Mock(return_value=1))
   self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,math=math,
-                   RESUME_HEADERS_MONOTONIC='resume_headers_monotonic',
+                   RESUME_HEADERS_MONOTONIC=RESUME_HEADERS_MONOTONIC,
                    shared_monotonic_clock=Mock(return_value=True),
                    ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure,
                    diagnose_client_resume=Mock(side_effect=diagnose_client_resume))
@@ -1072,6 +1073,38 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
    with self.subTest(headers=headers,read_at=read_at):
     label=classify(headers,1000,1190,read_at,plan)
     self.assertEqual(label.value if label else None,expected)
+
+ def test_late_client_progress_records_resume_floor_suffix(self):
+  plan=TransferPlan(100)
+  self.clock.monotonic.side_effect=[1000,1189,1192]  # Start, status poll, after proof read.
+  self.driver['milestone']=self.enum.READY_DOWNLOAD
+  original=RuntimeError('native E2E bridge timed out')
+  def invoke(name,*,deadline,note_failure):
+   if name=='updater_status':
+    note_failure(self.enum.READY_DOWNLOAD_DEADLINE_NO_READY)
+    raise original
+  self.driver['invoke']=invoke
+  proc=Mock(poll=Mock(return_value=None))
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d); home=root/'home'; logs=app_logs(home,BUNDLE_ID)
+   logs.mkdir(parents=True)
+   audit=audit_events(plan)
+   write_jsonl(logs/'muninn.jsonl',[audit[0],audit[6],{'event':'updater.download_progress','data':{
+    'operation':'download','generation':2,'downloaded':75,'content_length':plan.size}}])
+   # The 65s resumed body gives a floor of 1191: after the 1190 deadline but before the read.
+   atomic_json(root/TRANSFER_PROOF,{'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,
+    'completed':False,'rejected':False,'rejection_reason':None,'resume_checkpoint':'headers',
+    RESUME_HEADERS_MONOTONIC:1126})
+   with patch('smoke_protocol.read_transfer',wraps=read_transfer) as read:
+    with self.assertRaises(RuntimeError) as caught:
+     self.driver['_wait_download_ready'](proc,root,plan,home,BUNDLE_ID)
+    read.assert_called_once_with(root)
+   self.assertIs(caught.exception,original)
+   self.driver['_record_failure'](root,self.driver['milestone'],self.driver['deadline_progress'],
+                                  self.driver['resume_floor'])
+   self.assertEqual((root/'.failure-milestone').read_bytes(),
+                    b'ready_download_deadline_client_progress_late client_progress_unknown'
+                    b' resume_floor_after_deadline\n')
 
  def test_deadline_progress_distinguishes_offset_from_a_recent_increase(self):
   for samples, expected in (
