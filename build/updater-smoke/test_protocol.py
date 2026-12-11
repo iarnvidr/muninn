@@ -198,7 +198,7 @@ class PacingClock:
 
 
 class PacingProtocol(unittest.TestCase):
- def send(self, clock, data, rate, *, read_cost=0, write_cost=0, flush_costs=()):
+ def send(self, clock, data, rate, *, read_cost=0, write_cost=0, flush_costs=(), headers_cost=0):
   archive=io.BytesIO(data)
   writes=[]
   flush_costs=iter(flush_costs)
@@ -210,26 +210,35 @@ class PacingProtocol(unittest.TestCase):
    clock.now+=write_cost
    return len(chunk)
   def flush(): clock.now+=next(flush_costs,0)
+  started=clock.monotonic()
+  clock.now+=headers_cost
   with patch('throttle_server.time',clock):
-   send_paced(SimpleNamespace(read=read),SimpleNamespace(write=write,flush=flush),len(data),rate)
+   send_paced(SimpleNamespace(read=read),SimpleNamespace(write=write,flush=flush),
+              len(data),rate,started=started)
   return writes
 
  def test_service_cost_is_charged_and_first_and_final_writes_are_paced(self):
-  writes=self.send(PacingClock(),b'abcde',8,
+  data=b'a'*16+b'b'*16+b'c'*5
+  writes=self.send(PacingClock(),data,8,
                    read_cost=.0625,write_cost=.03125,flush_costs=(.015625,)*3)
-  self.assertEqual(writes,[(.25,b'ab'),(.5,b'cd'),(.625,b'e')])
+  self.assertEqual(writes,[(2,b'a'*16),(4,b'b'*16),(4.625,b'c'*5)])
 
  def test_oversleep_recovers_on_nominal_schedule_without_bursting(self):
-  # Nominal releases are .25, .5, .75; the second write hits the cap floor.
-  writes=self.send(PacingClock(oversleeps=(.1875,)),b'x'*112_500,150_000)
-  self.assertEqual([at for at,_ in writes],[.4375,.5625,.75])
+  writes=self.send(PacingClock(oversleeps=(1.5,)),b'x'*900_000,150_000)
+  self.assertEqual([at for at,_ in writes],[3.5,4.5,6])
 
- def test_repeated_oversleep_at_cap_costs_one_delay_per_half_second(self):
-  # Four seconds of bytes: 16 quarter-second waits cost .5s in oversleep;
-  # eight half-second waits cost .25s with the same delay per wakeup.
-  writes=self.send(PacingClock(oversleeps=(.03125,)*16),b'x'*1_200_000,MAX_RATE)
-  self.assertEqual(writes[-1][0],4.25)
-  self.assertEqual(len(writes),8)
+ def test_capped_wakeup_budget_and_header_work(self):
+  data=b'x'*1_237_500
+  for cost,expected in ((.25,[2,4,4.125]),(2.5,[2.5,4.5,4.625])):
+   with self.subTest(cost=cost):
+    writes=self.send(PacingClock(),data,MAX_RATE,headers_cost=cost)
+    self.assertEqual([at for at,_ in writes],expected)
+  costs=(.03125,)*10
+  with patch('throttle_server.paced_chunk_size',return_value=150_000):
+   old=self.send(PacingClock(oversleeps=costs),data,MAX_RATE)
+  new=self.send(PacingClock(oversleeps=costs),data,MAX_RATE)
+  self.assertEqual((len(old),len(new)),(9,3))
+  self.assertAlmostEqual(old[-1][0]-new[-1][0],6*.03125)
 
  def test_short_first_write_at_cap_charges_only_its_bytes(self):
   clock=PacingClock(); clock.now=10
@@ -238,22 +247,22 @@ class PacingProtocol(unittest.TestCase):
 
  def test_stalled_release_at_cap_including_short_tail(self):
   # Both the full chunk and the short tail must wait from the prior flush.
-  writes=self.send(PacingClock(),b'x'*337_500,MAX_RATE,flush_costs=(1,.25))
+  writes=self.send(PacingClock(),b'x'*1_237_500,MAX_RATE,flush_costs=(1,.25))
   self.assertEqual([(at,len(chunk)) for at,chunk in writes],
-                   [(.5,150_000),(2,150_000),(2.375,37_500)])
+                   [(2,600_000),(5,600_000),(5.375,37_500)])
 
  def test_resume_starts_a_fresh_schedule_without_retry_credit(self):
   clock=PacingClock()
   plan=TransferPlan(1040)
   initial=self.send(clock,b'x'*plan.cut,plan.rate)
-  self.assertEqual((initial[0][0],initial[-1][0]),(.25,65))
+  self.assertEqual((initial[0][0],initial[-1][0]),(2,65))
   clock.now+=100
   resumed=self.send(clock,b'x'*(plan.size-plan.cut),plan.rate)
-  self.assertEqual((resumed[0][0],resumed[-1][0]),(165.25,230))
+  self.assertEqual((resumed[0][0],resumed[-1][0]),(167,230))
 
 
  def test_resumed_midpoint_reuses_first_crossing_release(self):
-  for rate,size in ((MAX_RATE,400000),(20000,21000)):
+  for rate,size in ((MAX_RATE,1_600_000),(20_000,170_000)):
    with self.subTest(rate=rate):
     def run(observe):
      clock=PacingClock(); out=io.BytesIO(); observed=[]
@@ -261,7 +270,7 @@ class PacingProtocol(unittest.TestCase):
       self.assertEqual((released,sent),(clock.monotonic(),out.tell()))
       observed.append(sent)
      with patch('throttle_server.time',clock):
-      send_paced(io.BytesIO(bytes(size)),out,size,rate,on_midpoint=note if observe else None)
+      send_paced(io.BytesIO(bytes(size)),out,size,rate,started=clock.monotonic(),on_midpoint=note if observe else None)
      return clock.monotonic(),len(out.getvalue()),observed
     end,written,_=run(False)
     mid=(size+1)//2; chunk=paced_chunk_size(rate)
@@ -1244,10 +1253,10 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
 
  def test_midpoint_floor_uses_the_cap_and_a_real_first_crossing(self):
   classify=self.driver['_classify_resume_midpoint']; plan=TransferPlan(604181)
-  for sample,expected in (([1189.75,454181],'resume_midpoint_cap_after_deadline'),
-                          ([1189.50,454181],None),([1189.25,454181],None),
-                          ([1189.75,454182],None),([1189.75,455342],None),
-                          ([1193,454181],None),([float('nan'),454181],None),(None,None)):
+  for sample,expected in (([1189.75,460105],'resume_midpoint_cap_after_deadline'),
+                          ([1189.50,460105],None),([1189.25,460105],None),
+                          ([1189.75,460106],None),([1189.75,469400],None),
+                          ([1193,460105],None),([float('nan'),460105],None),(None,None)):
    with self.subTest(sample=sample):
     label=classify(sample,1124,1190,1192,plan)
     self.assertEqual(label.value if label else None,expected)

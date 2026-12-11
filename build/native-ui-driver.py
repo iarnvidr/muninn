@@ -8,6 +8,17 @@ report = {'status': 'running', 'results': [], 'screenshots': {}, 'synthetic_tabs
 EVIDENCE = pathlib.Path(os.environ.get('NATIVE_UI_EVIDENCE_DIR', '/tmp/muninn-debug-ui-evidence'))
 SHOTDIR = EVIDENCE / 'screenshots'
 SHOTDIR.mkdir(parents=True, exist_ok=True)
+
+# Emission order on the happy path. Cleanup can also follow an early failure.
+SEARCH_BODY_CHECKPOINTS = (
+    'entered', 'vertical', 'horizontal', 'keyboard', 'settings', 'legacy-open',
+    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale', 'offline',
+    'tabs', 'reopen', 'submitted', 'complete',
+)
+SEARCH_CLEANUP_CHECKPOINTS = ('cleanup', 'restore', 'restored', 'settled')
+search_deadline_prefix = ''
+
+
 def search_checkpoint_seen(cid, phase):
     try:
         info = (D / f'{cid}-search-{phase}.res.json').lstat()
@@ -16,8 +27,33 @@ def search_checkpoint_seen(cid, phase):
         return False
 
 
+def search_deadline_observation(cid, final, result):
+    # Diagnostic only, after polling ends: neither read nor accept a late reply.
+    try:
+        prefix = 'reply:' if stat.S_ISREG(result.lstat().st_mode) else ''
+    except OSError:
+        prefix = ''
+    # Command removal does not prove parse or dispatch.
+    try:
+        final.lstat()
+    except FileNotFoundError:
+        for phase in reversed(SEARCH_BODY_CHECKPOINTS + SEARCH_CLEANUP_CHECKPOINTS):
+            if search_checkpoint_seen(cid, phase):
+                if phase in SEARCH_CLEANUP_CHECKPOINTS and search_checkpoint_seen(cid, 'complete'):
+                    prefix += 'body:'
+                if phase == 'settled' and search_checkpoint_seen(cid, 'restored'):
+                    prefix += 'restored:'
+                if search_checkpoint_seen(cid, 'timer-lag'):
+                    prefix += 'lag:'
+                return prefix, 'search-deadline-fixture-' + phase
+        return prefix, 'search-deadline-command-absent'
+    except OSError:
+        return prefix, 'search-deadline-command-unknown'
+    return prefix, 'search-deadline-command-present'
+
+
 def send(cmd, timeout=30):
-    global seq, milestone
+    global seq, milestone, search_deadline_prefix
     seq += 1
     cid = f'native{seq:04d}'; cmd['id'] = cid
     tmp, final = D / (cid+'.tmp'), D / (cid+'.cmd.json')
@@ -58,27 +94,7 @@ def send(cmd, timeout=30):
                 milestone = 'search-reply-io'
             raise
     if search_reply:
-        # Observe once: command removal does not prove dispatch.
-        try:
-            final.lstat()
-        except FileNotFoundError:
-            milestone = 'search-deadline-command-absent'
-            if search_checkpoint_seen(cid, 'settled'):
-                milestone = 'search-deadline-fixture-settled'
-            elif search_checkpoint_seen(cid, 'restore'):
-                milestone = 'search-deadline-fixture-restore'
-            elif search_checkpoint_seen(cid, 'keyboard'):
-                milestone = 'search-deadline-fixture-keyboard'
-            elif search_checkpoint_seen(cid, 'horizontal'):
-                milestone = 'search-deadline-fixture-horizontal'
-            elif search_checkpoint_seen(cid, 'vertical'):
-                milestone = 'search-deadline-fixture-vertical'
-            elif search_checkpoint_seen(cid, 'entered'):
-                milestone = 'search-deadline-fixture-entered'
-        except OSError:
-            milestone = 'search-deadline-command-unknown'
-        else:
-            milestone = 'search-deadline-command-present'
+        search_deadline_prefix, milestone = search_deadline_observation(cid, final, result)
         raise TimeoutError('native UI search reply deadline expired')
     raise TimeoutError(f'no result for {cmd!r}')
 def ev(js):
@@ -358,8 +374,7 @@ except Exception as exc:
     stage_file = os.environ.get('MUNINN_NATIVE_UI_STAGE_FILE')
     if stage_file:
         try:
-            prefix = ('lag:' if milestone.startswith('search-deadline-fixture-') and
-                      search_checkpoint_seen(f'native{seq:04d}', 'timer-lag') else '')
+            prefix = search_deadline_prefix if milestone.startswith('search-deadline-') else ''
             pathlib.Path(stage_file).write_text(prefix + milestone, encoding='ascii')
         except OSError:
             pass  # A diagnostic write must not mask the original failure.

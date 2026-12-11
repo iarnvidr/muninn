@@ -107,12 +107,6 @@ class SmokeServer(http.server.HTTPServer):
         atomic_json(self.root / TRANSFER_PROOF, proof)
 
     def record_resume_checkpoint(self, stage, *, headers_at=None, midpoint=None):
-        if stage == 'headers' and midpoint is None and shared_monotonic_clock():
-            # This checkpoint runs just after end_headers(), before the body.
-            try:
-                headers_at = time.monotonic()
-            except (OSError, RuntimeError):
-                pass
         try:
             self.record(resume_checkpoint=stage, headers_at=headers_at, midpoint=midpoint)
         except OSError:
@@ -257,14 +251,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # The initial 200 promises the whole archive but closes at the cut.
                 self.send_header('Content-Length', str(plan.size - start))
                 self.end_headers()
+                # The proof write can overlap the first paced wait.
+                started = time.monotonic()
                 on_midpoint = None
                 if resumed:
-                    headers_at = server.record_resume_checkpoint('headers')
+                    headers_at = server.record_resume_checkpoint(
+                        'headers', headers_at=started if shared_monotonic_clock() else None)
                     if headers_at is not None:
                         def on_midpoint(released, sent):
                             server.record_resume_checkpoint('headers', headers_at=headers_at,
                                                             midpoint=(released, start + sent))
-                send_paced(archive, self.wfile, stop - start, plan.rate, on_midpoint=on_midpoint)
+                send_paced(archive, self.wfile, stop - start, plan.rate,
+                           started=started, on_midpoint=on_midpoint)
                 if resumed:
                     server.record_resume_checkpoint('flushed')
                 io_reason = 'archive_read_failed'  # Closing the input file.
@@ -280,17 +278,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def paced_chunk_size(rate):
-    # At the cap, wakeup delays can't be recovered. Halve the number of
-    # full-chunk wakeups without changing the byte rate or the release floor.
-    quantum = 0.5 if rate == MAX_RATE else 0.25
-    return max(1, int(rate * quantum))
+    # Fewer wakeups and flushes while retaining the per-release byte budget.
+    return max(1, int(rate * 2))
 
 
-def send_paced(archive, output, remaining, rate, *, on_midpoint=None):
+def send_paced(archive, output, remaining, rate, *, started, on_midpoint=None):
     chunk_size = paced_chunk_size(rate)
     body_size = remaining
-    # Start a fresh schedule for each response; retry time earns no credit.
-    due = released = time.monotonic()
+    # Each response starts at its own headers; retry time earns no credit.
+    due = released = started
     while remaining:
         try:
             chunk = archive.read(min(remaining, chunk_size))

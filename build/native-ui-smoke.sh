@@ -4,21 +4,47 @@ set -euo pipefail
 stage=wrapper
 annotate_failure() {
   [[ "$1" != 0 ]] || return 0
-  local message milestone= timing= stage_file
+  local message milestone= timing= body= restored= reply= stage_file
   case "$stage" in
     bundle) message='Debug bundle preparation or verification failed.' ;;
     media) message='Native media fixture preparation or validation failed.' ;;
     driver)
-      # Accept only a short, complete ASCII token at EOF, not a NUL or length limit.
+      # Accept only a complete ASCII token at EOF, not a NUL or length limit.
+      # The longest allowed token is reply:body:restored:lag:search-deadline-fixture-settled (55 bytes).
       stage_file="$scratch/driver-stage"
       if [[ -f "$stage_file" ]] &&
-         LC_ALL=C IFS= read -r -d '' -n 39 milestone 2>/dev/null < "$stage_file"; then
+         LC_ALL=C IFS= read -r -d '' -n 56 milestone 2>/dev/null < "$stage_file"; then
         milestone=
       fi
       shopt -u nocasematch  # The private token must match exactly.
-      if [[ "$milestone" == lag:search-deadline-fixture-* ]]; then
+      # Strip observations only in the order emitted by the driver. Require
+      # each prefix to accompany the appropriate allowlisted deadline stage.
+      if [[ "$milestone" == reply:* ]]; then
+        reply=' A regular reply file was observed after polling ended; it was not read or accepted.'
+        milestone=${milestone#reply:}
+      fi
+      if [[ "$milestone" == body:* ]]; then
+        body=' Successful Search body completion was also observed.'
+        milestone=${milestone#body:}
+      fi
+      if [[ "$milestone" == restored:* ]]; then
+        restored=' The persisted layout restore setter also completed.'
+        milestone=${milestone#restored:}
+      fi
+      if [[ "$milestone" == lag:* ]]; then
         timing=' Substantial cumulative settle-timer lag was observed.'
         milestone=${milestone#lag:}
+      fi
+      if [[ ( -n "$reply" && "$milestone" != search-deadline-* ) ||
+            ( -n "$restored" && "$milestone" != search-deadline-fixture-settled ) ||
+            ( -n "$timing" && "$milestone" != search-deadline-fixture-* ) ]]; then
+        milestone=
+      fi
+      if [[ -n "$body" ]]; then
+        case "$milestone" in
+          search-deadline-fixture-cleanup|search-deadline-fixture-restore|search-deadline-fixture-restored|search-deadline-fixture-settled) ;;
+          *) milestone= ;;
+        esac
       fi
       case "$milestone" in
         cookie-write) message='First cookie fixture bridge request could not be written.' ;;
@@ -34,8 +60,23 @@ annotate_failure() {
         search-deadline-command-absent) message='Native UI search reply deadline expired; command file was absent.' ;;
         search-deadline-command-unknown) message='Native UI search reply deadline expired; command file status could not be checked.' ;;
         search-deadline-fixture-entered) message='Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.' ;;
-        search-deadline-fixture-settled) message='Native UI search reply deadline expired; fixture settlement was observed.' ;;
+        search-deadline-fixture-settings) message='Native UI search reply deadline expired; the first Settings transition returned.' ;;
+        search-deadline-fixture-legacy-open) message='Native UI search reply deadline expired; legacy Search returned from opening.' ;;
+        search-deadline-fixture-legacy-ready) message='Native UI search reply deadline expired; the legacy Search wait and normalization check completed.' ;;
+        search-deadline-fixture-fresh-open) message='Native UI search reply deadline expired; fresh Search returned from opening.' ;;
+        search-deadline-fixture-local) message='Native UI search reply deadline expired; fresh Search startup checks completed.' ;;
+        search-deadline-fixture-online) message='Native UI search reply deadline expired; local checks completed and the online phase was entered.' ;;
+        search-deadline-fixture-narrow) message='Native UI search reply deadline expired; online navigation checks completed and the narrow-layout phase was entered.' ;;
+        search-deadline-fixture-stale) message='Native UI search reply deadline expired; narrow-layout checks completed and the stale-response phase was entered.' ;;
+        search-deadline-fixture-offline) message='Native UI search reply deadline expired; stale-response and cache checks completed and the offline phase was entered.' ;;
+        search-deadline-fixture-tabs) message='Native UI search reply deadline expired; offline checks completed and the tab-result phase was entered.' ;;
+        search-deadline-fixture-reopen) message='Native UI search reply deadline expired; tab-result checks completed and the Search reopen phase was entered.' ;;
+        search-deadline-fixture-submitted) message='Native UI search reply deadline expired; the final form submission call returned.' ;;
+        search-deadline-fixture-complete) message='Native UI search reply deadline expired; successful Search body completion was observed.' ;;
+        search-deadline-fixture-cleanup) message='Native UI search reply deadline expired; fixture cleanup entry was observed.' ;;
         search-deadline-fixture-restore) message='Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-restored) message='Native UI search reply deadline expired; the persisted layout restore setter completed.' ;;
+        search-deadline-fixture-settled) message='Native UI search reply deadline expired; fixture settlement was observed (success or failure).' ;;
         search-deadline-fixture-keyboard) message='Native UI search reply deadline expired; completion of the tab-layout and tab-keyboard checks was observed, but fixture settlement was not observed.' ;;
         search-deadline-fixture-horizontal) message='Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.' ;;
         search-deadline-fixture-vertical) message='Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.' ;;
@@ -54,7 +95,10 @@ annotate_failure() {
         *) message='Native UI driver failed without a recognized milestone.'; milestone= ;;
       esac
       if [[ "$milestone" == search-deadline-fixture-* ]]; then
-        message+="${timing:- Settle-timer lag is unknown.}"
+        message+="$body$restored${timing:- Settle-timer lag is unknown.}"
+      fi
+      if [[ "$milestone" == search-deadline-* ]]; then
+        message+="$reply"
       fi
       ;;
     system-events) message='System Events key attempt failed.' ;;

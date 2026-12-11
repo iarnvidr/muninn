@@ -18,16 +18,15 @@
       setTimeout(()=>{
         elapsedWaitMs+=performance.now()-started;
         completedWaits++;
+        // Sample completed waits even if the next wait never returns. This does
+        // not measure the outstanding wait or identify the cause of the excess.
+        if(!lagReported && elapsedWaitMs-completedWaits*waitMs>=5000) {
+          lagReported=true;
+          checkpoint('timer-lag');
+        }
         resolve();
       },waitMs);
     });
-    const observeTimerLag=()=>{
-      // Report once, at a fixed cut. Excess time is not a scheduler diagnosis.
-      if(!lagReported && elapsedWaitMs-completedWaits*waitMs>=5000) {
-        lagReported=true;
-        checkpoint('timer-lag');
-      }
-    };
     const rows=(band=1)=>[...document.querySelectorAll('[data-band="'+band+'"].search-columns .search-result')];
     const choose=(key,value)=>document.querySelector('[data-filter="'+key+'"] [data-value="'+value+'"]').click();
     const key=value=>{const event=new KeyboardEvent('keydown',{key:value,bubbles:true,cancelable:true});document.activeElement.dispatchEvent(event);return event;};
@@ -86,18 +85,20 @@
       }
       checkpoint('keyboard');
       group='local-navigation';
-      window.muninnOpenSettings();
+      window.muninnOpenSettings();checkpoint('settings');
       M.settings.offline_mode=false;M.offline=false;
       M.searchState={query:'Fixture',scope:'all',saved:'all',onlineType:'all'};
-      M.openSearch();observeTimerLag();await settle();
+      M.openSearch();checkpoint('legacy-open');await settle();
       check('legacy all-types state becomes Videos',M.searchState.onlineType==='videos');
+      checkpoint('legacy-ready');
       window.muninnOpenSettings();calls.length=0;
       M.searchState={query:'Fixture',scope:'all',saved:'all'};
-      M.openSearch();await settle();
+      M.openSearch();checkpoint('fresh-open');await settle();
       check('fresh search defaults to Videos only',M.searchState.onlineType==='videos'&&document.querySelectorAll('[data-band="0"].search-columns .search-column').length===1);
       check('search focuses input',document.activeElement?.id==='universal-query');
       check('local search reads all local sources',calls.length===4,calls);
       check('local typing never launches remote search',actions.length===0&&onlineCalls.length===0,{actions,onlineCalls});
+      checkpoint('local');
       group='layout-keyboard';
       check('filters are visible side buttons without dropdowns',!document.querySelector('.search-page select')&&document.querySelectorAll('.search-filters [aria-pressed]').length===10);
       const online=document.querySelector('[aria-label="Online results"]'),local=document.querySelector('[aria-label="Local results"]'),rail=document.querySelector('.search-filters');
@@ -123,10 +124,12 @@
       await query('no-local-result');check('no-results explanation is actionable',local.textContent.includes('No local matches'));
       check('no-results does not launch online search',actions.length===1);
       choose('scope','all');choose('saved','all');await query('Fixture');
+      checkpoint('online');
       group='online-navigation';
       document.querySelector('#universal-query').focus();document.querySelector('.search-query').requestSubmit();await settle();
       check('Enter fetches Videos only',onlineCalls.length===1&&onlineCalls[0].category==='videos',onlineCalls);
       check('online results rendered without opening a browser tab',rows(0).length===2&&rows(0).every(n=>n.dataset.searchKind==='videos')&&actions.length===1,actions);
+      check('first online result receives focus after Enter',document.activeElement.dataset.band==='0'&&document.activeElement.dataset.column==='0'&&document.activeElement.dataset.row==='1');
       group='layout-keyboard';
       assertLayout('populated');
       group='online-navigation';
@@ -135,7 +138,7 @@
       key('Escape');key('ArrowUp');check('Up from query enters online results',document.activeElement.dataset.band==='0');
       key('Escape');key('ArrowDown');check('Down from query enters local results even with online matches',document.activeElement.dataset.band==='1');
       key('Escape');key('ArrowUp');
-      check('first online result receives focus after Enter',document.activeElement.dataset.band==='0'&&document.activeElement.dataset.column==='0'&&document.activeElement.dataset.row==='1');
+      check('Up from query focuses the first online result',document.activeElement.dataset.band==='0'&&document.activeElement.dataset.column==='0'&&document.activeElement.dataset.row==='1');
       key('ArrowRight');check('Right selects empty Live without fetching and focuses its heading',M.searchState.onlineType==='live'&&document.activeElement.dataset.row==='0'&&onlineCalls.length===1&&rows(0).length===0);
       key('h');check('h returns to cached Videos without fetching',M.searchState.onlineType==='videos'&&rows(0).length===2&&onlineCalls.length===1);
       key('ArrowDown');key('j');check('Down moves inside Videos',document.activeElement.dataset.row==='2');
@@ -154,13 +157,16 @@
       choose('onlineType','videos');rows(0)[0].focus();key('ArrowDown');key('ArrowDown');
       check('Down walks from online results to local band',document.activeElement.dataset.band==='1');
       key('ArrowUp');check('Up returns to online results',document.activeElement.dataset.band==='0');
+      checkpoint('narrow');
       group='layout-keyboard';
       const shell=document.querySelector('.search-page'),oldWidth=shell.style.maxWidth;
-      shell.style.maxWidth='560px';await settle();assertLayout('narrow');
-      rows(0)[0].focus();key('l');key('j');check('narrow keyboard type switch enters cached Live result',M.searchState.onlineType==='live'&&!!document.activeElement.closest('.search-result')&&onlineCalls.length===3);
-      choose('onlineType','videos');
-      shell.style.maxWidth=oldWidth;await settle();
-      observeTimerLag();
+      try {
+        shell.style.maxWidth='560px';await settle();assertLayout('narrow');
+        rows(0)[0].focus();key('l');key('j');check('narrow keyboard type switch enters cached Live result',M.searchState.onlineType==='live'&&!!document.activeElement.closest('.search-result')&&onlineCalls.length===3);
+        choose('onlineType','videos');
+      } finally { shell.style.maxWidth=oldWidth; }
+      await settle();
+      checkpoint('stale');
       group='stale-cache';
       key('Escape');await query('slow');document.querySelector('.search-query').requestSubmit();await settle();
       await query('fast');document.querySelector('.search-query').requestSubmit();await settle();
@@ -174,27 +180,51 @@
       choose('onlineType','live');check('background category result remains cached for its query',rows(0).length===2&&rows(0).every(n=>n.dataset.searchKind==='live')&&onlineCalls.length===6);
       choose('onlineType','videos');
       await query('typed but not submitted');check('editing hides stale online results without fetching',rows(0).length===0&&onlineCalls.length===6);
+      checkpoint('offline');
       group='offline';
-      M.settings.offline_mode=true;await query('offline');check('offline search blocks live request',document.querySelector('#search-youtube').disabled);
-      document.querySelector('.search-query').requestSubmit();await settle();check('offline Enter does not fetch',onlineCalls.length===6);
-      observeTimerLag();
+      await query('offline');
+      // The settings poll replaces M.settings. Scope the synthetic flag to
+      // the synchronous draw and submit, rather than holding it over a wait.
+      const settings=M.settings, previousOffline=settings.offline_mode;
+      try {
+        settings.offline_mode=true;
+        choose('scope','all'); // Real filter handler redraws synchronously.
+        check('offline search blocks live request',document.querySelector('#search-youtube').disabled);
+        document.querySelector('.search-query').requestSubmit();
+      } finally { settings.offline_mode=previousOffline; }
+      await settle();check('offline Enter does not fetch',onlineCalls.length===6);
+      checkpoint('tabs');
       group='tabs';
-      M.settings.offline_mode=false;choose('scope','tabs');await query('');
-      const tabRow=rows().find(n=>Number(n.dataset.id)===tabs[0]);check('open tab is searchable',!!tabRow);
-      tabRow.click();await settle();check('tab result activates existing native tab',M.tabs.active===tabs[0],M.tabs.active);
+      choose('scope','tabs');await query('');
+      // The keyboard loop leaves tabs[0] active. Click the other tab's result
+      // so this assertion cannot pass by leaving selection unchanged.
+      const tabRow=rows().find(n=>Number(n.dataset.id)===tabs[1]);check('open tab is searchable',!!tabRow);
+      check('tab result starts inactive',M.tabs.active!==tabs[1],M.tabs.active);
+      tabRow.click();await settle();check('tab result activates existing native tab',M.tabs.active===tabs[1]&&M.page===null,M.tabs.active);
+      checkpoint('reopen');
       window.muninnOpenSettings();const count=M.tabs.list.length;window.muninnFocusAddress();await settle();
       check('Cmd+L hook opens search from Settings without a new tab',M.page==='search'&&document.activeElement.id==='universal-query'&&M.tabs.list.length===count);
-      choose('scope','all');await query('Fixture');document.querySelector('.search-query').requestSubmit();await settle();
+      group='online-navigation';
+      choose('scope','all');await query('Fixture');document.querySelector('.search-query').requestSubmit();checkpoint('submitted');await settle();
+      const finalCall=onlineCalls.at(-1), finalRows=rows(0);
+      check('reopened Search renders online results for capture',onlineCalls.length===7&&finalCall?.query==='Fixture'&&finalCall.category==='videos'&&finalRows.length===2&&finalRows.every(n=>n.dataset.searchKind==='videos'),onlineCalls);
+      checkpoint('complete');
       return {passed:true,results};
     } catch (error) {
       // Only check()'s own throw is structured. Cleanup can still override it.
       if(!assertionError || error!==assertionError) throw error;
       return {searchAssertion:group,error:String(error)};
     } finally {
-      M.api=original.api;M.newTab=original.newTab;M.openVideo=original.openVideo;M.openChannel=original.openChannel;
-      M.searchState=original.state;M.settings=original.settings;M.offline=original.offline;M.applyAppearance();
-      checkpoint('restore'); // May follow an early fixture failure.
-      await M.setTabLayout(original.settings.tab_layout||'horizontal');
+      checkpoint('cleanup'); // May follow an early fixture failure.
+      try {
+        M.api=original.api;M.newTab=original.newTab;M.openVideo=original.openVideo;M.openChannel=original.openChannel;
+        M.searchState=original.state;M.settings=original.settings;M.offline=original.offline;M.applyAppearance();
+      } finally {
+        // Still attempt persisted layout restoration if applying appearance throws.
+        checkpoint('restore');
+        await M.setTabLayout(original.settings.tab_layout||'horizontal');
+        checkpoint('restored');
+      }
     }
   }
   root.__muninnNativeSearchInteractions=async function(tabs, checkpointId) {

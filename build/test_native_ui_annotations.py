@@ -25,8 +25,23 @@ MESSAGES = {
     'search-deadline-command-absent': 'Native UI search reply deadline expired; command file was absent.',
     'search-deadline-command-unknown': 'Native UI search reply deadline expired; command file status could not be checked.',
     'search-deadline-fixture-entered': 'Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.',
-    'search-deadline-fixture-settled': 'Native UI search reply deadline expired; fixture settlement was observed.',
+    'search-deadline-fixture-settings': 'Native UI search reply deadline expired; the first Settings transition returned.',
+    'search-deadline-fixture-legacy-open': 'Native UI search reply deadline expired; legacy Search returned from opening.',
+    'search-deadline-fixture-legacy-ready': 'Native UI search reply deadline expired; the legacy Search wait and normalization check completed.',
+    'search-deadline-fixture-fresh-open': 'Native UI search reply deadline expired; fresh Search returned from opening.',
+    'search-deadline-fixture-local': 'Native UI search reply deadline expired; fresh Search startup checks completed.',
+    'search-deadline-fixture-online': 'Native UI search reply deadline expired; local checks completed and the online phase was entered.',
+    'search-deadline-fixture-narrow': 'Native UI search reply deadline expired; online navigation checks completed and the narrow-layout phase was entered.',
+    'search-deadline-fixture-stale': 'Native UI search reply deadline expired; narrow-layout checks completed and the stale-response phase was entered.',
+    'search-deadline-fixture-offline': 'Native UI search reply deadline expired; stale-response and cache checks completed and the offline phase was entered.',
+    'search-deadline-fixture-tabs': 'Native UI search reply deadline expired; offline checks completed and the tab-result phase was entered.',
+    'search-deadline-fixture-reopen': 'Native UI search reply deadline expired; tab-result checks completed and the Search reopen phase was entered.',
+    'search-deadline-fixture-submitted': 'Native UI search reply deadline expired; the final form submission call returned.',
+    'search-deadline-fixture-complete': 'Native UI search reply deadline expired; successful Search body completion was observed.',
+    'search-deadline-fixture-cleanup': 'Native UI search reply deadline expired; fixture cleanup entry was observed.',
     'search-deadline-fixture-restore': 'Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.',
+    'search-deadline-fixture-restored': 'Native UI search reply deadline expired; the persisted layout restore setter completed.',
+    'search-deadline-fixture-settled': 'Native UI search reply deadline expired; fixture settlement was observed (success or failure).',
     'search-deadline-fixture-keyboard': 'Native UI search reply deadline expired; completion of the tab-layout and tab-keyboard checks was observed, but fixture settlement was not observed.',
     'search-deadline-fixture-horizontal': 'Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.',
     'search-deadline-fixture-vertical': 'Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.',
@@ -45,6 +60,21 @@ MESSAGES = {
 }
 FALLBACK = 'Native UI driver failed without a recognized milestone.'
 
+BODY_PHASES = (
+    'entered', 'vertical', 'horizontal', 'keyboard', 'settings', 'legacy-open',
+    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale', 'offline',
+    'tabs', 'reopen', 'submitted', 'complete',
+)
+CLEANUP_PHASES = ('cleanup', 'restore', 'restored', 'settled')
+PHASES = BODY_PHASES + CLEANUP_PHASES
+FIXTURE_DEADLINE = 'search-deadline-fixture-'
+COMMAND_DEADLINE = 'search-deadline-command-'
+BODY = ' Successful Search body completion was also observed.'
+RESTORED = ' The persisted layout restore setter also completed.'
+LAG = ' Substantial cumulative settle-timer lag was observed.'
+UNKNOWN_LAG = ' Settle-timer lag is unknown.'
+LATE_REPLY = ' A regular reply file was observed after polling ended; it was not read or accepted.'
+
 
 class DriverMilestones(unittest.TestCase):
     def setUp(self):
@@ -56,62 +86,149 @@ class DriverMilestones(unittest.TestCase):
         literals = [value.value for value in values if isinstance(value, ast.Constant)]
         scope = self.search_scope()
         groups = scope['SEARCH_ASSERTION_MILESTONES']
-        self.assertCountEqual(literals + list(groups.values()) + [scope['classify_search_reply'](None)[0]], MESSAGES)
+        [deadline] = [node for node in self.tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == 'search_deadline_observation']
+        command_stages = [node.value for node in ast.walk(deadline) if isinstance(node, ast.Constant)
+                          and isinstance(node.value, str) and node.value.startswith(COMMAND_DEADLINE)]
+        protocol = self.protocol_scope()
+        phases = protocol['SEARCH_BODY_CHECKPOINTS'] + protocol['SEARCH_CLEANUP_CHECKPOINTS']
+        self.assertEqual(phases, PHASES)
+        self.assertCountEqual(literals + list(groups.values()) + [scope['classify_search_reply'](None)[0]]
+                              + command_stages + [FIXTURE_DEADLINE + phase for phase in phases], MESSAGES)
         fixture = (BUILD / 'native-search-interactions.js').read_text()
         self.assertEqual(set(re.findall(r"\bgroup='([a-z-]+)'", fixture)), groups.keys())
         [restore] = [value for value in values if not isinstance(value, ast.Constant)]
         self.assertEqual(ast.unparse(restore), 'previous_milestone')
 
+    def protocol_scope(self, **context):
+        definitions = [node for node in self.tree.body
+                       if (isinstance(node, ast.FunctionDef)
+                           and node.name in ('send', 'search_checkpoint_seen', 'search_deadline_observation'))
+                       or (isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) in (
+                           'SEARCH_BODY_CHECKPOINTS', 'SEARCH_CLEANUP_CHECKPOINTS', 'search_deadline_prefix'))]
+        scope = {'seq': 1, 'milestone': 'search-reply', 'json': json, 'stat': stat, **context}
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), 'native-ui-driver.py', 'exec'), scope)
+        return scope
+
     def test_search_file_results_use_fixed_failure_milestones(self):
-        functions = [node for node in self.tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in ('send', 'search_checkpoint_seen')]
-        code = compile(ast.Module(body=functions, type_ignores=[]), 'native-ui-driver.py', 'exec')
-        for reply, checkpoint, phase, error in (
-                (b'not-json', None, 'search-reply-decode', json.JSONDecodeError),
-                (b'[]', None, 'search-reply-decode', RecursionError),
-                (None, None, 'search-deadline-command-present', TimeoutError),
-                (None, 'invalid', 'search-deadline-command-absent', TimeoutError),
-                (None, 'entered', 'search-deadline-fixture-entered', TimeoutError),
-                (None, 'restore', 'search-deadline-fixture-restore', TimeoutError),
-                (None, 'keyboard', 'search-deadline-fixture-keyboard', TimeoutError),
-                (None, 'horizontal', 'search-deadline-fixture-horizontal', TimeoutError),
-                (None, 'vertical', 'search-deadline-fixture-vertical', TimeoutError),
-                (None, 'settled', 'search-deadline-fixture-settled', TimeoutError)):
-            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+        for reply, error in ((b'not-json', json.JSONDecodeError), (b'[]', RecursionError)):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 result = root / 'native0002.res.json'
-                if reply is not None:
-                    result.write_bytes(reply)
+                result.write_bytes(reply)
                 clock = Mock()
-                def finish_poll(_):
-                    (root / 'native0002.cmd.json').unlink()
-                    phases = ('entered', 'vertical', 'horizontal', 'keyboard', 'restore', 'settled')
-                    if checkpoint == 'invalid':
-                        other = root / 'native0001-search-settled.res.json'
-                        other.touch()
-                        (root / 'native0002-search-restore.res.json').symlink_to(other)
-                        (root / 'native0002-search-keyboard.res.json').write_bytes(b'not empty')
-                    else:
-                        for observed in phases[:phases.index(checkpoint) + 1]:
-                            (root / f'native0002-search-{observed}.res.json').touch()
-                    result.write_text('{"passed": true}')  # Too late to pass.
-                clock.sleep.side_effect = finish_poll
-                clock.monotonic.side_effect = [0, 0, 60] if checkpoint else [0, 0 if reply else 60]
-                scope = {'D': root, 'seq': 1, 'milestone': 'search-reply', 'json': json,
-                         'stat': stat, 'time': clock}
-                exec(code, scope)
-                # Different Python builds can reject deep nesting differently.
-                # Test the driver's handling of the decoder exception directly.
+                clock.monotonic.side_effect = [0, 0]
+                scope = self.protocol_scope(D=root, time=clock)
+                # Decoder recursion limits differ across Python builds.
                 loads = Mock(side_effect=RecursionError('decoder recursion limit')) if error is RecursionError else json.loads
                 with patch.object(json, 'loads', loads), self.assertRaises(error):
                     scope['send']({'op': 'eval', 'js': 'return searchCheckpointId;'}, timeout=60)
-                self.assertEqual(scope['milestone'], phase)
+                self.assertEqual(scope['milestone'], 'search-reply-decode')
                 self.assertEqual(scope['seq'], 2)
-                if checkpoint:
-                    clock.sleep.assert_called_once_with(.1)
-                    self.assertTrue(result.is_file())
-                else:
-                    clock.sleep.assert_not_called()
+                self.assertEqual(scope['search_deadline_prefix'], '')
+                self.assertFalse(result.exists())
+                clock.sleep.assert_not_called()
+
+    def test_in_time_reply_does_not_depend_on_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root / 'native0002.res.json'
+            clock = Mock()
+            clock.monotonic.side_effect = [0, 0, 59.9]
+
+            def publish_reply(_):
+                (root / 'native0002.cmd.json').unlink()
+                result.write_text('{"passed": true}')
+
+            clock.sleep.side_effect = publish_reply
+            scope = self.protocol_scope(D=root, time=clock)
+            scope['search_deadline_observation'] = Mock(side_effect=AssertionError('unexpected deadline sample'))
+            reply = scope['send']({'op': 'eval', 'js': 'return searchCheckpointId;'}, timeout=60)
+            self.assertEqual(reply, {'passed': True})
+            self.assertEqual(scope['milestone'], 'search-reply')
+            self.assertFalse(result.exists())
+            clock.sleep.assert_called_once_with(.1)
+
+    def test_deadline_uses_highest_command_scoped_phase_and_rejects_late_reply(self):
+        for phase in PHASES:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = root / 'native0002.res.json'
+                clock = Mock()
+
+                def finish_poll(_):
+                    (root / 'native0002.cmd.json').unlink()
+                    for observed in PHASES[:PHASES.index(phase) + 1]:
+                        (root / f'native0002-search-{observed}.res.json').touch()
+                    (root / 'native0002-search-timer-lag.res.json').touch()
+                    result.write_text('{"passed": true}')  # Too late to pass.
+
+                clock.sleep.side_effect = finish_poll
+                clock.monotonic.side_effect = [0, 0, 60]
+                scope = self.protocol_scope(D=root, time=clock)
+                with patch.object(Path, 'read_text', side_effect=AssertionError('late reply read')), self.assertRaises(TimeoutError):
+                    scope['send']({'op': 'eval', 'js': 'return searchCheckpointId;'}, timeout=60)
+                self.assertEqual(scope['milestone'], FIXTURE_DEADLINE + phase)
+                self.assertEqual(scope['search_deadline_prefix'],
+                                 'reply:' + ('body:' if phase in CLEANUP_PHASES else '')
+                                 + ('restored:' if phase == 'settled' else '') + 'lag:')
+                self.assertEqual(scope['seq'], 2)
+                clock.sleep.assert_called_once_with(.1)
+                self.assertEqual(result.read_text(), '{"passed": true}')
+
+    def test_deadline_observations_do_not_imply_other_phases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cid = 'native0002'
+            final = root / f'{cid}.cmd.json'
+            result = root / f'{cid}.res.json'
+            scope = self.protocol_scope(D=root)
+            observe = scope['search_deadline_observation']
+            other = root / 'native0001-search-settled.res.json'
+            other.touch()
+            (root / f'{cid}-search-restored.res.json').symlink_to(other)
+            (root / f'{cid}-search-restore.res.json').mkdir()
+            (root / f'{cid}-search-complete.res.json').write_bytes(b'not empty')
+            (root / f'{cid}-search-timer-lag.res.json').symlink_to(other)
+            result.symlink_to(other)
+            final.touch()
+            self.assertEqual(observe(cid, final, result), ('', COMMAND_DEADLINE + 'present'))
+            final.unlink()
+            self.assertEqual(observe(cid, final, result), ('', COMMAND_DEADLINE + 'absent'))
+            (root / f'{cid}-search-cleanup.res.json').touch()
+            self.assertEqual(observe(cid, final, result), ('', FIXTURE_DEADLINE + 'cleanup'))
+            (root / f'{cid}-search-settled.res.json').touch()
+            self.assertEqual(observe(cid, final, result), ('', FIXTURE_DEADLINE + 'settled'))
+            result.unlink()
+            result.mkdir()
+            self.assertEqual(observe(cid, final, result), ('', FIXTURE_DEADLINE + 'settled'))
+            result.rmdir()
+            result.touch()  # A regular file is an observation, not decoded success.
+            self.assertEqual(observe(cid, final, result), ('reply:', FIXTURE_DEADLINE + 'settled'))
+            (root / f'{cid}-search-restored.res.json').unlink()
+            (root / f'{cid}-search-restored.res.json').touch()
+            self.assertEqual(observe(cid, final, result), ('reply:restored:', FIXTURE_DEADLINE + 'settled'))
+            with patch.object(Path, 'lstat', side_effect=PermissionError):
+                self.assertEqual(observe(cid, final, result), ('', COMMAND_DEADLINE + 'unknown'))
+
+    def test_fixture_has_fixed_markers_at_the_intended_boundaries(self):
+        fixture = (BUILD / 'native-search-interactions.js').read_text()
+        interior = PHASES[3:-1]
+        self.assertEqual(re.findall(r"checkpoint\('([a-z-]+)'\)", fixture),
+                         ['timer-lag', *interior, 'entered', 'settled'])
+        self.assertIn("for(const layout of ['vertical','horizontal'])", fixture)
+        self.assertIn('await M.setTabLayout(layout);\n        checkpoint(layout);', fixture)
+        self.assertIn("window.muninnOpenSettings();checkpoint('settings');", fixture)
+        for phase in ('legacy-open', 'fresh-open'):
+            self.assertIn(f"M.openSearch();checkpoint('{phase}');await settle();", fixture)
+        self.assertIn("check('legacy all-types state becomes Videos',M.searchState.onlineType==='videos');\n"
+                      "      checkpoint('legacy-ready');", fixture)
+        self.assertIn("requestSubmit();checkpoint('submitted');await settle();", fixture)
+        self.assertRegex(fixture, r"check\('reopened Search renders online results for capture'.*\n"
+                         r"      checkpoint\('complete'\);\n      return \{passed:true,results\};")
+        self.assertIn("await M.setTabLayout(original.settings.tab_layout||'horizontal');\n"
+                      "        checkpoint('restored');", fixture)
+        self.assertIn("finally { checkpoint('settled'); }", fixture)
 
     def test_post_cookie_phases_start_at_the_intended_boundaries(self):
         main = next(node for node in self.tree.body if isinstance(node, ast.Try))
@@ -203,12 +320,22 @@ const detail = 'Error: vertical preference applied: {"layout":"horizontal"}';
 async function evalReply(mode) {
   const api = () => {}, state = {}, settings = {tab_layout: 'horizontal'};
   const layouts = [];
-  const M = {api, searchState: state, settings, applyAppearance() {},
+  let beginRestore, endRestore;
+  const restoring = new Promise(resolve => { beginRestore = resolve; });
+  const resumeRestore = new Promise(resolve => { endRestore = resolve; });
+  const M = {api, searchState: state, settings,
+    applyAppearance() { if (mode === 'appearance') throw Error('appearance failed'); },
     async setTabLayout(layout) {
       layouts.push(layout);
       if (mode === 'runtime' && layout === 'vertical') throw Error(detail.slice(7));
       if (mode === 'undefined' && layout === 'vertical') throw undefined;
-      if (mode === 'cleanup' && layout === 'horizontal') throw Error('cleanup failed');
+      if (layout === 'horizontal') {
+        assert.equal(M.api, api); // Use the real settings API for restoration.
+        assert.equal(M.searchState, state);
+        assert.deepEqual(M.settings, settings);
+        if (mode === 'cleanup') throw Error('cleanup failed');
+        if (mode === 'pending') { beginRestore(); await resumeRestore; }
+      }
     }};
   const rect = {getBoundingClientRect: () => ({})};
   const document = {querySelector: selector => selector === '#app' ? {dataset: {tabsLayout: 'horizontal'}} : rect,
@@ -218,17 +345,26 @@ async function evalReply(mode) {
     assert.equal(command, 'e2e_result');
     markers.push(payload);
     if (mode === 'runtime') return Promise.reject(Error('checkpoint write failed'));
+    if (mode === 'sync-ipc') throw Error('checkpoint invocation failed');
     return new Promise(() => {}); // The fixture must not await checkpoints.
   }}};
   new Function('window', 'document', 'setTimeout', fs.readFileSync(process.argv[1], 'utf8'))(
     window, document, resolve => resolve());
-  let reply;
-  try { reply = await window.__muninnNativeSearchInteractions([], "native0042"); }
-  catch (error) { reply = {error: String(error)}; } // Debug eval bridge behavior.
+  const running = window.__muninnNativeSearchInteractions([], 'native0042')
+    .catch(error => ({error: String(error)})); // Debug eval bridge behavior.
+  if (mode === 'pending') {
+    await Promise.race([restoring, running.then(() => assert.fail('restore was not awaited'))]);
+    assert.deepEqual(markers.slice(-2).map(marker => marker.id),
+      ['native0042-search-cleanup', 'native0042-search-restore']);
+    endRestore();
+  }
+  const reply = await running;
   assert.deepEqual(markers, [
     {id: 'native0042-search-entered', value: ''},
     ...(['runtime', 'undefined'].includes(mode) ? [] : [{id: 'native0042-search-vertical', value: ''}]),
+    {id: 'native0042-search-cleanup', value: ''},
     {id: 'native0042-search-restore', value: ''},
+    ...(mode === 'cleanup' ? [] : [{id: 'native0042-search-restored', value: ''}]),
     {id: 'native0042-search-settled', value: ''},
   ]);
   assert.deepEqual(layouts, ['vertical', 'horizontal']);
@@ -238,14 +374,18 @@ async function evalReply(mode) {
   return reply;
 }
 (async () => {
-  assert.deepEqual(await evalReply('check'), {searchAssertion: 'layout-keyboard', error: detail});
+  for (const mode of ['check', 'pending', 'sync-ipc']) {
+    assert.deepEqual(await evalReply(mode), {searchAssertion: 'layout-keyboard', error: detail});
+  }
   assert.deepEqual(await evalReply('runtime'), {error: detail});
   assert.deepEqual(await evalReply('undefined'), {error: 'undefined'});
   assert.deepEqual(await evalReply('cleanup'), {error: 'Error: cleanup failed'});
+  assert.deepEqual(await evalReply('appearance'), {error: 'Error: appearance failed'});
   console.log('fixture tests completed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-        result = subprocess.run(['node', '-e', script, str(BUILD / 'native-search-interactions.js')],
+        result = subprocess.run(['node', '--unhandled-rejections=strict', '-e', script,
+                                 str(BUILD / 'native-search-interactions.js')],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), 'fixture tests completed')
@@ -254,15 +394,13 @@ async function evalReply(mode) {
         script = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const source = fs.readFileSync(process.argv[1], 'utf8');
-const cut = 'M.openSearch();observeTimerLag();await settle();';
-assert.ok(source.includes(cut));
-// Replay the first cut after another settle, without mocking the entire search page.
 const fixture = new Function('window', 'document', 'setTimeout', 'performance', 'KeyboardEvent',
-  source.replace(cut, cut + 'observeTimerLag();'));
+  fs.readFileSync(process.argv[1], 'utf8'));
 
 async function run(excess, reject) {
   const state = {}, tabs = [1, 2], writes = [];
+  let firstSearchWait, notifyWait;
+  const waitScheduled = new Promise(resolve => { notifyWait = resolve; });
   const M = {api() {}, searchState: state, settings: {tab_layout: 'vertical'}, tabs: {active: 1},
     async setTabLayout(layout) { M.settings.tab_layout = layout; },
     async activateTab(id) { M.tabs.active = id; },
@@ -283,27 +421,106 @@ async function run(excess, reject) {
   }}};
   let now = 0;
   const extraWaits = [2500, excess - 2500]; // Cumulative, not one late timer.
-  const setTimeout = (resolve, ms) => queueMicrotask(() => {
-    now += ms + (extraWaits.shift() ?? 0);
-    resolve();
-  });
+  const setTimeout = (resolve, ms) => {
+    const finish = () => { now += ms + (extraWaits.shift() ?? 0); resolve(); };
+    if (writes.at(-1)?.[1].id === 'native0042-search-legacy-open') {
+      firstSearchWait = finish;
+      notifyWait();
+    } else queueMicrotask(finish);
+  };
   fixture(window, document, setTimeout, {now: () => now},
     function KeyboardEvent(_, props) { Object.assign(this, props); });
-  const reply = await window.__muninnNativeSearchInteractions(tabs, 'native0042');
+  const running = window.__muninnNativeSearchInteractions(tabs, 'native0042');
+  await Promise.race([waitScheduled, running.then(() => assert.fail('legacy wait was not awaited'))]);
+  assert.deepEqual(writes.slice(-3).map(([, payload]) => payload.id),
+    ['keyboard', 'settings', 'legacy-open'].map(phase => 'native0042-search-' + phase));
+  firstSearchWait();
+  const reply = await running;
   assert.deepEqual(reply, {
     searchAssertion: 'local-navigation', error: 'Error: legacy all-types state becomes Videos: undefined',
   });
   assert.equal(M.searchState, state);
   assert.equal(M.settings.tab_layout, 'vertical');
   assert.deepEqual(writes, [
-    'entered', 'vertical', 'horizontal', 'keyboard',
-    ...(excess === 5000 ? ['timer-lag'] : []), 'restore', 'settled',
+    'entered', 'vertical', ...(excess === 5000 ? ['timer-lag'] : []),
+    'horizontal', 'keyboard', 'settings', 'legacy-open', 'cleanup', 'restore', 'restored', 'settled',
   ].map(phase => ['e2e_result', {id: 'native0042-search-' + phase, value: ''}]));
 }
 (async () => {
   await run(4999, false);
   await run(5000, false);
   await run(5000, true);
+  console.log('fixture tests completed');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '--unhandled-rejections=strict', '-e', script,
+                                 str(BUILD / 'native-search-interactions.js')],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'fixture tests completed')
+
+    def test_search_tail_requires_offline_guard_tab_switch_and_screenshot_results(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const start = source.indexOf("      checkpoint('offline');");
+const end = source.indexOf('      return {passed:true,results};', start);
+assert.ok(start >= 0 && end > start);
+// Run the fixture's actual final phases with only the shell/DOM boundaries mocked.
+const tail = Object.getPrototypeOf(async () => {}).constructor('ctx', `
+  const {M, window, document, tabs, checkpoint, choose, query, settle, check, rows, onlineCalls}=ctx;
+  let group;
+  ${source.slice(start, end)}
+`);
+async function run(mode, failure, expected) {
+  const phases = [], tabs = [1, 2], onlineCalls = Array(6).fill(null);
+  const M = {settings: {offline_mode: false}, page: 'search', tabs: {active: 1, list: tabs}};
+  let field = '', disabled = false, reopened = false, polled = false;
+  const hit = {dataset: {id: '2'}, click() {
+    if (mode !== 'ignored-click') { M.tabs.active = 2; M.page = null; }
+  }};
+  const form = {requestSubmit() {
+    if (!reopened) {
+      assert.equal(M.settings.offline_mode, true);
+      if (mode === 'offline-fetch') onlineCalls.push({query: field, category: 'videos'});
+    } else if (mode !== 'empty-capture') onlineCalls.push({query: field, category: 'videos'});
+  }};
+  const ctx = {M, tabs, onlineCalls, checkpoint: phase => phases.push(phase),
+    choose() { disabled = M.settings.offline_mode; },
+    async query(value) {
+      field = value;
+      if (value === 'offline') {
+        // A live settings response during the query wait replaces the object.
+        M.settings = {offline_mode: false};
+        polled = true;
+      }
+    },
+    async settle() { assert.equal(M.settings.offline_mode, false); },
+    check: (name, value) => assert.ok(value, name),
+    rows: band => band === 0
+      ? (mode === 'empty-capture' ? [] : Array(2).fill({dataset: {searchKind: 'videos'}}))
+      : [hit],
+    document: {
+      activeElement: {id: 'universal-query'},
+      querySelector: selector => selector === '#search-youtube' ? {disabled} : form,
+    },
+    window: {
+      muninnOpenSettings() { M.page = 'settings'; },
+      muninnFocusAddress() { M.page = 'search'; reopened = true; },
+    },
+  };
+  if (failure) await assert.rejects(tail(ctx), failure);
+  else await tail(ctx);
+  assert.ok(polled);
+  assert.equal(M.settings.offline_mode, false);
+  assert.deepEqual(phases, expected);
+}
+(async () => {
+  await run('ok', null, ['offline', 'tabs', 'reopen', 'submitted', 'complete']);
+  await run('offline-fetch', /offline Enter does not fetch/, ['offline']);
+  await run('ignored-click', /tab result activates existing native tab/, ['offline', 'tabs']);
+  await run('empty-capture', /renders online results for capture/, ['offline', 'tabs', 'reopen', 'submitted']);
   console.log('fixture tests completed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -369,16 +586,43 @@ if [[ "$5" == closed ]]; then exec 1>&-; fi
     def test_exact_messages_for_all_driver_phases(self):
         for phase, message in MESSAGES.items():
             with self.subTest(phase=phase):
-                if phase.startswith('search-deadline-fixture-'):
-                    self.assert_exit(phase.encode(), (17, 0, 0), 17, message + ' Settle-timer lag is unknown.')
-                    self.assert_exit(('lag:' + phase).encode(), (17, 0, 0), 17,
-                                     message + ' Substantial cumulative settle-timer lag was observed.')
+                if phase.startswith(FIXTURE_DEADLINE):
+                    self.assert_exit(phase.encode(), (17, 0, 0), 17, message + UNKNOWN_LAG)
+                    self.assert_exit(('lag:' + phase).encode(), (17, 0, 0), 17, message + LAG)
+                    self.assert_exit(('reply:lag:' + phase).encode(), (17, 0, 0), 17, message + LAG + LATE_REPLY)
                 else:
                     self.assert_exit(phase.encode(), (17, 0, 0), 17, message)
+                    if phase.startswith(COMMAND_DEADLINE):
+                        self.assert_exit(('reply:' + phase).encode(), (17, 0, 0), 17, message + LATE_REPLY)
 
-    def test_timer_lag_prefix_requires_exact_fixture_deadline_marker(self):
-        for marker in (b'lag:search-reply-io', b'lag:search-deadline-fixture-other',
-                       b'lag:search-deadline-fixture-horizontal\0private'):
+    def test_cleanup_can_report_body_and_reply_independently(self):
+        for cleanup in CLEANUP_PHASES:
+            phase = FIXTURE_DEADLINE + cleanup
+            for prefix, suffix in (('body:', BODY + UNKNOWN_LAG), ('reply:', UNKNOWN_LAG + LATE_REPLY),
+                                   ('reply:body:lag:', BODY + LAG + LATE_REPLY)):
+                with self.subTest(phase=phase, prefix=prefix):
+                    self.assert_exit((prefix + phase).encode(), (17, 0, 0), 17, MESSAGES[phase] + suffix)
+
+    def test_settlement_can_also_report_successful_layout_restore(self):
+        phase = FIXTURE_DEADLINE + 'settled'
+        self.assert_exit(('restored:' + phase).encode(), (17, 0, 0), 17,
+                         MESSAGES[phase] + RESTORED + UNKNOWN_LAG)
+        longest = ('reply:body:restored:lag:' + phase).encode()
+        self.assert_exit(longest, (17, 0, 0), 17, MESSAGES[phase] + BODY + RESTORED + LAG + LATE_REPLY)
+        for suffix in (b'\0', b'x', b'\n::error::private'):
+            self.assert_exit(longest + suffix, (17, 0, 0), 17, FALLBACK)
+
+    def test_observation_prefixes_require_exact_deadline_markers(self):
+        for marker in (b'lag:search-reply-io', b'reply:search-reply-decode', b'lag:search-deadline-command-present',
+                       b'lag:search-deadline-fixture-other', b'lag:search-deadline-fixture-horizontal\0private',
+                       b'body:search-deadline-fixture-complete', b'body:search-deadline-command-absent',
+                       b'lag:reply:search-deadline-fixture-settled', b'REPLY:search-deadline-fixture-settled',
+                       b'restored:search-deadline-fixture-restored', b'restored:search-deadline-command-absent',
+                       b'restored:body:search-deadline-fixture-settled',
+                       b'reply:reply:search-deadline-fixture-settled',
+                       b'reply:body:lag:search-deadline-fixture-restored\0',
+                       b'reply:body:lag:search-deadline-fixture-restoredx',
+                       b'reply:body:lag:search-deadline-fixture-restored\n::error::private'):
             with self.subTest(marker=marker):
                 self.assert_exit(marker, (17, 0, 0), 17, FALLBACK)
 
