@@ -63,7 +63,7 @@ class NativeDriverContracts(unittest.TestCase):
         fixture = (ROOT / 'build/native-player-interactions.js').read_text()
         script = '''
 const vm = require('node:vm');
-const context = {Muninn:{api(){},watch:{}}, atob:x=>Buffer.from(x,'base64').toString('binary'),
+const context = {Muninn:{api(){},watch:{},L:{},settings:{}}, atob:x=>Buffer.from(x,'base64').toString('binary'),
   Uint8Array, URL:{}, Blob:class {constructor(){throw Error('media payload decoded');}}};
 context.window=context;
 vm.runInNewContext(FIXTURE,context);
