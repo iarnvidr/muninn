@@ -153,6 +153,14 @@ jobs:
             fi
             printf '::%s file=.github/workflows/check.yml::Dagger %s diagnostic exit=%s%s (not the gate)\n' \
               "$level" "$check" "$code" "$detail"
+            if [[ "$check" == lint && "$code" != 0 ]]; then
+              # Emit only rustfmt's validated repository-relative paths and line numbers.
+              LC_ALL=C sed -nE 's#^Diff in (/cache/worktree/)?((core|crates|src-tauri)/[A-Za-z0-9_./-]+\.rs):([0-9]+):$#\2 \4#p' "$log" \
+                | head -n 15 | while read -r file line; do
+                    [[ "$file" != *..* ]] || continue
+                    printf '::warning file=%s,line=%s::rustfmt reports a formatting difference\n' "$file" "$line"
+                  done
+            fi
           done
           exit 0
       # Export small per-crate logs first. Full Cargo-cache copies can stall.

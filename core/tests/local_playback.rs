@@ -447,7 +447,8 @@ fn a_delayed_watch_open_cannot_replace_a_newer_prepare_for_another_entry() {
         .core
         .watch_open_for(VIDEO, false, Some(("page", 1)))
         .unwrap_err();
-    assert!(error.to_string().contains("superseded by a newer playback request"));
+    let message = error.to_string();
+    assert!(message.contains("superseded by a newer playback request"));
     let active = f.core.local_playback_status(&other).unwrap();
     assert_eq!(active["job_id"], newer["job_id"]);
     assert_eq!(active["generation"], newer["generation"]);

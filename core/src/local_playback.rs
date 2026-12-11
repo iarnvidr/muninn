@@ -110,7 +110,7 @@ pub struct LocalPlaybacks {
     jobs: Vec<Arc<LocalPlayback>>,
     next_job: u64,
     next_generation: u64,
-    /// Newest prepare request seen per entry: (client session token, its sequence number).
+    /// Newest prepare request sequence seen for each client session token.
     last_request: std::collections::HashMap<String, u64>,
 }
 
