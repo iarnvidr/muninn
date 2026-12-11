@@ -1,12 +1,80 @@
 #!/usr/bin/env bash
 # Hosted macOS WKWebView interaction smoke; requires a DEBUG .app bundle.
 set -euo pipefail
+stage=wrapper
+annotate_failure() {
+  [[ "$1" != 0 ]] || return 0
+  local message milestone= timing= stage_file
+  case "$stage" in
+    bundle) message='Debug bundle preparation or verification failed.' ;;
+    media) message='Native media fixture preparation or validation failed.' ;;
+    driver)
+      # Accept only a short, complete ASCII token at EOF, not a NUL or length limit.
+      stage_file="$scratch/driver-stage"
+      if [[ -f "$stage_file" ]] &&
+         LC_ALL=C IFS= read -r -d '' -n 39 milestone 2>/dev/null < "$stage_file"; then
+        milestone=
+      fi
+      shopt -u nocasematch  # The private token must match exactly.
+      if [[ "$milestone" == lag:search-deadline-fixture-* ]]; then
+        timing=' Substantial cumulative settle-timer lag was observed.'
+        milestone=${milestone#lag:}
+      fi
+      case "$milestone" in
+        cookie-write) message='First cookie fixture bridge request could not be written.' ;;
+        cookie-reply) message='First cookie fixture bridge reply handling failed.' ;;
+        cookie-fixture) message='First cookie fixture assertion failed.' ;;
+        feed-graph) message='Native UI feed graph fixture phase failed.' ;;
+        feed-controls) message='Native UI feed controls phase failed.' ;;
+        settings) message='Native UI Settings, sidebar or appearance phase failed.' ;;
+        tab-keyboard) message='Native UI tab setup or keyboard checks failed.' ;;
+        search-install) message='Native UI search fixture installation failed.' ;;
+        search-publish) message='Native UI search command could not be published.' ;;
+        search-deadline-command-present) message='Native UI search reply deadline expired; command file was still present.' ;;
+        search-deadline-command-absent) message='Native UI search reply deadline expired; command file was absent.' ;;
+        search-deadline-command-unknown) message='Native UI search reply deadline expired; command file status could not be checked.' ;;
+        search-deadline-fixture-entered) message='Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.' ;;
+        search-deadline-fixture-settled) message='Native UI search reply deadline expired; fixture settlement was observed.' ;;
+        search-deadline-fixture-restore) message='Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-keyboard) message='Native UI search reply deadline expired; completion of the tab-layout and tab-keyboard checks was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-horizontal) message='Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-vertical) message='Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.' ;;
+        search-reply-io) message='Native UI search reply file could not be checked, read or removed.' ;;
+        search-reply-decode) message='Native UI search reply file could not be decoded.' ;;
+        search-reply) message='Native UI search fixture did not yield a decoded reply.' ;;
+        search-fixture) message='Native UI search fixture returned an error or failed reply validation.' ;;
+        search-layout-keyboard) message='Native UI search fixture layout or keyboard assertion failed.' ;;
+        search-local-navigation) message='Native UI search fixture local navigation assertion failed.' ;;
+        search-online-navigation) message='Native UI search fixture online navigation assertion failed.' ;;
+        search-stale-cache) message='Native UI search fixture stale response or cache assertion failed.' ;;
+        search-offline) message='Native UI search fixture offline assertion failed.' ;;
+        search-tabs) message='Native UI search fixture tabs assertion failed.' ;;
+        player-fixture) message='Native UI player fixture phase failed.' ;;
+        driver-capture) message='Native UI driver screenshot capture failed.' ;;
+        *) message='Native UI driver failed without a recognized milestone.'; milestone= ;;
+      esac
+      if [[ "$milestone" == search-deadline-fixture-* ]]; then
+        message+="${timing:- Settle-timer lag is unknown.}"
+      fi
+      ;;
+    system-events) message='System Events key attempt failed.' ;;
+    capture) message='Wrapper screenshot capture failed.' ;;
+    *) message='Native UI smoke wrapper failed outside a classified stage.' ;;
+  esac
+  # Diagnostics must not change the exit status or prevent app cleanup.
+  (printf '::error title=Native UI smoke::%s\n' "$message") 2>/dev/null || :
+}
+trap 'annotate_failure "$?"' EXIT
+
 app="${1:?usage: native-ui-smoke.sh /path/to/release/Muninn.app [evidence-dir]}"
 evidence="${2:-${NATIVE_UI_EVIDENCE_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/muninn-debug-ui-evidence}}"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo 'requires hosted Apple Silicon macOS' >&2; exit 2; }
+stage=bundle
 [[ -d "$app/Contents/MacOS" ]] || { echo "debug app bundle missing: $app" >&2; exit 2; }
+stage=wrapper
 mkdir -p "$evidence/reports" "$evidence/screenshots" "$evidence/logs"
 evidence="$(cd "$evidence" && pwd)"
+stage=bundle
 app="$(cd "$(dirname "$app")" && pwd)/$(basename "$app")"
 # e2e.rs is cfg(debug_assertions)-only. Fail closed if the bridge marker is absent.
 exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
@@ -23,6 +91,7 @@ if ! python3 -c 'import subprocess,sys; sys.exit(0 if b"native-ui-smoke" in subp
   exit 2
 fi
 # Keep this run isolated from the developer/runner account's application data.
+stage=wrapper
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/muninn-native-ui-smoke.XXXXXX")"
 export HOME="$scratch/home"
 export MUNINN_DATA_DIR="$scratch/data"
@@ -31,6 +100,7 @@ export MUNINN_E2E_DIR="$scratch/e2e"
 export MUNINN_NATIVE_UI_SMOKE=1
 # AVFoundation generates the synthetic fixture: bundled FFmpeg builds may omit
 # lavfi/testsrc/sine. Keep the pinned bundled FFmpeg solely for decode validation.
+stage=media
 export NATIVE_SMOKE_MEDIA_FILE="$scratch/native-smoke-30s.mp4"
 xcrun swiftc -parse-as-library build/generate-native-fixture.swift -o "$scratch/fixture-generator"
 "$scratch/fixture-generator" "$NATIVE_SMOKE_MEDIA_FILE" | tee "$evidence/reports/media-fixture.txt"
@@ -42,13 +112,15 @@ if ! "$ffmpeg" -hide_banner -loglevel error -v error -i "$NATIVE_SMOKE_MEDIA_FIL
   exit 2
 fi
 # Invoke directly so the controlled environment reaches the app process.
+stage=wrapper
 "$binary" --native-ui-smoke >"$evidence/logs/open.log" 2>&1 &
 app_pid=$!
 cleanup() { kill "$app_pid" >/dev/null 2>&1 || true; wait "$app_pid" >/dev/null 2>&1 || true; rm -rf "$scratch"; }
-trap cleanup EXIT
+trap 'annotate_failure "$?"; cleanup' EXIT
 sleep 5
+# The driver's private milestone goes in scratch, not the uploaded evidence.
 set +e
-python3 build/native-ui-driver.py >"$evidence/reports/interactions.txt" 2>&1
+MUNINN_NATIVE_UI_STAGE_FILE="$scratch/driver-stage" python3 build/native-ui-driver.py >"$evidence/reports/interactions.txt" 2>&1
 interaction_status=$?
 set -e
 cat "$evidence/reports/interactions.txt"
@@ -67,6 +139,7 @@ screenshot_status=$?
 set -e
 printf 'Screenshot status=%s\n' "$screenshot_status" > "$evidence/reports/screenshot.txt"
 printf 'Debug bundle: %s\n' "$app" | tee "$evidence/reports/run.txt"
-if [[ "$interaction_status" != 0 ]]; then exit "$interaction_status"; fi
-if [[ "$key_status" != 0 ]]; then exit "$key_status"; fi
-if [[ "$screenshot_status" != 0 ]]; then exit "$screenshot_status"; fi
+# Select the annotation using the same precedence as the exit status.
+if [[ "$interaction_status" != 0 ]]; then stage=driver; exit "$interaction_status"; fi
+if [[ "$key_status" != 0 ]]; then stage=system-events; exit "$key_status"; fi
+if [[ "$screenshot_status" != 0 ]]; then stage=capture; exit "$screenshot_status"; fi

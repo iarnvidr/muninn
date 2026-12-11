@@ -1,34 +1,90 @@
 #!/usr/bin/env bash
 # Real debug Tauri updater integration. Requires hosted Apple Silicon macOS.
 set -euo pipefail
+milestone=bundle_setup
+TMP= SERVER= driver_active=
+cleanup() {
+  local rc=$? child_milestone progress floor midpoint_floor cleanup_rc
+  # Accept only fixed enum values from the private driver marker. Never print
+  # the marker itself, command output, or anything from the app/feed.
+  if (( rc != 0 )) && [[ -n "$driver_active" && -f "$TMP/.failure-milestone" && ! -L "$TMP/.failure-milestone" ]]; then
+    # Accept a complete line at EOF, not a prefix ending at NUL or the size cap.
+    child_milestone= progress= floor= midpoint_floor=
+    if ! IFS= read -r -d '' -n 160 child_milestone 2>/dev/null < "$TMP/.failure-milestone" &&
+        [[ "$child_milestone" == *$'\n' ]]; then
+      child_milestone="${child_milestone%$'\n'}"
+      shopt -u nocasematch
+      if [[ "$child_milestone" == ready_download_deadline_client_progress_late\ * ]]; then
+        case "${child_milestone#* }" in
+          client_progress_*\ resume_floor_before_deadline\ resume_midpoint_cap_after_deadline|\
+          client_progress_*\ resume_floor_after_deadline\ resume_midpoint_cap_after_deadline)
+            midpoint_floor=' resume_midpoint_cap_after_deadline'
+            child_milestone="${child_milestone% *}" ;;
+        esac
+        case "${child_milestone#* }" in
+          client_progress_*\ resume_floor_after_deadline|client_progress_*\ resume_floor_before_deadline)
+            floor=" ${child_milestone##* }"
+            child_milestone="${child_milestone% *}" ;;
+        esac
+      fi
+      if [[ "$child_milestone" == ready_download_deadline_*\ * ]]; then
+        case "${child_milestone#* }" in
+          client_progress_advanced_near_deadline|client_progress_unknown)
+            progress=" ${child_milestone#* }"
+            child_milestone="${child_milestone%% *}" ;;
+          *) child_milestone= ;;
+        esac
+      fi
+      case "$child_milestone" in
+        bundle_setup|first_authenticated_settings_reply|identity_discovery|ready_download|\
+        ready_download_transfer_rejected|ready_download_updater_failed|ready_download_early|ready_download_late|\
+        ready_download_deadline_no_ready|ready_download_deadline_no_initial|ready_download_deadline_initial_only|\
+        ready_download_deadline_resume_incomplete|ready_download_deadline_resume_accepted|\
+        ready_download_deadline_resume_headers|ready_download_deadline_resume_flushed|ready_download_deadline_server_complete|\
+        ready_download_deadline_client_resumed|ready_download_deadline_client_progress_early|ready_download_deadline_client_progress_late|ready_download_deadline_client_backoff|ready_download_deadline_client_complete|\
+        ready_download_bridge|resume_proof|\
+        ready_offline_retention|install_exit|relaunch_response|relaunch_identity|audit_persistence|tamper|cleanup)
+          milestone="$child_milestone$progress$floor$midpoint_floor" ;;
+      esac
+    fi
+  fi
+  if [[ -n "$SERVER" ]]; then
+    kill "$SERVER" 2>/dev/null || true
+    wait "$SERVER" 2>/dev/null || true
+  fi
+  if [[ -n "$TMP" && "${MUNINN_UPDATER_SMOKE_KEEP:-0}" != 1 ]]; then
+    rm -rf "$TMP" || {
+      cleanup_rc=$?
+      if (( rc == 0 )); then
+        rc=$cleanup_rc
+        milestone=cleanup
+      fi
+    }
+  fi
+  if (( rc != 0 )); then
+    (printf '::error title=Native signed updater smoke::%s\n' "$milestone") 2>/dev/null || :
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 : "${MUNINN_UPDATER_SMOKE_APP:?set to built debug Muninn.app}"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo 'FAIL: Apple Silicon macOS required' >&2; exit 2; }
 [[ -d "$MUNINN_UPDATER_SMOKE_APP/Contents/MacOS" ]] || { echo 'FAIL: expected actual .app bundle' >&2; exit 2; }
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/muninn-updater-smoke.XXXXXX")"; chmod 700 "$TMP"
-# Persist only the final boolean evidence document when requested; fixture/key/tmp data stay private and ephemeral.
+# Persist only validated boolean evidence; fixtures, logs and raw proofs stay private.
 EVIDENCE_DIR="${MUNINN_UPDATER_SMOKE_EVIDENCE_DIR:-}"
-cleanup() {
-  local rc=$?
-  if [[ -n "$EVIDENCE_DIR" ]]; then
-    mkdir -p "$EVIDENCE_DIR"; chmod 700 "$EVIDENCE_DIR"
-    # Results contain assertion/status evidence only; never copy logs, keys, or runtime state.
-    for name in healthy-result tampered-result evidence; do
-      if [[ -s "$TMP/$name.json" ]]; then install -m 600 "$TMP/$name.json" "$EVIDENCE_DIR/$name.json"; fi
-    done
-  fi
-  [[ "${MUNINN_UPDATER_SMOKE_KEEP:-0}" == 1 ]] || rm -rf "$TMP"
-  return "$rc"
-}
-trap cleanup EXIT
+if [[ -n "$EVIDENCE_DIR" ]]; then
+  mkdir -p "$EVIDENCE_DIR"; chmod 700 "$EVIDENCE_DIR"
+  # A failed run must not leave evidence from a previous invocation.
+  rm -f "$EVIDENCE_DIR/"{healthy-result,tampered-result,evidence}.json
+fi
 mkdir -p "$TMP/data" "$TMP/feed" "$TMP/e2e" "$TMP/home" "$TMP/healthy" "$TMP/tampered"
 # Preserve real bundle roots and isolate the source app from installer mutation.
 ditto "$MUNINN_UPDATER_SMOKE_APP" "$TMP/healthy/Muninn.app"
 ditto "$MUNINN_UPDATER_SMOKE_APP" "$TMP/tampered/Muninn.app"
 export HOME="$TMP/home" MUNINN_DATA_DIR="$TMP/data" MUNINN_E2E_DIR="$TMP/e2e"
 export MUNINN_NATIVE_UI_SMOKE=1
-PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
-export MUNINN_UPDATER_SMOKE_ENDPOINT="http://127.0.0.1:$PORT/latest.json"
 APP="$(cd "$(dirname "$MUNINN_UPDATER_SMOKE_APP")" && pwd)/$(basename "$MUNINN_UPDATER_SMOKE_APP")"
 # Use isolated copies, never mutate or launch the caller's source bundle.
 OLD="0.2.14-smoke.1"
@@ -38,6 +94,7 @@ for bundle in "$TMP/healthy/Muninn.app" "$TMP/tampered/Muninn.app"; do
   codesign --force --deep --sign - "$bundle"
 done
 
+milestone=feed_setup
 # Isolated ephemeral minisign key; no key material is printed.
 npx --yes @tauri-apps/cli@2.10.1 signer generate --ci --write-keys "$TMP/test.key" >"$TMP/keygen.log" 2>&1
 PUB="$(find "$TMP" -maxdepth 1 -type f -name '*.key.pub' -print -quit)"
@@ -62,50 +119,60 @@ make_archive "$NEW" "$TMP/new"
 SIG="$(cat "$TMP/new/Muninn.app.tar.gz.sig")"
 OLD_SIG="$(cat "$TMP/old/Muninn.app.tar.gz.sig")"
 
-python3 - "$TMP" "$OLD" "$OLD_SIG" "$NEW" "$SIG" "$PORT" <<'PY'
+python3 - "$TMP" "$OLD" "$OLD_SIG" "$NEW" "$SIG" <<'PY'
 import json,pathlib,sys
-p=pathlib.Path(sys.argv[1]); old,old_sig,version,sig,port=sys.argv[2:]
+p=pathlib.Path(sys.argv[1]); old,old_sig,version,sig=sys.argv[2:]
 (p/'old.json').write_text(json.dumps({'version':old,'signature':old_sig})+'\n')
 (p/'new.json').write_text(json.dumps({'version':version,'signature':sig})+'\n')
-(p/'feed/latest.json').write_text(json.dumps({'version':version,'notes':'synthetic test','pub_date':None,'platforms':{'darwin-aarch64':{'url':f'http://127.0.0.1:{port}/Muninn.app.tar.gz','signature':sig}}})+'\n')
+# Distinct bytes for the fault-free tamper route. Leave the signed original untouched.
+archive=p/'feed/Muninn.app.tar.gz'
+source=p/'new/Muninn.app.tar.gz'; b=bytearray(source.read_bytes()); b[len(b)//2]^=1; archive.write_bytes(b)
 PY
-cp "$TMP/new/Muninn.app.tar.gz" "$TMP/feed/Muninn.app.tar.gz"
-export MUNINN_UPDATER_SMOKE_CURRENT_VERSION="$OLD"
 python3 "$ROOT/build/updater-smoke/verify_artifacts.py" "$TMP"
-# loopback-only server, shared by actual plugin fetches
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$TMP/feed" >"$TMP/http.log" 2>&1 & SERVER=$!
-trap 'kill "$SERVER" 2>/dev/null || true; cleanup' EXIT
+export NO_PROXY="127.0.0.1${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0.0.1${no_proxy:+,$no_proxy}"
+python3 "$ROOT/build/updater-smoke/throttle_server.py" "$TMP" 0 >"$TMP/http.log" 2>&1 & SERVER=$!
 # Wait for the actual feed endpoint, not an assumed startup delay. Keep the server
 # alive throughout polling and fail with a bounded, credential-free diagnostic.
+# The raw server log stays in the private workspace, even on readiness failure.
 ready=0
 for attempt in {1..50}; do
   if ! kill -0 "$SERVER" 2>/dev/null; then
     echo 'FAIL: updater feed server exited before readiness' >&2
-    tail -n 20 "$TMP/http.log" >&2 || true
     exit 2
   fi
-  if curl --silent --show-error --fail --max-time 1 \
-      "http://127.0.0.1:$PORT/latest.json" -o /dev/null 2>/dev/null; then
-    ready=1
-    break
+  if [[ -s "$TMP/feed-port.json" ]]; then
+    PORT="$(cat "$TMP/feed-port.json")"
+    if curl --silent --show-error --fail --max-time 1 \
+        "http://127.0.0.1:$PORT/latest.json" -o /dev/null 2>/dev/null; then
+      ready=1
+      break
+    fi
   fi
   sleep 0.1
 done
 if [[ "$ready" != 1 ]]; then
   echo 'FAIL: updater feed did not become ready at loopback endpoint' >&2
-  tail -n 20 "$TMP/http.log" >&2 || true
   exit 2
 fi
-# Run actual installed bundle; launcher itself accesses bridge via E2E command files.
+# Desktop Core logs below Tauri's app-data directory in HOME, not MUNINN_DATA_DIR.
+export MUNINN_UPDATER_SMOKE_ENDPOINT="http://127.0.0.1:$PORT/manifest"
+# Fallback if the driver cannot start or cannot leave a private marker.
+milestone=healthy_driver
+driver_active=1
 python3 "$ROOT/build/updater-smoke/driver.py" healthy "$TMP" "$TMP/healthy/Muninn.app"
-# Tamper distinct copy, keep healthy candidate/evidence untouched, and retain genuine NEW signature/version.
-python3 - "$TMP" "$NEW" <<'PY'
-import json,pathlib,sys
-p=pathlib.Path(sys.argv[1]); version=sys.argv[2]
-archive=p/'feed/Muninn.app.tar.gz'
-source=p/'new/Muninn.app.tar.gz'; b=bytearray(source.read_bytes()); b[len(b)//2]^=1; archive.write_bytes(b)
-# Keep the original signed metadata and same in-feed URL: only payload bytes are tampered.
-PY
+driver_active=
+milestone=tamper
+mkdir -p "$TMP/tamper-home" "$TMP/tamper-e2e" "$TMP/tamper-data"
+export HOME="$TMP/tamper-home" MUNINN_E2E_DIR="$TMP/tamper-e2e" MUNINN_DATA_DIR="$TMP/tamper-data"
+export MUNINN_UPDATER_SMOKE_ENDPOINT="http://127.0.0.1:$PORT/tampered/latest.json"
+driver_active=1
 python3 "$ROOT/build/updater-smoke/driver.py" tampered "$TMP" "$TMP/tampered/Muninn.app"
+driver_active=
+milestone=receipt
 python3 "$ROOT/build/updater-smoke/verify_evidence.py" "$TMP"
+if [[ -n "$EVIDENCE_DIR" ]]; then
+  for name in healthy-result tampered-result evidence; do
+    install -m 600 "$TMP/public/$name.json" "$EVIDENCE_DIR/$name.json"
+  done
+fi
 echo 'PASS: native updater smoke; boolean-only evidence generated'

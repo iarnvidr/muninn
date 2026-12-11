@@ -1,10 +1,33 @@
 /* Runs only in the hosted debug WKWebView, with local synthetic search data. */
 (function(root) {
-  root.__muninnNativeSearchInteractions=async function(tabs) {
+  async function run(tabs, checkpoint) {
     const M=root.Muninn, original={api:M.api,newTab:M.newTab,openVideo:M.openVideo,openChannel:M.openChannel,settings:{...M.settings},state:M.searchState,offline:M.offline};
     const results=[], calls=[], actions=[], onlineCalls=[], delayed=[];
-    const check=(name,ok,detail)=>{results.push({name,passed:!!ok,detail:detail??null});if(!ok)throw Error(name+': '+JSON.stringify(detail));};
-    const settle=()=>new Promise(resolve=>setTimeout(resolve,220));
+    let group='layout-keyboard', assertionError;
+    const check=(name,ok,detail)=>{
+      results.push({name,passed:!!ok,detail:detail??null});
+      if(!ok) {
+        assertionError=Error(name+': '+JSON.stringify(detail));
+        throw assertionError;
+      }
+    };
+    const waitMs=220;
+    let completedWaits=0, elapsedWaitMs=0, lagReported=false;
+    const settle=()=>new Promise(resolve=>{
+      const started=performance.now();
+      setTimeout(()=>{
+        elapsedWaitMs+=performance.now()-started;
+        completedWaits++;
+        resolve();
+      },waitMs);
+    });
+    const observeTimerLag=()=>{
+      // Report once, at a fixed cut. Excess time is not a scheduler diagnosis.
+      if(!lagReported && elapsedWaitMs-completedWaits*waitMs>=5000) {
+        lagReported=true;
+        checkpoint('timer-lag');
+      }
+    };
     const rows=(band=1)=>[...document.querySelectorAll('[data-band="'+band+'"].search-columns .search-result')];
     const choose=(key,value)=>document.querySelector('[data-filter="'+key+'"] [data-value="'+value+'"]').click();
     const key=value=>{const event=new KeyboardEvent('keydown',{key:value,bubbles:true,cancelable:true});document.activeElement.dispatchEvent(event);return event;};
@@ -37,7 +60,9 @@
     try {
       // Persisted layout is exercised through the production settings API.
       for(const layout of ['vertical','horizontal']) {
-        await M.setTabLayout(layout);await settle();
+        await M.setTabLayout(layout);
+        checkpoint(layout); // Only the two fixed layout names above.
+        await settle();
         const app=document.querySelector('#app'), rail=document.querySelector('.tabrow').getBoundingClientRect(), content=document.querySelector('#content').getBoundingClientRect();
         const nodes=[...document.querySelectorAll('#tabstrip .tab')].filter(n=>tabs.includes(Number(n.dataset.id)));
         check(layout+' preference applied',app.dataset.tabsLayout===layout && M.settings.tab_layout===layout,{layout:app.dataset.tabsLayout});
@@ -59,10 +84,12 @@
           check(layout+' Ctrl+'+(shiftKey?'Shift+':'')+'Tab leaves active tab unchanged',M.tabs.active===before,{active:M.tabs.active,before});
         }
       }
+      checkpoint('keyboard');
+      group='local-navigation';
       window.muninnOpenSettings();
       M.settings.offline_mode=false;M.offline=false;
       M.searchState={query:'Fixture',scope:'all',saved:'all',onlineType:'all'};
-      M.openSearch();await settle();
+      M.openSearch();observeTimerLag();await settle();
       check('legacy all-types state becomes Videos',M.searchState.onlineType==='videos');
       window.muninnOpenSettings();calls.length=0;
       M.searchState={query:'Fixture',scope:'all',saved:'all'};
@@ -71,6 +98,7 @@
       check('search focuses input',document.activeElement?.id==='universal-query');
       check('local search reads all local sources',calls.length===4,calls);
       check('local typing never launches remote search',actions.length===0&&onlineCalls.length===0,{actions,onlineCalls});
+      group='layout-keyboard';
       check('filters are visible side buttons without dropdowns',!document.querySelector('.search-page select')&&document.querySelectorAll('.search-filters [aria-pressed]').length===10);
       const online=document.querySelector('[aria-label="Online results"]'),local=document.querySelector('[aria-label="Local results"]'),rail=document.querySelector('.search-filters');
       const assertLayout=label=>{
@@ -79,6 +107,7 @@
         check(label+' cards stay inside their columns',[...document.querySelectorAll('.search-result')].every(n=>{const r=n.getBoundingClientRect(),c=n.closest('.search-column').getBoundingClientRect();return r.left>=c.left&&r.right<=c.right+1&&!!n.querySelector('.search-media')&&!!n.querySelector('.search-creator');}));
       };
       assertLayout('initial');
+      group='local-navigation';
       check('saved and unsaved are both explicit',rows().filter(n=>n.dataset.searchKind==='library').map(n=>n.querySelector('.badge')?.textContent).join('|')==='Saved|Not saved|Saved');
       check('incidental channels are excluded',rows().filter(n=>n.dataset.searchKind==='channels').length===1);
       const typing=key('j');check('hjkl stays normal text in query input',!typing.defaultPrevented&&document.activeElement.id==='universal-query');
@@ -94,10 +123,13 @@
       await query('no-local-result');check('no-results explanation is actionable',local.textContent.includes('No local matches'));
       check('no-results does not launch online search',actions.length===1);
       choose('scope','all');choose('saved','all');await query('Fixture');
+      group='online-navigation';
       document.querySelector('#universal-query').focus();document.querySelector('.search-query').requestSubmit();await settle();
       check('Enter fetches Videos only',onlineCalls.length===1&&onlineCalls[0].category==='videos',onlineCalls);
       check('online results rendered without opening a browser tab',rows(0).length===2&&rows(0).every(n=>n.dataset.searchKind==='videos')&&actions.length===1,actions);
+      group='layout-keyboard';
       assertLayout('populated');
+      group='online-navigation';
       check('video cards show duration metadata',rows(0)[0].querySelector('.search-media-label')?.textContent==='5:21');
       check('media-first video results show artwork',!!rows(0)[0].querySelector('.search-media img'));
       key('Escape');key('ArrowUp');check('Up from query enters online results',document.activeElement.dataset.band==='0');
@@ -115,16 +147,21 @@
       document.querySelector('.search-query').requestSubmit();await settle();
       check('Enter fetches selected Channels category only',onlineCalls.length===3&&onlineCalls.at(-1).category==='channels'&&rows(0).length===1&&!!rows(0)[0].querySelector('.search-avatar'),onlineCalls);
       rows(0)[0].click();await settle();check('online channel result opens channel',actions.at(-1)?.[0]==='channel'&&actions.at(-1)?.[1]==='UCabcdefghijklmnopqrstuv',actions);
+      group='stale-cache';
       choose('onlineType','videos');check('switching back reuses current-query Videos without fetching',rows(0).length===2&&onlineCalls.length===3);
       choose('onlineType','live');check('Live results are cached separately',rows(0).length===2&&rows(0)[0].dataset.searchKind==='live'&&onlineCalls.length===3);
+      group='online-navigation';
       choose('onlineType','videos');rows(0)[0].focus();key('ArrowDown');key('ArrowDown');
       check('Down walks from online results to local band',document.activeElement.dataset.band==='1');
       key('ArrowUp');check('Up returns to online results',document.activeElement.dataset.band==='0');
+      group='layout-keyboard';
       const shell=document.querySelector('.search-page'),oldWidth=shell.style.maxWidth;
       shell.style.maxWidth='560px';await settle();assertLayout('narrow');
       rows(0)[0].focus();key('l');key('j');check('narrow keyboard type switch enters cached Live result',M.searchState.onlineType==='live'&&!!document.activeElement.closest('.search-result')&&onlineCalls.length===3);
       choose('onlineType','videos');
       shell.style.maxWidth=oldWidth;await settle();
+      observeTimerLag();
+      group='stale-cache';
       key('Escape');await query('slow');document.querySelector('.search-query').requestSubmit();await settle();
       await query('fast');document.querySelector('.search-query').requestSubmit();await settle();
       for(const resolve of delayed)resolve();await settle();
@@ -137,8 +174,11 @@
       choose('onlineType','live');check('background category result remains cached for its query',rows(0).length===2&&rows(0).every(n=>n.dataset.searchKind==='live')&&onlineCalls.length===6);
       choose('onlineType','videos');
       await query('typed but not submitted');check('editing hides stale online results without fetching',rows(0).length===0&&onlineCalls.length===6);
+      group='offline';
       M.settings.offline_mode=true;await query('offline');check('offline search blocks live request',document.querySelector('#search-youtube').disabled);
       document.querySelector('.search-query').requestSubmit();await settle();check('offline Enter does not fetch',onlineCalls.length===6);
+      observeTimerLag();
+      group='tabs';
       M.settings.offline_mode=false;choose('scope','tabs');await query('');
       const tabRow=rows().find(n=>Number(n.dataset.id)===tabs[0]);check('open tab is searchable',!!tabRow);
       tabRow.click();await settle();check('tab result activates existing native tab',M.tabs.active===tabs[0],M.tabs.active);
@@ -146,10 +186,29 @@
       check('Cmd+L hook opens search from Settings without a new tab',M.page==='search'&&document.activeElement.id==='universal-query'&&M.tabs.list.length===count);
       choose('scope','all');await query('Fixture');document.querySelector('.search-query').requestSubmit();await settle();
       return {passed:true,results};
+    } catch (error) {
+      // Only check()'s own throw is structured. Cleanup can still override it.
+      if(!assertionError || error!==assertionError) throw error;
+      return {searchAssertion:group,error:String(error)};
     } finally {
       M.api=original.api;M.newTab=original.newTab;M.openVideo=original.openVideo;M.openChannel=original.openChannel;
       M.searchState=original.state;M.settings=original.settings;M.offline=original.offline;M.applyAppearance();
+      checkpoint('restore'); // May follow an early fixture failure.
       await M.setTabLayout(original.settings.tab_layout||'horizontal');
     }
+  }
+  root.__muninnNativeSearchInteractions=async function(tabs, checkpointId) {
+    // Best-effort markers through the existing debug-only reply writer.
+    const checkpoint=phase=>{
+      if(typeof checkpointId!=='string' || !/^native[0-9]{4,}$/.test(checkpointId)) return;
+      try {
+        root.__TAURI_INTERNALS__.invoke('e2e_result', {
+          id:checkpointId+'-search-'+phase, value:''
+        }).catch(()=>{});
+      } catch (_) {}
+    };
+    checkpoint('entered');
+    try { return await run(tabs, checkpoint); }
+    finally { checkpoint('settled'); }
   };
 })(window);
