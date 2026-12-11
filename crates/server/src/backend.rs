@@ -15,16 +15,24 @@ impl EmbeddedBackend {
     pub fn new(core: Arc<Core>) -> Self {
         Self { core }
     }
+
+    pub(crate) fn open_watch_for(
+        &self,
+        request: &WatchRequest,
+        playback_request: Option<(&str, u64)>,
+    ) -> Result<Value> {
+        request.validate()?;
+        let status = self
+            .core
+            .watch_open_for(&request.video_id, request.audio_only, playback_request)?;
+        CacheSource::from_watch_status(&status)?;
+        Ok(status)
+    }
 }
 
 impl WatchBackend for EmbeddedBackend {
     fn open_watch(&self, request: &WatchRequest) -> Result<Value> {
-        request.validate()?;
-        let status = self
-            .core
-            .watch_open(&request.video_id, request.audio_only)?;
-        CacheSource::from_watch_status(&status)?;
-        Ok(status)
+        self.open_watch_for(request, None)
     }
 
     fn prepare_background(&self, request: &WatchRequest) -> Result<Value> {

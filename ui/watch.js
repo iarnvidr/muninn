@@ -1114,9 +1114,14 @@
     const failed = seekPlaybackFailed(c);
     const now = Date.now();
     if (failed || now >= signal.deadline) {
-      if (!failed && !signal.confirmed && !seek && !c.exactResume && !c.resumeDone
-          && !c.attachedFinalFile && !c.win?.complete && requestedResumePosition(c) > signal.edge) {
-        clearEndSignal(c); // A growing attachment can still reach the requested resume point.
+      const pendingResume = !failed && !signal.confirmed && !seek && !c.exactResume && !c.resumeDone
+          && !c.attachedFinalFile && !c.win?.complete ? requestedResumePosition(c) : null;
+      if (pendingResume != null && pendingResume > signal.edge) {
+        if (c.kind === 'hls' && !c.win) {
+          recoveryFailed(c, `The stream did not reach your saved position (${L.fmtClock(pendingResume)}). Retry to reopen the video.`, pendingResume);
+        } else {
+          clearEndSignal(c); // Other growing attachments can still reach the requested resume point.
+        }
       } else {
         recoveryFailed(c, 'Could not verify the end of playback. Retry to reopen the video.');
       }
@@ -1185,7 +1190,7 @@
 
   onVideo('ended', () => {
     const c = cur;
-    if (!hasAttachmentMetadata(c) || !video.ended || c.terminal) return;
+    if (!hasAttachmentMetadata(c) || !video.ended || c.terminal || c.recoveryError) return;
     c.buffering = false;
     stopReporter();
     // If EOF precedes seeked, hold it for that exact assignment, not just

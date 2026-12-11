@@ -9,7 +9,7 @@
 pub mod backend;
 pub mod web;
 pub use backend::EmbeddedBackend;
-use muninn_protocol::WatchBackend;
+use muninn_protocol::{WatchBackend, WatchRequest};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -986,14 +986,17 @@ async fn watch_open(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let audio = q.get("audio").is_some_and(|v| v == "1");
+    let request = WatchRequest {
+        video_id: id,
+        audio_only: q.get("audio").is_some_and(|v| v == "1"),
+    };
     let seq = q
         .get("seq")
         .map(|s| s.parse::<u64>().map_err(|_| Error::bad("invalid seq")))
         .transpose()?;
     let client = q.get("client").cloned().unwrap_or_default();
     let out = tokio::task::spawn_blocking(move || {
-        core.watch_open_for(&id, audio, seq.map(|s| (client.as_str(), s)))
+        EmbeddedBackend::new(core).open_watch_for(&request, seq.map(|s| (client.as_str(), s)))
     })
     .await
     .map_err(|e| Error::other(e.to_string()))??;
@@ -1865,6 +1868,44 @@ mod tests {
         e.actual_height = Some(360);
         h.core.video.insert_entry(&e).unwrap();
         e.id
+    }
+
+    #[tokio::test]
+    async fn watch_post_validates_ready_sources_with_and_without_sequence() {
+        let h = harness();
+        let mut settings = h.core.video.settings();
+        settings.offline_mode = true;
+        h.core.apply_settings(&settings).unwrap();
+
+        let mut entry = EntryRow::new("aaaaaaaaaaa", "360", "360", "manual", 1);
+        let path = h.core.paths.video_dir.join("cached.mp4");
+        std::fs::write(&path, b"synthetic local cache").unwrap();
+        entry.id = "malformed/cache-id".into();
+        entry.status = STATUS_COMPLETE.into();
+        entry.file_path = Some(path.display().to_string());
+        entry.ext = Some("mp4".into());
+        h.core.video.insert_entry(&entry).unwrap();
+
+        for uri in [
+            "/api/watch/aaaaaaaaaaa",
+            "/api/watch/aaaaaaaaaaa?client=page&seq=2",
+            "/api/watch/aaaaaaaaaaa?client=other&seq=1",
+        ] {
+            let (status, body) = h.json("POST", uri, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(
+                body["error"],
+                "bad request: playback requires a device-local cache source"
+            );
+        }
+        let (status, body) = h
+            .json("POST", "/api/watch/aaaaaaaaaaa?client=page&seq=1", "")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "bad request: superseded by a newer playback request"
+        );
     }
 
     #[tokio::test]

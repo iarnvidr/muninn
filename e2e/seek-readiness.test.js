@@ -224,7 +224,7 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
       await applied(end);
       assert.ok(Math.abs(await media.evaluate(el => el.currentTime) - end) < 0.08);
     } catch (error) {
-      console.error('Seek fixture state:', JSON.stringify({ scenario, events, failures, mediaRequests, exactReads, compatibilityRequests }));
+      console.error('Seek fixture state:', JSON.stringify({ scenario, events, failures, completedRanges, exactReads, compatibilityRequests }));
       throw error;
     } finally {
       for (const body of linearBodies) body.destroy();
@@ -246,7 +246,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
   const reports = [];
   const manifests = [];
   let filled = false, exactReads = 0, fileReads = 0;
-  let releaseEntry;
+  let releaseEntry, releaseIngest, holdIngest;
   const holdEntry = new Promise(resolve => { releaseEntry = resolve; });
   const server = http.createServer(async (req, res) => {
     const { pathname } = new URL(req.url, 'http://localhost');
@@ -306,7 +306,9 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     if (pathname === '/api/ingest/playback' && req.method === 'POST') {
       let input = '';
       for await (const chunk of req) input += chunk;
-      reports.push(JSON.parse(input));
+      const report = JSON.parse(input);
+      reports.push(report);
+      if (report.ended) await holdIngest;
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
   });
@@ -316,8 +318,11 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
     page = await browser.newPage();
     const base = `http://127.0.0.1:${server.address().port}`;
-    const commands = () => page.evaluate(() => window.__mock.calls
-      .filter(call => call.cmd === 'tab_open_video' && call.args.playlist?.list_id === 'PL-fixture').length);
+    const commands = (minimum = 0) => {
+      const count = window.__mock.calls
+        .filter(call => call.cmd === 'tab_open_video' && call.args.playlist?.list_id === 'PL-fixture').length;
+      return count >= minimum ? count : false;
+    };
     // Pause on the first real playing event, before Playwright has to observe
     // readiness across processes. The explicit play below owns the EOF phase.
     await page.addInitScript(() => {
@@ -364,7 +369,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     const oldEdge = await media.evaluate(el => el.currentTime);
     assert.ok(Math.abs(oldEdge - edge) < 0.15);
     await until(() => exactReads === 1, 'EOF queries the exact entry');
-    assert.equal(await commands(), 0);
+    assert.equal(await page.evaluate(commands), 0);
     assert.equal(reports.filter(r => r.ended).length, 0);
     assert.equal(fileReads, 0);
     releaseEntry();
@@ -375,18 +380,26 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
         && window.fileStarts.length && window.fileSeeks.some(time => Math.abs(time - pos) <= 0.005);
     }, oldEdge);
     assert.ok(await page.evaluate(() => window.fileStarts[0] > 0), 'file playback follows native seek confirmation');
-    assert.equal(await commands(), 0, 'old attachment EOF must not advance the queue');
+    assert.equal(await page.evaluate(commands), 0, 'old attachment EOF must not advance the queue');
     assert.ok(fileReads > 0);
     assert.deepEqual(manifests, ['short'], 'do not use a freshly fetched playlist as proof');
     assert.equal(reports.filter(r => r.ended).length, 0);
 
-    const finishFile = async () => {
+    const finishFile = async expected => {
+      holdIngest = new Promise(resolve => { releaseIngest = resolve; });
       await media.evaluate(async el => { el.currentTime = el.duration - 0.75; await el.play(); });
       await page.waitForFunction(() => Muninn.watch.video.ended && Muninn.watch.state().terminal);
+      await until(() => reports.filter(r => r.ended).length === expected, `terminal ingest ${expected} reached the server`);
+      await page.evaluate(() => {
+        Muninn.watch.video.dispatchEvent(new Event('pause'));
+        window.dispatchEvent(new Event('pagehide'));
+      });
+      assert.equal(await page.evaluate(commands), expected - 1, 'queue must not advance before the EOF response');
+      releaseIngest();
+      await page.waitForFunction(commands, expected, { timeout: 5000 });
+      assert.equal(await page.evaluate(commands), expected, 'one queue command per accepted EOF');
     };
-    await finishFile();
-    await until(() => reports.filter(r => r.ended).length === 1, 'first terminal ingest');
-    assert.equal(await commands(), 1);
+    await finishFile(1);
     const end = reports.find(r => r.ended);
     const nativeEnd = await media.evaluate(el => ({ position: el.currentTime, duration: el.duration }));
     assert.ok(Math.abs(nativeEnd.duration - 45) < 0.005);
@@ -402,9 +415,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
       const { state, video } = Muninn.watch;
       return !state().terminal && !video.seeking && !video.paused && video.currentTime < 2;
     });
-    await finishFile();
-    await until(() => reports.filter(r => r.ended).length === 2, 'terminal ingest after replay');
-    assert.equal(await commands(), 2);
+    await finishFile(2);
     await page.evaluate(() => {
       window.dispatchEvent(new Event('pagehide'));
       Muninn.watch.leave();
@@ -435,6 +446,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     throw error;
   } finally {
     releaseEntry();
+    releaseIngest?.();
     await browser?.close();
     server.close();
   }

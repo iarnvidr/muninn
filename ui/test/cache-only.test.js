@@ -679,27 +679,70 @@ test('an owned completed compatibility window that falls short reprepares at the
   assert.equal(h.queueMoves().length, 0);
 });
 
-test('a short growing attachment keeps waiting for a forward resume despite EOF', async () => {
-  const h = await openGrowing({ detail: { position_seconds: 70.25, entries: [] }, entry: exactEntry,
-    status: method => ({ playback: method === 'POST' ? growing : finished }) });
+const savedResume = 70.25;
+async function openShortHlsAtEOF() {
+  let opening = true;
+  const h = await openGrowing({ detail: { position_seconds: savedResume, entries: [] }, entry: exactEntry,
+    status: () => ({ playback: opening ? growing : finished }) });
+  opening = false;
   metadata(h.video, 45);
   queue(h);
   await h.poll();
-  assert.equal(h.state.status.playback, finished, 'cached status does not make the retained attachment final');
+  assert.equal(h.state.status.playback, finished);
   reachEOF(h.video);
-  h.elapse(10_001);
+  h.elapse(9_999);
   assert.ok(!h.state.recoveryError);
   assert.equal(h.state.resumeDone, false);
-  assert.equal(h.state.endSignal, null);
+  assert.ok(h.state.endSignal);
   assert.equal(h.calls.some(call => call.url.startsWith('/api/entries/')), false);
+  h.pagehide();
   assert.deepEqual(h.reports(), []);
   assert.equal(h.queueMoves().length, 0);
+  return h;
+}
+
+test('retained HLS can reach the saved resume point before the EOF deadline', async () => {
+  const h = await openShortHlsAtEOF();
   h.video.ended = false;
   metadata(h.video, 90);
-  assert.deepEqual(h.video.assignments, [70.25]);
+  assert.deepEqual(h.video.assignments, [savedResume]);
   seeked(h.video);
+  assert.equal(h.state.endSignal, null);
   assert.equal(h.state.resumeDone, true);
   assert.deepEqual(h.reports().map(r => [r.ended, r.position_seconds]), [[undefined, 70]]);
+});
+
+test('retained HLS that never reaches the saved resume point offers Retry at that point', async () => {
+  const h = await openShortHlsAtEOF();
+  const old = h.video;
+  h.elapse(1);
+  assert.equal(h.state.endSignal, null);
+  assert.equal(h.state.resumeDone, false);
+  assert.equal(h.state.recoveryPosition, savedResume);
+  assert.deepEqual(old.assignments, []);
+  old.emit('ended');
+  assert.equal(h.state.endSignal, null);
+  assert.equal(h.state.recoveryPosition, savedResume);
+  const overlay = h.elements.find(el => el.props.class === 'pv-overlay');
+  assert.equal(overlay.attributes.get('data-mode'), 'error');
+  const retry = overlay.children.find(el => el.props.class === 'pv-ov-actions').children[0];
+  assert.equal(retry.props.text, 'Retry');
+  assert.equal(retry.hidden, false);
+  h.pagehide();
+  retry.emit('click');
+  assert.deepEqual(h.reports(), []);
+  assert.equal(h.queueMoves().length, 0);
+  assert.equal(h.state.exactResume.target, savedResume);
+  await flush();
+  assert.notEqual(h.video, old);
+  assert.equal(h.video.src, ORIGIN + finishedPath + '?token=TOKEN');
+  metadata(h.video, 90);
+  assert.deepEqual(h.video.assignments, [savedResume]);
+  h.pagehide();
+  assert.deepEqual(h.reports(), []);
+  seeked(h.video);
+  assert.deepEqual(h.reports().map(r => [r.ended, r.position_seconds]), [[undefined, 70]]);
+  assert.equal(h.queueMoves().length, 0);
 });
 
 test('provisional seek EOF is not completion; rollback needs its own native confirmation', async () => {
