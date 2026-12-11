@@ -27,7 +27,7 @@ MESSAGES = {
     'search-deadline-fixture-entered': 'Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.',
     'search-deadline-fixture-settled': 'Native UI search reply deadline expired; fixture settlement was observed.',
     'search-deadline-fixture-restore': 'Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.',
-    'search-deadline-fixture-keyboard': 'Native UI search reply deadline expired; completion of the layout and keyboard checks was observed, but fixture settlement was not observed.',
+    'search-deadline-fixture-keyboard': 'Native UI search reply deadline expired; completion of the tab-layout and tab-keyboard checks was observed, but fixture settlement was not observed.',
     'search-deadline-fixture-horizontal': 'Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.',
     'search-deadline-fixture-vertical': 'Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.',
     'search-reply-io': 'Native UI search reply file could not be checked, read or removed.',
@@ -70,6 +70,7 @@ class DriverMilestones(unittest.TestCase):
                 (b'not-json', None, 'search-reply-decode', json.JSONDecodeError),
                 (b'[]', None, 'search-reply-decode', RecursionError),
                 (None, None, 'search-deadline-command-present', TimeoutError),
+                (None, 'invalid', 'search-deadline-command-absent', TimeoutError),
                 (None, 'entered', 'search-deadline-fixture-entered', TimeoutError),
                 (None, 'restore', 'search-deadline-fixture-restore', TimeoutError),
                 (None, 'keyboard', 'search-deadline-fixture-keyboard', TimeoutError),
@@ -85,8 +86,14 @@ class DriverMilestones(unittest.TestCase):
                 def finish_poll(_):
                     (root / 'native0002.cmd.json').unlink()
                     phases = ('entered', 'vertical', 'horizontal', 'keyboard', 'restore', 'settled')
-                    for observed in phases[:phases.index(checkpoint) + 1]:
-                        (root / f'native0002-search-{observed}.res.json').touch()
+                    if checkpoint == 'invalid':
+                        other = root / 'native0001-search-settled.res.json'
+                        other.touch()
+                        (root / 'native0002-search-restore.res.json').symlink_to(other)
+                        (root / 'native0002-search-keyboard.res.json').write_bytes(b'not empty')
+                    else:
+                        for observed in phases[:phases.index(checkpoint) + 1]:
+                            (root / f'native0002-search-{observed}.res.json').touch()
                     result.write_text('{"passed": true}')  # Too late to pass.
                 clock.sleep.side_effect = finish_poll
                 clock.monotonic.side_effect = [0, 0, 60] if checkpoint else [0, 0 if reply else 60]

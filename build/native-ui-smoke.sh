@@ -32,7 +32,7 @@ annotate_failure() {
         search-deadline-fixture-entered) message='Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.' ;;
         search-deadline-fixture-settled) message='Native UI search reply deadline expired; fixture settlement was observed.' ;;
         search-deadline-fixture-restore) message='Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.' ;;
-        search-deadline-fixture-keyboard) message='Native UI search reply deadline expired; completion of the layout and keyboard checks was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-keyboard) message='Native UI search reply deadline expired; completion of the tab-layout and tab-keyboard checks was observed, but fixture settlement was not observed.' ;;
         search-deadline-fixture-horizontal) message='Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.' ;;
         search-deadline-fixture-vertical) message='Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.' ;;
         search-reply-io) message='Native UI search reply file could not be checked, read or removed.' ;;
