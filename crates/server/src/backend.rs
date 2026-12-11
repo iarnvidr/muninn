@@ -22,9 +22,11 @@ impl EmbeddedBackend {
         playback_request: Option<(&str, u64)>,
     ) -> Result<Value> {
         request.validate()?;
-        let status = self
-            .core
-            .watch_open_for(&request.video_id, request.audio_only, playback_request)?;
+        let status = self.core.watch_open_for(
+            &request.video_id,
+            request.audio_only,
+            playback_request,
+        )?;
         CacheSource::from_watch_status(&status)?;
         Ok(status)
     }

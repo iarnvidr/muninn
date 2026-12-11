@@ -116,10 +116,11 @@ pub struct LocalPlaybacks {
 
 impl LocalPlaybacks {
     fn check_request(&self, request: Option<(&str, u64)>) -> Result<()> {
-        if let Some((client, seq)) = request {
-            if self.last_request.get(client).is_some_and(|last| seq < *last) {
-                return Err(Error::bad("superseded by a newer playback request"));
-            }
+        let Some((client, seq)) = request else {
+            return Ok(());
+        };
+        if self.last_request.get(client).is_some_and(|last| seq < *last) {
+            return Err(Error::bad("superseded by a newer playback request"));
         }
         Ok(())
     }
