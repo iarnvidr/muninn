@@ -8,7 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 BUILD = Path(__file__).resolve().parent
 MESSAGES = {
@@ -64,7 +64,7 @@ class DriverMilestones(unittest.TestCase):
         code = compile(ast.Module(body=functions, type_ignores=[]), 'native-ui-driver.py', 'exec')
         for reply, checkpoint, phase, error in (
                 (b'not-json', None, 'search-reply-decode', json.JSONDecodeError),
-                (b'[' * 5000 + b']' * 5000, None, 'search-reply-decode', RecursionError),
+                (b'[]', None, 'search-reply-decode', RecursionError),
                 (None, None, 'search-deadline-command-present', TimeoutError),
                 (None, 'entered', 'search-deadline-fixture-entered', TimeoutError),
                 (None, 'settled', 'search-deadline-fixture-settled', TimeoutError)):
@@ -83,7 +83,10 @@ class DriverMilestones(unittest.TestCase):
                 scope = {'D': root, 'seq': 1, 'milestone': 'search-reply', 'json': json,
                          'stat': stat, 'time': clock}
                 exec(code, scope)
-                with self.assertRaises(error):
+                # Different Python builds can reject deep nesting differently.
+                # Test the driver's handling of the decoder exception directly.
+                loads = Mock(side_effect=RecursionError('decoder recursion limit')) if error is RecursionError else json.loads
+                with patch.object(json, 'loads', loads), self.assertRaises(error):
                     scope['send']({'op': 'eval', 'js': 'return searchCheckpointId;'}, timeout=60)
                 self.assertEqual(scope['milestone'], phase)
                 self.assertEqual(scope['seq'], 2)
@@ -193,12 +196,22 @@ async function evalReply(mode) {
   const rect = {getBoundingClientRect: () => ({})};
   const document = {querySelector: selector => selector === '#app' ? {dataset: {tabsLayout: 'horizontal'}} : rect,
     querySelectorAll: () => []};
-  const window = {Muninn: M};
+  const markers = [];
+  const window = {Muninn: M, __TAURI_INTERNALS__: {invoke: (command, payload) => {
+    assert.equal(command, 'e2e_result');
+    markers.push(payload);
+    if (mode === 'runtime') return Promise.reject(Error('checkpoint write failed'));
+    return new Promise(() => {}); // The fixture must not await checkpoints.
+  }}};
   new Function('window', 'document', 'setTimeout', fs.readFileSync(process.argv[1], 'utf8'))(
     window, document, resolve => resolve());
   let reply;
-  try { reply = await window.__muninnNativeSearchInteractions([]); }
+  try { reply = await window.__muninnNativeSearchInteractions([], "native0042"); }
   catch (error) { reply = {error: String(error)}; } // Debug eval bridge behavior.
+  assert.deepEqual(markers, [
+    {id: 'native0042-search-entered', value: ''},
+    {id: 'native0042-search-settled', value: ''},
+  ]);
   assert.deepEqual(layouts, ['vertical', 'horizontal']);
   assert.equal(M.api, api);
   assert.equal(M.searchState, state);
@@ -210,11 +223,13 @@ async function evalReply(mode) {
   assert.deepEqual(await evalReply('runtime'), {error: detail});
   assert.deepEqual(await evalReply('undefined'), {error: 'undefined'});
   assert.deepEqual(await evalReply('cleanup'), {error: 'Error: cleanup failed'});
+  console.log('fixture tests completed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         result = subprocess.run(['node', '-e', script, str(BUILD / 'native-search-interactions.js')],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'fixture tests completed')
 
     def test_driver_capture_restores_phase_only_on_success(self):
         capture = next(node for node in self.tree.body
