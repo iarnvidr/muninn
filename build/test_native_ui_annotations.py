@@ -533,10 +533,10 @@ async function run(mode, failure, expected) {
   assert.deepEqual(phases, expected);
 }
 (async () => {
-  await run('ok', null, ['offline', 'tabs', 'reopen', 'submitted', 'complete']);
+  await run('ok', null, ['offline', 'tabs', 'reopen', 'reopen-settings', 'reopen-focus', 'reopen-settled', 'submitted', 'complete']);
   await run('offline-fetch', /offline Enter does not fetch/, ['offline']);
   await run('ignored-click', /tab result activates existing native tab/, ['offline', 'tabs']);
-  await run('empty-capture', /renders online results for capture/, ['offline', 'tabs', 'reopen', 'submitted']);
+  await run('empty-capture', /renders online results for capture/, ['offline', 'tabs', 'reopen', 'reopen-settings', 'reopen-focus', 'reopen-settled', 'submitted']);
   console.log('fixture tests completed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
