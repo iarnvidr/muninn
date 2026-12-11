@@ -17,13 +17,8 @@
     const videoId = options.videoId || ids[0];
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) throw new Error('videoId must be an 11-character video id');
     const mediaBytes = Uint8Array.from(atob(options.mediaBase64), ch => ch.charCodeAt(0));
-    const mediaUrl = URL.createObjectURL(new Blob([mediaBytes], {type:'video/mp4'}));
-    const sourceProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
-    const fixtureMediaPrefix = M.origin + '/media/native-smoke-';
-    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
-      ...sourceProperty,
-      set(value) { sourceProperty.set.call(this, String(value).startsWith(fixtureMediaPrefix) ? mediaUrl : value); },
-    });
+    const L = M.L;
+    const originalMediaUrl = L.mediaUrl;
     const originalApi = M.api;
     const originalTabLayout=M.settings.tab_layout||'horizontal';
     const calls = [], routing = [];
@@ -31,12 +26,15 @@
     const queueIds = [videoId, 'Sm0keVid002', 'Sm0keVid003'];
     if (queueIds.some(id => !/^[A-Za-z0-9_-]{11}$/.test(id))) throw new Error('fixture queue IDs must each be 11 characters');
     const items = queueIds.map((id, i) => ({ id, title: 'Synthetic fixture ' + (i + 1), available: true }));
+    const fixtureMediaPath = id => '/media/native-smoke-' + id;
+    const fixtureMediaPaths = new Set(queueIds.map(fixtureMediaPath));
+    const mediaUrl = URL.createObjectURL(new Blob([mediaBytes], {type:'video/mp4'}));
     M.api = async function fixtureApi(method, path, body, extra) {
       const activeId = routing.length ? routing[routing.length - 1].video_id : videoId;
       const watchUrl = new URL(path, M.origin);
       if (watchUrl.pathname === '/api/watch/' + activeId && (method === 'GET' || method === 'POST')) {
         calls.push({method, path: watchUrl.pathname, client: watchUrl.searchParams.get('client'), seq: watchUrl.searchParams.get('seq')});
-        return {video_id:activeId,playback:{ready:true,state:'ready',kind:'file',ext:'mp4',url_path:'/media/native-smoke-'+activeId,duration_seconds:30},meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30}};
+        return {video_id:activeId,playback:{ready:true,state:'ready',kind:'file',ext:'mp4',url_path:fixtureMediaPath(activeId),duration_seconds:30},meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30}};
       }
       if (path === '/api/video/' + activeId && method === 'GET') {
         calls.push({method,path});
@@ -80,6 +78,12 @@
       }));
     };
     try {
+      // Substitute after production validation but before Watch records nativeSrc.
+      // Rewriting the DOM setter alone leaves nativeSrc unequal to currentSrc.
+      L.mediaUrl = function fixtureMediaUrl(playback, origin, token) {
+        const url = originalMediaUrl(playback, origin, token);
+        return url && origin === M.origin && fixtureMediaPaths.has(playback.url_path) ? mediaUrl : url;
+      };
       // Open real app tab via its native command; then activate the tab to mount watch.
       const tabId = await M.newTab('https://www.youtube.com/watch?v='+videoId+'&list='+encodeURIComponent(options.playlistId));
       if (!tabId) throw new Error('could not create fixture player tab');
@@ -216,7 +220,7 @@
       return {passed:results.every(x=>x.passed), results, calls, routing, tabId};
     } finally {
       M.api = originalApi; M.invoke=originalInvoke;
-      Object.defineProperty(HTMLMediaElement.prototype, 'src', sourceProperty);
+      L.mediaUrl = originalMediaUrl;
       URL.revokeObjectURL(mediaUrl);
     }
   };

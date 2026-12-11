@@ -200,6 +200,7 @@
   });
 
   function renderStatus() {
+    M.pages?.settings?.refreshUpdateControls?.();
     const el = $('#status');
     let kind = 'none', text = '', action = null, progress = null;
     const banner = L.statusBanner(M.setup, M.trust);

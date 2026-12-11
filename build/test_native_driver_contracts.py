@@ -22,7 +22,7 @@ def driver_functions(*names):
 
 
 class NativeDriverContracts(unittest.TestCase):
-    def test_updater_bridge_returns_settings_and_propagates_native_errors(self):
+    def test_updater_bridge_returns_settings_and_sanitizes_native_errors(self):
         functions = driver_functions('bridge')
         with tempfile.TemporaryDirectory() as directory:
             with patch.dict(os.environ, MUNINN_E2E_DIR=directory), patch.object(time, 'time_ns', return_value=123):
@@ -30,9 +30,13 @@ class NativeDriverContracts(unittest.TestCase):
                 result.write_text(json.dumps({'theme': 'classified_light'}))
                 self.assertEqual(functions['bridge']('Muninn.api("GET","/api/settings")'), {'theme': 'classified_light'})
                 self.assertFalse(result.exists())
-                result.write_text(json.dumps({'error': 'HTTP 401'}))
-                with self.assertRaisesRegex(RuntimeError, 'native E2E command failed: HTTP 401'):
+                private_error = 'private-native-error-sentinel'
+                result.write_text(json.dumps({'error': private_error}))
+                with self.assertRaises(RuntimeError) as raised:
                     functions['bridge']('Muninn.api("GET","/api/settings")')
+                message = str(raised.exception)
+                self.assertEqual(message, 'native E2E command failed')
+                self.assertNotIn(private_error, message)
                 self.assertFalse(result.exists())
 
     def test_settings_readiness_waits_for_authenticated_api(self):
@@ -59,7 +63,7 @@ class NativeDriverContracts(unittest.TestCase):
         fixture = (ROOT / 'build/native-player-interactions.js').read_text()
         script = '''
 const vm = require('node:vm');
-const context = {Muninn:{api(){},watch:{}}, atob:x=>Buffer.from(x,'base64').toString('binary'),
+const context = {Muninn:{api(){},watch:{},L:{},settings:{}}, atob:x=>Buffer.from(x,'base64').toString('binary'),
   Uint8Array, URL:{}, Blob:class {constructor(){throw Error('media payload decoded');}}};
 context.window=context;
 vm.runInNewContext(FIXTURE,context);

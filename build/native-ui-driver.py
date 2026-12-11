@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Assertions over the real app's debug WKWebView via its isolated E2E file protocol."""
-import base64, json, os, pathlib, subprocess, sys, time
+import base64, json, os, pathlib, stat, subprocess, sys, time
 
 D = pathlib.Path(os.environ['MUNINN_E2E_DIR'])
 seq = 0
@@ -8,23 +8,124 @@ report = {'status': 'running', 'results': [], 'screenshots': {}, 'synthetic_tabs
 EVIDENCE = pathlib.Path(os.environ.get('NATIVE_UI_EVIDENCE_DIR', '/tmp/muninn-debug-ui-evidence'))
 SHOTDIR = EVIDENCE / 'screenshots'
 SHOTDIR.mkdir(parents=True, exist_ok=True)
+
+# Emission order on the happy path. Cleanup can also follow an early failure.
+SEARCH_BODY_CHECKPOINTS = (
+    'entered', 'vertical', 'horizontal', 'keyboard', 'settings', 'legacy-open',
+    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale',
+    'stale-slow-submit', 'stale-fast-submit', 'stale-fast-release',
+    'stale-live-submit', 'stale-live-release', 'stale-live-checked',
+    'offline', 'tabs', 'reopen', 'reopen-settings', 'reopen-focus',
+    'reopen-settled', 'submitted', 'complete',
+)
+SEARCH_CLEANUP_CHECKPOINTS = ('cleanup', 'restore', 'restored', 'settled')
+search_deadline_prefix = ''
+
+
+def search_checkpoint_seen(cid, phase):
+    try:
+        info = (D / f'{cid}-search-{phase}.res.json').lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_size == 0
+    except OSError:
+        return False
+
+
+def search_deadline_observation(cid, final, result):
+    # Diagnostic only, after polling ends: neither read nor accept a late reply.
+    try:
+        prefix = 'reply:' if stat.S_ISREG(result.lstat().st_mode) else ''
+    except OSError:
+        prefix = ''
+    # Command removal does not prove parse or dispatch.
+    try:
+        final.lstat()
+    except FileNotFoundError:
+        for phase in reversed(SEARCH_BODY_CHECKPOINTS + SEARCH_CLEANUP_CHECKPOINTS):
+            if search_checkpoint_seen(cid, phase):
+                if phase in SEARCH_CLEANUP_CHECKPOINTS and search_checkpoint_seen(cid, 'complete'):
+                    prefix += 'body:'
+                if phase == 'settled' and search_checkpoint_seen(cid, 'restored'):
+                    prefix += 'restored:'
+                if search_checkpoint_seen(cid, 'timer-lag'):
+                    prefix += 'lag:'
+                return prefix, 'search-deadline-fixture-' + phase
+        return prefix, 'search-deadline-command-absent'
+    except OSError:
+        return prefix, 'search-deadline-command-unknown'
+    return prefix, 'search-deadline-command-present'
+
+
 def send(cmd, timeout=30):
-    global seq
+    global seq, milestone, search_deadline_prefix
     seq += 1
     cid = f'native{seq:04d}'; cmd['id'] = cid
     tmp, final = D / (cid+'.tmp'), D / (cid+'.cmd.json')
-    tmp.write_text(json.dumps(cmd)); tmp.replace(final)
+    search_reply = milestone == 'search-reply'
+    try:
+        if search_reply:
+            cmd['js'] = f'const searchCheckpointId = {json.dumps(cid)};\n' + cmd['js']
+        tmp.write_text(json.dumps(cmd)); tmp.replace(final)
+    except (OSError, ValueError):
+        if search_reply:
+            milestone = 'search-publish'
+        raise
+    if seq == 1:  # The first request is the cookie fixture.
+        milestone = 'cookie-reply'
     result = D / (cid+'.res.json'); end = time.monotonic()+timeout
     while time.monotonic() < end:
-        if result.exists():
-            raw=result.read_text(); result.unlink()
+        try:
+            if search_reply:
+                try:
+                    info = result.lstat()
+                except FileNotFoundError:
+                    time.sleep(.1)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError('native UI search reply is not a regular file')
+            elif not result.exists():
+                time.sleep(.1)
+                continue
+            raw = result.read_text(encoding='utf-8' if search_reply else None)
+            result.unlink()
             return json.loads(raw)
-        time.sleep(.1)
+        except (ValueError, RecursionError):
+            if search_reply:
+                milestone = 'search-reply-decode'
+            raise
+        except OSError:
+            if search_reply:
+                milestone = 'search-reply-io'
+            raise
+    if search_reply:
+        search_deadline_prefix, milestone = search_deadline_observation(cid, final, result)
+        raise TimeoutError('native UI search reply deadline expired')
     raise TimeoutError(f'no result for {cmd!r}')
 def ev(js):
     r=send({'op':'evalsync','target':'chrome','js':'return ('+js+');'})
     if isinstance(r,dict) and (r.get('ok') is False or 'error' in r): raise RuntimeError(r)
     return r
+
+
+SEARCH_ASSERTION_MILESTONES = {
+    'layout-keyboard': 'search-layout-keyboard',
+    'local-navigation': 'search-local-navigation',
+    'online-navigation': 'search-online-navigation',
+    'stale-cache': 'search-stale-cache',
+    'offline': 'search-offline',
+    'tabs': 'search-tabs',
+}
+
+
+def classify_search_reply(reply):
+    phase = 'search-fixture'
+    if (isinstance(reply, dict) and reply.keys() == {'searchAssertion', 'error'}
+            and isinstance(reply['searchAssertion'], str) and isinstance(reply['error'], str)):
+        phase = SEARCH_ASSERTION_MILESTONES.get(reply['searchAssertion'], phase)
+        # Match the debug eval bridge's plain error, even for an unknown group.
+        reply = {'error': reply['error']}
+    return phase, reply
+
+
 def check(name, condition, detail=None):
     row={'name':name,'passed':bool(condition),'detail':detail}
     report['results'].append(row)
@@ -32,14 +133,21 @@ def check(name, condition, detail=None):
     if not condition: raise AssertionError(f'{name}: {detail!r}')
 def click(selector): return ev(f"(()=>{{let e=document.querySelector({json.dumps(selector)}); if(!e) throw Error('missing '+{json.dumps(selector)}); e.click(); return true}})()")
 def screenshot(name):
+    global milestone
+    previous_milestone = milestone
+    milestone = 'driver-capture'
     path=SHOTDIR/(name+'.png')
     p=subprocess.run(['screencapture','-x',str(path)],capture_output=True,text=True)
     if p.returncode or not path.exists(): raise RuntimeError(f'screencapture {name} failed: {p.stderr}')
     report['screenshots'][name]=str(path)
+    milestone = previous_milestone  # Only a failed capture keeps the capture milestone.
 
 try:
+    milestone = 'cookie-write'
     session = send({'op':'youtube_cookie_fixture'})
+    milestone = 'cookie-fixture'
     check('native downloader reads shared cookies before page observation and follows rotation/sign-out', session.get('ok') is True, session)
+    milestone = 'feed-graph'
     # Hide the separate native YouTube WKWebView before painting an HTML overlay.
     click('#sidebar [data-page="library"]')
     time.sleep(.35)
@@ -87,11 +195,13 @@ return await (async()=>{
           and feed_evidence.get('height',0)>=390,feed_evidence)
     screenshot('feed-network-102-videos')
     ev("(()=>{window.__muninnNativeFeeds?.destroy();document.querySelector('#muninn-native-feeds-fixture')?.remove();return true})()")
+    milestone = 'feed-controls'
     # Feeds category choice must be visible; the former native dropdown hid
     # the choices and obscured the capture list.
     click('#sidebar [data-page="feeds"]')
     feed_filters=ev("(()=>({chips:[...document.querySelectorAll('.feed-kind-chip')].map(b=>b.textContent),dropdown:document.querySelectorAll('select[aria-label=\\\"Feed kind\\\"]').length,copyTab:!!document.querySelector('#copy-tab-url')}))()")
     check('feeds expose category chips and accessible copy-tab URL',feed_filters.get('chips')==['All','Home','Subscriptions','Search','Channels','Related','Other'] and feed_filters.get('dropdown')==0 and feed_filters.get('copyTab'),feed_filters)
+    milestone = 'settings'
     click('#sidebar [data-page="library"]')
     ev("(()=>{window.dispatchEvent(new KeyboardEvent('keydown',{key:',',metaKey:true,bubbles:true,cancelable:true}));return true})()")
     opened=ev("window.Muninn.page")=='settings'
@@ -171,6 +281,7 @@ return await (async()=>{
     for theme in ('dark','light'):
         state=ev(f"(()=>{{window.Muninn.settings.theme={json.dumps(theme)};window.Muninn.applyAppearance();return {{theme:document.documentElement.dataset.theme,computed:getComputedStyle(document.documentElement).colorScheme}}}})()")
         check('appearance '+theme,state['theme']==theme,state)
+    milestone = 'tab-keyboard'
     tabs=[]
     # Distinct canonical destinations exercise production find-or-open
     # deduplication: each query is meaningful (not stripped tracking), and the
@@ -235,14 +346,18 @@ return await (async()=>{
         time.sleep(.3)
         focus=ev("({page:window.Muninn.page,focused:document.activeElement?.id,count:window.Muninn.tabs.list.length})")
         check('native Cmd+'+key+' opens and focuses search without adding tabs',focus['page']=='search' and focus['focused']=='universal-query' and focus['count']==before,focus)
+    milestone = 'search-install'
     fixture=pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()
     install=ev('(()=>{'+fixture+';return typeof window.__muninnNativeSearchInteractions})()')
     check('search fixture installed',install=='function',install)
-    search=send({'op':'eval','target':'chrome','js':'return await window.__muninnNativeSearchInteractions('+json.dumps(tabs)+');'},timeout=60)
+    milestone = 'search-reply'
+    search=send({'op':'eval','target':'chrome','js':'return await window.__muninnNativeSearchInteractions('+json.dumps(tabs)+', searchCheckpointId);'},timeout=60)
+    milestone, search = classify_search_reply(search)
     report['search']=search
     for row in search.get('results',[]): check('search '+row['name'],row.get('passed') is True,row.get('detail'))
     check('search fixture complete',search.get('passed') is True,search)
     screenshot('search')
+    milestone = 'player-fixture'
     media=os.environ.get('NATIVE_SMOKE_MEDIA_FILE')
     if not media or not pathlib.Path(media).is_file(): raise RuntimeError('NATIVE_SMOKE_MEDIA_FILE missing; workflow must generate a synthetic playable media file')
     payload=base64.b64encode(pathlib.Path(media).read_bytes()).decode('ascii')
@@ -258,8 +373,19 @@ return await (async()=>{
     screenshot('player')
     report['status']='complete'
 except Exception as exc:
-    report['status']='failed'; report['error']=str(exc)
-    print('ERROR',str(exc),file=sys.stderr)
+    # Keep milestones in memory until terminal failure, off the bridge's I/O path.
+    stage_file = os.environ.get('MUNINN_NATIVE_UI_STAGE_FILE')
+    if stage_file:
+        try:
+            prefix = search_deadline_prefix if milestone.startswith('search-deadline-') else ''
+            pathlib.Path(stage_file).write_text(prefix + milestone, encoding='ascii')
+        except OSError:
+            pass  # A diagnostic write must not mask the original failure.
+    protocol_failure = (milestone in ('search-publish', 'search-reply', 'search-reply-io', 'search-reply-decode')
+                        or milestone.startswith('search-deadline-'))
+    error = 'native UI search file protocol failed' if protocol_failure else str(exc)
+    report['status']='failed'; report['error']=error
+    print('ERROR',error,file=sys.stderr)
 finally:
     out=EVIDENCE/'reports'/'interactions.json'; out.parent.mkdir(parents=True,exist_ok=True)
     out.write_text(json.dumps(report,indent=2,default=str)+'\n')

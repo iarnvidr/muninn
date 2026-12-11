@@ -67,6 +67,56 @@ mod tests {
         core.fetcher.get("https://example.com", 1).unwrap();
         assert_eq!(network.0.load(Ordering::SeqCst), 1);
     }
+    #[tokio::test]
+    async fn offline_revision_remembers_a_reconnect_without_counting_other_saves() {
+        let (_dir, core) = test_core(None, None);
+        let snapshot = || core.with_offline_mode(|offline, revision| (offline, revision));
+        let mut settings = core.video.settings();
+        assert_eq!(snapshot(), (false, 0));
+        core.apply_settings(&settings).unwrap();
+        assert_eq!(snapshot(), (false, 0));
+        settings.offline_mode = true;
+        core.apply_settings(&settings).unwrap();
+        core.apply_settings(&settings).unwrap();
+        assert_eq!(snapshot(), (true, 1));
+        settings.offline_mode = false;
+        core.apply_settings(&settings).unwrap();
+        assert_eq!(snapshot(), (false, 1));
+        // No receiver was subscribed at either commit. A late waiter for the
+        // old revision must still see the transition, even after reconnecting.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            core.wait_for_offline_transition(0),
+        )
+        .await
+        .expect("late subscriber missed the Offline transition");
+    }
+
+    #[tokio::test]
+    async fn offline_watch_starts_from_persisted_settings() {
+        let (dir, core) = test_core(None, None);
+        let mut settings = core.video.settings();
+        settings.offline_mode = true;
+        core.apply_settings(&settings).unwrap();
+        drop(core);
+
+        let reopened = Core::open(crate::CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            tool_dirs: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+        let (offline, revision) =
+            reopened.with_offline_mode(|offline, revision| (offline, revision));
+        assert!(offline);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            reopened.wait_for_offline_transition(revision),
+        )
+        .await
+        .expect("watch did not see persisted Offline mode");
+    }
+
     #[test]
     fn offline_cancellation_requeues_after_worker_stops_but_explicit_cancel_does_not() {
         let (_dir, core) = test_core(None, None);
@@ -143,9 +193,47 @@ impl Core {
             Ok(())
         }
     }
+    /// Order a short state transition against `apply_settings` in this Core.
+    /// The revision advances on an Offline transition, even if the app later
+    /// goes back online. Keep the callback short (e.g. publishing state and a
+    /// bounded audit record); it must not wait on network work or reenter this gate.
+    pub fn with_offline_mode<T>(&self, transition: impl FnOnce(bool, u64) -> T) -> T {
+        let mode = self.offline_mode.lock().unwrap_or_else(|e| e.into_inner());
+        let (offline, revision) = *mode.borrow();
+        transition(offline, revision)
+    }
+
+    /// Wait until an operation admitted at `revision` must stop. Watch checks
+    /// the retained snapshot on subscription and wakes on subsequent changes.
+    pub async fn wait_for_offline_transition(&self, revision: u64) {
+        // Subscribe under the commit gate, but never hold it across the await.
+        let mut mode = self
+            .offline_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribe();
+        let _ = mode
+            .wait_for(|&(offline, current)| offline || current != revision)
+            .await;
+    }
+
     pub fn apply_settings(&self, settings: &Settings) -> Result<()> {
-        let was_offline = self.is_offline();
-        self.video.put_settings(settings)?;
+        let was_offline = {
+            let mode = self.offline_mode.lock().unwrap_or_else(|e| e.into_inner());
+            let (was_offline, revision) = *mode.borrow();
+            self.video.put_settings(settings)?;
+            if settings.offline_mode != was_offline {
+                let revision = if settings.offline_mode {
+                    revision.wrapping_add(1)
+                } else {
+                    revision
+                };
+                // Publish only after a successful write, still under the gate.
+                // Retain this value even when there are no receivers yet.
+                mode.send_replace((settings.offline_mode, revision));
+            }
+            was_offline
+        };
         if self.is_offline() && !was_offline {
             self.invalidate_youtube_account();
         }

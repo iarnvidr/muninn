@@ -8,7 +8,8 @@
 
 use crate::shell::{label, Shell};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Manager;
@@ -26,21 +27,39 @@ fn dir() -> Option<PathBuf> {
 
 pub fn store_result(id: &str, value: String) -> Result<(), String> {
     let d = dir().ok_or("automation is off")?;
+    store_result_in(&d, id, &value)
+}
+
+fn store_result_in(d: &Path, id: &str, value: &str) -> Result<(), String> {
     if !id
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("bad id".into());
     }
-    std::fs::write(d.join(format!("{id}.res.json")), value).map_err(|e| e.to_string())
+    publish_result(d, id, |file| file.write_all(value.as_bytes())).map_err(|e| e.to_string())
 }
 
-fn respond(d: &std::path::Path, id: &str, v: &Value) {
-    let _ = std::fs::write(d.join(format!("{id}.res.json.tmp")), v.to_string());
-    let _ = std::fs::rename(
-        d.join(format!("{id}.res.json.tmp")),
-        d.join(format!("{id}.res.json")),
-    );
+fn publish_result(
+    d: &Path,
+    id: &str,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let path = d.join(format!("{id}.res.json"));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Each publisher owns its staging file, even when replying to the same ID.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    write(tmp.as_file_mut())?;
+    // Only the rename exposes the complete response to the reader. The temporary
+    // file's drop handles cleanup if the write or rename fails.
+    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+}
+
+fn respond(d: &Path, id: &str, v: &Value) {
+    let _ = publish_result(d, id, |file| file.write_all(v.to_string().as_bytes()));
 }
 
 pub fn start(shell: &Arc<Shell>) {
@@ -333,5 +352,103 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             id,
             &json!({"ok": false, "error": format!("unknown op {other}")}),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Read;
+
+    #[test]
+    fn final_name_is_absent_until_the_response_is_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let response = d.path().join("native0001.res.json");
+        publish_result(d.path(), "native0001", |file| {
+            file.write_all(b"{")?;
+            assert!(!response.exists());
+            assert_eq!(fs::read_dir(d.path())?.count(), 1);
+            file.write_all(br#""ok":true}"#)
+        })
+        .unwrap();
+
+        let raw = fs::read(&response).unwrap();
+        fs::remove_file(response).unwrap();
+        assert_eq!(raw, br#"{"ok":true}"#);
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapping_publications_for_the_same_id_use_separate_files() {
+        let d = tempfile::tempdir().unwrap();
+        let response = d.path().join("eval.res.json");
+        store_result_in(d.path(), "eval", "null").unwrap();
+        publish_result(d.path(), "eval", |file| {
+            file.write_all(b"[")?;
+            let mut reader = fs::File::open(&response)?;
+            store_result_in(d.path(), "eval", "true").unwrap();
+            // A reader already holding the previous response still gets those bytes.
+            let mut previous = String::new();
+            reader.read_to_string(&mut previous)?;
+            assert_eq!(previous, "null");
+            assert_eq!(fs::read(&response)?, b"true");
+            file.write_all(b"false]")
+        })
+        .unwrap();
+
+        assert_eq!(fs::read(response).unwrap(), b"[false]");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_failure_preserves_previous_response_and_cleans_up() {
+        let d = tempfile::tempdir().unwrap();
+        let response = d.path().join("eval.res.json");
+        store_result_in(d.path(), "eval", "null").unwrap();
+        let error = publish_result(d.path(), "eval", |file| {
+            file.write_all(b"{")?;
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "injected write failure");
+        assert_eq!(fs::read(response).unwrap(), b"null");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rename_failure_is_returned_and_cleans_up() {
+        let d = tempfile::tempdir().unwrap();
+        let response = d.path().join("blocked.res.json");
+        fs::create_dir(&response).unwrap();
+        assert!(store_result_in(d.path(), "blocked", "null").is_err());
+        respond(d.path(), "blocked", &Value::Null); // Non-IPC replies are best-effort.
+        assert!(response.is_dir());
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cookie_and_eval_replies_keep_their_serialized_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let cookie = json!({
+            "ok": true, "before_observation": true, "after_rotation": true, "after_deletion": true
+        });
+        respond(d.path(), "native0001", &cookie);
+        assert_eq!(
+            fs::read_to_string(d.path().join("native0001.res.json")).unwrap(),
+            cookie.to_string()
+        );
+
+        let eval = " { \"value\" : \"café\" }\n";
+        store_result_in(d.path(), "native_0002-A", eval).unwrap();
+        assert_eq!(
+            fs::read(d.path().join("native_0002-A.res.json")).unwrap(),
+            eval.as_bytes()
+        );
+        for bad in ["../escape", "native.0003", "λ"] {
+            assert_eq!(store_result_in(d.path(), bad, eval).unwrap_err(), "bad id");
+        }
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
     }
 }

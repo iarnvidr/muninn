@@ -656,6 +656,7 @@
 
   /* ================================================================== Settings */
 
+  let updateCommandPending = false, mountedUpdater = null, acceptedChannel;
   function settingsPage() {
     const S = { orig:null, inputs:{}, saving:false, revision:0, timer:null };
     const form=h('form',{class:'settings-form',autocomplete:'off'});
@@ -665,12 +666,47 @@
     const signMsg=slot('slot-xl');
 
     const updateState = { value: { state: 'idle' } };
-    const updateChannel = h('select', { id: 'update-channel', onchange: async () => {
+    let updateRevision = 0, updateTimer = null, settingsMounted = false;
+    let updateDiagnostic = '', reconcilingUpdater = false;
+    const updateView = () => window.MuninnUpdates.view(updateState.value);
+    const updaterOffline = () => M.offline || M.settings?.offline_mode;
+    function beginUpdateAction() {
+      clearTimeout(updateTimer);
+      updateDiagnostic = '';
+      return ++updateRevision;
+    }
+    function showUpdate(revision, status) {
+      if (!settingsMounted || revision !== updateRevision) return false;
+      updateState.value = status;
+      renderUpdate();
+      return true;
+    }
+    function updateError(revision, e) {
+      showUpdate(revision, { state: 'failed', error: M.errText(e) });
+    }
+    async function refreshUpdate(revision) {
+      if (!settingsMounted || revision !== updateRevision) return;
       try {
-        await M.invoke('updater_cancel');
-        localStorage.setItem('muninn.updates.previews', updateChannel.value);
-        updateState.value = { state: 'idle' }; renderUpdate();
-      } catch (e) { updateState.value = { state: 'failed', error: M.errText(e) }; renderUpdate(); }
+        const status = await M.invoke('updater_status');
+        if (!settingsMounted || revision !== updateRevision) return;
+        reconcilingUpdater = false;
+        if (showUpdate(revision, status) && updateView().busy) {
+          updateTimer = setTimeout(() => refreshUpdate(revision), 1000);
+        }
+      } catch (e) {
+        if (!settingsMounted || revision !== updateRevision) return;
+        setText(updateStatus, 'Update status temporarily unavailable: ' + M.errText(e));
+        updateTimer = setTimeout(() => refreshUpdate(revision), 1000);
+      }
+    }
+    const updateChannel = h('select', { id: 'update-channel', onchange: async () => {
+      const channel = updateChannel.value;
+      updateChannel.value = acceptedChannel;
+      await runUpdater('updater_cancel', { state: 'idle' }, undefined, () => {
+        acceptedChannel = updateChannel.value = channel;
+        try { localStorage.setItem('muninn.updates.previews', channel); }
+        catch (e) { /* preference is still selected for this visit */ }
+      });
     } }, h('option', { value: 'stable', text: 'Stable only' }), h('option', { value: 'preview', text: 'Stable and previews' }),
       h('option', { value: 'pr', text: 'PR builds (separate app)' }));
     try {
@@ -678,58 +714,69 @@
       updateChannel.value = M.boot?.build?.channel === 'pr-preview' ? 'pr'
         : ['stable', 'preview', 'pr'].includes(saved) ? saved : 'stable';
     } catch (e) { /* default stable */ }
-    const updateOptions = () => ({ includePreviews: updateChannel.value === 'preview', includePrBuilds: updateChannel.value === 'pr' });
+    acceptedChannel ??= updateChannel.value || 'stable';
+    updateChannel.value = acceptedChannel;
+    const updateOptions = () => ({ includePreviews: acceptedChannel === 'preview', includePrBuilds: acceptedChannel === 'pr' });
     const updateStatus = h('p', { class: 'muted', role: 'status', 'aria-live': 'polite' });
     const updateDetails = h('p', { class: 'muted' });
     const updateNotes = h('pre', { class: 'update-notes', hidden: true });
-    const updateProgress = h('progress', { max: 100, value: 0, class: 'update-progress', hidden: true, 'aria-label': 'Update download progress' });
+    const updateProgress = h('progress', { max: 100, class: 'update-progress', hidden: true, 'aria-label': 'Update download progress' });
+    async function runUpdater(command, initialState, options, onAccepted) {
+      if (updateCommandPending || reconcilingUpdater) return;
+      const previous = updateState.value;
+      const revision = beginUpdateAction();
+      updateCommandPending = true;
+      showUpdate(revision, initialState);
+      let status, accepted = false, diagnostic = '';
+      try {
+        status = await M.invoke(command, options);
+        onAccepted?.();
+        accepted = true;
+      } catch (e) {
+        diagnostic = M.errText(e);
+      }
+      updateCommandPending = false;
+      if (!settingsMounted || revision !== updateRevision) {
+        // A new Settings instance may have read idle before native registered the command.
+        await mountedUpdater?.(diagnostic);
+        return;
+      }
+      updateDiagnostic = diagnostic;
+      reconcilingUpdater = !accepted;
+      showUpdate(revision, accepted ? status || initialState : previous);
+      await refreshUpdate(revision);
+    }
     const checkUpdate = h('button', { type: 'button', text: 'Check for updates', onclick: async () => {
-      if (['checking','downloading','installing'].includes(updateState.value.state)) return;
-      updateState.value = { state: 'checking' }; renderUpdate();
-      try { updateState.value = await M.invoke('updater_check', updateOptions()); renderUpdate(); await pollUpdate(); }
-      catch (e) { updateState.value = { state: 'failed', error: M.errText(e) }; renderUpdate(); }
+      if (!updateView().canCheck || updaterOffline()) return;
+      await runUpdater('updater_check', { state: 'checking' }, updateOptions());
     } });
     const downloadUpdate = h('button', { type: 'button', class: 'primary', text: 'Download update', hidden: true, onclick: async () => {
-      if (updateState.value.state !== 'available' || M.offline) return;
-      downloadUpdate.disabled = true; updateState.value = { ...updateState.value, state: 'downloading', downloaded: 0, content_length: null }; renderUpdate();
-      try { await M.invoke('updater_download', updateOptions()); await pollUpdate(); }
-      catch (e) { updateState.value = { state: 'failed', error: M.errText(e) }; renderUpdate(); }
-      finally { downloadUpdate.disabled = false; }
+      if (!updateView().canDownload || updaterOffline()) return;
+      await runUpdater('updater_download', { state: 'checking' }, updateOptions());
     } });
     const openPrBuild = h('button', { type: 'button', class: 'primary', text: 'Open PR build on GitHub', hidden: true, onclick: async () => {
-      const v = window.MuninnUpdates.view(updateState.value);
-      if (!v.canOpenPrBuild || M.offline) return;
+      const v = updateView(), revision = updateRevision;
+      if (!v.canOpenPrBuild || updaterOffline()) return;
       try { await M.invoke('open_external', { url: v.buildUrl }); }
-      catch (e) { updateState.value = { state: 'failed', error: M.errText(e) }; renderUpdate(); }
+      catch (e) { updateError(revision, e); }
     } });
     const installUpdate = h('button', { type: 'button', class: 'primary', text: 'Install and restart', hidden: true, onclick: async () => {
-      if (updateState.value.state !== 'ready_to_install' || M.offline) return;
+      const revision = updateRevision;
+      if (!updateView().canInstall || updaterOffline()) return;
       if (!(await M.confirm('Install this verified update and restart Muninn? Any unsaved settings changes will be saved first.', 'Install and restart'))) return;
-      installUpdate.disabled = true; updateState.value = { ...updateState.value, state: 'installing' }; renderUpdate();
-      try { await flush(); updateState.value = await M.invoke('updater_install'); renderUpdate(); await pollUpdate(); }
-      catch (e) { updateState.value = { state: 'failed', error: M.errText(e) }; renderUpdate(); }
-      finally { installUpdate.disabled = false; }
+      await flush();
+      if (settingsMounted && revision === updateRevision && updateView().canInstall && !updaterOffline()) {
+        await runUpdater('updater_install', { state: 'installing' });
+      }
     } });
     const cancelUpdate = h('button', { type: 'button', text: 'Cancel update', hidden: true, onclick: async () => {
-      if (!['checking','downloading'].includes(updateState.value.state)) return;
-      cancelUpdate.disabled = true;
-      try { await M.invoke('updater_cancel'); updateState.value = await M.invoke('updater_status'); }
-      catch (e) { updateState.value = { state: 'failed', error: M.errText(e) }; }
-      finally { cancelUpdate.disabled = false; renderUpdate(); }
+      if (!updateView().canCancel) return;
+      await runUpdater('updater_cancel', updateState.value);
     } });
-    async function pollUpdate() {
-      let previous = 0;
-      for (let i = 0; i < 120; i++) {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        const next = await M.invoke('updater_status');
-        if (next.downloaded != null && updateState.value.downloaded != null) next.downloaded = Math.max(Number(next.downloaded)||0, Number(updateState.value.downloaded)||0, previous);
-        previous = Number(next.downloaded)||previous; updateState.value = next; renderUpdate();
-        if (!['checking','downloading','installing'].includes(updateState.value.state)) break;
-      }
-    }
     function renderUpdate() {
-      const v = window.MuninnUpdates.view(updateState.value);
-      setText(updateStatus, v.label);
+      const v = updateView();
+      const offlineNote = M.settings?.offline_mode ? 'Reconnect to use updates.' : '';
+      setText(updateStatus, [v.label, v.state !== 'failed' && updateDiagnostic, offlineNote].filter(Boolean).join(' '));
       const installed = v.installedVersion || v.currentVersion || M.boot?.version;
       const build = M.boot?.build || {};
       const provenance = build.source_sha
@@ -744,12 +791,17 @@
       updateDetails.replaceChildren(document.createTextNode([installed ? 'Installed version ' + installed : '', provenance, v.availableVersion ? 'Available version ' + v.availableVersion : '', buildNote, channelNote].filter(Boolean).join('\n')));
       updateNotes.textContent = v.notes;
       updateNotes.hidden = !v.notes;
-      updateChannel.disabled = ['checking','downloading','installing'].includes(v.state);
-      updateProgress.hidden = v.state !== 'downloading';
-      if (v.progress != null) updateProgress.value = v.progress;
-      checkUpdate.disabled = !v.canCheck || !!M.offline; downloadUpdate.hidden = !v.canDownload; downloadUpdate.disabled = !!M.offline;
-      openPrBuild.hidden = !v.canOpenPrBuild; openPrBuild.disabled = !!M.offline;
-      installUpdate.hidden = !v.canInstall; installUpdate.disabled = !!M.offline; cancelUpdate.hidden = !v.canCancel; cancelUpdate.disabled = !!M.offline;
+      updateChannel.disabled = updateCommandPending || reconcilingUpdater || v.busy;
+      updateProgress.hidden = !['downloading','retrying'].includes(v.state);
+      if (v.progress == null) updateProgress.removeAttribute('value');
+      else updateProgress.value = v.progress;
+      const blocked = updateCommandPending || reconcilingUpdater || !!updaterOffline();
+      checkUpdate.disabled = !v.canCheck || blocked;
+      downloadUpdate.hidden = !v.canDownload; downloadUpdate.disabled = blocked;
+      openPrBuild.hidden = !v.canOpenPrBuild; openPrBuild.disabled = blocked;
+      installUpdate.hidden = !v.canInstall; installUpdate.disabled = blocked;
+      // Do not race a cancel against a not-yet-registered start command.
+      cancelUpdate.hidden = !v.canCancel; cancelUpdate.disabled = updateCommandPending || reconcilingUpdater;
     }
     const accountLine=h('p',{class:'muted',role:'status','aria-live':'polite'});
     const accountDetail=h('p',{class:'muted'});
@@ -904,10 +956,25 @@
             h('p', { class: 'muted', text: 'Downloads use your saved YouTube login. Open YouTube in Browse to refresh the account used for subscriptions.' }),
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
+        settingsMounted = true;
+        reconcilingUpdater = inApp;
+        mountedUpdater = async (diagnostic) => {
+          const revision = beginUpdateAction();
+          updateDiagnostic = diagnostic;
+          reconcilingUpdater = true;
+          updateChannel.value = acceptedChannel;
+          renderUpdate();
+          await refreshUpdate(revision);
+        };
         renderUpdate(); renderSetup(); setupPoll.kick(); accountPoll.kick();
+        if (inApp) refreshUpdate(beginUpdateAction());
         fetchSettings().then(syncDeveloper).catch(M.flashError);
       },
-      unmount() { clearTimeout(S.timer); setupPoll.stop(); accountPoll.stop(); flush(); },
+      refreshUpdateControls() { if (settingsMounted) renderUpdate(); },
+      unmount() {
+        settingsMounted = false; mountedUpdater = null; beginUpdateAction();
+        clearTimeout(S.timer); setupPoll.stop(); accountPoll.stop(); flush();
+      },
 
     };
   }
@@ -1057,6 +1124,7 @@
     let inst = null;
     return {
       mount(el) { inst = factory(); el.classList.add('page'); inst.mount(el); },
+      refreshUpdateControls() { inst?.refreshUpdateControls?.(); },
       unmount() { if (inst) { inst.unmount(); inst = null; } },
     };
   }
