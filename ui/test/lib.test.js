@@ -445,6 +445,7 @@ test('playbackError and watchSettled', () => {
   assert.equal(L.playbackError({ playback: { state: 'streaming' } }), null);
   assert.equal(L.watchSettled({ meta_state: 'loading', playback: { state: 'cached' } }), false);
   assert.equal(L.watchSettled({ meta_state: 'ready', playback: { state: 'streaming', kind: 'hls', progress: 0.5 } }), false);
+  assert.equal(L.watchSettled({ meta_state: 'ready', playback: { state: 'streaming', kind: 'hls', progress: 0.999 } }), false);
   assert.equal(L.watchSettled({ meta_state: 'ready', playback: { state: 'cached' } }), true);
   assert.equal(L.watchSettled({ meta_state: 'error', playback: { state: 'error' } }), true);
   assert.equal(L.pollDelay({ playback: { ready: false } }), 700);
@@ -877,4 +878,27 @@ test('media availability is refreshed even when tab revision does not change', (
   assert.notEqual(snapshot,L.tabMediaFingerprint([{...tab,media_cache:{state:'cached',variant:'720'}}]));
   assert.equal(snapshot,L.tabMediaFingerprint([tab]));
   assert.equal(L.tabMediaFingerprint([{id:4,face:'yt',state:'sleeping'}]), '');
+});
+
+test('manual seek waits for metadata and for the specific target, not just a duration', () => {
+  assert.deepEqual(L.manualSeekReadiness({ readyState: 0, get seekable() { throw Error('too early'); } }, 20),
+    { reason: 'metadata_not_ready' });
+  const media = { readyState: 1, duration: 30, seekable: { length: 0 } };
+  assert.deepEqual(L.manualSeekReadiness(media, 20), { reason: 'no_seekable_range' });
+  media.seekable = { length: 2, start: i => [0, 23][i], end: i => [10, 30][i] };
+  assert.deepEqual(L.manualSeekReadiness(media, 20), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(media, 27), { time: 27 });
+  assert.deepEqual(L.manualSeekReadiness(media, 35), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(media, 35, true), { time: 30 });
+  const completed = { readyState: 1, duration: 9.9, seekable: {
+    length: 2, start: i => [0, 5][i], end: i => [3, 9.89][i],
+  } };
+  assert.deepEqual(L.manualSeekReadiness(completed, 10, false, 9.9), { time: 9.89 });
+  assert.deepEqual(L.manualSeekReadiness(completed, 10, false, 10), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(completed, 10), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(completed, 9.8, false, 10.25), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness(completed, 9.8, false, 9.9), { time: 9.89 });
+  assert.deepEqual(L.manualSeekReadiness(completed, 4), { reason: 'target_outside_seekable_ranges' });
+  assert.deepEqual(L.manualSeekReadiness({ ...completed, duration: 11 }, 11, false, 11),
+    { reason: 'target_outside_seekable_ranges' });
 });

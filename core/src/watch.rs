@@ -298,32 +298,45 @@ impl Core {
 
     /// Starts whatever is missing and returns the current status.
     pub fn watch_open(self: &Arc<Self>, video_id: &str, audio_only: bool) -> Result<Value> {
+        self.watch_open_for(video_id, audio_only, None)
+    }
+
+    pub fn watch_open_for(
+        self: &Arc<Self>,
+        video_id: &str,
+        audio_only: bool,
+        request: Option<(&str, u64)>,
+    ) -> Result<Value> {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
+        // Direct-file and stream opens supersede old compatibility work too.
+        self.admit_playback_request(request)?;
         self.resume_cleanup(video_id)?;
         let cached = self.best_complete_entry(video_id);
         self.log_event("info", "watch.open", json!({"video_id":video_id,"cached":cached.is_some(),"entry_id":cached.as_ref().map(|e|&e.id),"container":cached.as_ref().and_then(|e|e.ext.as_ref()),"bytes":cached.as_ref().map(|e|e.size_bytes)}));
         self.ensure_meta(video_id);
         if let Some(entry) = self.best_complete_entry(video_id) {
-            if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
-                self.prepare_local_playback_at(&entry.id, None)?;
-            }
+            let playback = if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
+                self.prepare_local_playback_for(&entry.id, None, request)?
+            } else {
+                self.check_playback_request(request)?;
+                Self::cached_file(&entry)
+            };
+            let _ = self.video.touch(&entry.id, self.now());
+            return Ok(self.watch_status_inner(video_id, false, Some(playback)));
         }
-        if self.best_complete_entry(video_id).is_none() {
-            // Failures are reported through the status, not raised here.
-            match self.start_stream(video_id, audio_only) {
-                Ok(_) => {
-                    self.streams
-                        .errors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(video_id);
-                }
-                Err(e) => self.record_start_error(video_id, &e),
+        // Failures are reported through the status, not raised here.
+        self.check_playback_request(request)?;
+        match self.start_stream(video_id, audio_only) {
+            Ok(_) => {
+                self.streams
+                    .errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(video_id);
             }
-        } else if let Some(e) = self.best_complete_entry(video_id) {
-            let _ = self.video.touch(&e.id, self.now());
+            Err(e) => self.record_start_error(video_id, &e),
         }
         Ok(self.watch_status(video_id))
     }
@@ -501,7 +514,7 @@ impl Core {
         let local = if web {
             self.local_playback_status_for_web(&entry.id)
         } else {
-            self.local_playback_status(&entry.id)
+            None
         };
         local.unwrap_or_else(|| {
             if web && needs_web_compatibility(entry) {
@@ -510,10 +523,14 @@ impl Core {
                 return json!({"state": "error", "reason": "preparation_required", "retryable": true, "ready": false,
                     "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height});
             }
-            json!({
-                "state": "cached", "kind": "file", "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height, "ready": true,
-                "url_path": format!("/media/{}", entry.id), "progress": 1.0,
-            })
+            Self::cached_file(entry)
+        })
+    }
+
+    fn cached_file(entry: &EntryRow) -> Value {
+        json!({
+            "state": "cached", "kind": "file", "entry_id": entry.id, "variant": entry.variant, "height": entry.actual_height, "ready": true,
+            "url_path": format!("/media/{}", entry.id), "progress": 1.0,
         })
     }
 

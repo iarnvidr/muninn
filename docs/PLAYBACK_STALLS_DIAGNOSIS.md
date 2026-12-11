@@ -43,3 +43,34 @@ How to read the next owner export: compare `sampled_at`, `time`, `original_time`
 Status: unproven; no fix is justified by the evidence so far.
 
 To capture an owner trace on the affected Mac, use browser developer-tools Network logging (or an equivalent local request logger) and preserve the ordered request method, exact `Range` header value, and whether each response body was drained or its request cancelled/connection closed. Redact URLs, paths, cookies, authorization headers, and credentials before sharing; these are not needed for this replay. Substitute the trace for the synthetic table only when an owner capture is available.
+
+## Seeking only works after switching videos (0.2.35 report)
+
+The leading code-level explanation is a dropped manual seek on the original
+media attachment. The desktop scrubber is enabled by application duration and
+source attachment, neither of which guarantees native metadata or a seekable
+range. The old direct-file path silently swallowed assignment errors and did
+not verify that the browser moved. A growing HLS source could instead clamp a
+request to the current edge and forget the original target. Polling cache status
+updates the attached player but does not normally reattach it. Switching to a
+different Watch video tears it down; reopening after cache fill can select the
+finished file instead of the growing playlist, or give the same file a fresh
+media attachment. Returning from a non-Watch view can simply reuse the same
+player, so tab focus alone is not evidence of reattachment.
+
+The December 2 and December 4 raw exports were not available in this checkout.
+The checked-in analysis above does not establish a dropped `Range` header or a
+valid single-range request receiving `200` in the reported session. A full-body
+`200` with no logged Range is not proof the proxy dropped it, and the export's
+last-response join is not a request ID. Keep the range handler unchanged unless
+wire or exact-entry evidence demonstrates a delivery defect.
+
+In new exports, filter `ui.playback.seek` and parse `data.message`. A seek ID
+pairs `issued` with `queued` and a terminal `applied` or `ignored`; `reason`
+separates missing metadata, missing/excluding ranges, playback/source changes,
+and requests that did not land. `seek_target` is original seconds and
+`seek_media_target` (if assigned directly) is element time. Check
+`source_instance` and `entry_id` before comparing against native samples and
+`media.served`; the `last_range_response` annotation is still only the latest
+preceding candidate. A queued seek expires if the source cannot honor it; the
+player reports that rather than silently seeking to the current download edge.

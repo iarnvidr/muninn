@@ -126,14 +126,41 @@ jobs:
         timeout-minutes: 8
         run: |
           set +e
-          dagger check -l --all --format=cli
+          set -o pipefail
+          # Budget all five probes within the diagnostic step.
+          log=$(mktemp "$RUNNER_TEMP/muninn-dagger-probe.XXXXXX") || exit 0
+          trap 'rm -f -- "$log"' EXIT
           for check in javascript packaging taplo typos lint; do
             echo "::group::Dagger $check (diagnosis only)"
-            timeout --signal=TERM --kill-after=10s 210s \
-              dagger --progress plain -vvv check --check="$check" 2>&1
-            code=$?
-            echo "Dagger $check diagnostic exit=$code (original Dagger gate remains authoritative)"
-            echo "::endgroup::"
+            resume=$(cat /proc/sys/kernel/random/uuid) || exit 0
+            printf '::stop-commands::%s\n' "$resume"
+            timeout --signal=TERM --kill-after=5s 85s \
+              dagger --progress plain -vvv check --check="$check" 2>&1 | tee "$log"
+            code=${PIPESTATUS[0]}
+            printf '\n::%s::\n' "$resume"
+            echo '::endgroup::'
+            level=notice
+            detail=
+            if (( code != 0 )); then
+              level=warning
+              for marker in 'not ok' ERR_MODULE_NOT_FOUND MODULE_NOT_FOUND ENOENT \
+                ModuleNotFoundError FileNotFoundError AssertionError 'FAIL:' \
+                'Diff in' 'failed to download' 'connection refused'; do
+                if LC_ALL=C grep -Fqw -- "$marker" "$log"; then
+                  detail+="; saw $marker"
+                fi
+              done
+            fi
+            printf '::%s file=.github/workflows/check.yml::Dagger %s diagnostic exit=%s%s (not the gate)\n' \
+              "$level" "$check" "$code" "$detail"
+            if [[ "$check" == lint && "$code" != 0 ]]; then
+              # Emit only rustfmt's validated repository-relative paths and line numbers.
+              LC_ALL=C sed -nE 's#^.*Diff in (/cache/worktree/)?((core|crates|src-tauri)/[A-Za-z0-9_./-]+\.rs):([1-9][0-9]{0,8}):[[:space:]]*$#\2 \4#p' "$log" \
+                | head -n 15 | while read -r file line; do
+                    [[ "$file" != *..* ]] || continue
+                    printf '::warning file=%s,line=%s::rustfmt reports a formatting difference\n' "$file" "$line"
+                  done
+            fi
           done
           exit 0
       # Export small per-crate logs first. Full Cargo-cache copies can stall.
@@ -159,6 +186,13 @@ jobs:
           while IFS= read -r -d '' log; do
             echo "::group::$(basename "$log") (last 100 lines)"
             tail -n 100 "$log"
+            msg=$(grep -m 5 -E '^error(\[E[0-9]+\])?:|^test .* FAILED$|^test result: FAILED' "$log" | cut -c1-240 || true)
+            if [[ -n "$msg" ]]; then
+              msg=${msg//'%'/'%25'}
+              msg=${msg//$'\r'/'%0D'}
+              msg=${msg//$'\n'/'%0A'}
+              echo "::error::$(basename "$log"): $msg"
+            fi
             echo '::endgroup::'
           done < <(find "$dir" -maxdepth 1 -type f -name '*.log' -print0 | sort -z)
       # Secondary host diagnostics only. The Dagger check remains authoritative;
@@ -260,3 +294,34 @@ jobs:
       - name: Publication boundary checks (Git metadata required)
         if: ${{ always() && !cancelled() }}
         run: python3 build/check_publication.py
+  seek-browser-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run Watch seek fixture in Chromium
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/seek-pw" --no-save playwright@1.58.2
+          "$RUNNER_TEMP/seek-pw/node_modules/.bin/playwright" install --with-deps chromium
+          command -v ffmpeg >/dev/null || sudo apt-get install -y ffmpeg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=15 \
+            -t 45 -c:v libx264 -pix_fmt yuv420p -g 15 -movflags +faststart "$RUNNER_TEMP/seek.mp4"
+          mkdir -p "$RUNNER_TEMP/seek-hls"
+          ffmpeg -hide_banner -loglevel error -i "$RUNNER_TEMP/seek.mp4" -c copy \
+            -hls_time 1 -hls_list_size 0 -hls_segment_type fmp4 \
+            -hls_segment_filename "$RUNNER_TEMP/seek-hls/index%d.m4s" "$RUNNER_TEMP/seek-hls/index.m3u8"
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/seek-pw/node_modules/playwright" \
+            SEEK_MP4_FIXTURE="$RUNNER_TEMP/seek.mp4" SEEK_HLS_FIXTURE="$RUNNER_TEMP/seek-hls" \
+            node --test e2e/seek-readiness.test.js 2>&1 | tee "$RUNNER_TEMP/seek-fixture.log"
+      - name: Surface browser fixture error
+        if: ${{ failure() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/seek-fixture.log" ]; then
+            msg=$(tail -c 2500 "$RUNNER_TEMP/seek-fixture.log")
+            msg=${msg//'%'/'%25'}
+            msg=${msg//$'\n'/'%0A'}
+            echo "::error::$msg"
+          fi

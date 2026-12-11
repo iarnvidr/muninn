@@ -26,7 +26,8 @@ pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<Rang
             }
             continue;
         }
-        if event.get("event").and_then(Value::as_str) != Some("ui.playback.state") {
+        let category = event.get("event").and_then(Value::as_str);
+        if !matches!(category, Some("ui.playback.state" | "ui.playback.seek")) {
             continue;
         }
         let Some(message) = event
@@ -39,10 +40,12 @@ pub(crate) fn join_stalls_to_ranges(events: &[Value]) -> Vec<(usize, Option<Rang
         let Ok(message) = serde_json::from_str::<Value>(message) else {
             continue;
         };
-        if !matches!(
-            message.get("reason").and_then(Value::as_str),
-            Some("stalled" | "waiting")
-        ) {
+        if category == Some("ui.playback.state")
+            && !matches!(
+                message.get("reason").and_then(Value::as_str),
+                Some("stalled" | "waiting")
+            )
+        {
             continue;
         }
         let Some(entry) = message.get("entry_id").and_then(Value::as_str) else {
@@ -102,6 +105,14 @@ mod tests {
         let joined = join_stalls_to_ranges(&events);
         assert_eq!(joined[0].0, 2);
         assert_eq!(joined[0].1.as_ref().unwrap().age_ms, 1);
+    }
+
+    #[test]
+    fn join_also_annotates_seek_outcomes_for_exact_entry() {
+        let seek = json!({"ts":3,"event":"ui.playback.seek","data":{"message":r#"{"seek_id":1,"seek_outcome":"ignored","entry_id":"a"}"#}});
+        let joined = join_stalls_to_ranges(&[served(1, "a", "GET"), served(2, "b", "GET"), seek]);
+        let range = joined[0].1.as_ref().unwrap();
+        assert_eq!((range.status, range.age_ms), (206, 2));
     }
 
     #[test]
