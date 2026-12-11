@@ -28,6 +28,9 @@ annotate_failure() {
         search-publish) message='Native UI search command could not be published.' ;;
         search-deadline-command-present) message='Native UI search reply deadline expired; command file was still present.' ;;
         search-deadline-command-absent) message='Native UI search reply deadline expired; command file was absent.' ;;
+        search-deadline-command-unknown) message='Native UI search reply deadline expired; command file status could not be checked.' ;;
+        search-deadline-fixture-entered) message='Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.' ;;
+        search-deadline-fixture-settled) message='Native UI search reply deadline expired; fixture settlement was observed.' ;;
         search-reply-io) message='Native UI search reply file could not be checked, read or removed.' ;;
         search-reply-decode) message='Native UI search reply file could not be decoded.' ;;
         search-reply) message='Native UI search fixture did not yield a decoded reply.' ;;

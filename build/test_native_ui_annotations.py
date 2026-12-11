@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -22,6 +23,9 @@ MESSAGES = {
     'search-publish': 'Native UI search command could not be published.',
     'search-deadline-command-present': 'Native UI search reply deadline expired; command file was still present.',
     'search-deadline-command-absent': 'Native UI search reply deadline expired; command file was absent.',
+    'search-deadline-command-unknown': 'Native UI search reply deadline expired; command file status could not be checked.',
+    'search-deadline-fixture-entered': 'Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.',
+    'search-deadline-fixture-settled': 'Native UI search reply deadline expired; fixture settlement was observed.',
     'search-reply-io': 'Native UI search reply file could not be checked, read or removed.',
     'search-reply-decode': 'Native UI search reply file could not be decoded.',
     'search-reply': 'Native UI search fixture did not yield a decoded reply.',
@@ -55,24 +59,39 @@ class DriverMilestones(unittest.TestCase):
         self.assertEqual(ast.unparse(restore), 'previous_milestone')
 
     def test_search_file_results_use_fixed_failure_milestones(self):
-        send = next(node for node in self.tree.body
-                    if isinstance(node, ast.FunctionDef) and node.name == 'send')
-        code = compile(ast.Module(body=[send], type_ignores=[]), 'native-ui-driver.py', 'exec')
-        for reply, phase, error in ((b'not-json', 'search-reply-decode', json.JSONDecodeError),
-                                    (None, 'search-deadline-command-present', TimeoutError)):
+        functions = [node for node in self.tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ('send', 'search_checkpoint_seen')]
+        code = compile(ast.Module(body=functions, type_ignores=[]), 'native-ui-driver.py', 'exec')
+        for reply, checkpoint, phase, error in (
+                (b'not-json', None, 'search-reply-decode', json.JSONDecodeError),
+                (b'[' * 5000 + b']' * 5000, None, 'search-reply-decode', RecursionError),
+                (None, None, 'search-deadline-command-present', TimeoutError),
+                (None, 'entered', 'search-deadline-fixture-entered', TimeoutError),
+                (None, 'settled', 'search-deadline-fixture-settled', TimeoutError)):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                result = root / 'native0002.res.json'
                 if reply is not None:
-                    (root / 'native0002.res.json').write_bytes(reply)
+                    result.write_bytes(reply)
                 clock = Mock()
-                clock.monotonic.side_effect = [0, 0] if reply is not None else [0, 60]
-                scope = {'D': root, 'seq': 1, 'milestone': 'search-reply', 'json': json, 'time': clock}
+                def finish_poll(_):
+                    (root / 'native0002.cmd.json').unlink()
+                    (root / f'native0002-search-{checkpoint}.res.json').touch()
+                    result.write_text('{"passed": true}')  # Too late to pass.
+                clock.sleep.side_effect = finish_poll
+                clock.monotonic.side_effect = [0, 0, 60] if checkpoint else [0, 0 if reply else 60]
+                scope = {'D': root, 'seq': 1, 'milestone': 'search-reply', 'json': json,
+                         'stat': stat, 'time': clock}
                 exec(code, scope)
                 with self.assertRaises(error):
-                    scope['send']({'op': 'eval'}, timeout=60)
+                    scope['send']({'op': 'eval', 'js': 'return searchCheckpointId;'}, timeout=60)
                 self.assertEqual(scope['milestone'], phase)
                 self.assertEqual(scope['seq'], 2)
-                clock.sleep.assert_not_called()
+                if checkpoint:
+                    clock.sleep.assert_called_once_with(.1)
+                    self.assertTrue(result.is_file())
+                else:
+                    clock.sleep.assert_not_called()
 
     def test_post_cookie_phases_start_at_the_intended_boundaries(self):
         main = next(node for node in self.tree.body if isinstance(node, ast.Try))
@@ -84,7 +103,7 @@ class DriverMilestones(unittest.TestCase):
             'search-install': "fixture = pathlib.Path(__file__).with_name('native-search-interactions.js').read_text()",
             'search-reply': (
                 "search = send({'op': 'eval', 'target': 'chrome', 'js': 'return await "
-                "window.__muninnNativeSearchInteractions(' + json.dumps(tabs) + ');'}, timeout=60)"
+                "window.__muninnNativeSearchInteractions(' + json.dumps(tabs) + ', searchCheckpointId);'}, timeout=60)"
             ),
             'player-fixture': "media = os.environ.get('NATIVE_SMOKE_MEDIA_FILE')",
         }

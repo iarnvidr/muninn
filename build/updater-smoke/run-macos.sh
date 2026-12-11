@@ -4,16 +4,24 @@ set -euo pipefail
 milestone=bundle_setup
 TMP= SERVER= driver_active=
 cleanup() {
-  local rc=$? child_milestone cleanup_rc
+  local rc=$? child_milestone progress cleanup_rc
   # Accept only fixed enum values from the private driver marker. Never print
   # the marker itself, command output, or anything from the app/feed.
   if (( rc != 0 )) && [[ -n "$driver_active" && -f "$TMP/.failure-milestone" && ! -L "$TMP/.failure-milestone" ]]; then
     # Accept a complete line at EOF, not a prefix ending at NUL or the size cap.
-    child_milestone=
-    if ! IFS= read -r -d '' -n 64 child_milestone 2>/dev/null < "$TMP/.failure-milestone" &&
+    child_milestone= progress=
+    if ! IFS= read -r -d '' -n 128 child_milestone 2>/dev/null < "$TMP/.failure-milestone" &&
         [[ "$child_milestone" == *$'\n' ]]; then
       child_milestone="${child_milestone%$'\n'}"
       shopt -u nocasematch
+      if [[ "$child_milestone" == ready_download_deadline_*\ * ]]; then
+        case "${child_milestone#* }" in
+          client_progress_advanced_near_deadline|client_progress_unknown)
+            progress=" ${child_milestone#* }"
+            child_milestone="${child_milestone%% *}" ;;
+          *) child_milestone= ;;
+        esac
+      fi
       case "$child_milestone" in
         bundle_setup|first_authenticated_settings_reply|identity_discovery|ready_download|\
         ready_download_transfer_rejected|ready_download_updater_failed|ready_download_early|ready_download_late|\
@@ -23,7 +31,7 @@ cleanup() {
         ready_download_deadline_client_resumed|ready_download_deadline_client_progress_early|ready_download_deadline_client_progress_late|ready_download_deadline_client_backoff|ready_download_deadline_client_complete|\
         ready_download_bridge|resume_proof|\
         ready_offline_retention|install_exit|relaunch_response|relaunch_identity|audit_persistence|tamper|cleanup)
-          milestone="$child_milestone" ;;
+          milestone="$child_milestone$progress" ;;
       esac
     fi
   fi

@@ -877,7 +877,7 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
  def setUp(self):
   # Exercise the driver helpers without running the native driver entrypoint.
   tree=ast.parse((HERE/'driver.py').read_text())
-  names={'_Milestone','bridge','wait_state','_note_download_failure',
+  names={'_Milestone','_ClientDeadlineProgress','_DownloadPollProgress','bridge','wait_state','_note_download_failure',
          '_deadline_snapshot_milestone','_wait_download_ready'}
   declarations=[node for node in tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
                 and node.name in names]
@@ -1058,6 +1058,21 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     else: inspect.assert_not_called()
     self.assertEqual(list(logs.iterdir()),[logs/'muninn.jsonl'])
     self.assertFalse((root/AUDIT_CAPTURE).exists())
+
+ def test_deadline_progress_distinguishes_offset_from_a_recent_increase(self):
+  for samples, expected in (
+      ([(184,185,80)],'UNKNOWN'),
+      ([(179,181,70),(182,183,80)],'UNKNOWN'),
+      ([(184,185,70),(188,189,80)],'ADVANCED_NEAR_DEADLINE'),
+      ([(184,185,70),(189,190,80)],'UNKNOWN'),
+      ([(184,185,70),(187,188,80),(188,189,20)],'UNKNOWN'),
+      ([(184,185,True),(188,189,80)],'UNKNOWN'),
+  ):
+   with self.subTest(samples=samples):
+    progress=self.driver['_DownloadPollProgress'](100,190)
+    for started,received,offset in samples:
+     progress.observe({'state':'downloading','downloaded':offset,'content_length':100},started,received)
+    self.assertIs(progress.classify(),self.driver['_ClientDeadlineProgress'][expected])
 
  def test_bridge_distinguishes_its_cap_from_the_shared_deadline(self):
   for deadline,error,label in (

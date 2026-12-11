@@ -1,6 +1,6 @@
 /* Runs only in the hosted debug WKWebView, with local synthetic search data. */
 (function(root) {
-  root.__muninnNativeSearchInteractions=async function(tabs) {
+  async function run(tabs) {
     const M=root.Muninn, original={api:M.api,newTab:M.newTab,openVideo:M.openVideo,openChannel:M.openChannel,settings:{...M.settings},state:M.searchState,offline:M.offline};
     const results=[], calls=[], actions=[], onlineCalls=[], delayed=[];
     let group='layout-keyboard', assertionError;
@@ -174,5 +174,19 @@
       M.searchState=original.state;M.settings=original.settings;M.offline=original.offline;M.applyAppearance();
       await M.setTabLayout(original.settings.tab_layout||'horizontal');
     }
+  }
+  root.__muninnNativeSearchInteractions=async function(tabs, checkpointId) {
+    // Best-effort markers through the existing debug-only reply writer.
+    const checkpoint=phase=>{
+      if(typeof checkpointId!=='string' || !/^native[0-9]{4,}$/.test(checkpointId)) return;
+      try {
+        root.__TAURI_INTERNALS__.invoke('e2e_result', {
+          id:checkpointId+'-search-'+phase, value:''
+        }).catch(()=>{});
+      } catch (_) {}
+    };
+    checkpoint('entered');
+    try { return await run(tabs); }
+    finally { checkpoint('settled'); }
   };
 })(window);

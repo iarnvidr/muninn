@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Assertions over the real app's debug WKWebView via its isolated E2E file protocol."""
-import base64, json, os, pathlib, subprocess, sys, time
+import base64, json, os, pathlib, stat, subprocess, sys, time
 
 D = pathlib.Path(os.environ['MUNINN_E2E_DIR'])
 seq = 0
@@ -8,6 +8,14 @@ report = {'status': 'running', 'results': [], 'screenshots': {}, 'synthetic_tabs
 EVIDENCE = pathlib.Path(os.environ.get('NATIVE_UI_EVIDENCE_DIR', '/tmp/muninn-debug-ui-evidence'))
 SHOTDIR = EVIDENCE / 'screenshots'
 SHOTDIR.mkdir(parents=True, exist_ok=True)
+def search_checkpoint_seen(cid, phase):
+    try:
+        info = (D / f'{cid}-search-{phase}.res.json').lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_size == 0
+    except OSError:
+        return False
+
+
 def send(cmd, timeout=30):
     global seq, milestone
     seq += 1
@@ -15,6 +23,8 @@ def send(cmd, timeout=30):
     tmp, final = D / (cid+'.tmp'), D / (cid+'.cmd.json')
     search_reply = milestone == 'search-reply'
     try:
+        if search_reply:
+            cmd['js'] = f'const searchCheckpointId = {json.dumps(cid)};\n' + cmd['js']
         tmp.write_text(json.dumps(cmd)); tmp.replace(final)
     except (OSError, ValueError):
         if search_reply:
@@ -25,10 +35,21 @@ def send(cmd, timeout=30):
     result = D / (cid+'.res.json'); end = time.monotonic()+timeout
     while time.monotonic() < end:
         try:
-            if result.exists():
-                raw = result.read_text(); result.unlink()
-                return json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            if search_reply:
+                try:
+                    info = result.lstat()
+                except FileNotFoundError:
+                    time.sleep(.1)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError('native UI search reply is not a regular file')
+            elif not result.exists():
+                time.sleep(.1)
+                continue
+            raw = result.read_text(encoding='utf-8' if search_reply else None)
+            result.unlink()
+            return json.loads(raw)
+        except (ValueError, RecursionError):
             if search_reply:
                 milestone = 'search-reply-decode'
             raise
@@ -36,15 +57,18 @@ def send(cmd, timeout=30):
             if search_reply:
                 milestone = 'search-reply-io'
             raise
-        time.sleep(.1)
     if search_reply:
         # Observe once: command removal does not prove dispatch.
         try:
             final.lstat()
         except FileNotFoundError:
             milestone = 'search-deadline-command-absent'
+            if search_checkpoint_seen(cid, 'settled'):
+                milestone = 'search-deadline-fixture-settled'
+            elif search_checkpoint_seen(cid, 'entered'):
+                milestone = 'search-deadline-fixture-entered'
         except OSError:
-            pass
+            milestone = 'search-deadline-command-unknown'
         else:
             milestone = 'search-deadline-command-present'
         raise TimeoutError('native UI search reply deadline expired')
@@ -300,7 +324,7 @@ return await (async()=>{
     install=ev('(()=>{'+fixture+';return typeof window.__muninnNativeSearchInteractions})()')
     check('search fixture installed',install=='function',install)
     milestone = 'search-reply'
-    search=send({'op':'eval','target':'chrome','js':'return await window.__muninnNativeSearchInteractions('+json.dumps(tabs)+');'},timeout=60)
+    search=send({'op':'eval','target':'chrome','js':'return await window.__muninnNativeSearchInteractions('+json.dumps(tabs)+', searchCheckpointId);'},timeout=60)
     milestone, search = classify_search_reply(search)
     report['search']=search
     for row in search.get('results',[]): check('search '+row['name'],row.get('passed') is True,row.get('detail'))
@@ -329,9 +353,8 @@ except Exception as exc:
             pathlib.Path(stage_file).write_text(milestone, encoding='ascii')
         except OSError:
             pass  # A diagnostic write must not mask the original failure.
-    protocol_failure = milestone in ('search-publish', 'search-reply', 'search-reply-io',
-                                     'search-reply-decode', 'search-deadline-command-absent',
-                                     'search-deadline-command-present')
+    protocol_failure = (milestone in ('search-publish', 'search-reply', 'search-reply-io', 'search-reply-decode')
+                        or milestone.startswith('search-deadline-'))
     error = 'native UI search file protocol failed' if protocol_failure else str(exc)
     report['status']='failed'; report['error']=error
     print('ERROR',error,file=sys.stderr)

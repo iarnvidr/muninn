@@ -40,12 +40,18 @@ class _Milestone(Enum):
     CLEANUP = 'cleanup'
 
 
-def _record_failure(root, milestone):
+class _ClientDeadlineProgress(Enum):
+    ADVANCED_NEAR_DEADLINE = 'client_progress_advanced_near_deadline'
+    UNKNOWN = 'client_progress_unknown'
+
+
+def _record_failure(root, milestone, progress=None):
     # Only the outer wrapper emits an annotation. Keep the first terminal
     # milestone, not exception text or anything read from the app or feed.
     try:
         with (root / '.failure-milestone').open('x', encoding='ascii') as marker:
-            marker.write(milestone.value + '\n')
+            suffix = ' ' + progress.value if progress is not None else ''
+            marker.write(milestone.value + suffix + '\n')
     except OSError:
         pass  # The diagnostic must not replace the original exit status.
 
@@ -127,18 +133,49 @@ def wait_settings(timeout=90):
 def launch(version):
     env=os.environ.copy(); env['MUNINN_UPDATER_SMOKE_CURRENT_VERSION']=version
     return subprocess.Popen([str(binary),'--native-ui-smoke','--updater-smoke'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-def wait_state(proc,wanted,deadline=None,*,note_failure=None):
+def wait_state(proc,wanted,deadline=None,*,note_failure=None,observe_pending=None):
     end=deadline if deadline is not None else time.monotonic()+180
-    while time.monotonic()<end:
+    while (poll_started := time.monotonic())<end:
         if proc.poll() is not None: raise RuntimeError('native app exited prematurely')
         state=invoke('updater_status',deadline=end,note_failure=note_failure)
         if not isinstance(state,dict):
             if note_failure is not None: note_failure(_Milestone.READY_DOWNLOAD_BRIDGE)
             raise RuntimeError('invalid updater status response')
         if state.get('state') in wanted: return state
+        if observe_pending is not None:
+            observe_pending(state, poll_started, time.monotonic())
         time.sleep(max(0,min(.25,end-time.monotonic())))
     if note_failure is not None: note_failure(_Milestone.READY_DOWNLOAD_DEADLINE_NO_READY)
     raise RuntimeError('updater status timeout')
+
+class _DownloadPollProgress:
+    def __init__(self, size, deadline):
+        self.size = size
+        self.deadline = deadline
+        self.latest = self.advance = None
+
+    def observe(self, status, started, received):
+        if received >= self.deadline:
+            return
+        offset, total = status.get('downloaded'), status.get('content_length')
+        if (status.get('state') != 'downloading' or type(offset) is not int
+                or type(total) is not int or total != self.size or not 0 <= offset <= total):
+            self.latest = self.advance = None
+            return
+        previous = self.latest
+        self.latest = (started, offset)
+        if previous is None or offset < previous[1]:
+            self.advance = None
+        elif offset > previous[1]:
+            self.advance = (previous[0], received)
+
+    def classify(self):
+        if self.advance is not None:
+            start, end = self.advance
+            if self.deadline - 10 <= start <= end < self.deadline:
+                return _ClientDeadlineProgress.ADVANCED_NEAR_DEADLINE
+        return _ClientDeadlineProgress.UNKNOWN
+
 
 def _note_download_failure(observation):
     global milestone
@@ -170,13 +207,16 @@ def _deadline_snapshot_milestone(proof, plan):
 
 
 def _wait_download_ready(proc,root,plan,home,bundle_id):
+    global deadline_progress
+    deadline_progress = None
     note_failure=_note_download_failure
     download_started=time.monotonic()
     download_deadline=download_started+plan.deadline_seconds
+    progress = _DownloadPollProgress(plan.size, download_deadline)
     try:
         invoke('updater_download',deadline=download_deadline,note_failure=note_failure)
         state=wait_state(proc,{'ready_to_install','failed'},deadline=download_deadline,
-                         note_failure=note_failure)
+                         note_failure=note_failure, observe_pending=progress.observe)
         status=state.get('state')
         if status!='ready_to_install':
             if status=='failed': note_failure(_Milestone.READY_DOWNLOAD_UPDATER_FAILED)
@@ -204,6 +244,7 @@ def _wait_download_ready(proc,root,plan,home,bundle_id):
                     'backoff': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_BACKOFF,
                     'complete': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE,
                 }.get(diagnose_client_resume(home,bundle_id,plan),refined)
+            deadline_progress = progress.classify()
             if refined is not None:
                 note_failure(refined)
         raise
@@ -215,6 +256,7 @@ def wait_bridge(timeout=180):
         except (RuntimeError, OSError, ValueError): time.sleep(.25)
     raise RuntimeError('updater relaunch bridge timeout')
 milestone=_Milestone.BUNDLE_SETUP
+deadline_progress=None
 proc=None
 failed_before_cleanup=False
 try:
@@ -324,7 +366,7 @@ try:
     else: raise RuntimeError('mode must be healthy or tampered')
 except BaseException as error:
     failed_before_cleanup=True
-    _record_failure(root, milestone)
+    _record_failure(root, milestone, deadline_progress)
     # Keep the existing ProtocolError handling for the running app only.
     if proc is not None and isinstance(error, ProtocolError):
         raise SystemExit(f'FAIL: {error}') from None
