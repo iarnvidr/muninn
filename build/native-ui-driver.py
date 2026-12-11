@@ -65,6 +65,14 @@ def send(cmd, timeout=30):
             milestone = 'search-deadline-command-absent'
             if search_checkpoint_seen(cid, 'settled'):
                 milestone = 'search-deadline-fixture-settled'
+            elif search_checkpoint_seen(cid, 'restore'):
+                milestone = 'search-deadline-fixture-restore'
+            elif search_checkpoint_seen(cid, 'keyboard'):
+                milestone = 'search-deadline-fixture-keyboard'
+            elif search_checkpoint_seen(cid, 'horizontal'):
+                milestone = 'search-deadline-fixture-horizontal'
+            elif search_checkpoint_seen(cid, 'vertical'):
+                milestone = 'search-deadline-fixture-vertical'
             elif search_checkpoint_seen(cid, 'entered'):
                 milestone = 'search-deadline-fixture-entered'
         except OSError:

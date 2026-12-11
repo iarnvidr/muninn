@@ -26,6 +26,10 @@ MESSAGES = {
     'search-deadline-command-unknown': 'Native UI search reply deadline expired; command file status could not be checked.',
     'search-deadline-fixture-entered': 'Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.',
     'search-deadline-fixture-settled': 'Native UI search reply deadline expired; fixture settlement was observed.',
+    'search-deadline-fixture-restore': 'Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.',
+    'search-deadline-fixture-keyboard': 'Native UI search reply deadline expired; completion of the layout and keyboard checks was observed, but fixture settlement was not observed.',
+    'search-deadline-fixture-horizontal': 'Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.',
+    'search-deadline-fixture-vertical': 'Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.',
     'search-reply-io': 'Native UI search reply file could not be checked, read or removed.',
     'search-reply-decode': 'Native UI search reply file could not be decoded.',
     'search-reply': 'Native UI search fixture did not yield a decoded reply.',
@@ -67,6 +71,10 @@ class DriverMilestones(unittest.TestCase):
                 (b'[]', None, 'search-reply-decode', RecursionError),
                 (None, None, 'search-deadline-command-present', TimeoutError),
                 (None, 'entered', 'search-deadline-fixture-entered', TimeoutError),
+                (None, 'restore', 'search-deadline-fixture-restore', TimeoutError),
+                (None, 'keyboard', 'search-deadline-fixture-keyboard', TimeoutError),
+                (None, 'horizontal', 'search-deadline-fixture-horizontal', TimeoutError),
+                (None, 'vertical', 'search-deadline-fixture-vertical', TimeoutError),
                 (None, 'settled', 'search-deadline-fixture-settled', TimeoutError)):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -76,7 +84,9 @@ class DriverMilestones(unittest.TestCase):
                 clock = Mock()
                 def finish_poll(_):
                     (root / 'native0002.cmd.json').unlink()
-                    (root / f'native0002-search-{checkpoint}.res.json').touch()
+                    phases = ('entered', 'vertical', 'horizontal', 'keyboard', 'restore', 'settled')
+                    for observed in phases[:phases.index(checkpoint) + 1]:
+                        (root / f'native0002-search-{observed}.res.json').touch()
                     result.write_text('{"passed": true}')  # Too late to pass.
                 clock.sleep.side_effect = finish_poll
                 clock.monotonic.side_effect = [0, 0, 60] if checkpoint else [0, 0 if reply else 60]
@@ -210,6 +220,8 @@ async function evalReply(mode) {
   catch (error) { reply = {error: String(error)}; } // Debug eval bridge behavior.
   assert.deepEqual(markers, [
     {id: 'native0042-search-entered', value: ''},
+    ...(['runtime', 'undefined'].includes(mode) ? [] : [{id: 'native0042-search-vertical', value: ''}]),
+    {id: 'native0042-search-restore', value: ''},
     {id: 'native0042-search-settled', value: ''},
   ]);
   assert.deepEqual(layouts, ['vertical', 'horizontal']);

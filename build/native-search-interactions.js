@@ -1,6 +1,6 @@
 /* Runs only in the hosted debug WKWebView, with local synthetic search data. */
 (function(root) {
-  async function run(tabs) {
+  async function run(tabs, checkpoint) {
     const M=root.Muninn, original={api:M.api,newTab:M.newTab,openVideo:M.openVideo,openChannel:M.openChannel,settings:{...M.settings},state:M.searchState,offline:M.offline};
     const results=[], calls=[], actions=[], onlineCalls=[], delayed=[];
     let group='layout-keyboard', assertionError;
@@ -44,7 +44,9 @@
     try {
       // Persisted layout is exercised through the production settings API.
       for(const layout of ['vertical','horizontal']) {
-        await M.setTabLayout(layout);await settle();
+        await M.setTabLayout(layout);
+        checkpoint(layout); // Only the two fixed layout names above.
+        await settle();
         const app=document.querySelector('#app'), rail=document.querySelector('.tabrow').getBoundingClientRect(), content=document.querySelector('#content').getBoundingClientRect();
         const nodes=[...document.querySelectorAll('#tabstrip .tab')].filter(n=>tabs.includes(Number(n.dataset.id)));
         check(layout+' preference applied',app.dataset.tabsLayout===layout && M.settings.tab_layout===layout,{layout:app.dataset.tabsLayout});
@@ -66,6 +68,7 @@
           check(layout+' Ctrl+'+(shiftKey?'Shift+':'')+'Tab leaves active tab unchanged',M.tabs.active===before,{active:M.tabs.active,before});
         }
       }
+      checkpoint('keyboard');
       group='local-navigation';
       window.muninnOpenSettings();
       M.settings.offline_mode=false;M.offline=false;
@@ -172,6 +175,7 @@
     } finally {
       M.api=original.api;M.newTab=original.newTab;M.openVideo=original.openVideo;M.openChannel=original.openChannel;
       M.searchState=original.state;M.settings=original.settings;M.offline=original.offline;M.applyAppearance();
+      checkpoint('restore'); // May follow an early fixture failure.
       await M.setTabLayout(original.settings.tab_layout||'horizontal');
     }
   }
@@ -186,7 +190,7 @@
       } catch (_) {}
     };
     checkpoint('entered');
-    try { return await run(tabs); }
+    try { return await run(tabs, checkpoint); }
     finally { checkpoint('settled'); }
   };
 })(window);

@@ -12,7 +12,7 @@ annotate_failure() {
       # Accept only a short, complete ASCII token at EOF, not a NUL or length limit.
       stage_file="$scratch/driver-stage"
       if [[ -f "$stage_file" ]] &&
-         LC_ALL=C IFS= read -r -d '' -n 32 milestone 2>/dev/null < "$stage_file"; then
+         LC_ALL=C IFS= read -r -d '' -n 35 milestone 2>/dev/null < "$stage_file"; then
         milestone=
       fi
       shopt -u nocasematch  # The private token must match exactly.
@@ -31,6 +31,10 @@ annotate_failure() {
         search-deadline-command-unknown) message='Native UI search reply deadline expired; command file status could not be checked.' ;;
         search-deadline-fixture-entered) message='Native UI search reply deadline expired; fixture entry was observed, but settlement was not observed.' ;;
         search-deadline-fixture-settled) message='Native UI search reply deadline expired; fixture settlement was observed.' ;;
+        search-deadline-fixture-restore) message='Native UI search reply deadline expired; a layout restore attempt was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-keyboard) message='Native UI search reply deadline expired; completion of the layout and keyboard checks was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-horizontal) message='Native UI search reply deadline expired; horizontal layout setter completion was observed, but fixture settlement was not observed.' ;;
+        search-deadline-fixture-vertical) message='Native UI search reply deadline expired; vertical layout setter completion was observed, but fixture settlement was not observed.' ;;
         search-reply-io) message='Native UI search reply file could not be checked, read or removed.' ;;
         search-reply-decode) message='Native UI search reply file could not be decoded.' ;;
         search-reply) message='Native UI search fixture did not yield a decoded reply.' ;;
