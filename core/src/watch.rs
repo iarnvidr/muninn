@@ -314,32 +314,25 @@ impl Core {
         let cached = self.best_complete_entry(video_id);
         self.log_event("info", "watch.open", json!({"video_id":video_id,"cached":cached.is_some(),"entry_id":cached.as_ref().map(|e|&e.id),"container":cached.as_ref().and_then(|e|e.ext.as_ref()),"bytes":cached.as_ref().map(|e|e.size_bytes)}));
         self.ensure_meta(video_id);
-        if let Some(entry) = cached.as_ref() {
-            if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
-                let playback = self.prepare_local_playback_for(&entry.id, None, request)?;
-                let _ = self.video.touch(&entry.id, self.now());
-                return Ok(self.watch_status_inner(video_id, false, Some(playback)));
-            }
+        if let Some(entry) = self.best_complete_entry(video_id) {
+            let playback = if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
+                self.prepare_local_playback_for(&entry.id, None, request)?
+            } else {
+                Self::cached_file(&entry)
+            };
+            let _ = self.video.touch(&entry.id, self.now());
+            return Ok(self.watch_status_inner(video_id, false, Some(playback)));
         }
-        if self.best_complete_entry(video_id).is_none() {
-            // Failures are reported through the status, not raised here.
-            match self.start_stream(video_id, audio_only) {
-                Ok(_) => {
-                    self.streams
-                        .errors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(video_id);
-                }
-                Err(e) => self.record_start_error(video_id, &e),
+        // Failures are reported through the status, not raised here.
+        match self.start_stream(video_id, audio_only) {
+            Ok(_) => {
+                self.streams
+                    .errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(video_id);
             }
-        } else if let Some(e) = self.best_complete_entry(video_id) {
-            let _ = self.video.touch(&e.id, self.now());
-            return Ok(self.watch_status_inner(
-                video_id,
-                false,
-                Some(Self::cached_file(&e)),
-            ));
+            Err(e) => self.record_start_error(video_id, &e),
         }
         Ok(self.watch_status(video_id))
     }

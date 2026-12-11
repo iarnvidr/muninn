@@ -126,14 +126,33 @@ jobs:
         timeout-minutes: 8
         run: |
           set +e
-          dagger check -l --all --format=cli
+          set -o pipefail
+          # Budget all five probes within the diagnostic step.
+          log=$(mktemp "$RUNNER_TEMP/muninn-dagger-probe.XXXXXX") || exit 0
+          trap 'rm -f -- "$log"' EXIT
           for check in javascript packaging taplo typos lint; do
             echo "::group::Dagger $check (diagnosis only)"
-            timeout --signal=TERM --kill-after=10s 210s \
-              dagger --progress plain -vvv check --check="$check" 2>&1
-            code=$?
-            echo "Dagger $check diagnostic exit=$code (original Dagger gate remains authoritative)"
-            echo "::endgroup::"
+            resume=$(cat /proc/sys/kernel/random/uuid) || exit 0
+            printf '::stop-commands::%s\n' "$resume"
+            timeout --signal=TERM --kill-after=5s 85s \
+              dagger --progress plain -vvv check --check="$check" 2>&1 | tee "$log"
+            code=${PIPESTATUS[0]}
+            printf '\n::%s::\n' "$resume"
+            echo '::endgroup::'
+            level=notice
+            detail=
+            if (( code != 0 )); then
+              level=warning
+              for marker in 'not ok' ERR_MODULE_NOT_FOUND MODULE_NOT_FOUND ENOENT \
+                ModuleNotFoundError FileNotFoundError AssertionError 'FAIL:' \
+                'Diff in' 'failed to download' 'connection refused'; do
+                if LC_ALL=C grep -Fqw -- "$marker" "$log"; then
+                  detail+="; saw $marker"
+                fi
+              done
+            fi
+            printf '::%s file=.github/workflows/check.yml::Dagger %s diagnostic exit=%s%s (not the gate)\n' \
+              "$level" "$check" "$code" "$detail"
           done
           exit 0
       # Export small per-crate logs first. Full Cargo-cache copies can stall.

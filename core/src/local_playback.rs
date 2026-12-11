@@ -567,7 +567,9 @@ impl Core {
             set.jobs
                 .iter()
                 .filter(|job| job.entry_id == id && !job.done.load(Ordering::SeqCst))
-                .filter(|job| generation.map_or(true, |g| job.generation.load(Ordering::SeqCst) == g))
+                .filter(|job| {
+                    generation.map_or(true, |g| job.generation.load(Ordering::SeqCst) == g)
+                })
                 .map(|job| {
                     job.cancel.store(true, Ordering::SeqCst);
                     Arc::clone(job)
