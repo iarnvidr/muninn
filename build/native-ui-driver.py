@@ -12,8 +12,11 @@ SHOTDIR.mkdir(parents=True, exist_ok=True)
 # Emission order on the happy path. Cleanup can also follow an early failure.
 SEARCH_BODY_CHECKPOINTS = (
     'entered', 'vertical', 'horizontal', 'keyboard', 'settings', 'legacy-open',
-    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale', 'offline',
-    'tabs', 'reopen', 'submitted', 'complete',
+    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale',
+    'stale-slow-submit', 'stale-fast-submit', 'stale-fast-release',
+    'stale-live-submit', 'stale-live-release', 'stale-live-checked',
+    'offline', 'tabs', 'reopen', 'reopen-settings', 'reopen-focus',
+    'reopen-settled', 'submitted', 'complete',
 )
 SEARCH_CLEANUP_CHECKPOINTS = ('cleanup', 'restore', 'restored', 'settled')
 search_deadline_prefix = ''

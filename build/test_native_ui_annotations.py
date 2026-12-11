@@ -33,9 +33,18 @@ MESSAGES = {
     'search-deadline-fixture-online': 'Native UI search reply deadline expired; local checks completed and the online phase was entered.',
     'search-deadline-fixture-narrow': 'Native UI search reply deadline expired; online navigation checks completed and the narrow-layout phase was entered.',
     'search-deadline-fixture-stale': 'Native UI search reply deadline expired; narrow-layout checks completed and the stale-response phase was entered.',
+    'search-deadline-fixture-stale-slow-submit': 'Native UI search reply deadline expired; the first stale-response form submission call returned.',
+    'search-deadline-fixture-stale-fast-submit': 'Native UI search reply deadline expired; the replacement form submission call returned.',
+    'search-deadline-fixture-stale-fast-release': 'Native UI search reply deadline expired; the first deferred-response release loop completed.',
+    'search-deadline-fixture-stale-live-submit': 'Native UI search reply deadline expired; the category-switch form submission call returned.',
+    'search-deadline-fixture-stale-live-release': 'Native UI search reply deadline expired; the second deferred-response release loop completed.',
+    'search-deadline-fixture-stale-live-checked': 'Native UI search reply deadline expired; the background-category cache and focus checks completed.',
     'search-deadline-fixture-offline': 'Native UI search reply deadline expired; stale-response and cache checks completed and the offline phase was entered.',
     'search-deadline-fixture-tabs': 'Native UI search reply deadline expired; offline checks completed and the tab-result phase was entered.',
     'search-deadline-fixture-reopen': 'Native UI search reply deadline expired; tab-result checks completed and the Search reopen phase was entered.',
+    'search-deadline-fixture-reopen-settings': 'Native UI search reply deadline expired; the Settings hook returned during the Search reopen phase.',
+    'search-deadline-fixture-reopen-focus': 'Native UI search reply deadline expired; the Search address-focus hook returned.',
+    'search-deadline-fixture-reopen-settled': 'Native UI search reply deadline expired; the Search reopen settle wait returned.',
     'search-deadline-fixture-submitted': 'Native UI search reply deadline expired; the final form submission call returned.',
     'search-deadline-fixture-complete': 'Native UI search reply deadline expired; successful Search body completion was observed.',
     'search-deadline-fixture-cleanup': 'Native UI search reply deadline expired; fixture cleanup entry was observed.',
@@ -62,8 +71,11 @@ FALLBACK = 'Native UI driver failed without a recognized milestone.'
 
 BODY_PHASES = (
     'entered', 'vertical', 'horizontal', 'keyboard', 'settings', 'legacy-open',
-    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale', 'offline',
-    'tabs', 'reopen', 'submitted', 'complete',
+    'legacy-ready', 'fresh-open', 'local', 'online', 'narrow', 'stale',
+    'stale-slow-submit', 'stale-fast-submit', 'stale-fast-release',
+    'stale-live-submit', 'stale-live-release', 'stale-live-checked',
+    'offline', 'tabs', 'reopen', 'reopen-settings', 'reopen-focus',
+    'reopen-settled', 'submitted', 'complete',
 )
 CLEANUP_PHASES = ('cleanup', 'restore', 'restored', 'settled')
 PHASES = BODY_PHASES + CLEANUP_PHASES
@@ -219,6 +231,10 @@ class DriverMilestones(unittest.TestCase):
         self.assertIn("for(const layout of ['vertical','horizontal'])", fixture)
         self.assertIn('await M.setTabLayout(layout);\n        checkpoint(layout);', fixture)
         self.assertIn("window.muninnOpenSettings();checkpoint('settings');", fixture)
+        markers = [*BODY_PHASES[BODY_PHASES.index('stale') : BODY_PHASES.index('offline')],
+                   *BODY_PHASES[BODY_PHASES.index('reopen') : BODY_PHASES.index('submitted')]]
+        offsets = [fixture.index(f"checkpoint('{phase}')") for phase in markers]
+        self.assertEqual(offsets, sorted(offsets))
         for phase in ('legacy-open', 'fresh-open'):
             self.assertIn(f"M.openSearch();checkpoint('{phase}');await settle();", fixture)
         self.assertIn("check('legacy all-types state becomes Videos',M.searchState.onlineType==='videos');\n"
