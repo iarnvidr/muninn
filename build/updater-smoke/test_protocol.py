@@ -279,10 +279,12 @@ class PacingProtocol(unittest.TestCase):
 
 class TransportProtocol(unittest.TestCase):
  @contextmanager
- def feed(self):
+ def feed(self, *, shared_clock=False):
   with tempfile.TemporaryDirectory() as directory:
    root=pathlib.Path(directory); make_feed(root)
-   with SmokeServer(('127.0.0.1',0),root) as server, patch('throttle_server.time',PacingClock()):
+   with SmokeServer(('127.0.0.1',0),root) as server, \
+        patch('throttle_server.time',PacingClock()), \
+        patch('throttle_server.shared_monotonic_clock',return_value=shared_clock):
     thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True); thread.start()
     try: yield root,server.server_port,server.plan
     finally: server.shutdown(); thread.join()
@@ -310,7 +312,12 @@ class TransportProtocol(unittest.TestCase):
    with self.assertRaises(ValueError): TransferPlan(bad)
 
  def test_strict_resume_and_no_extra_request(self):
-  with self.feed() as (root,port,plan):
+  for shared_clock in (False,True):
+   with self.subTest(shared_clock=shared_clock):
+    self.strict_resume_and_no_extra_request(shared_clock)
+
+ def strict_resume_and_no_extra_request(self,shared_clock):
+  with self.feed(shared_clock=shared_clock) as (root,port,plan):
    path='/'+ARCHIVE; proof=root/TRANSFER_PROOF
    self.assertEqual(read_transfer(root),{'size':plan.size,'cut':plan.cut,
                     'initial_requests':0,'resume_requests':0,'completed':False,'rejected':False,
@@ -324,7 +331,7 @@ class TransportProtocol(unittest.TestCase):
    def publish(dest,snapshot):
     if 'resume_checkpoint' in snapshot:
      self.assertFalse(snapshot['completed'])
-     checkpoints.append(snapshot['resume_checkpoint'])
+     checkpoints.append(snapshot.copy())
     atomic_json(dest,snapshot)
    # Observe the proof from inside the paced body send, before completion.
    def verify_before_send(*args, **kwargs):
@@ -338,7 +345,21 @@ class TransportProtocol(unittest.TestCase):
     self.assertEqual(response.getheader('Content-Range'),f'bytes {plan.cut}-{plan.size-1}/{plan.size}')
     # The next request is serialized after the resume proof is written.
     self.request(port,'/latest.json')
-   self.assertEqual(checkpoints,['accepted','headers','flushed'])
+   expected=['accepted','headers','headers','flushed'] if shared_clock else ['accepted','headers','flushed']
+   self.assertEqual([item['resume_checkpoint'] for item in checkpoints],expected)
+   if shared_clock:
+    first,midpoint=checkpoints[1:3]
+    headers_at=first[RESUME_HEADERS_MONOTONIC]
+    self.assertAlmostEqual(headers_at,plan.cut/plan.rate)
+    self.assertNotIn(RESUME_MIDPOINT,first)
+    self.assertEqual(midpoint[RESUME_HEADERS_MONOTONIC],headers_at)
+    released,offset=midpoint[RESUME_MIDPOINT]
+    sent=(plan.size-plan.cut+1)//2
+    self.assertEqual(offset,plan.cut+sent)
+    self.assertAlmostEqual(released,headers_at+sent/plan.rate)
+   else:
+    self.assertNotIn(RESUME_HEADERS_MONOTONIC,checkpoints[1])
+    self.assertNotIn(RESUME_MIDPOINT,checkpoints[1])
    self.assertEqual(json.loads(proof.read_text()),{'size':plan.size,'cut':plan.cut,
                     'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False,
                     'rejection_reason':None})
