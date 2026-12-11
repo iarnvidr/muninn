@@ -309,8 +309,13 @@ jobs:
           command -v ffmpeg >/dev/null || sudo apt-get install -y ffmpeg
           ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x180:rate=15 \
             -t 45 -c:v libx264 -pix_fmt yuv420p -g 15 -movflags +faststart "$RUNNER_TEMP/seek.mp4"
+          mkdir -p "$RUNNER_TEMP/seek-hls"
+          ffmpeg -hide_banner -loglevel error -i "$RUNNER_TEMP/seek.mp4" -c copy \
+            -hls_time 1 -hls_list_size 0 -hls_segment_type fmp4 \
+            -hls_segment_filename "$RUNNER_TEMP/seek-hls/index%d.m4s" "$RUNNER_TEMP/seek-hls/index.m3u8"
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/seek-pw/node_modules/playwright" \
-            SEEK_MP4_FIXTURE="$RUNNER_TEMP/seek.mp4" node --test e2e/seek-readiness.test.js 2>&1 | tee "$RUNNER_TEMP/seek-fixture.log"
+            SEEK_MP4_FIXTURE="$RUNNER_TEMP/seek.mp4" SEEK_HLS_FIXTURE="$RUNNER_TEMP/seek-hls" \
+            node --test e2e/seek-readiness.test.js 2>&1 | tee "$RUNNER_TEMP/seek-fixture.log"
       - name: Surface browser fixture error
         if: ${{ failure() }}
         run: |
