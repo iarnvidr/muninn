@@ -489,6 +489,29 @@
     return result;
   }
 
+  /** A known duration is not a native seekable range (e.g. growing or linear media). */
+  function manualSeekReadiness(video, target, finalTimeline = false, completedWindowExtent = null) {
+    if (video.readyState < 1) return { reason: 'metadata_not_ready' };
+    let time = finalTimeline && Number.isFinite(video.duration) ? Math.min(target, video.duration) : target;
+    const ranges = video.seekable;
+    if (!ranges.length) return { reason: 'no_seekable_range' };
+    // Only an explicit end request on a completed window may use its native endpoint.
+    // Require the final native range to reach the declared end (allow frame rounding).
+    const nativeEnd = ranges.end(ranges.length - 1);
+    if (completedWindowExtent !== null) {
+      if (!(completedWindowExtent > 0) || !Number.isFinite(video.duration)
+          || Math.abs(video.duration - nativeEnd) > 0.1
+          || Math.abs(completedWindowExtent - nativeEnd) > 0.1) {
+        return { reason: 'target_outside_seekable_ranges' };
+      }
+      time = nativeEnd;
+    }
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= time && time <= ranges.end(i)) return { time };
+    }
+    return { reason: 'target_outside_seekable_ranges' };
+  }
+
   /** How far into the video playback can go right now. */
   function seekLimit({ kind, seekableEnd, duration, progress }) {
     if (kind !== 'hls') return duration > 0 ? duration : Infinity;
@@ -627,7 +650,7 @@
     if (!status) return false;
     const p = status.playback || {};
     const metaDone = status.meta_state === 'ready' || status.meta_state === 'error';
-    const playDone = p.state === 'cached' || p.state === 'error' || (p.kind === 'hls' && p.progress >= 0.999);
+    const playDone = p.state === 'cached' || p.state === 'error';
     return metaDone && playDone && !status.comments_loading;
   }
 
@@ -669,7 +692,7 @@
       id: c.id || null,
       author: c.author || 'Anonymous',
       text: c.text || '',
-      likes: c.likes ? fmtCount(c.likes) : '',
+      likes: fmtCount(c.likes),
       time: c.published_text || '',
       isReply: !!c.is_reply,
       replies: c.reply_count ? c.reply_count : 0,
@@ -1087,7 +1110,7 @@
     observedAccountState, youtubeSessionLabel, settingsReadiness,
     fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
     chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, feedCapturedAt, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
-    SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, seekLimit, clampSeek, clampNoticeText,
+    SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, manualSeekReadiness, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,
     cacheBadge, itemView, commentView, viewsLine, entryView, promotableEntry, inLibrary, cleanupPoint, pickSnapshot,
     statusBanner, roundRect, sameRect,

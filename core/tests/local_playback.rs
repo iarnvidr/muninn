@@ -432,6 +432,31 @@ fn reopening_and_seeking_inside_the_window_reuse_it_and_seeking_outside_restarts
 
 #[cfg(unix)]
 #[test]
+fn a_delayed_watch_open_cannot_replace_a_newer_prepare_for_another_entry() {
+    let f = fixture(false, PROBE_VP9_OPUS);
+    let source = f.root.join("clip.webm");
+    std::fs::write(&source, b"not real media").unwrap();
+    import(&f.core, &source, VIDEO);
+    let other = import(&f.core, &source, "aaaaaaaaaaa");
+    let newer = f
+        .core
+        .prepare_local_playback_for(&other, Some(100.0), Some(("page", 2)))
+        .unwrap();
+    assert_eq!(wait_spawns(&f.log, 1).len(), 1);
+    let error = f
+        .core
+        .watch_open_for(VIDEO, false, Some(("page", 1)))
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("superseded by a newer playback request"));
+    let active = f.core.local_playback_status(&other).unwrap();
+    assert_eq!(active["job_id"], newer["job_id"]);
+    assert_eq!(active["generation"], newer["generation"]);
+    f.core.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stale_stop_cannot_end_the_current_session() {
     let f = fixture(false, PROBE_VP9_OPUS);
     let source = f.root.join("clip.webm");
@@ -756,12 +781,15 @@ fn check_local_copy(ext: &str, codec: &str) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let entry = core.video.get_entry(id).unwrap().unwrap();
-    let playback = core.watch_status("dQw4w9WgXcQ");
-    assert_eq!(playback["playback"]["local"], true);
-    assert_eq!(playback["playback"]["kind"], "hls");
+    let status = core.watch_status("dQw4w9WgXcQ");
+    assert!(status["playback"]["local"].is_null());
+    assert_eq!(status["playback"]["kind"], "file");
+    let playback = core.local_playback_status(id).unwrap();
+    assert_eq!(playback["local"], true);
+    assert_eq!(playback["kind"], "hls");
     assert_eq!(std::fs::read(entry.file_path.unwrap()).unwrap(), original);
     assert_eq!(std::fs::read(source).unwrap(), original);
-    let playlist = hls_playlist(&core, &playback["playback"]);
+    let playlist = hls_playlist(&core, &playback);
     assert!(Command::new("ffmpeg")
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(playlist)

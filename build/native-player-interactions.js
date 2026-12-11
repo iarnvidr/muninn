@@ -33,8 +33,9 @@
     const items = queueIds.map((id, i) => ({ id, title: 'Synthetic fixture ' + (i + 1), available: true }));
     M.api = async function fixtureApi(method, path, body, extra) {
       const activeId = routing.length ? routing[routing.length - 1].video_id : videoId;
-      if (path === '/api/watch/' + activeId && (method === 'GET' || method === 'POST')) {
-        calls.push({method, path});
+      const watchUrl = new URL(path, M.origin);
+      if (watchUrl.pathname === '/api/watch/' + activeId && (method === 'GET' || method === 'POST')) {
+        calls.push({method, path: watchUrl.pathname, client: watchUrl.searchParams.get('client'), seq: watchUrl.searchParams.get('seq')});
         return {video_id:activeId,playback:{ready:true,state:'ready',kind:'file',ext:'mp4',url_path:'/media/native-smoke-'+activeId,duration_seconds:30},meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30}};
       }
       if (path === '/api/video/' + activeId && method === 'GET') {
@@ -90,6 +91,7 @@
       await settle();
       let video = document.querySelector('video');
       assert('synthetic watch API fixture consumed', calls.some(x => x.path === '/api/watch/' + videoId && x.method==='POST') && calls.some(x => x.path === '/api/video/' + videoId && x.method==='GET'), calls);
+      assert('Watch POST carries a client and positive sequence', calls.some(x => x.path === '/api/watch/' + videoId && x.method === 'POST' && x.client && /^[1-9]\d*$/.test(x.seq)), calls);
       assert('production video element mounted', video instanceof HTMLVideoElement, !!video);
       if (!(video instanceof HTMLVideoElement)) return {passed:false, results, calls, tabId};
       await new Promise((resolve, reject) => {
