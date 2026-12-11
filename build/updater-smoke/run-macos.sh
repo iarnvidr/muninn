@@ -2,7 +2,24 @@
 # Real debug Tauri updater integration. Requires hosted Apple Silicon macOS.
 set -euo pipefail
 milestone=bundle_setup
-TMP= SERVER= driver_active=
+TMP= SERVER= driver_active= EVIDENCE_DIR= RECEIPT_STAGE= receipt_ready=
+stop_feed() {
+  local kill_rc=0 wait_rc=0
+  [[ -n "$SERVER" ]] || return 0
+  kill "$SERVER" 2>/dev/null || kill_rc=$?
+  wait "$SERVER" 2>/dev/null || wait_rc=$?
+  SERVER=
+  # The feed uses the default SIGTERM action. An early exit is not cleanup.
+  (( kill_rc == 0 && wait_rc == 143 ))
+}
+prepare_receipt_destination() {
+  local parent=. name="${EVIDENCE_DIR##*/}"
+  [[ -n "$name" && "$name" != . && "$name" != .. ]] || return 2
+  if [[ "$EVIDENCE_DIR" == */* ]]; then parent="${EVIDENCE_DIR%/*}"; fi
+  EVIDENCE_PARENT="$(CDPATH= cd -- "${parent:-/}" 2>/dev/null && pwd -P)" || return 2
+  EVIDENCE_DIR="$EVIDENCE_PARENT/$name"
+  [[ ! -e "$EVIDENCE_DIR" && ! -L "$EVIDENCE_DIR" ]] || return 2
+}
 cleanup() {
   local rc=$? child_milestone progress floor midpoint_floor cleanup_rc
   # Accept only fixed enum values from the private driver marker. Never print
@@ -48,12 +65,12 @@ cleanup() {
       esac
     fi
   fi
-  if [[ -n "$SERVER" ]]; then
-    kill "$SERVER" 2>/dev/null || true
-    wait "$SERVER" 2>/dev/null || true
+  if ! stop_feed && (( rc == 0 )); then
+    rc=1
+    milestone=cleanup
   fi
   if [[ -n "$TMP" && "${MUNINN_UPDATER_SMOKE_KEEP:-0}" != 1 ]]; then
-    rm -rf "$TMP" || {
+    rm -rf "$TMP" 2>/dev/null || {
       cleanup_rc=$?
       if (( rc == 0 )); then
         rc=$cleanup_rc
@@ -61,23 +78,42 @@ cleanup() {
       fi
     }
   fi
+  # The drivers have exited and the feed/workspace cleanup above has succeeded
+  # (or KEEP deliberately retained the workspace). Promotion is the last gate.
+  if (( rc == 0 )) && [[ -n "$EVIDENCE_DIR" ]]; then
+    milestone=receipt
+    if [[ -n "$receipt_ready" ]]; then
+      python3 "$ROOT/build/updater-smoke/promote_receipt.py" "$RECEIPT_STAGE" "$EVIDENCE_DIR" || rc=$?
+    else
+      rc=1
+    fi
+  fi
+  if (( rc != 0 )) && [[ -n "$RECEIPT_STAGE" ]]; then
+    rm -rf "$RECEIPT_STAGE" 2>/dev/null || :
+  fi
+  if (( rc == 0 )); then
+    (echo 'PASS: native updater smoke; boolean-only evidence generated') 2>/dev/null || :
+  fi
   if (( rc != 0 )); then
     (printf '::error title=Native signed updater smoke::%s\n' "$milestone") 2>/dev/null || :
   fi
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 : "${MUNINN_UPDATER_SMOKE_APP:?set to built debug Muninn.app}"
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo 'FAIL: Apple Silicon macOS required' >&2; exit 2; }
 [[ -d "$MUNINN_UPDATER_SMOKE_APP/Contents/MacOS" ]] || { echo 'FAIL: expected actual .app bundle' >&2; exit 2; }
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/muninn-updater-smoke.XXXXXX")"; chmod 700 "$TMP"
-# Persist only validated boolean evidence; fixtures, logs and raw proofs stay private.
+# The final directory must not exist, even if empty or a dangling symlink.
+# Never remove or claim a caller's existing destination.
 EVIDENCE_DIR="${MUNINN_UPDATER_SMOKE_EVIDENCE_DIR:-}"
 if [[ -n "$EVIDENCE_DIR" ]]; then
-  mkdir -p "$EVIDENCE_DIR"; chmod 700 "$EVIDENCE_DIR"
-  # A failed run must not leave evidence from a previous invocation.
-  rm -f "$EVIDENCE_DIR/"{healthy-result,tampered-result,evidence}.json
+  milestone=receipt
+  prepare_receipt_destination
+  milestone=bundle_setup
 fi
 mkdir -p "$TMP/data" "$TMP/feed" "$TMP/e2e" "$TMP/home" "$TMP/healthy" "$TMP/tampered"
 # Preserve real bundle roots and isolate the source app from installer mutation.
@@ -168,11 +204,17 @@ export MUNINN_UPDATER_SMOKE_ENDPOINT="http://127.0.0.1:$PORT/tampered/latest.jso
 driver_active=1
 python3 "$ROOT/build/updater-smoke/driver.py" tampered "$TMP" "$TMP/tampered/Muninn.app"
 driver_active=
+# Finalize the private proof after the serial server's archive handler returns
+# and the app has exited, before stopping and reaping the feed.
+curl -q --silent --fail --max-time 2 "http://127.0.0.1:$PORT/tampered/finalize" -o /dev/null
+milestone=cleanup
+stop_feed
 milestone=receipt
-python3 "$ROOT/build/updater-smoke/verify_evidence.py" "$TMP"
 if [[ -n "$EVIDENCE_DIR" ]]; then
-  for name in healthy-result tampered-result evidence; do
-    install -m 600 "$TMP/public/$name.json" "$EVIDENCE_DIR/$name.json"
-  done
+  # A private sibling guarantees the same filesystem even if TMPDIR differs.
+  RECEIPT_STAGE="$(umask 077; mktemp -d "$EVIDENCE_PARENT/.muninn-updater-receipt.XXXXXX" 2>/dev/null)"
+  (umask 077; python3 "$ROOT/build/updater-smoke/verify_evidence.py" "$TMP" "$RECEIPT_STAGE")
+  receipt_ready=1
+else
+  (umask 077; python3 "$ROOT/build/updater-smoke/verify_evidence.py" "$TMP")
 fi
-echo 'PASS: native updater smoke; boolean-only evidence generated'

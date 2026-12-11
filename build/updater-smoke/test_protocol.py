@@ -1,5 +1,5 @@
 """Host-independent checks for updater evidence contract and fail-closed negatives."""
-import ast,copy,io,json,math,os,pathlib,re,shutil,subprocess,sys,tempfile,threading,unittest
+import ast,copy,hashlib,io,json,math,os,pathlib,plistlib,re,shutil,subprocess,sys,tempfile,threading,unittest
 from contextlib import contextmanager
 from enum import Enum
 from http.client import HTTPConnection, IncompleteRead
@@ -8,9 +8,10 @@ from unittest.mock import Mock, patch
 
 from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audit,
                             diagnose_client_resume, diagnose_transfer_failure, failed_flags, read_transfer,
-                            verify_audit, verify_transfer, wait_install_exit)
+                            verify_audit, verify_tamper_transfer, verify_transfer, wait_install_exit)
 from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, RESUME_HEADERS_MONOTONIC,
-                             RESUME_MIDPOINT, TRANSFER_PROOF, SmokeServer, TransferPlan, atomic_json,
+                             RESUME_MIDPOINT, TAMPER_PROOF, TRANSFER_PROOF, Handler, SmokeServer,
+                             TransferPlan, atomic_json,
                              paced_chunk_size, send_paced)
 
 HERE=pathlib.Path(__file__).resolve().parent
@@ -21,10 +22,13 @@ BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_obs
 BASE_H['restart_identity']={'before_pid':101,'after_pid':202,'expected_executable':'/tmp/Muninn.app/Contents/MacOS/muninn','actual_executable':'/tmp/Muninn.app/Contents/MacOS/muninn'}
 BASE_T={'native_app':True,'tamper_rejected':True,'tamper_status':{'state':'failed','reason':'signature_verification_failed'},'old_version_retained':True,'app_usable':True}
 PAYLOAD=b'the synthetic archive'
+ALTERED=b'alt'+PAYLOAD[3:]
 BUNDLE_ID='io.github.iarnvidr.muninn'
+TAMPER_FLAGS=dict.fromkeys(('tamper_full_altered_body_served','tamper_native_full_download',
+                          'tamper_signature_failure_audited','tamper_terminal_failure_without_ready_or_install'),True)
 
 def make_feed(root):
- for folder, payload in [('new',PAYLOAD),('feed',b'alt'+PAYLOAD[3:])]:
+ for folder, payload in [('new',PAYLOAD),('feed',ALTERED)]:
   (root/folder).mkdir()
   (root/folder/ARCHIVE).write_bytes(payload)
  (root/'new.json').write_text(json.dumps({'version':'0.2.14-smoke.2','signature':'fixture'}))
@@ -43,6 +47,32 @@ def audit_events(plan):
          event('download_completed',downloaded=plan.size),event('verification_succeeded'),event('ready_to_install'),
          event('install_started','install'),event('verification_succeeded','install'),
          event('install_completed','install',restart_requested=True)]
+
+def tamper_audit_events():
+ def event(stage, **fields):
+  return {'event':'updater.'+stage,'data':{'generation':2,'operation':'download',**fields}}
+ reason='signature_verification_failed'
+ return [event('check_started',generation=1,operation='check'),
+         event('download_started'),event('manifest_check_started'),event('manifest_check_completed'),
+         event('download_attempt',attempt=1,range_requested=False,downloaded=0),
+         event('download_response',attempt=1,mode='fresh',downloaded=0,content_length=len(ALTERED)),
+         event('download_completed',downloaded=len(ALTERED)),
+         event('verification_failed',reason=reason),event('download_failed',reason=reason)]
+
+
+def make_tamper_evidence(root):
+ contents=root/'tampered/Muninn.app/Contents'
+ contents.mkdir(parents=True)
+ (contents/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':BUNDLE_ID}))
+ logs=app_logs(root/'tamper-home',BUNDLE_ID)
+ logs.mkdir(parents=True)
+ events=tamper_audit_events()
+ write_jsonl(logs/'muninn.previous.jsonl',events[:-2])
+ write_jsonl(logs/'muninn.jsonl',events[-2:])
+ (root/TAMPER_PROOF).write_text(json.dumps({'requests':1,'completed':True,'bytes_sent':len(ALTERED),
+                                           'sha256':hashlib.sha256(ALTERED).hexdigest()}))
+ return logs
+
 
 def attempt2_retry(plan, downloaded, reason='no_bytes_timeout', retain_partial=True):
  fields={'operation':'download','generation':2,'attempt':2,'reason':reason,
@@ -149,7 +179,8 @@ exit "$2"
       os.close(writer)
     else:
      result=subprocess.run(args,capture_output=True)
-     expected=b'' if label is None else f'::error title=Native signed updater smoke::{label}\n'.encode()
+     expected=(b'PASS: native updater smoke; boolean-only evidence generated\n' if label is None
+               else f'::error title=Native signed updater smoke::{label}\n'.encode())
      self.assertEqual(result.stdout,expected)
     self.assertEqual(result.stderr,b'')
     self.assertEqual(result.returncode,rc or cleanup_rc)
@@ -416,9 +447,35 @@ class TransportProtocol(unittest.TestCase):
    h=healthy['platforms']['darwin-aarch64']; t=tamper['platforms']['darwin-aarch64']
    self.assertEqual(t['signature'],h['signature']); self.assertNotEqual(t['url'],h['url'])
    self.assertTrue(t['url'].endswith(path))
+   self.assertFalse((root/TAMPER_PROOF).exists())
    response,body,truncated=self.request(port,path)
-   self.assertEqual((response.status,body,truncated),(200,b'alt'+PAYLOAD[3:],False))
+   self.assertEqual((response.status,body,truncated),(200,ALTERED,False))
+   self.assertEqual(self.request(port,'/tampered/finalize')[0].status,204)
+   self.assertEqual(verify_tamper_transfer(root,TransferPlan(len(PAYLOAD))),
+                    {'tamper_full_altered_body_served':True})
    self.assertEqual(proof.read_bytes(),before)
+
+ def test_tamper_partial_or_extra_archive_request_never_proves_completion(self):
+  for fault in ('short','oversized','extra','range','head','flush'):
+   with self.subTest(fault=fault), self.feed() as (root,port,plan):
+    path='/tampered/'+ARCHIVE
+    if fault=='short': (root/'feed'/ARCHIVE).write_bytes(ALTERED[:-1])
+    if fault=='oversized': (root/'feed'/ARCHIVE).write_bytes(ALTERED+b'x')
+    if fault=='extra': self.assertEqual(self.request(port,path)[1],ALTERED)
+    if fault=='flush':
+     serve=Handler.serve_tampered
+     def fail_flush(handler):
+      with patch.object(handler.wfile,'flush',side_effect=BrokenPipeError):
+       serve(handler)
+     with patch.object(Handler,'serve_tampered',fail_flush):
+      self.assertEqual(self.request(port,path)[1],ALTERED)
+      self.assertEqual(self.request(port,'/latest.json')[0].status,200)
+    else:
+     self.request(port,path,headers={'Range':'bytes=1-'} if fault=='range' else None,
+                  method='HEAD' if fault=='head' else 'GET')
+    self.assertEqual(self.request(port,'/tampered/finalize')[0].status,204)
+    with self.assertRaisesRegex(ProtocolError,'tamper body not fully served'):
+     verify_tamper_transfer(root,plan)
 
 
 class InstallDiagnostics(unittest.TestCase):
@@ -470,6 +527,48 @@ class InstallDiagnostics(unittest.TestCase):
    with self.assertRaisesRegex(ProtocolError,'did not restart/exit within 120 seconds'):
     wait_install_exit(proc,probe)
   self.assertEqual(self.now,120)
+
+
+class AppCleanup(unittest.TestCase):
+ @classmethod
+ def setUpClass(cls):
+  tree=ast.parse((HERE/'driver.py').read_text())
+  helpers=[node for node in tree.body if isinstance(node,ast.FunctionDef)
+           and node.name in ('stop_child','stop_relaunched')]
+  cls.code=compile(ast.Module(body=helpers,type_ignores=[]),'driver.py','exec')
+
+ def helpers(self, **context):
+  scope={'pathlib':pathlib,'ProtocolError':ProtocolError}
+  scope.update(context)
+  exec(self.code,scope)
+  return scope
+
+ def test_child_must_be_reaped_even_after_forced_termination(self):
+  proc=Mock(); proc.poll.return_value=None
+  timeout=subprocess.TimeoutExpired('fixture',10)
+  stop=self.helpers(subprocess=subprocess)['stop_child']
+  for final in (None,timeout):
+   with self.subTest(final=final):
+    proc.reset_mock(); proc.wait.side_effect=[timeout,final]
+    if final is None: stop(proc)
+    else:
+     with self.assertRaises(subprocess.TimeoutExpired): stop(proc)
+    proc.terminate.assert_called_once()
+    proc.kill.assert_called_once()
+    self.assertEqual(proc.wait.call_count,2)
+
+ def test_relaunch_cleanup_refuses_unowned_pid_or_live_process(self):
+  pid=103
+  expected=pathlib.Path('/fixture/Muninn.app/Contents/MacOS/muninn')
+  for observed,reason in (('/unrelated','cannot confirm ownership'),(str(expected),'did not exit')):
+   with self.subTest(observed=observed):
+    signal=Mock()
+    ps=Mock(return_value=SimpleNamespace(returncode=0,stdout=observed+'\n'))
+    stop=self.helpers(os=SimpleNamespace(kill=signal),subprocess=SimpleNamespace(run=ps),
+                      time=SimpleNamespace(monotonic=Mock(side_effect=[0,11])))['stop_relaunched']
+    with self.assertRaisesRegex(ProtocolError,reason): stop(pid,expected)
+    self.assertEqual([call.args for call in signal.call_args_list],
+                     [(pid,0),(pid,0)] if observed=='/unrelated' else [(pid,0),(pid,15),(pid,0)])
 
 
 class EvidenceProtocol(unittest.TestCase):
@@ -582,7 +681,7 @@ class EvidenceProtocol(unittest.TestCase):
   self.assertIn('setTimeout(() => { Muninn.invoke',driver)
   self.assertIn('os.replace(tmp,command)',driver)
   self.assertIn('owned_pid=after_pid',driver)
-  self.assertIn("if pathlib.Path(observed).resolve()==expected.resolve()",driver)
+  self.assertIn('stop_relaunched(owned_pid, pathlib.Path(expected_executable))',driver)
   self.assertLess(driver.index('wait_install_exit(proc,probe_install_rejection)'),
                   driver.index('after=wait_bridge(); after_state=native_state()'))
   self.assertNotIn("root/'healthy'/'Muninn.app'",driver)
@@ -654,22 +753,27 @@ class EvidenceProtocol(unittest.TestCase):
  def test_complete_evidence_and_negative_identity_and_reason(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d); h=copy.deepcopy(BASE_H); t=copy.deepcopy(BASE_T)
-   make_feed(root); plan=TransferPlan(len(PAYLOAD)); events=audit_events(plan); write_jsonl(root/AUDIT_CAPTURE,events)
+   make_feed(root); make_tamper_evidence(root)
+   plan=TransferPlan(len(PAYLOAD)); events=audit_events(plan); write_jsonl(root/AUDIT_CAPTURE,events)
    proof={'size':plan.size,'cut':plan.cut,'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}
    (root/TRANSFER_PROOF).write_text(json.dumps(proof))
    def write():
     (root/'healthy-result.json').write_text(json.dumps(h)); (root/'tampered-result.json').write_text(json.dumps(t))
    h['private_diagnostic']='https://example.invalid/private'; t['not_allowlisted']=True
-   write(); subprocess.run([sys.executable,str(HERE/'verify_evidence.py'),d],check=True)
+   def verify():
+    # Each invocation uses a fresh receipt, just like the native wrapper.
+    shutil.rmtree(root/'public',ignore_errors=True)
+    return run(root)
+   write(); result=verify(); self.assertEqual(result.returncode,0,result.stderr)
    emitted=json.loads((root/'public/evidence.json').read_text())
    self.assertEqual(emitted,{'healthy':{k:v for k,v in BASE_H.items() if k!='restart_identity'},
-                             'tampered':{k:v for k,v in BASE_T.items() if k!='tamper_status'}})
+                             'tampered':{**{k:v for k,v in BASE_T.items() if k!='tamper_status'},**TAMPER_FLAGS}})
    for mode, flags in emitted.items():
     self.assertEqual(json.loads((root/f'public/{mode}-result.json').read_text()),flags)
     self.assertTrue(all(value is True for value in flags.values()))
    for key,value in [('after_pid',101),('after_pid',True),('actual_executable','/wrong/app')]:
     bad=copy.deepcopy(h); bad['restart_identity'][key]=value
-    (root/'healthy-result.json').write_text(json.dumps(bad)); self.assertNotEqual(run(root).returncode,0)
+    (root/'healthy-result.json').write_text(json.dumps(bad)); self.assertIn(b'restart identity',verify().stderr)
    for bad_status in (
     {'state':'failed','reason':'signature failed'},
     {'state':'failed','reason':'different_reason'},
@@ -678,27 +782,73 @@ class EvidenceProtocol(unittest.TestCase):
    ):
     bad=copy.deepcopy(t); bad['tamper_status']=bad_status
     (root/'healthy-result.json').write_text(json.dumps(h)); (root/'tampered-result.json').write_text(json.dumps(bad))
-    self.assertNotEqual(run(root).returncode,0)
+    self.assertIn(b'wrong tamper failure reason',verify().stderr)
    write()
    for key,value in [('completed',False),('rejected',True),('resume_requests',2),('initial_requests',True),('cut',plan.cut+1)]:
     (root/TRANSFER_PROOF).write_text(json.dumps({**proof,key:value}))
-    self.assertNotEqual(run(root).returncode,0)
+    self.assertIn(b'FAIL: invalid updater smoke evidence:',verify().stderr)
    (root/TRANSFER_PROOF).write_text(json.dumps(proof))
    for missing in (4,6,8,9,10,11,12):
     write_jsonl(root/AUDIT_CAPTURE,events[:missing]+events[missing+1:])
-    self.assertNotEqual(run(root).returncode,0)
+    self.assertIn(b'audit_stage_',verify().stderr)
    for index,key,value in [(4,'retain_partial',False),(4,'reason','no_bytes_timeout'),
                            (6,'mode','restarted'),(6,'downloaded',0),
                            (12,'restart_requested',False),(11,'generation',2)]:
     bad=copy.deepcopy(events); bad[index]['data'][key]=value
     write_jsonl(root/AUDIT_CAPTURE,bad)
-    self.assertNotEqual(run(root).returncode,0)
+    self.assertIn(b'FAIL: invalid updater smoke evidence:',verify().stderr)
    write_jsonl(root/AUDIT_CAPTURE,[*events[:10],events[11],events[10],events[12]])
-   self.assertNotEqual(run(root).returncode,0)
+   self.assertIn(b'audit_stage_mismatch',verify().stderr)
    write_jsonl(root/AUDIT_CAPTURE,events)
    for key in ('resume_206_observed','retry_observed','ready_to_install_observed','install_completed'):
     (root/'healthy-result.json').write_text(json.dumps({**h,key:1}))
-    self.assertNotEqual(run(root).returncode,0)
+    self.assertIn(b'missing or false evidence: '+key.encode(),verify().stderr)
+
+ def test_tamper_evidence_rejects_bad_body_proof_or_native_sequence(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d); make_feed(root); logs=make_tamper_evidence(root)
+   plan=TransferPlan(len(PAYLOAD)); write_jsonl(root/AUDIT_CAPTURE,audit_events(plan))
+   (root/'healthy-result.json').write_text(json.dumps(BASE_H))
+   (root/'tampered-result.json').write_text(json.dumps({**BASE_T,**TAMPER_FLAGS}))
+   (root/TRANSFER_PROOF).write_text(json.dumps({'size':plan.size,'cut':plan.cut,
+        'initial_requests':1,'resume_requests':1,'completed':True,'rejected':False}))
+   def reject():
+    result=run(root)
+    self.assertNotEqual(result.returncode,0)
+    self.assertIn(b'FAIL:',result.stderr)
+    self.assertNotIn(b'PRIVATE',result.stderr)
+    self.assertFalse((root/'public').exists())
+   path=root/TAMPER_PROOF; proof=json.loads(path.read_text())
+   path.unlink(); reject()
+   for bad in ({'completed':False},{'requests':True},{'requests':2},{'bytes_sent':len(ALTERED)-1},
+               {'sha256':hashlib.sha256(PAYLOAD).hexdigest()},{'sha256':'PRIVATE'}):
+    with self.subTest(proof=bad):
+     path.write_text(json.dumps({**proof,**bad})); reject()
+   path.write_text(json.dumps(proof))
+   (root/'feed'/ARCHIVE).write_bytes(PAYLOAD); reject()
+   (root/'feed'/ARCHIVE).write_bytes(ALTERED)
+   events=tamper_audit_events(); completed,verification,terminal=events[-3:]
+   wrong_gen={**verification,'data':{**verification['data'],'generation':3}}
+   short={**completed,'data':{**completed['data'],'downloaded':plan.size-1}}
+   wrong_reason={**terminal,'data':{**terminal['data'],'reason':'PRIVATE'}}
+   ready={**terminal,'event':'updater.ready_to_install'}
+   install={'event':'updater.install_started','data':{'generation':3,'operation':'install'}}
+   for tail in ([completed,terminal],[verification,completed,terminal],[completed,verification],
+                [completed,wrong_gen,terminal],[short,verification,terminal],
+                [completed,verification,wrong_reason],[completed,verification,terminal,ready],
+                [completed,verification,terminal,install],[completed,verification,terminal,terminal]):
+    with self.subTest(tail=tail):
+     write_jsonl(logs/'muninn.previous.jsonl',events[:-3])
+     write_jsonl(logs/'muninn.jsonl',tail)
+     reject()
+   write_jsonl(logs/'muninn.previous.jsonl',events[:-1])
+   write_jsonl(logs/'muninn.jsonl',[terminal])
+   with (logs/'muninn.jsonl').open('a') as log: log.write('{"event":"updater.ready_to_install"')
+   reject()
+   healthy_logs=app_logs(root/'home',BUNDLE_ID); healthy_logs.mkdir(parents=True)
+   write_jsonl(healthy_logs/'muninn.jsonl',events)
+   shutil.rmtree(root/'tamper-home'); reject()
+   (root/'tamper-home').symlink_to(root/'home',target_is_directory=True); reject()
 
 class ClientResumeDiagnostics(unittest.TestCase):
  def setUp(self):

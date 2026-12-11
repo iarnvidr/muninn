@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Loopback feed with a strict cut/resume fixture and a fault-free tamper route."""
+import hashlib
 import http.server
 import json
 import pathlib
-import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ MAX_RATE = 300_000
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 DOWNLOAD_HEADROOM = 60
 TRANSFER_PROOF = 'healthy-transfer.json'
+TAMPER_PROOF = 'tampered-transfer.json'
 RESUME_HEADERS_MONOTONIC = 'resume_headers_monotonic'
 RESUME_MIDPOINT = 'resume_midpoint'
 TRANSFER_REASONS = (
@@ -72,6 +73,8 @@ class SmokeServer(http.server.HTTPServer):
         self.initial_requests = 0
         self.resume_requests = 0
         self.rejection_reason = None
+        self.tamper_requests = 0
+        self.tamper_body = None
         super().__init__(address, Handler)
         self.record()
 
@@ -123,6 +126,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
+        if self.path == f'/tampered/{ARCHIVE}' and self.command != 'GET':
+            self.begin_tamper()
+            self.send_error(405)
+            return False
         if self.path == f'/{ARCHIVE}' and self.command != 'GET':
             self.reject(405, 'unexpected_method')
             return False
@@ -150,17 +157,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == '/tampered/finalize':
+            # Called only by the runner after the tamper app has exited. The
+            # serial request loop fences the archive handler before publishing.
+            server = self.server
+            proof = {'requests': server.tamper_requests, 'completed': server.tamper_body is not None}
+            if server.tamper_body is not None:
+                proof.update(server.tamper_body)
+            atomic_json(server.root / TAMPER_PROOF, proof)
+            self.send_response(204)
+            self.end_headers()
         elif self.path == f'/tampered/{ARCHIVE}':
-            # Same signed metadata, distinct bytes. No pacing, disconnect or range fixture.
-            with self.server.tampered.open('rb') as archive:
-                self.send_response(200)
-                self.send_header('Content-Length', str(self.server.tampered.stat().st_size))
-                self.end_headers()
-                shutil.copyfileobj(archive, self.wfile)
+            self.serve_tampered()
         elif self.path == f'/{ARCHIVE}':
             self.serve_healthy()
         else:
             self.send_error(404)
+
+    def begin_tamper(self):
+        self.server.tamper_requests += 1
+        self.server.tamper_body = None
+
+    def serve_tampered(self):
+        # Same signed metadata, distinct bytes. No pacing, disconnect or resume.
+        server = self.server
+        self.begin_tamper()
+        if server.tamper_requests != 1 or 'Range' in self.headers or 'If-Range' in self.headers:
+            self.send_error(409)
+            return
+        self.close_connection = True
+        size = server.plan.size
+        sent = 0
+        digest = hashlib.sha256()
+        try:
+            with server.tampered.open('rb') as archive:
+                self.send_response(200)
+                self.send_header('Content-Length', str(size))
+                self.end_headers()
+                while sent < size:
+                    chunk = archive.read(min(64 * 1024, size - sent))
+                    if not chunk or self.wfile.write(chunk) != len(chunk):
+                        return
+                    sent += len(chunk)
+                    digest.update(chunk)
+                if archive.read(1):
+                    return
+                self.wfile.flush()
+        except OSError:
+            return  # Leave the proof incomplete on read/write/flush failure.
+        server.tamper_body = {'bytes_sent': sent, 'sha256': digest.hexdigest()}
 
     def reject(self, status, reason):
         self.server.invalidate(reason)

@@ -121,7 +121,7 @@ jobs:
         name: Native signed updater integration smoke (debug bundle)
         env:
           MUNINN_UPDATER_SMOKE_APP: ${{ runner.temp }}/muninn-debug-smoke/Muninn.app
-          MUNINN_UPDATER_SMOKE_EVIDENCE_DIR: ${{ runner.temp }}/muninn-updater-evidence
+          MUNINN_UPDATER_SMOKE_EVIDENCE_DIR: ${{ runner.temp }}/muninn-updater-evidence-${{ github.run_id }}-${{ github.run_attempt }}
         run: bash build/updater-smoke/run-macos.sh
       - name: Native UI interaction smoke (debug bundle only)
         if: ${{ !cancelled() && steps['prepare-debug-smoke'].outcome == 'success' }}
@@ -158,7 +158,6 @@ jobs:
             ${{ runner.temp }}/muninn/verify-macos.txt
             ${{ runner.temp }}/muninn-release-evidence/**
             ${{ runner.temp }}/muninn-debug-ui-evidence/**
-            ${{ runner.temp }}/muninn-updater-evidence/**
           if-no-files-found: error
           retention-days: 30
       - name: Show where to download this build
@@ -201,5 +200,16 @@ jobs:
             ${{ runner.temp }}/muninn-preview-evidence/**
           if-no-files-found: error
           retention-days: 90
+      - id: upload-updater-evidence
+        if: ${{ !cancelled() && steps['updater-smoke'].outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: muninn-updater-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/muninn-updater-evidence-${{ github.run_id }}-${{ github.run_attempt }}/healthy-result.json
+            ${{ runner.temp }}/muninn-updater-evidence-${{ github.run_id }}-${{ github.run_attempt }}/tampered-result.json
+            ${{ runner.temp }}/muninn-updater-evidence-${{ github.run_id }}-${{ github.run_attempt }}/evidence.json
+          if-no-files-found: error
+          retention-days: 30
 # A manual native build is not release acceptance. Only a separate manual
 # accepted-main mapping with verified artifact/check receipts can publish an update.

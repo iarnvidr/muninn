@@ -310,6 +310,35 @@ def wait_bridge(timeout=180):
         try: return invoke('updater_status',deadline=end)
         except (RuntimeError, OSError, ValueError): time.sleep(.25)
     raise RuntimeError('updater relaunch bridge timeout')
+def stop_child(proc):
+    if proc.poll() is None: proc.terminate()
+    try: proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def stop_relaunched(pid, expected):
+    # Signal only a PID previously attested by native state, and re-check its
+    # executable before sending SIGTERM. ps may race a normal app exit.
+    try:
+        os.kill(pid,0)
+        observed=subprocess.run(['ps','-ww','-p',str(pid),'-o','comm='],capture_output=True,text=True,timeout=10)
+        if (observed.returncode!=0 or not observed.stdout.strip()
+                or pathlib.Path(observed.stdout.strip()).resolve()!=expected):
+            os.kill(pid,0)
+            raise ProtocolError('cannot confirm ownership of relaunched app during cleanup')
+        os.kill(pid,15)
+        end=time.monotonic()+10
+        while time.monotonic()<end:
+            os.kill(pid,0)
+            time.sleep(.1)
+        os.kill(pid,0)
+        raise ProtocolError('relaunched app did not exit during cleanup')
+    except ProcessLookupError:
+        pass
+
+
 milestone=_Milestone.BUNDLE_SETUP
 deadline_progress=resume_floor=midpoint_floor=None
 proc=None
@@ -327,6 +356,12 @@ try:
         if home!=healthy_home.resolve(): raise RuntimeError('healthy app HOME is not isolated')
         logs=app_logs(home,bundle_id)
         if logs.exists(): raise RuntimeError('healthy app log directory is not pristine')
+    elif mode=='tampered':
+        milestone=_Milestone.TAMPER
+        home=pathlib.Path(os.environ['HOME'])
+        if (home.is_symlink() or home.resolve()!=root.resolve()/'tamper-home'
+                or not home.is_dir() or any(home.iterdir())):
+            raise ProtocolError('tamper app HOME is not isolated and pristine')
     milestone=_Milestone.FIRST_AUTHENTICATED_SETTINGS_REPLY
     proc=launch(old)
     wait_settings()
@@ -428,23 +463,12 @@ except BaseException as error:
     raise
 finally:
     try:
-        # Relaunch is owned only after native state attests its executable identity.
-        # Never signal an unverified PID (or a PID reused by an unrelated process).
-        if locals().get('owned_pid') is not None:
-            try:
-                observed=subprocess.run(['ps','-p',str(owned_pid),'-o','comm='],capture_output=True,text=True,check=True).stdout.strip()
-                expected=executable(app)
-                if pathlib.Path(observed).resolve()==expected.resolve():
-                    os.kill(owned_pid,15)
-                    end=time.monotonic()+10
-                    while time.monotonic()<end and subprocess.run(['kill','-0',str(owned_pid)],capture_output=True).returncode==0: time.sleep(.1)
-            except (OSError,ValueError,subprocess.CalledProcessError): pass
         if proc is not None:
-            if proc.poll() is None: proc.terminate()
-            try: proc.wait(timeout=10)
-            except subprocess.TimeoutExpired: proc.kill()
+            stop_child(proc)
+        if locals().get('owned_pid') is not None:
+            stop_relaunched(owned_pid, pathlib.Path(expected_executable))
     except BaseException:
         # Do not let a secondary cleanup failure mask the terminal failure.
         if not failed_before_cleanup:
             _record_failure(root, _Milestone.CLEANUP)
-            raise
+            raise SystemExit('FAIL: native updater app cleanup failed') from None

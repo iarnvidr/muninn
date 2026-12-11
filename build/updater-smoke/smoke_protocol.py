@@ -1,6 +1,8 @@
 """Private transport/audit proof used to derive the boolean smoke evidence."""
+import hashlib
 import json
 import os
+import plistlib
 import stat
 from contextlib import ExitStack, contextmanager
 from itertools import zip_longest
@@ -8,8 +10,8 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from time import monotonic, sleep
 
-from throttle_server import (ARCHIVE, RESUME_HEADERS_MONOTONIC, RESUME_MIDPOINT, TRANSFER_PROOF,
-                             TRANSFER_REASONS, TransferPlan)
+from throttle_server import (ARCHIVE, RESUME_HEADERS_MONOTONIC, RESUME_MIDPOINT, TAMPER_PROOF,
+                             TRANSFER_PROOF, TRANSFER_REASONS, TransferPlan)
 
 AUDIT_CAPTURE = 'healthy-updater.jsonl'
 DOWNLOAD_STAGES = (
@@ -157,7 +159,7 @@ def _open_deadline_log_dir(home, bundle_id):
         yield directory
 
 
-def _deadline_log_snapshot(home, bundle_id):
+def _deadline_log_snapshot(home, bundle_id, *, allow_inflight=True):
     with _open_deadline_log_dir(home, bundle_id) as directory:
         def open_log(name, flags):
             return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -190,31 +192,34 @@ def _deadline_log_snapshot(home, bundle_id):
                         raise
                 else:
                     if (info is None or not os.path.samestat(info, live)
-                            or live.st_size < info.st_size):
+                            or live.st_size < info.st_size
+                            or (not allow_inflight and live.st_size != info.st_size)):
                         raise ValueError
             return snapshots
 
 
-def _deadline_audit_entries(home, bundle_id):
-    def unique_object(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError
-        return obj
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
 
+
+def _deadline_audit_entries(home, bundle_id, *, allow_inflight=True):
     def invalid_constant(_):
         raise ValueError
 
-    for name, (_, blob) in _deadline_log_snapshot(home, bundle_id).items():
+    for name, (_, blob) in _deadline_log_snapshot(home, bundle_id, allow_inflight=allow_inflight).items():
         start = 0
         while (end := blob.find(b'\n', start)) != -1:
             if end - start >= _AUDIT_LINE_LIMIT:
                 raise ValueError
-            yield json.loads(blob[start:end].decode('utf-8'), object_pairs_hook=unique_object,
+            yield json.loads(blob[start:end].decode('utf-8'), object_pairs_hook=_unique_object,
                              parse_constant=invalid_constant)
             start = end + 1
         # Only the current file can have an in-flight write at the snapshot end.
-        if start != len(blob) and (name != 'muninn.jsonl' or len(blob) - start >= _AUDIT_LINE_LIMIT):
+        if start != len(blob) and (not allow_inflight or name != 'muninn.jsonl'
+                                   or len(blob) - start >= _AUDIT_LINE_LIMIT):
             raise ValueError
 
 
@@ -458,3 +463,77 @@ def verify_audit(capture, plan):
         'install_started': True, 'install_signature_verified': True,
         'install_completed': True, 'restart_requested': True,
     }
+
+
+_TAMPER_REASON = 'signature_verification_failed'
+_TAMPER_STAGES = ('download_started', 'download_completed', 'verification_failed', 'download_failed')
+_MANIFEST_STAGES = ('listing_started', 'listing_completed',
+                    'manifest_check_started', 'manifest_check_completed')
+
+
+def verify_tamper_transfer(root, plan):
+    with (root / TAMPER_PROOF).open() as source:
+        proof = json.load(source, object_pairs_hook=_unique_object)
+    require(isinstance(proof, dict) and proof.get('completed') is True
+            and type(proof.get('requests')) is int and proof['requests'] == 1
+            and type(proof.get('bytes_sent')) is int and proof['bytes_sent'] == plan.size,
+            'tamper body not fully served')
+
+    def sha256(path):
+        digest = hashlib.sha256()
+        size = 0
+        with path.open('rb') as body:
+            while chunk := body.read(64 * 1024):
+                size += len(chunk)
+                require(size <= plan.size, 'unexpected tamper fixture size')
+                digest.update(chunk)
+        require(size == plan.size, 'unexpected tamper fixture size')
+        return digest.hexdigest()
+
+    signed = sha256(root / 'new' / ARCHIVE)
+    altered = sha256(root / 'feed' / ARCHIVE)
+    require(signed != altered and proof.get('sha256') == altered,
+            'served tamper digest does not match the distinct altered fixture')
+    return {'tamper_full_altered_body_served': True}
+
+
+def verify_tamper_audit(root, plan):
+    # The driver launches with a pristine, separate HOME. Read its native log
+    # pair after the process has been reaped; never fall back to healthy HOME.
+    with (root / 'tampered' / 'Muninn.app' / 'Contents' / 'Info.plist').open('rb') as plist:
+        info = plistlib.load(plist)
+    require(isinstance(info, dict), 'malformed tamper bundle plist')
+    bundle_id = info.get('CFBundleIdentifier')
+    entries = _deadline_audit_entries(root.resolve() / 'tamper-home', bundle_id, allow_inflight=False)
+    generation = None
+    step = 0
+    for entry in entries:
+        require(isinstance(entry, dict) and isinstance(entry.get('event'), str),
+                'malformed tamper audit event')
+        event = entry['event']
+        if not event.startswith('updater.'):
+            continue
+        stage, data = event.removeprefix('updater.'), entry.get('data')
+        require(isinstance(data, dict), 'malformed tamper updater audit data')
+        g, operation = data.get('generation'), data.get('operation')
+        require(type(g) is int and 0 < g < 2**64, 'invalid tamper audit generation')
+        if (generation is None and operation == 'check'
+                and stage in (*_MANIFEST_STAGES, 'check_started', 'check_finished', 'cancelled')):
+            continue
+        require(operation == 'download', 'unexpected tamper audit operation')
+        if generation is None and stage == 'download_started':
+            generation = g
+        require(g == generation, 'inconsistent tamper download audit generation')
+        if step == 1 and stage in (*_MANIFEST_STAGES, 'download_attempt', 'download_response', 'download_progress'):
+            continue
+        require(step < len(_TAMPER_STAGES) and stage == _TAMPER_STAGES[step],
+                'unexpected tamper download audit sequence')
+        if stage == 'download_completed':
+            require(type(data.get('downloaded')) is int and data['downloaded'] == plan.size,
+                    'incomplete tamper native download')
+        elif stage in ('verification_failed', 'download_failed'):
+            require(data.get('reason') == _TAMPER_REASON, 'wrong tamper audit failure reason')
+        step += 1
+    require(step == len(_TAMPER_STAGES), 'incomplete tamper rejection audit')
+    return {'tamper_native_full_download': True, 'tamper_signature_failure_audited': True,
+            'tamper_terminal_failure_without_ready_or_install': True}

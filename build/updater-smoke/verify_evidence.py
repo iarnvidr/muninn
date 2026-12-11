@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Validate private native proof and publish an allowlisted boolean-only receipt."""
 import json
+import plistlib
 from pathlib import Path
 import sys
 
 from smoke_protocol import (AUDIT_CAPTURE, HEALTHY_FLAGS, ProtocolError, failed_flags,
-                            healthy_plan, require, verify_audit, verify_transfer)
+                            healthy_plan, require, verify_audit, verify_tamper_audit,
+                            verify_tamper_transfer, verify_transfer)
 
 TAMPER_FLAGS = ('native_app', 'tamper_rejected', 'old_version_retained', 'app_usable')
 
@@ -43,22 +45,29 @@ def validate(root):
     status = tampered.get('tamper_status')
     require(isinstance(status, dict) and status.get('state') == 'failed'
             and status.get('reason') == 'signature_verification_failed', 'wrong tamper failure reason')
+    tampered_public.update(verify_tamper_transfer(root, plan))
+    tampered_public.update(verify_tamper_audit(root, plan))
     return {'healthy': healthy_public, 'tampered': tampered_public}
 
 
-def main(root):
+def main(root, stage=None):
     try:
         evidence = validate(root)
     except ProtocolError as error:
         raise SystemExit(f'FAIL: invalid updater smoke evidence: {error}') from None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError, plistlib.InvalidFileException):
         raise SystemExit('FAIL: unreadable or malformed updater smoke evidence') from None
-    public = root / 'public'
-    public.mkdir(exist_ok=True)
-    for name, result in (('healthy-result', evidence['healthy']),
-                         ('tampered-result', evidence['tampered']), ('evidence', evidence)):
-        (public / f'{name}.json').write_text(json.dumps(result, sort_keys=True) + '\n')
+    try:
+        public = stage if stage is not None else root / 'public'
+        if stage is None:
+            public.mkdir(mode=0o700)
+        for name, result in (('healthy-result', evidence['healthy']),
+                             ('tampered-result', evidence['tampered']), ('evidence', evidence)):
+            with (public / f'{name}.json').open('x') as out:
+                out.write(json.dumps(result, sort_keys=True) + '\n')
+    except OSError:
+        raise SystemExit('FAIL: could not write private updater smoke receipt') from None
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]))
+    main(*(Path(arg) for arg in sys.argv[1:]))
