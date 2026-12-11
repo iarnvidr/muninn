@@ -672,7 +672,9 @@ impl RequestGuard {
 
     async fn wait_offline(&self) {
         match &self.core {
-            Some(core) => core.wait_for_offline_transition(self.offline_revision).await,
+            Some(core) => core
+                .wait_for_offline_transition(self.offline_revision)
+                .await,
             None => pending().await,
         }
     }
@@ -784,7 +786,11 @@ async fn run_check(
             } else {
                 "info"
             };
-            audit.event(level, "updater.check_finished", json!({ "outcome": outcome }));
+            audit.event(
+                level,
+                "updater.check_finished",
+                json!({ "outcome": outcome }),
+            );
         });
     });
 }
@@ -894,7 +900,9 @@ pub async fn updater_download(
                 },
             )
             .await
-            .map_err(|failure| DownloadError::new(failure.message(last_progress), failure.code()))?;
+            .map_err(|failure| {
+                DownloadError::new(failure.message(last_progress), failure.code())
+            })?;
             Ok((update, bytes))
         };
         run_download(&state, &request, &audit, download).await;

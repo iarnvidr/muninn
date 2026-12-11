@@ -406,10 +406,17 @@ async fn collect(
     idle: Duration,
     mut observe: impl FnMut(Event),
 ) -> Result<Vec<u8>, Failure> {
-    collect_guarded(source, cap, idle, || None, std::future::pending(), |event| {
-        observe(event);
-        Ok(())
-    })
+    collect_guarded(
+        source,
+        cap,
+        idle,
+        || None,
+        std::future::pending(),
+        |event| {
+            observe(event);
+            Ok(())
+        },
+    )
     .await
 }
 

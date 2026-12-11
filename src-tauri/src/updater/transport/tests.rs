@@ -620,10 +620,9 @@ async fn interrupted_by_offline(fake: &Fake) -> Vec<Event> {
 
 #[tokio::test(start_paused = true)]
 async fn offline_mode_interrupts_pending_headers() {
-    let fake = Fake::new([(
-        Duration::from_secs(9),
-        ok(TAG, vec![Step::Chunk(b"late!")]),
-    )]);
+    let fake = Fake::new([
+        (Duration::from_secs(9), ok(TAG, vec![Step::Chunk(b"late!")])),
+    ]);
     let events = interrupted_by_offline(&fake).await;
     assert!(matches!(events.as_slice(), [Event::Attempt { .. }]));
 }
@@ -819,11 +818,18 @@ async fn reconnect_does_not_revive_a_download_or_allow_stale_audit() {
 async fn rejected_progress_aborts_without_an_attempt_failure_or_retry() {
     for failure in [Failure::Offline, Failure::Cancelled] {
         let fake = Fake::new([instant(ok(TAG, vec![Step::Chunk(b"whole")]))]);
-        let result = collect_guarded(&fake, 8, IDLE, || None, pending(), |event| match event {
-            Event::Attempt { .. } | Event::Response { .. } => Ok(()),
-            Event::Progress(_) => Err(failure),
-            _ => panic!("a blocked publication is not a failed transfer attempt"),
-        })
+        let result = collect_guarded(
+            &fake,
+            8,
+            IDLE,
+            || None,
+            pending(),
+            |event| match event {
+                Event::Attempt { .. } | Event::Response { .. } => Ok(()),
+                Event::Progress(_) => Err(failure),
+                _ => panic!("a blocked publication is not a failed transfer attempt"),
+            },
+        )
         .await;
         assert_eq!(result, Err(failure));
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
