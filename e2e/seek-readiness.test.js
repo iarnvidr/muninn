@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const videoId = 'aaaaaaaaaaa';
@@ -12,15 +13,27 @@ const mediaPath = '/media/' + videoId + '.360';
 const ui = path.join(__dirname, '..', 'ui');
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' };
 
-for (const completeFirst of [false, true]) {
-  test(`Watch recovers a seek ${completeFirst ? 'after' : 'before'} cache completion`, { timeout: 35_000 }, async () => {
+async function until(observed, message, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (!observed() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(observed(), message);
+}
+
+for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
+  const completeFirst = scenario === 'completed';
+  const fallback = scenario === 'decode' || scenario === 'stall';
+  test(`Watch recovers a seek from a partial 200 (${scenario})`, { timeout: 45_000 }, async () => {
     const mp4 = fs.readFileSync(process.env.SEEK_MP4_FIXTURE);
     assert.ok(mp4.length > 32_768);
     const events = [];
     const mediaRequests = [];
-    let firstBody;
+    const linearBodies = new Set();
+    const prefix = mp4.subarray(0, 32_768);
+    let releasedPrefix = false;
     let filled = false;
-    let completedStatusReads = 0;
+    let exactReads = 0;
+    const failures = [], compatibilityRequests = [];
+    const advertised = () => filled && !fallback;
     const server = http.createServer(async (req, res) => {
       const { pathname } = new URL(req.url, 'http://localhost');
       if (pathname === mediaPath) {
@@ -30,7 +43,7 @@ for (const completeFirst of [false, true]) {
           const end = range[2] ? Math.min(Number(range[2]), mp4.length - 1) : mp4.length - 1;
           if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${mp4.length}` }).end(); return; }
           mediaRequests.push(206);
-          res.writeHead(206, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes',
+          res.writeHead(206, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store',
             'Content-Range': `bytes ${start}-${end}/${mp4.length}`, 'Content-Length': end - start + 1 });
           res.end(mp4.subarray(start, end + 1));
         } else {
@@ -39,8 +52,13 @@ for (const completeFirst of [false, true]) {
             'Accept-Ranges': filled ? 'bytes' : 'none' });
           res.flushHeaders();
           if (filled) res.end(mp4);
-          else if (!firstBody) firstBody = res;
-          else res.end();
+          else {
+            linearBodies.add(res);
+            res.once('close', () => linearBodies.delete(res));
+            // A retry before completion is still a growing response, not a
+            // short body that can independently cause a transport error.
+            if (releasedPrefix) res.write(prefix);
+          }
         }
         return;
       }
@@ -65,53 +83,73 @@ for (const completeFirst of [false, true]) {
         catch (_) { res.end(); }
         return;
       }
-      if (pathname === '/fixture/filled' && filled) completedStatusReads++;
-      const body = pathname === '/fixture/filled' ? filled : pathname === '/api/video/' + videoId
-        ? { meta: { title: 'Seek fixture', duration_seconds: 45 }, entries: [] } : {};
+      let body = {};
+      if (pathname === '/fixture/filled') body = advertised();
+      if (pathname === '/api/video/' + videoId) body = { meta: { title: 'Seek fixture', duration_seconds: 45 }, entries: [] };
+      if (pathname === '/api/entries/' + videoId + '.360') {
+        exactReads++;
+        body = filled ? { id: videoId + '.360', video_id: videoId, status: 'complete', ext: 'mp4', media_url: mediaPath } : null;
+      }
+      if (/^\/api\/entries\/[^/]+\/playback$/.test(pathname) && req.method === 'POST') compatibilityRequests.push(req.url);
       if (pathname === '/api/logs' && req.method === 'POST') {
         let input = '';
         for await (const chunk of req) input += chunk;
         const record = JSON.parse(input);
         if (record.event === 'ui.playback.seek') events.push(JSON.parse(record.message));
+        if (['ui.playback.error', 'ui.playback.stall'].includes(record.event)) {
+          failures.push({ event: record.event, ...JSON.parse(record.message) });
+        }
       }
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    async function expectCompletedStatus() {
-      const deadline = Date.now() + 5000;
-      while (completedStatusReads === 0 && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      assert.ok(completedStatusReads > 0, 'Watch must poll completed status before the scrub');
-      // Drain fetch microtasks in the browser so Watch can apply the response.
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
     let browser;
     try {
-      browser = await chromium.launch();
+      browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
       const page = await browser.newPage();
       const base = `http://127.0.0.1:${server.address().port}`;
       await page.goto(base + '/ui/index.html?mock=1&active=5&watch=file#token=test', { waitUntil: 'domcontentloaded' });
       const media = page.locator('.pv-video');
       const notice = page.locator('.pn-notice');
-      await media.evaluate(el => el.muted = true);
+      await media.evaluate(el => {
+        el.muted = true;
+        window.linearVideo = el;
+        window.seekFrames = [];
+        document.addEventListener('seeked', ({ target, isTrusted }) => {
+          if (!isTrusted || target !== Muninn.watch.video || target.seeking) return;
+          window.seekFrames.push({ time: target.currentTime, paused: target.paused, linear: target === window.linearVideo });
+        }, true);
+      });
       await page.waitForFunction(() => document.querySelector('.pv-video')?.currentSrc);
       assert.equal(await media.evaluate(el => el.readyState), 0);
-      while (!firstBody) await new Promise(resolve => setTimeout(resolve, 10));
+      await until(() => linearBodies.size > 0, 'the linear response must be open');
       assert.equal(mediaRequests[0], 200);
-      if (!completeFirst) {
+      if (scenario === 'pending') {
         await page.keyboard.press('l');
         await notice.filter({ hasText: 'Will seek to 0:10' }).waitFor();
         assert.equal(await media.evaluate(el => el.currentTime), 0);
       }
       // Supply metadata and some frames, not the requested part of the linear body.
-      firstBody.write(mp4.subarray(0, 32_768));
-      await page.waitForFunction(() => document.querySelector('.pv-video').readyState >= 1);
-      await page.getByRole('button', { name: 'Pause', exact: true }).click();
+      releasedPrefix = true;
+      for (const body of linearBodies) body.write(prefix);
+      await page.waitForFunction(() => {
+        const el = Muninn.watch.video;
+        return el.readyState >= 2 && el.getVideoPlaybackQuality().totalVideoFrames > 0;
+      });
+      assert.ok(linearBodies.size > 0, 'a growing response must still be open');
+      assert.ok(await media.evaluate(el => {
+        if (el.ended || el.error) return false;
+        const ranges = el.seekable;
+        for (let i = 0; i < ranges.length; i++) {
+          if (ranges.start(i) <= 32 && ranges.end(i) >= 32) return false;
+        }
+        return true;
+      }), '32 seconds must be outside the growing file’s native seekable ranges');
+      if (scenario !== 'stall') await page.getByRole('button', { name: 'Pause', exact: true }).click();
       if (completeFirst) {
         filled = true;
-        await expectCompletedStatus();
-        assert.deepEqual(mediaRequests, [200], 'observing cache completion alone must not replace the attachment');
+        await page.waitForFunction(() => Muninn.watch.state().status.playback.state === 'cached');
+        assert.ok(await media.evaluate(el => el === window.linearVideo), 'observing cache completion alone must not replace the attachment');
       }
       // In the pending-first case, the scrub supersedes the keyboard seek.
       await page.locator('.pc-seek-input').evaluate(el => {
@@ -123,39 +161,67 @@ for (const completeFirst of [false, true]) {
         await notice.filter({ hasText: 'Will seek to 0:32' }).waitFor();
         assert.ok(await media.evaluate(el => el.currentTime < 10));
         filled = true;
+        if (scenario === 'decode') {
+          // Inject the native error classification, not a fake seek or a new
+          // source. Truncated HTTP alone can surface as NETWORK rather than DECODE.
+          await media.evaluate(el => {
+            Object.defineProperty(el, 'error', { value: { code: 3, message: 'fixture decode fault' } });
+            el.dispatchEvent(new Event('error'));
+          });
+        }
       }
-      // Leave the original 200 response incomplete. The new attachment must get a 206.
-      await page.waitForFunction(() => {
-        const el = document.querySelector('.pv-video');
-        return !el.seeking && Math.abs(el.currentTime - 32) < 0.1;
-      });
-      assert.equal(await media.evaluate(el => el.paused), true);
+      async function applied(position, playing = false) {
+        await page.waitForFunction(({ position, playing }) => {
+          const el = Muninn.watch.video;
+          return el !== window.linearVideo && !el.seeking && el.readyState >= 2 && el.videoWidth > 0
+            && el.getVideoPlaybackQuality().totalVideoFrames > 0
+            && (playing || (el.paused && Math.abs(el.currentTime - position) < 0.08))
+            && window.seekFrames.some(frame => !frame.linear && frame.paused === !playing
+              && Math.abs(frame.time - position) < 0.08);
+        }, { position, playing }, { timeout: 20_000 });
+        let issued;
+        await until(() => {
+          issued = events.find(e => e.seek_outcome === 'issued' && Math.abs(e.seek_target - position) < 0.005);
+          return issued && events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied'
+            && Math.abs(e.time - position) < 0.08 && e.ready_state >= 2 && e.seeking === false);
+        }, `applied seek at ${position}`);
+        return issued;
+      }
+      // Leave the original 200 incomplete. For the playing stall case, use
+      // the seeked event's clock; the live clock can advance before we pause.
+      const issued = await applied(32, scenario === 'stall');
+      if (scenario === 'stall') await page.getByRole('button', { name: 'Pause', exact: true }).click();
+      await page.waitForFunction(() => Muninn.watch.video.paused);
       await page.locator('.player').focus();
+      const back = await media.evaluate(el => el.currentTime - 5);
       await page.keyboard.press('ArrowLeft');
-      await page.waitForFunction(() => Math.abs(document.querySelector('.pv-video').currentTime - 27) < 0.1);
-      assert.ok(mediaRequests.includes(206), 'media element must fetch the completed file with Range');
-      const deadline = Date.now() + 3000;
-      while (!events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied') && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      if (!completeFirst) {
+      await applied(back);
+      assert.ok(mediaRequests.includes(206), 'replacement media must fetch the completed file with Range');
+      if (scenario === 'pending') {
         assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'queued' && e.reason === 'metadata_not_ready'));
         assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'ignored' && e.reason === 'superseded'));
       }
-      const issued = events.find(e => e.seek_target === 32 && e.seek_outcome === 'issued');
-      assert.ok(issued);
-      assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied' && e.source_instance !== issued.source_instance));
-      assert.ok(events.some(e => e.seek_target === 27 && e.seek_outcome === 'applied'));
+      assert.ok(issued.source_instance);
+      assert.ok(events.some(e => e.seek_id === issued.seek_id && e.seek_outcome === 'applied'
+        && e.source_instance && e.source_instance !== issued.source_instance));
+      if (fallback) {
+        const event = scenario === 'decode' ? 'ui.playback.error' : 'ui.playback.stall';
+        await until(() => failures.some(f => f.event === event && f.source_instance === issued.source_instance
+          && (scenario !== 'stall' || (f.paused === false && f.seeking === false && f.time < 10))), 'fallback breadcrumb on the linear attachment');
+        assert.equal(await page.evaluate(() => Muninn.watch.state().status.playback.state), 'streaming');
+        assert.equal(exactReads, 1, 'fallback checks the exact completed copy despite stale Watch status');
+        assert.deepEqual(compatibilityRequests, [], 'the completed file wins over compatibility preparation');
+      }
+      const end = await media.evaluate(el => el.duration);
+      assert.ok(Math.abs(end - 45) < 0.005);
       await page.keyboard.press('End');
-      await page.waitForFunction(() => {
-        const el = document.querySelector('.pv-video');
-        return !el.seeking && Math.abs(el.currentTime - el.duration) < 0.1;
-      });
+      await applied(end);
+      assert.ok(Math.abs(await media.evaluate(el => el.currentTime) - end) < 0.08);
     } catch (error) {
-      console.error('Seek fixture state:', JSON.stringify({ events, mediaRequests }));
+      console.error('Seek fixture state:', JSON.stringify({ scenario, events, failures, mediaRequests, exactReads, compatibilityRequests }));
       throw error;
     } finally {
-      firstBody?.destroy();
+      for (const body of linearBodies) body.destroy();
       await browser?.close();
       server.close();
     }
@@ -239,29 +305,37 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  let browser;
+  let browser, page;
   try {
     browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
-    const page = await browser.newPage();
+    page = await browser.newPage();
     const base = `http://127.0.0.1:${server.address().port}`;
     const commands = () => page.evaluate(() => window.__mock.calls
       .filter(call => call.cmd === 'tab_open_video' && call.args.playlist?.list_id === 'PL-fixture').length);
-    async function until(observed) {
-      const deadline = Date.now() + 5000;
-      while (!observed() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
-      assert.ok(observed());
-    }
+    // Pause on the first real playing event, before Playwright has to observe
+    // readiness across processes. The explicit play below owns the EOF phase.
+    await page.addInitScript(() => {
+      function pauseStartup({ target, isTrusted }) {
+        if (!isTrusted || target !== window.Muninn?.watch?.video) return;
+        document.removeEventListener('playing', pauseStartup, true);
+        target.muted = true;
+        target.pause();
+        window.eofStartupVideo = target;
+      }
+      document.addEventListener('playing', pauseStartup, true);
+    });
     await page.goto(base + '/ui/index.html?mock=1&active=5&watch=file&hlsjs=1#token=test', { waitUntil: 'domcontentloaded' });
     const media = page.locator('.pv-video');
-    await media.evaluate(el => { el.muted = true; });
     await page.waitForFunction(() => {
-      const c = Muninn.watch.state();
-      return c?.resumeDone && c.engine === 'hls.js' && Muninn.watch.video.readyState >= 2;
+      const { state, video } = Muninn.watch;
+      const c = state();
+      return c?.resumeDone && c.engine === 'hls.js' && video.readyState >= 2
+        && video === window.eofStartupVideo && video.paused && !video.ended;
     });
-    await media.evaluate(el => el.pause());
     const original = await media.evaluate(el => el.currentSrc);
     assert.ok(original.startsWith('blob:'));
     assert.deepEqual(manifests, ['short']);
+    assert.equal(exactReads, 0, 'startup must not reach EOF');
     filled = true; // Same URL now serves a longer playlist; the element still has the old attachment.
     await page.waitForFunction(() => Muninn.watch.state().status.playback.state === 'cached');
     assert.equal(fileReads, 0);
@@ -271,18 +345,19 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
       state().queue = { list_id: 'PL-fixture', index: 0, items: [{ id }, { id: 'bbbbbbbbbbb' }] };
       window.fileSeeks = [];
       window.fileStarts = [];
-      video.addEventListener('seeked', () => {
-        if (video.currentSrc.includes('/media/')) window.fileSeeks.push(video.currentTime);
-      });
-      video.addEventListener('playing', () => {
-        if (video.currentSrc.includes('/media/')) window.fileStarts.push(window.fileSeeks.length);
-      });
+      const isReplacement = el => el === Muninn.watch.video && el !== video && el.currentSrc.includes('/media/');
+      document.addEventListener('seeked', ({ target, isTrusted }) => {
+        if (isTrusted && isReplacement(target)) window.fileSeeks.push(target.currentTime);
+      }, true);
+      document.addEventListener('playing', ({ target, isTrusted }) => {
+        if (isTrusted && isReplacement(target)) window.fileStarts.push(window.fileSeeks.length);
+      }, true);
       return video.play();
     }, videoId);
     await page.waitForFunction(() => Muninn.watch.video.ended);
     const oldEdge = await media.evaluate(el => el.currentTime);
     assert.ok(Math.abs(oldEdge - edge) < 0.15);
-    await until(() => exactReads === 1);
+    await until(() => exactReads === 1, 'EOF queries the exact entry');
     assert.equal(await commands(), 0);
     assert.equal(reports.filter(r => r.ended).length, 0);
     assert.equal(fileReads, 0);
@@ -290,6 +365,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     await page.waitForFunction(pos => {
       const { state, video } = Muninn.watch;
       return state().resumeDone && !video.paused && video.currentSrc.includes('/media/')
+        && video.readyState >= 2 && video.getVideoPlaybackQuality().totalVideoFrames > 0
         && window.fileStarts.length && window.fileSeeks.some(time => Math.abs(time - pos) <= 0.005);
     }, oldEdge);
     assert.ok(await page.evaluate(() => window.fileStarts[0] > 0), 'file playback follows native seek confirmation');
@@ -303,7 +379,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
       await page.waitForFunction(() => Muninn.watch.video.ended && Muninn.watch.state().terminal);
     };
     await finishFile();
-    await until(() => reports.filter(r => r.ended).length === 1);
+    await until(() => reports.filter(r => r.ended).length === 1, 'first terminal ingest');
     assert.equal(await commands(), 1);
     const end = reports.find(r => r.ended);
     const nativeEnd = await media.evaluate(el => ({ position: el.currentTime, duration: el.duration }));
@@ -321,7 +397,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
       return !state().terminal && !video.seeking && !video.paused && video.currentTime < 2;
     });
     await finishFile();
-    await until(() => reports.filter(r => r.ended).length === 2);
+    await until(() => reports.filter(r => r.ended).length === 2, 'terminal ingest after replay');
     assert.equal(await commands(), 2);
     await page.evaluate(() => {
       window.dispatchEvent(new Event('pagehide'));
@@ -329,7 +405,27 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     });
     assert.deepEqual(reports.filter(r => r.position_seconds === end.position_seconds).map(r => r.ended), [true, true]);
   } catch (error) {
-    console.error('EOF fixture state:', JSON.stringify({ manifests, reports, exactReads, fileReads }));
+    // Bound the snapshot even if Chromium is unresponsive. Never dump URLs or error text.
+    const playback = page && await Promise.race([page.evaluate(() => {
+      const { state, video: v } = window.Muninn?.watch || {};
+      const c = state?.();
+      const a = c?.attachment;
+      const src = v?.currentSrc;
+      return {
+        engine: c?.engine, status: c?.status?.playback?.state,
+        src: src ? (src.startsWith('blob:') ? 'blob' : c?.kind) : 'none',
+        mediaSource: a?.mediaSource?.readyState,
+        ownsMedia: !!a && !a.retired && a.media === v && (!a.engine || a.engine.media === v),
+        srcMatches: !!src && a?.nativeSrc === src,
+        startupPaused: !!window.eofStartupVideo, nativeHls: !!v?.canPlayType('application/vnd.apple.mpegurl'),
+        resumeDone: c?.resumeDone, exactTarget: c?.exactResume?.target, endEdge: c?.endSignal?.edge,
+        terminal: !!c?.terminal, watchError: (c?.recoveryError || c?.mediaError || c?.error)?.reason,
+        ready: v?.readyState, network: v?.networkState, mediaError: v?.error?.code,
+        paused: v?.paused, seeking: v?.seeking, ended: v?.ended, time: v?.currentTime, duration: v?.duration,
+      };
+    }).catch(() => null), delay(1000, null, { ref: false })]);
+    console.error('EOF fixture state:', JSON.stringify({ playback, manifests: manifests.slice(-8), exactReads, fileReads,
+      reports: reports.slice(-6).map(r => [r.position_seconds, r.duration_seconds, !!r.ended]) }));
     throw error;
   } finally {
     releaseEntry();

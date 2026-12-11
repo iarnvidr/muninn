@@ -62,3 +62,18 @@ the direct stall, compare the unchanged file through the same endpoint in a bare
 native-controls video, then Safari and QuickTime, and verify delivered range
 bodies against the original. Those comparisons separate player lifecycle from
 the native media stack and HTTP/file issues without changing formats.
+
+## Watch progress and playlist advance
+
+Watch sends one `/api/ingest/playback` request at a time per video within a
+single live Watch document, including across player replacement and replay.
+Waiting progress snapshots can be coalesced, but not across a confirmed EOF.
+Auto-advance waits for the EOF request to succeed and only acts if the same
+playback and playlist selection still own that EOF.
+
+This is not ordering across tabs, clients, or reloads. A lost response can hide
+an already committed write, and a request that never settles blocks that
+video's lane. There is no server-side sequencing or exactly-once protocol and
+Watch does not automatically retry a failed EOF write. `keepalive` is best
+effort for requests already dispatched; queued writes may never be sent if the
+document closes.

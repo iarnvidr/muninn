@@ -310,6 +310,8 @@ impl Core {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
+        // Direct-file and stream opens supersede old compatibility work too.
+        self.admit_playback_request(request)?;
         self.resume_cleanup(video_id)?;
         let cached = self.best_complete_entry(video_id);
         self.log_event("info", "watch.open", json!({"video_id":video_id,"cached":cached.is_some(),"entry_id":cached.as_ref().map(|e|&e.id),"container":cached.as_ref().and_then(|e|e.ext.as_ref()),"bytes":cached.as_ref().map(|e|e.size_bytes)}));
@@ -318,12 +320,14 @@ impl Core {
             let playback = if matches!(entry.ext.as_deref(), Some("mkv" | "webm")) {
                 self.prepare_local_playback_for(&entry.id, None, request)?
             } else {
+                self.check_playback_request(request)?;
                 Self::cached_file(&entry)
             };
             let _ = self.video.touch(&entry.id, self.now());
             return Ok(self.watch_status_inner(video_id, false, Some(playback)));
         }
         // Failures are reported through the status, not raised here.
+        self.check_playback_request(request)?;
         match self.start_stream(video_id, audio_only) {
             Ok(_) => {
                 self.streams

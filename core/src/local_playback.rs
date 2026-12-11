@@ -110,8 +110,19 @@ pub struct LocalPlaybacks {
     jobs: Vec<Arc<LocalPlayback>>,
     next_job: u64,
     next_generation: u64,
-    /// Newest prepare request sequence seen for each client session token.
+    /// Newest desktop Watch or prepare sequence seen for each client token.
     last_request: std::collections::HashMap<String, u64>,
+}
+
+impl LocalPlaybacks {
+    fn check_request(&self, request: Option<(&str, u64)>) -> Result<()> {
+        if let Some((client, seq)) = request {
+            if self.last_request.get(client).is_some_and(|last| seq < *last) {
+                return Err(Error::bad("superseded by a newer playback request"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Window progress derived from an HLS playlist.
@@ -205,6 +216,30 @@ impl LocalPlayback {
 }
 
 impl Core {
+    /// Record the intent even if it does not need the compatibility gate.
+    /// An equal sequence is an allowed retry (or Watch delegating to prepare).
+    pub(crate) fn admit_playback_request(&self, request: Option<(&str, u64)>) -> Result<()> {
+        if let Some((client, seq)) = request {
+            let mut set = self
+                .local_playbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.check_request(request)?;
+            set.last_request.insert(client.to_owned(), seq);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_playback_request(&self, request: Option<(&str, u64)>) -> Result<()> {
+        if request.is_none() {
+            return Ok(());
+        }
+        self.local_playbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_request(request)
+    }
+
     /// Prepares local playback from the saved resume position of the video.
     pub fn prepare_local_playback(self: &Arc<Self>, id: &str) -> Result<Value> {
         self.prepare_local_playback_at(id, None)
@@ -222,9 +257,8 @@ impl Core {
 
     /// Like `prepare_local_playback_at`, for a UI session that numbers its requests
     /// (`client` = a token of the page, `seq` = its monotonic counter). Requests may be
-    /// handled out of order; one older than the newest already seen for the same
-    /// client across all entries is refused without touching any session, so it cannot hand the UI
-    /// a stale generation or cancel the newer request's window.
+    /// handled out of order across entries. Checks at each compatibility state change
+    /// keep work already superseded by a newer request from mutating a window.
     pub fn prepare_local_playback_for(
         self: &Arc<Self>,
         id: &str,
@@ -245,6 +279,25 @@ impl Core {
         request: Option<(&str, u64)>,
         web: bool,
     ) -> Result<Value> {
+        self.prepare_local_playback_with(
+            id,
+            position,
+            request,
+            web,
+            probe_local_source,
+            Self::wait_local_playback,
+        )
+    }
+
+    fn prepare_local_playback_with(
+        self: &Arc<Self>,
+        id: &str,
+        position: Option<f64>,
+        request: Option<(&str, u64)>,
+        web: bool,
+        probe_source: impl FnOnce(&str, &str, bool) -> MediaProbe,
+        mut wait_for_stop: impl FnMut(&LocalPlayback) -> Result<()>,
+    ) -> Result<Value> {
         let entry = self.resolve_media_entry(id)?;
         if !entry.is_complete() {
             return Err(Error::bad("finish importing this copy first"));
@@ -257,8 +310,10 @@ impl Core {
             self.tools().ffmpeg.path.ok_or_else(|| {
                 Error::other("ffmpeg is not ready for local compatibility playback")
             })?;
-        // One preparation at a time: probing and spawning must not interleave.
-        // Web callers retry rather than queue behind another preparation.
+        // A valid prepare supersedes older requests even while waiting for the gate.
+        self.admit_playback_request(request)?;
+        // The gate serializes preparations, not intent admission. Do not hold
+        // the state mutex across probe or stop wait. Web callers still retry if busy.
         let _gate = if web {
             match self.local_playback_gate.try_lock() {
                 Ok(guard) => guard,
@@ -272,20 +327,6 @@ impl Core {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         };
-        if let Some((client, seq)) = request {
-            let mut set = self
-                .local_playbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match set.last_request.get(client) {
-                Some(last) if seq < *last => {
-                    return Err(Error::bad("superseded by a newer playback request"));
-                }
-                _ => {
-                    set.last_request.insert(client.to_string(), seq);
-                }
-            }
-        }
         let known_duration = entry.duration_seconds.map(f64::from).filter(|d| *d > 0.0);
         let requested = match position {
             Some(p) => p,
@@ -311,6 +352,8 @@ impl Core {
             .local_playbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Recheck after the gate, under the same mutex as adoption and its cancels.
+        set.check_request(request)?;
         set.jobs
             .retain(|job| !(job.done.load(Ordering::SeqCst) && !job.alive()));
         let reusable = set
@@ -330,18 +373,10 @@ impl Core {
             .find(|job| job.entry_id == id)
             .map(|job| job.probe.clone());
         drop(set);
-        let probe = probe.unwrap_or_else(|| {
-            if !web {
-                return probe_media(&ffmpeg, &source);
-            }
-            let mut cmd = Command::new(&ffmpeg);
-            cmd.args(["-nostdin", "-hide_banner", "-i", &source]);
-            run_web_probe(&mut cmd, PROBE_TIMEOUT)
-                .map(|(output, _)| parse_probe(&output))
-                .unwrap_or_default()
-        });
+        let probe = probe.unwrap_or_else(|| probe_source(&ffmpeg, &source, web));
         let mode = probe.mode();
         if mode == Mode::Encode {
+            self.check_playback_request(request)?;
             ensure_encoder(&ffmpeg, PLATFORM_ENCODER)?;
         }
         let duration = probe.duration.or(known_duration);
@@ -356,23 +391,26 @@ impl Core {
                 .local_playbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            set.check_request(request)?;
             set.jobs
                 .iter()
                 .filter(|job| !job.done.load(Ordering::SeqCst))
-                .cloned()
+                .map(|job| {
+                    job.cancel.store(true, Ordering::SeqCst);
+                    Arc::clone(job)
+                })
                 .collect()
         };
         for job in &stopping {
-            job.cancel.store(true, Ordering::SeqCst);
-        }
-        for job in &stopping {
-            Self::wait_local_playback(job)?;
+            wait_for_stop(job)?;
         }
 
         let mut set = self
             .local_playbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // A newer intent may have arrived while the old worker was stopping.
+        set.check_request(request)?;
         set.next_job += 1;
         set.next_generation += 1;
         let job_id = set.next_job;
@@ -397,7 +435,7 @@ impl Core {
         });
         set.jobs.push(job.clone());
         self.evict_outputs(&mut set, &job);
-        drop(set);
+        // Register and dispatch together, before another intent can be admitted.
         let core = self.clone();
         let entry_id = id.to_string();
         let thread_job = job.clone();
@@ -432,6 +470,7 @@ impl Core {
             job.done.store(true, Ordering::SeqCst);
             return Err(error.into());
         }
+        drop(set);
         self.log_event(
             "info",
             "playback.local.prepare",
@@ -650,6 +689,17 @@ fn dir_size(dir: &std::path::Path) -> u64 {
                 .sum()
         })
         .unwrap_or(0)
+}
+
+fn probe_local_source(ffmpeg: &str, source: &str, web: bool) -> MediaProbe {
+    if !web {
+        return probe_media(ffmpeg, source);
+    }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-hide_banner", "-i", source]);
+    run_web_probe(&mut cmd, PROBE_TIMEOUT)
+        .map(|(output, _)| parse_probe(&output))
+        .unwrap_or_default()
 }
 
 /// Runs `ffmpeg -i source` (no output, so it only prints stream information) and
@@ -1070,6 +1120,168 @@ fn explain_conversion_failure(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    const WEBM_VIDEO: &str = "aaaaaaaaaaa";
+    const WEBM_ENTRY: &str = "aaaaaaaaaaa.360";
+    const DIRECT_VIDEO: &str = "bbbbbbbbbbb";
+    const OTHER_ENTRY: &str = "ccccccccccc.360";
+
+    fn sequence_fixture(incumbent_entry: &str) -> (TempDir, Arc<Core>, Arc<LocalPlayback>) {
+        let (dir, core) = crate::engine::testutil::test_core(None, None);
+        let mut settings = core.video.settings();
+        settings.offline_mode = true;
+        core.apply_settings(&settings).unwrap();
+        // The probe and stop wait are controlled by the test. No child is needed.
+        core.tools.write().unwrap().ffmpeg.path = Some("unused-ffmpeg-fixture".into());
+        for (video, ext) in [(WEBM_VIDEO, "webm"), (DIRECT_VIDEO, "mp4")] {
+            let mut entry = crate::videodb::EntryRow::new(video, "360", "360", "manual", 1);
+            let path = dir.path().join(format!("{video}.{ext}"));
+            std::fs::write(&path, b"fixture").unwrap();
+            entry.file_path = Some(path.display().to_string());
+            entry.ext = Some(ext.into());
+            entry.status = crate::videodb::STATUS_COMPLETE.into();
+            core.video.insert_entry(&entry).unwrap();
+        }
+        let dir_name = format!("{incumbent_entry}.local.1");
+        let incumbent = Arc::new(LocalPlayback {
+            id: 1,
+            generation: AtomicU64::new(1),
+            entry_id: incumbent_entry.into(),
+            dir: core.paths.cache_dir.join("hls").join(&dir_name),
+            dir_name,
+            offset: 0.0,
+            mode: Mode::Remux,
+            duration: None,
+            probe: MediaProbe::default(),
+            target: Mutex::new(0.0),
+            cancel: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            error: Mutex::new(None),
+        });
+        {
+            let mut set = core.local_playbacks.lock().unwrap();
+            set.next_job = 1;
+            set.next_generation = 1;
+            set.jobs.push(incumbent.clone());
+        }
+        (dir, core, incumbent)
+    }
+
+    fn open_newer_direct_watch(core: &Arc<Core>) {
+        let opened = core
+            .watch_open_for(DIRECT_VIDEO, false, Some(("page", 2)))
+            .unwrap();
+        assert_eq!(opened["playback"]["kind"], "file");
+    }
+
+    fn assert_prepare_can_be_superseded(core: &Core) {
+        // These callbacks run synchronously inside prepare. Direct Watch must
+        // be able to take the state mutex without needing the compatibility gate.
+        assert!(core.local_playback_gate.try_lock().is_err());
+        assert!(core.local_playbacks.try_lock().is_ok());
+    }
+
+    fn remux_probe() -> MediaProbe {
+        MediaProbe {
+            video: Some("h264".into()),
+            video_420_8bit: true,
+            ..MediaProbe::default()
+        }
+    }
+
+    fn assert_superseded_without_publication(core: &Core, result: Result<Value>) {
+        assert!(matches!(
+            result,
+            Err(Error::BadRequest(message)) if message == "superseded by a newer playback request"
+        ));
+        let set = core.local_playbacks.lock().unwrap();
+        assert_eq!(set.next_job, 1);
+        assert_eq!(set.next_generation, 1);
+        assert_eq!(set.jobs.len(), 1);
+        assert_eq!(set.jobs[0].generation.load(Ordering::SeqCst), 1);
+        assert_eq!(*set.jobs[0].target.lock().unwrap(), 0.0);
+        let hls = core.paths.cache_dir.join("hls");
+        assert!(!hls.join(format!("{WEBM_ENTRY}.local.2")).exists());
+    }
+
+    #[test]
+    fn direct_watch_supersedes_late_compatibility_watch_and_prepare() {
+        // Both stale requests could adopt the running window if not rejected.
+        let (_dir, core, incumbent) = sequence_fixture(WEBM_ENTRY);
+        core.mark_completed(WEBM_VIDEO).unwrap();
+        open_newer_direct_watch(&core);
+        assert_superseded_without_publication(
+            &core,
+            core.watch_open_for(WEBM_VIDEO, false, Some(("page", 1))),
+        );
+        assert!(core.completions().contains_key(WEBM_VIDEO));
+        assert_superseded_without_publication(
+            &core,
+            core.prepare_local_playback_for(WEBM_ENTRY, Some(15.0), Some(("page", 1))),
+        );
+        assert!(!incumbent.cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn direct_watch_sequence_is_scoped_to_its_client_and_checked_after_validation() {
+        let (_dir, core, _) = sequence_fixture(OTHER_ENTRY);
+        open_newer_direct_watch(&core);
+        assert!(matches!(
+            core.watch_open_for("invalid", false, Some(("page", 3))),
+            Err(Error::BadRequest(message)) if message == "invalid video_id"
+        ));
+        // A bad ID must not move the watermark. Equal sequences are still retries.
+        open_newer_direct_watch(&core);
+        assert!(core
+            .watch_open_for(DIRECT_VIDEO, false, Some(("other-page", 1)))
+            .is_ok());
+        assert!(core.watch_open(DIRECT_VIDEO, false).is_ok());
+        assert!(core.watch_open_for_web(DIRECT_VIDEO, false).is_ok());
+    }
+
+    #[test]
+    fn direct_watch_during_probe_prevents_prepare_cancellation() {
+        let (_dir, core, incumbent) = sequence_fixture(OTHER_ENTRY);
+        let result = core.prepare_local_playback_with(
+            WEBM_ENTRY,
+            None,
+            Some(("page", 1)),
+            false,
+            |_, _, _| {
+                assert_prepare_can_be_superseded(&core);
+                open_newer_direct_watch(&core);
+                remux_probe()
+            },
+            |_| panic!("a superseded prepare must not stop the incumbent"),
+        );
+        assert_superseded_without_publication(&core, result);
+        assert!(!incumbent.cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn direct_watch_during_stop_wait_prevents_prepare_publication() {
+        let (_dir, core, incumbent) = sequence_fixture(OTHER_ENTRY);
+        let result = core.prepare_local_playback_with(
+            WEBM_ENTRY,
+            None,
+            Some(("page", 1)),
+            false,
+            |_, _, _| remux_probe(),
+            |job| {
+                assert!(std::ptr::eq(job, incumbent.as_ref()));
+                assert!(job.cancel.load(Ordering::SeqCst));
+                assert_prepare_can_be_superseded(&core);
+                open_newer_direct_watch(&core);
+                // The cancellation already committed; simulate the worker exiting.
+                job.done.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_superseded_without_publication(&core, result);
+        assert!(incumbent.cancel.load(Ordering::SeqCst));
+        assert!(incumbent.done.load(Ordering::SeqCst));
+    }
 
     #[cfg(unix)]
     #[test]
