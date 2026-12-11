@@ -26,7 +26,8 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
     const mp4 = fs.readFileSync(process.env.SEEK_MP4_FIXTURE);
     assert.ok(mp4.length > 32_768);
     const events = [];
-    const mediaRequests = [];
+    const growingPath = mediaPath + '.growing';
+    const completedRanges = [];
     const linearBodies = new Set();
     const prefix = mp4.subarray(0, 32_768);
     let releasedPrefix = false;
@@ -36,22 +37,23 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
     const advertised = () => filled && !fallback;
     const server = http.createServer(async (req, res) => {
       const { pathname } = new URL(req.url, 'http://localhost');
-      if (pathname === mediaPath) {
+      if (pathname === mediaPath || pathname === growingPath) {
+        const complete = pathname === mediaPath && filled;
         const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
-        if (filled && range) {
+        if (complete && range) {
           const start = Number(range[1]);
           const end = range[2] ? Math.min(Number(range[2]), mp4.length - 1) : mp4.length - 1;
           if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${mp4.length}` }).end(); return; }
-          mediaRequests.push(206);
+          const length = end - start + 1;
+          res.once('finish', () => completedRanges.push({ start, end, length }));
           res.writeHead(206, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store',
-            'Content-Range': `bytes ${start}-${end}/${mp4.length}`, 'Content-Length': end - start + 1 });
+            'Content-Range': `bytes ${start}-${end}/${mp4.length}`, 'Content-Length': length });
           res.end(mp4.subarray(start, end + 1));
         } else {
-          mediaRequests.push(200);
           res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', 'Content-Length': mp4.length,
-            'Accept-Ranges': filled ? 'bytes' : 'none' });
+            'Accept-Ranges': complete ? 'bytes' : 'none' });
           res.flushHeaders();
-          if (filled) res.end(mp4);
+          if (complete) res.end(mp4);
           else {
             linearBodies.add(res);
             res.once('close', () => linearBodies.delete(res));
@@ -72,7 +74,7 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
               .replace('window.fetch = function (input, init)', `async function fixtureStatus(id) {
                 const status = statusFor(id);
                 if (status.playback.ready && !(await realFetch('/fixture/filled').then(r => r.json()))) {
-                  Object.assign(status.playback, { state: 'streaming', progress: 0.1, duration_seconds: 45 });
+                  Object.assign(status.playback, { state: 'streaming', progress: 0.1, duration_seconds: 45, url_path: ${JSON.stringify(growingPath)} });
                 }
                 return status;
               }
@@ -123,7 +125,8 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
       await page.waitForFunction(() => document.querySelector('.pv-video')?.currentSrc);
       assert.equal(await media.evaluate(el => el.readyState), 0);
       await until(() => linearBodies.size > 0, 'the linear response must be open');
-      assert.equal(mediaRequests[0], 200);
+      assert.equal(await media.evaluate(el => new URL(el.currentSrc).pathname), growingPath);
+      assert.deepEqual(completedRanges, []);
       if (scenario === 'pending') {
         await page.keyboard.press('l');
         await notice.filter({ hasText: 'Will seek to 0:10' }).waitFor();
@@ -196,7 +199,10 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
       const back = await media.evaluate(el => el.currentTime - 5);
       await page.keyboard.press('ArrowLeft');
       await applied(back);
-      assert.ok(mediaRequests.includes(206), 'replacement media must fetch the completed file with Range');
+      assert.equal(await media.evaluate(el => new URL(el.currentSrc).pathname), mediaPath);
+      await until(() => completedRanges.some(({ start, end, length }) => start >= 0
+        && end < mp4.length && length === end - start + 1 && length > 0),
+      'the replacement URL must finish serving a valid 206 byte range');
       if (scenario === 'pending') {
         assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'queued' && e.reason === 'metadata_not_ready'));
         assert.ok(events.some(e => e.seek_target === 10 && e.seek_outcome === 'ignored' && e.reason === 'superseded'));
