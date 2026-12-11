@@ -441,26 +441,97 @@ for (const endpoint of [30.75, 30.8, 60]) {
   });
 }
 
-for (const entry of [{ ...exactEntry, status: 'downloading' }, { ...exactEntry, id: 'abcdefghijk.360' }, exactEntry]) {
-  test(`unproven retained HLS EOF reaches bounded recovery error (${entry.id}, ${entry.status})`, async () => {
-    const h = await openGrowing({ entry });
-    metadata(h.video, 45);
+for (const [entry, replacementEnd] of [
+  [{ ...exactEntry, status: 'downloading' }],
+  [{ ...exactEntry, id: 'abcdefghijk.360' }],
+  [exactEntry, 45.25],
+  [exactEntry, 45.254],
+  [exactEntry, 44],
+]) {
+  test(`unproven retained HLS EOF offers bounded Retry (${entry.id}, ${entry.status}, ${replacementEnd ?? 'no file'})`, async () => {
+    let playback = growing;
+    const h = await openGrowing({ entry, status: () => ({ playback }) });
+    const old = h.video, edge = 45.25;
+    metadata(old, edge);
     queue(h);
-    reachEOF(h.video);
+    if (entry === exactEntry) {
+      playback = finished;
+      await h.poll();
+      assert.equal(h.video.src, ORIGIN + growingPath, 'cached status does not replace retained HLS');
+    }
+    reachEOF(old);
     await flush();
-    const probe = h.elements.find(el => el.tagName === 'VIDEO' && el !== h.video);
+    const probe = h.elements.find(el => el.tagName === 'VIDEO' && el !== old);
     if (entry === exactEntry) {
       assert.ok(probe);
-      metadata(probe, 45, 20);
+      metadata(probe, replacementEnd, 20);
     } else assert.equal(probe, undefined);
     h.elapse(10_001);
     assert.match(h.state.recoveryError.detail, /Retry/);
-    assert.equal(h.state.recoveryPosition, 45);
+    assert.equal(h.state.recoveryPosition, edge);
     if (probe) assert.equal(probe.src, '');
     h.pagehide();
-    h.M.watch.leave();
     assert.deepEqual(h.reports(), []);
     assert.equal(h.queueMoves().length, 0);
+    if (!probe) {
+      h.M.watch.leave();
+      assert.deepEqual(h.reports(), []);
+      assert.equal(h.queueMoves().length, 0);
+      return;
+    }
+
+    const overlay = h.elements.find(el => el.props.class === 'pv-overlay');
+    assert.equal(overlay.attributes.get('data-mode'), 'error');
+    const retry = overlay.children.find(el => el.props.class === 'pv-ov-actions').children[0];
+    assert.equal(retry.props.text, 'Retry');
+    assert.equal(retry.hidden, false);
+    retry.emit('click');
+    await flush();
+    const replacement = h.video;
+    assert.notEqual(replacement, old);
+    assert.equal(replacement.src, ORIGIN + finishedPath + '?token=TOKEN');
+    queue(h);
+    metadata(replacement, replacementEnd, 20);
+    assert.deepEqual(replacement.assignments, []);
+    assert.equal(replacement.paused, true, 'duration alone does not verify the replacement');
+    h.pagehide();
+    assert.deepEqual(h.reports(), []);
+    replacement.seekable = range(replacementEnd);
+    replacement.emit('canplay');
+    if (replacementEnd < edge) {
+      assert.match(h.state.recoveryError.detail, /completed copy.*Retry/);
+      assert.equal(h.state.recoveryPosition, edge);
+      assert.equal(replacement.paused, true);
+      assert.deepEqual(replacement.assignments, [], 'a shorter copy must not clamp the edge to its own EOF');
+      h.pagehide();
+      assert.deepEqual(h.reports(), []);
+      assert.equal(h.queueMoves().length, 0);
+      return;
+    }
+    if (replacementEnd > edge) {
+      assert.deepEqual(replacement.assignments, [edge], 'a longer copy resumes at the exact edge');
+      assert.equal(replacement.paused, true);
+      h.pagehide();
+      assert.deepEqual(h.reports(), []);
+      seeked(replacement);
+    } else {
+      assert.deepEqual(replacement.assignments, [], 'a same-length copy starts from zero without seeking to EOF');
+      assert.equal(replacement.currentTime, 0);
+      replacement.emit('playing');
+    }
+    assert.equal(h.state.resumeDone, true);
+    assert.equal(h.state.exactResume, null);
+    assert.equal(replacement.paused, false);
+    reachEOF(old);
+    await flush();
+    assert.deepEqual(h.reports().map(r => [r.ended, r.position_seconds]), [[undefined, replacementEnd > edge ? 45 : 0]]);
+    assert.equal(h.queueMoves().length, 0, 'Retry must not advance from the retired HLS EOF');
+    if (replacementEnd === edge) {
+      reachEOF(replacement);
+      await flush();
+      assert.deepEqual(h.reports().filter(r => r.ended).map(r => r.position_seconds), [45]);
+      assert.equal(h.queueMoves().length, 1, 'only a new EOF can advance');
+    }
   });
 }
 

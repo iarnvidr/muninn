@@ -792,6 +792,7 @@
     clearEndSignal(c);
     c.recoveryError = null;
     c.recoveryPosition = null;
+    c.recoveryEofEntry = null;
     c.unconfirmedSeek = undefined;
     c.resumeFromFallback = false;
     c.loadingEngine=false;c.buffering=false;c.needsClick=false;c.resumePending=null;
@@ -1001,8 +1002,10 @@
     signal?.cancelProbe?.();
   }
 
-  function recoveryFailed(c, detail, pos = c.exactResume?.target ?? c.endSignal?.edge ?? c.unconfirmedSeek) {
+  function recoveryFailed(c, detail, pos = c.exactResume?.target ?? c.endSignal?.edge ?? c.unconfirmedSeek,
+    eofRetryEntry = c.exactResume?.eofRetryEntry) {
     if (pos != null) c.recoveryPosition = pos;
+    c.recoveryEofEntry = eofRetryEntry;
     clearEndSignal(c);
     clearExactResume(c);
     c.resumePending = null;
@@ -1112,6 +1115,8 @@
     }
     if (c.exactResume) signal.deadline = Math.max(signal.deadline, c.exactResume.deadline);
     const failed = seekPlaybackFailed(c);
+    const settled = signal.confirmed && !seek && !c.exactResume && c.resumeDone && !c.resumeFromFallback
+      && c.unconfirmedSeek === undefined && !video.seeking;
     const now = Date.now();
     if (failed || now >= signal.deadline) {
       const pendingResume = !failed && !signal.confirmed && !seek && !c.exactResume && !c.resumeDone
@@ -1123,7 +1128,8 @@
           clearEndSignal(c); // Other growing attachments can still reach the requested resume point.
         }
       } else {
-        recoveryFailed(c, 'Could not verify the end of playback. Retry to reopen the video.');
+        const eofRetryEntry = settled && c.kind === 'hls' && !c.win ? signal.entryId : undefined;
+        recoveryFailed(c, 'Could not verify the end of playback. Retry to reopen the video.', undefined, eofRetryEntry);
       }
       return;
     }
@@ -1137,8 +1143,7 @@
         else clearEndSignal(c);
       }, signal.deadline - now);
     }
-    if (!signal.confirmed || seek || c.exactResume || !c.resumeDone || c.resumeFromFallback
-        || c.unconfirmedSeek !== undefined || video.seeking) return;
+    if (!settled) return;
     if (!hasAttachmentMetadata(c) || video.readyState < 2 || !sameEndpoint(nativeEndpoint(video), video.currentTime)) return;
     if (!c.win && !c.attachedFinalFile) {
       if (!signal.copy) { probeCompletedEndpoint(c, signal); return; }
@@ -1146,7 +1151,7 @@
       if (copyEnd > signal.edge) {
         c.verifiedDuration = copyEnd;
         const edge = signal.edge; // Never clamp to metadata or apply the saved-resume end reset.
-        beginExactResume(c, edge, SEEK_SETTLE_MS, copyEnd);
+        beginExactResume(c, edge, SEEK_SETTLE_MS, { copyEnd });
         reopenAt(c, playback, edge);
         return;
       }
@@ -1345,9 +1350,9 @@
     c.exactResume = null;
   }
 
-  function beginExactResume(c, target, wait = SEEK_SETTLE_MS, copyEnd) {
+  function beginExactResume(c, target, wait = SEEK_SETTLE_MS, { copyEnd, eofRetryEntry } = {}) {
     clearExactResume(c);
-    const exact = c.exactResume = { target, copyEnd, deadline: Date.now() + wait };
+    const exact = c.exactResume = { target, copyEnd, eofRetryEntry, deadline: Date.now() + wait };
     const expire = () => {
       if (c !== cur || c.exactResume !== exact) return;
       const remaining = exact.deadline - Date.now();
@@ -1392,9 +1397,16 @@
       return;
     }
     if (!hasAttachmentMetadata(c) || seekPlaybackFailed(c) || (c.win && !ownsAttachedWindow(c))) return;
-    const target = exact?.target ?? c.unconfirmedSeek ?? c.resumeTarget;
+    let target = exact?.target ?? c.unconfirmedSeek ?? c.resumeTarget;
     if (target == null && !c.detail && !c.detailFailed) return;
     if (exact?.copyEnd != null && (!sameEndpoint(nativeEndpoint(video, RESTORE_EPSILON), exact.copyEnd, RESTORE_EPSILON) || !(video.duration > exact.target))) return;
+    if (exact?.eofRetryEntry && c.attachedFinalFile && c.playbackEntry === exact.eofRetryEntry) {
+      const endpoint = nativeEndpoint(video, RESTORE_EPSILON);
+      if (endpoint == null) return;
+      // Retry an unverified EOF as a fresh play if the exact completed copy
+      // ends there. A longer copy still needs to settle at the original edge.
+      if (endpoint <= target && sameEndpoint(endpoint, target, RESTORE_EPSILON)) target = 0;
+    }
     const pos = requestedResumePosition(c, target);
     const completedWindow = c.win?.complete && ownsAttachedWindow(c);
     const nativeEnd = completedWindow ? nativeEndpoint(video) : null;
@@ -2275,13 +2287,14 @@
     const verifiedDuration = finalFileDuration(c) ?? c.verifiedDuration;
     const recovering = c.recoveryPosition != null || !!c.exactResume;
     const exact = recovering || isCapturedResume(c);
+    const eofRetryEntry = c.recoveryEofEntry ?? c.exactResume?.eofRetryEntry;
     leave();
     begin(tab);
     cur.resumeTarget=position;cur.resumeTargetExact=exact;cur.playIntent=playing;
     cur.declaredDuration = c.declaredDuration;
     cur.verifiedDuration = verifiedDuration;
     cur.terminal = c.terminal;
-    if (exact && position != null) beginExactResume(cur, position, SEEK_WAIT_MS);
+    if (exact && position != null) beginExactResume(cur, position, SEEK_WAIT_MS, { eofRetryEntry });
     cur.retrying = true;
     updateOverlay();
   }
