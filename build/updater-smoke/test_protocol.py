@@ -10,7 +10,8 @@ from smoke_protocol import (AUDIT_CAPTURE, ProtocolError, app_logs, capture_audi
                             diagnose_client_resume, diagnose_transfer_failure, failed_flags, read_transfer,
                             verify_audit, verify_transfer, wait_install_exit)
 from throttle_server import (ARCHIVE, ETAG, MAX_ARCHIVE_BYTES, MAX_RATE, RESUME_HEADERS_MONOTONIC,
-                             TRANSFER_PROOF, SmokeServer, TransferPlan, atomic_json, send_paced)
+                             RESUME_MIDPOINT, TRANSFER_PROOF, SmokeServer, TransferPlan, atomic_json,
+                             paced_chunk_size, send_paced)
 
 HERE=pathlib.Path(__file__).resolve().parent
 BASE_H=dict.fromkeys(('strict_resume_completed','retry_observed','resume_206_observed',
@@ -220,6 +221,22 @@ class PacingProtocol(unittest.TestCase):
   self.assertEqual((resumed[0][0],resumed[-1][0]),(165.25,230))
 
 
+ def test_resumed_midpoint_reuses_first_crossing_release(self):
+  for rate,size in ((MAX_RATE,400000),(20000,21000)):
+   with self.subTest(rate=rate):
+    def run(observe):
+     clock=PacingClock(); out=io.BytesIO(); observed=[]
+     def note(released,sent):
+      self.assertEqual((released,sent),(clock.monotonic(),out.tell()))
+      observed.append(sent)
+     with patch('throttle_server.time',clock):
+      send_paced(io.BytesIO(bytes(size)),out,size,rate,on_midpoint=note if observe else None)
+     return clock.monotonic(),len(out.getvalue()),observed
+    end,written,_=run(False)
+    mid=(size+1)//2; chunk=paced_chunk_size(rate)
+    self.assertEqual(run(True),(end,written,[((mid+chunk-1)//chunk)*chunk]))
+
+
 class TransportProtocol(unittest.TestCase):
  @contextmanager
  def feed(self):
@@ -270,9 +287,9 @@ class TransportProtocol(unittest.TestCase):
      checkpoints.append(snapshot['resume_checkpoint'])
     atomic_json(dest,snapshot)
    # Observe the proof from inside the paced body send, before completion.
-   def verify_before_send(*args):
+   def verify_before_send(*args, **kwargs):
     self.assertEqual(read_transfer(root)['resume_checkpoint'],'headers')
-    send_paced(*args)
+    send_paced(*args, **kwargs)
     self.assertEqual(read_transfer(root)['resume_checkpoint'],'headers')
    with patch('throttle_server.send_paced',side_effect=verify_before_send), \
         patch('throttle_server.atomic_json',side_effect=publish):
@@ -879,12 +896,13 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
   tree=ast.parse((HERE/'driver.py').read_text())
   names={'_Milestone','_ClientDeadlineProgress','_DownloadPollProgress','bridge','wait_state','_note_download_failure',
          '_deadline_snapshot_milestone','_wait_download_ready','_ResumeFloor','_classify_resume_floor',
-         '_record_failure'}
+         '_record_failure','_classify_resume_midpoint'}
   declarations=[node for node in tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
                 and node.name in names]
   self.clock=Mock(monotonic=Mock(return_value=0),time_ns=Mock(return_value=1))
   self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,math=math,
-                   RESUME_HEADERS_MONOTONIC=RESUME_HEADERS_MONOTONIC,
+                   RESUME_HEADERS_MONOTONIC=RESUME_HEADERS_MONOTONIC, RESUME_MIDPOINT=RESUME_MIDPOINT,
+                   MAX_RATE=MAX_RATE,paced_chunk_size=paced_chunk_size,
                    shared_monotonic_clock=Mock(return_value=True),
                    ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure,
                    diagnose_client_resume=Mock(side_effect=diagnose_client_resume))
@@ -1074,6 +1092,16 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     label=classify(headers,1000,1190,read_at,plan)
     self.assertEqual(label.value if label else None,expected)
 
+ def test_midpoint_floor_uses_the_cap_and_a_real_first_crossing(self):
+  classify=self.driver['_classify_resume_midpoint']; plan=TransferPlan(604181)
+  for sample,expected in (([1189.75,454181],'resume_midpoint_cap_after_deadline'),
+                          ([1189.50,454181],None),([1189.25,454181],None),
+                          ([1189.75,454182],None),([1189.75,455342],None),
+                          ([1193,454181],None),([float('nan'),454181],None),(None,None)):
+   with self.subTest(sample=sample):
+    label=classify(sample,1124,1190,1192,plan)
+    self.assertEqual(label.value if label else None,expected)
+
  def test_late_client_progress_records_resume_floor_suffix(self):
   plan=TransferPlan(100)
   self.clock.monotonic.side_effect=[1000,1189,1192]  # Start, status poll, after proof read.
@@ -1166,6 +1194,9 @@ exit 17
       (b'ready_download_deadline_client_progress_late client_progress_advanced_near_deadline resume_floor_after_deadline\n',
        'ready_download_deadline_client_progress_late client_progress_advanced_near_deadline resume_floor_after_deadline'),
       (b'ready_download_deadline_no_ready client_progress_unknown resume_floor_after_deadline\n','healthy_driver'),
+      (b'ready_download_deadline_client_progress_late client_progress_unknown resume_floor_before_deadline resume_midpoint_cap_after_deadline\n',
+       'ready_download_deadline_client_progress_late client_progress_unknown resume_floor_before_deadline resume_midpoint_cap_after_deadline'),
+      (b'ready_download_deadline_client_progress_late client_progress_unknown resume_midpoint_cap_after_deadline\n','healthy_driver'),
       (b'ready_download_deadline_no_ready client_progress_unknown private\n','healthy_driver'),
       (b'ready_download_deadline_client_backoff\n','ready_download_deadline_client_backoff'),
       (b'ready_download_deadline_client_complete\n','ready_download_deadline_client_complete'),

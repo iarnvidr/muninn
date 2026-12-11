@@ -6,7 +6,8 @@ from enum import Enum
 from smoke_protocol import (AUDIT_CAPTURE, HEALTHY_FLAGS, ProtocolError, app_logs, capture_audit,
                             diagnose_client_resume, diagnose_transfer_failure, failed_flags, healthy_plan,
                             verify_audit, verify_transfer, wait_install_exit)
-from throttle_server import RESUME_HEADERS_MONOTONIC, shared_monotonic_clock
+from throttle_server import (MAX_RATE, RESUME_HEADERS_MONOTONIC, RESUME_MIDPOINT,
+                             paced_chunk_size, shared_monotonic_clock)
 
 class _Milestone(Enum):
     BUNDLE_SETUP = 'bundle_setup'
@@ -49,14 +50,15 @@ class _ClientDeadlineProgress(Enum):
 class _ResumeFloor(Enum):
     AFTER_DEADLINE = 'resume_floor_after_deadline'
     BEFORE_DEADLINE = 'resume_floor_before_deadline'
+    MIDPOINT_CAP_AFTER_DEADLINE = 'resume_midpoint_cap_after_deadline'
 
 
-def _record_failure(root, milestone, progress=None, floor=None):
+def _record_failure(root, milestone, progress=None, floor=None, midpoint_floor=None):
     # Only the outer wrapper emits an annotation. Keep the first terminal
     # milestone, not exception text or anything read from the app or feed.
     try:
         with (root / '.failure-milestone').open('x', encoding='ascii') as marker:
-            suffix = ''.join(' ' + label.value for label in (progress, floor) if label is not None)
+            suffix = ''.join(' ' + label.value for label in (progress, floor, midpoint_floor) if label is not None)
             marker.write(milestone.value + suffix + '\n')
     except OSError:
         pass  # The diagnostic must not replace the original exit status.
@@ -227,9 +229,28 @@ def _classify_resume_floor(headers_at, started, deadline, proof_read_at, plan):
     return None
 
 
+def _classify_resume_midpoint(midpoint, headers_at, deadline, proof_read_at, plan):
+    # Called only after the headers floor has validated the shared-clock bounds.
+    if type(midpoint) is not list or len(midpoint) != 2:
+        return None
+    released, offset = midpoint
+    if (type(released) not in (int, float) or not headers_at < released <= proof_read_at
+            or type(offset) is not int or not plan.cut < offset < plan.size):
+        return None
+    sent = offset - plan.cut
+    chunk = paced_chunk_size(plan.rate)
+    if sent % chunk or not 2 * (sent - chunk) < plan.size - plan.cut <= 2 * sent:
+        return None
+    if released + (sent // chunk) * math.ulp(released) < headers_at + sent / plan.rate:
+        return None
+    if released + (plan.size - offset) / MAX_RATE > deadline:
+        return _ResumeFloor.MIDPOINT_CAP_AFTER_DEADLINE
+    return None
+
+
 def _wait_download_ready(proc,root,plan,home,bundle_id):
-    global deadline_progress, resume_floor
-    deadline_progress = resume_floor = None
+    global deadline_progress, resume_floor, midpoint_floor
+    deadline_progress = resume_floor = midpoint_floor = None
     note_failure=_note_download_failure
     download_started=time.monotonic()
     download_deadline=download_started+plan.deadline_seconds
@@ -275,6 +296,9 @@ def _wait_download_ready(proc,root,plan,home,bundle_id):
                 if refined is _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_LATE:
                     resume_floor = _classify_resume_floor(headers_at, download_started, download_deadline,
                                                          proof_read_at, plan)
+                    if resume_floor is not None:
+                        midpoint_floor = _classify_resume_midpoint(proof.get(RESUME_MIDPOINT), headers_at,
+                                                                   download_deadline, proof_read_at, plan)
             deadline_progress = progress.classify()
             if refined is not None:
                 note_failure(refined)
@@ -287,7 +311,7 @@ def wait_bridge(timeout=180):
         except (RuntimeError, OSError, ValueError): time.sleep(.25)
     raise RuntimeError('updater relaunch bridge timeout')
 milestone=_Milestone.BUNDLE_SETUP
-deadline_progress=resume_floor=None
+deadline_progress=resume_floor=midpoint_floor=None
 proc=None
 failed_before_cleanup=False
 try:
@@ -397,7 +421,7 @@ try:
     else: raise RuntimeError('mode must be healthy or tampered')
 except BaseException as error:
     failed_before_cleanup=True
-    _record_failure(root, milestone, deadline_progress, resume_floor)
+    _record_failure(root, milestone, deadline_progress, resume_floor, midpoint_floor)
     # Keep the existing ProtocolError handling for the running app only.
     if proc is not None and isinstance(error, ProtocolError):
         raise SystemExit(f'FAIL: {error}') from None

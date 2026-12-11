@@ -4,17 +4,23 @@ set -euo pipefail
 milestone=bundle_setup
 TMP= SERVER= driver_active=
 cleanup() {
-  local rc=$? child_milestone progress floor cleanup_rc
+  local rc=$? child_milestone progress floor midpoint_floor cleanup_rc
   # Accept only fixed enum values from the private driver marker. Never print
   # the marker itself, command output, or anything from the app/feed.
   if (( rc != 0 )) && [[ -n "$driver_active" && -f "$TMP/.failure-milestone" && ! -L "$TMP/.failure-milestone" ]]; then
     # Accept a complete line at EOF, not a prefix ending at NUL or the size cap.
-    child_milestone= progress= floor=
-    if ! IFS= read -r -d '' -n 128 child_milestone 2>/dev/null < "$TMP/.failure-milestone" &&
+    child_milestone= progress= floor= midpoint_floor=
+    if ! IFS= read -r -d '' -n 160 child_milestone 2>/dev/null < "$TMP/.failure-milestone" &&
         [[ "$child_milestone" == *$'\n' ]]; then
       child_milestone="${child_milestone%$'\n'}"
       shopt -u nocasematch
       if [[ "$child_milestone" == ready_download_deadline_client_progress_late\ * ]]; then
+        case "${child_milestone#* }" in
+          client_progress_*\ resume_floor_before_deadline\ resume_midpoint_cap_after_deadline|\
+          client_progress_*\ resume_floor_after_deadline\ resume_midpoint_cap_after_deadline)
+            midpoint_floor=' resume_midpoint_cap_after_deadline'
+            child_milestone="${child_milestone% *}" ;;
+        esac
         case "${child_milestone#* }" in
           client_progress_*\ resume_floor_after_deadline|client_progress_*\ resume_floor_before_deadline)
             floor=" ${child_milestone##* }"
@@ -38,7 +44,7 @@ cleanup() {
         ready_download_deadline_client_resumed|ready_download_deadline_client_progress_early|ready_download_deadline_client_progress_late|ready_download_deadline_client_backoff|ready_download_deadline_client_complete|\
         ready_download_bridge|resume_proof|\
         ready_offline_retention|install_exit|relaunch_response|relaunch_identity|audit_persistence|tamper|cleanup)
-          milestone="$child_milestone$progress$floor" ;;
+          milestone="$child_milestone$progress$floor$midpoint_floor" ;;
       esac
     fi
   fi

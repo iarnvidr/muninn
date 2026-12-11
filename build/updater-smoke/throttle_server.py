@@ -17,6 +17,7 @@ MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 DOWNLOAD_HEADROOM = 60
 TRANSFER_PROOF = 'healthy-transfer.json'
 RESUME_HEADERS_MONOTONIC = 'resume_headers_monotonic'
+RESUME_MIDPOINT = 'resume_midpoint'
 TRANSFER_REASONS = (
     'unexpected_method', 'extra_request', 'missing_resume_range',
     'wrong_resume_offset', 'wrong_resume_validator', 'unexpected_initial_headers',
@@ -84,7 +85,7 @@ class SmokeServer(http.server.HTTPServer):
             self.rejection_reason = reason
         self.record()
 
-    def record(self, *, resume_checkpoint=None, headers_at=None):
+    def record(self, *, resume_checkpoint=None, headers_at=None, midpoint=None):
         proof = {
             'size': self.plan.size,
             'cut': self.plan.cut,
@@ -98,20 +99,22 @@ class SmokeServer(http.server.HTTPServer):
             proof['resume_checkpoint'] = resume_checkpoint
         if resume_checkpoint == 'headers' and headers_at is not None:
             proof[RESUME_HEADERS_MONOTONIC] = headers_at
+            if midpoint is not None:
+                proof[RESUME_MIDPOINT] = midpoint
         atomic_json(self.root / TRANSFER_PROOF, proof)
 
-    def record_resume_checkpoint(self, stage):
-        headers_at = None
-        if stage == 'headers' and shared_monotonic_clock():
+    def record_resume_checkpoint(self, stage, *, headers_at=None, midpoint=None):
+        if stage == 'headers' and midpoint is None and shared_monotonic_clock():
             # This checkpoint runs just after end_headers(), before the body.
             try:
                 headers_at = time.monotonic()
             except (OSError, RuntimeError):
                 pass
         try:
-            self.record(resume_checkpoint=stage, headers_at=headers_at)
+            self.record(resume_checkpoint=stage, headers_at=headers_at, midpoint=midpoint)
         except OSError:
-            pass  # The previous atomic proof remains; this is not transport I/O.
+            return None  # The previous proof remains; this is not transport I/O.
+        return headers_at
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -209,9 +212,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # The initial 200 promises the whole archive but closes at the cut.
                 self.send_header('Content-Length', str(plan.size - start))
                 self.end_headers()
+                on_midpoint = None
                 if resumed:
-                    server.record_resume_checkpoint('headers')
-                send_paced(archive, self.wfile, stop - start, plan.rate)
+                    headers_at = server.record_resume_checkpoint('headers')
+                    if headers_at is not None:
+                        def on_midpoint(released, sent):
+                            server.record_resume_checkpoint('headers', headers_at=headers_at,
+                                                            midpoint=(released, start + sent))
+                send_paced(archive, self.wfile, stop - start, plan.rate, on_midpoint=on_midpoint)
                 if resumed:
                     server.record_resume_checkpoint('flushed')
                 io_reason = 'archive_read_failed'  # Closing the input file.
@@ -226,11 +234,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def send_paced(archive, output, remaining, rate):
+def paced_chunk_size(rate):
     # At the cap, wakeup delays can't be recovered. Halve the number of
     # full-chunk wakeups without changing the byte rate or the release floor.
     quantum = 0.5 if rate == MAX_RATE else 0.25
-    chunk_size = max(1, int(rate * quantum))
+    return max(1, int(rate * quantum))
+
+
+def send_paced(archive, output, remaining, rate, *, on_midpoint=None):
+    chunk_size = paced_chunk_size(rate)
+    body_size = remaining
     # Start a fresh schedule for each response; retry time earns no credit.
     due = released = time.monotonic()
     while remaining:
@@ -252,6 +265,9 @@ def send_paced(archive, output, remaining, rate):
         # A blocked write or flush may release bytes only at the end.
         released = time.monotonic()
         remaining -= len(chunk)
+        if on_midpoint is not None and 0 < remaining <= body_size // 2:
+            on_midpoint(released, body_size - remaining)
+            on_midpoint = None  # One attempt, including on proof write failure.
 
 
 def main(root, port):

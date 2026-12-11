@@ -8,7 +8,8 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from time import monotonic, sleep
 
-from throttle_server import ARCHIVE, RESUME_HEADERS_MONOTONIC, TRANSFER_PROOF, TRANSFER_REASONS, TransferPlan
+from throttle_server import (ARCHIVE, RESUME_HEADERS_MONOTONIC, RESUME_MIDPOINT, TRANSFER_PROOF,
+                             TRANSFER_REASONS, TransferPlan)
 
 AUDIT_CAPTURE = 'healthy-updater.jsonl'
 DOWNLOAD_STAGES = (
@@ -79,6 +80,7 @@ def read_transfer(root):
         if len(proof) != len(pairs):
             # Do not use optional timing evidence from an ambiguous proof.
             proof.pop(RESUME_HEADERS_MONOTONIC, None)
+            proof.pop(RESUME_MIDPOINT, None)
         return proof
 
     try:
