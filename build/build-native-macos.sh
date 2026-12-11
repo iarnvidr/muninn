@@ -10,10 +10,18 @@ out="${1:-$PWD/dist}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 export MACOSX_DEPLOYMENT_TARGET=14.0
-cargo test --locked --workspace
-node --test src-tauri/test/*.test.js ui/test/*.test.js
-python3 -m unittest discover -s build -p 'test_*.py'
-cargo build --release --locked -p muninn --features custom-protocol --target aarch64-apple-darwin
+# Surface the failed phase without including command output in GitHub annotations.
+report_phase_failure() {
+  local status="$1" phase="$2"
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    printf '::error::Native packaging phase failed: %s (exit %s)\n' "$phase" "$status" || true
+  fi
+  exit "$status"
+}
+cargo test --locked --workspace || report_phase_failure "$?" cargo_workspace_tests
+node --test src-tauri/test/*.test.js ui/test/*.test.js || report_phase_failure "$?" node_tests
+python3 -m unittest discover -s build -p 'test_*.py' || report_phase_failure "$?" python_tests
+cargo build --release --locked -p muninn --features custom-protocol --target aarch64-apple-darwin || report_phase_failure "$?" cargo_release_build
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 # Fetch only the requested architecture; no Intel downloads or lipo required.

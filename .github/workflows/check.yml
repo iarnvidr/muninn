@@ -118,8 +118,18 @@ jobs:
           for check in javascript packaging taplo typos lint; do
             echo "::group::Dagger $check (diagnosis only)"
             timeout --signal=TERM --kill-after=10s 210s \
-              dagger --progress plain -vvv check --check="$check" 2>&1
-            code=$?
+              dagger --progress plain -vvv check --check="$check" 2>&1 | tee "$RUNNER_TEMP/muninn-dagger-$check.log"
+            code=${PIPESTATUS[0]}
+            if (( code != 0 )); then
+              echo "::warning::Dagger $check diagnostic exit=$code"
+              if [[ "$check" == lint ]]; then
+                LC_ALL=C sed -nE 's#^.*Diff in (/cache/worktree/)?((core|crates|src-tauri)/[A-Za-z0-9_./-]+\.rs):([1-9][0-9]{0,8}):[[:space:]]*$#\2 \4#p' "$RUNNER_TEMP/muninn-dagger-$check.log" |
+                  head -n 15 | while read -r path line; do
+                    [[ "$path" == *'..'* ]] && continue
+                    echo "::warning file=$path,line=$line::rustfmt reported a formatting difference"
+                  done
+              fi
+            fi
             echo "Dagger $check diagnostic exit=$code (original Dagger gate remains authoritative)"
             echo "::endgroup::"
           done
