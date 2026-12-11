@@ -212,7 +212,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def send_paced(archive, output, remaining, rate):
-    chunk_size = max(1, int(rate / 4))
+    # At the cap, wakeup delays can't be recovered. Halve the number of
+    # full-chunk wakeups without changing the byte rate or the release floor.
+    quantum = 0.5 if rate == MAX_RATE else 0.25
+    chunk_size = max(1, int(rate * quantum))
     # Start a fresh schedule for each response; retry time earns no credit.
     due = released = time.monotonic()
     while remaining:

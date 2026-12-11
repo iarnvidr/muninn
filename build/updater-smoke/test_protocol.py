@@ -192,10 +192,23 @@ class PacingProtocol(unittest.TestCase):
   writes=self.send(PacingClock(oversleeps=(.1875,)),b'x'*112_500,150_000)
   self.assertEqual([at for at,_ in writes],[.4375,.5625,.75])
 
+ def test_repeated_oversleep_at_cap_costs_one_delay_per_half_second(self):
+  # Four seconds of bytes: 16 quarter-second waits cost .5s in oversleep;
+  # eight half-second waits cost .25s with the same delay per wakeup.
+  writes=self.send(PacingClock(oversleeps=(.03125,)*16),b'x'*1_200_000,MAX_RATE)
+  self.assertEqual(writes[-1][0],4.25)
+  self.assertEqual(len(writes),8)
+
+ def test_short_first_write_at_cap_charges_only_its_bytes(self):
+  clock=PacingClock(); clock.now=10
+  writes=self.send(clock,b'x'*37_500,MAX_RATE)
+  self.assertEqual([(at,len(chunk)) for at,chunk in writes],[(10.125,37_500)])
+
  def test_stalled_release_at_cap_including_short_tail(self):
-  # The first chunk may not be released until its flush returns at 1.25.
-  writes=self.send(PacingClock(),b'x'*187_500,MAX_RATE,flush_costs=(1,))
-  self.assertEqual([(at,len(chunk)) for at,chunk in writes],[(.25,75_000),(1.5,75_000),(1.625,37_500)])
+  # Both the full chunk and the short tail must wait from the prior flush.
+  writes=self.send(PacingClock(),b'x'*337_500,MAX_RATE,flush_costs=(1,.25))
+  self.assertEqual([(at,len(chunk)) for at,chunk in writes],
+                   [(.5,150_000),(2,150_000),(2.375,37_500)])
 
  def test_resume_starts_a_fresh_schedule_without_retry_credit(self):
   clock=PacingClock()
