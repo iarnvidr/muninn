@@ -11,7 +11,23 @@
         throw assertionError;
       }
     };
-    const settle=()=>new Promise(resolve=>setTimeout(resolve,220));
+    const waitMs=220;
+    let completedWaits=0, elapsedWaitMs=0, lagReported=false;
+    const settle=()=>new Promise(resolve=>{
+      const started=performance.now();
+      setTimeout(()=>{
+        elapsedWaitMs+=performance.now()-started;
+        completedWaits++;
+        resolve();
+      },waitMs);
+    });
+    const observeTimerLag=()=>{
+      // Report once, at a fixed cut. Excess time is not a scheduler diagnosis.
+      if(!lagReported && elapsedWaitMs-completedWaits*waitMs>=5000) {
+        lagReported=true;
+        checkpoint('timer-lag');
+      }
+    };
     const rows=(band=1)=>[...document.querySelectorAll('[data-band="'+band+'"].search-columns .search-result')];
     const choose=(key,value)=>document.querySelector('[data-filter="'+key+'"] [data-value="'+value+'"]').click();
     const key=value=>{const event=new KeyboardEvent('keydown',{key:value,bubbles:true,cancelable:true});document.activeElement.dispatchEvent(event);return event;};
@@ -73,7 +89,7 @@
       window.muninnOpenSettings();
       M.settings.offline_mode=false;M.offline=false;
       M.searchState={query:'Fixture',scope:'all',saved:'all',onlineType:'all'};
-      M.openSearch();await settle();
+      M.openSearch();observeTimerLag();await settle();
       check('legacy all-types state becomes Videos',M.searchState.onlineType==='videos');
       window.muninnOpenSettings();calls.length=0;
       M.searchState={query:'Fixture',scope:'all',saved:'all'};
@@ -144,6 +160,7 @@
       rows(0)[0].focus();key('l');key('j');check('narrow keyboard type switch enters cached Live result',M.searchState.onlineType==='live'&&!!document.activeElement.closest('.search-result')&&onlineCalls.length===3);
       choose('onlineType','videos');
       shell.style.maxWidth=oldWidth;await settle();
+      observeTimerLag();
       group='stale-cache';
       key('Escape');await query('slow');document.querySelector('.search-query').requestSubmit();await settle();
       await query('fast');document.querySelector('.search-query').requestSubmit();await settle();
@@ -160,6 +177,7 @@
       group='offline';
       M.settings.offline_mode=true;await query('offline');check('offline search blocks live request',document.querySelector('#search-youtube').disabled);
       document.querySelector('.search-query').requestSubmit();await settle();check('offline Enter does not fetch',onlineCalls.length===6);
+      observeTimerLag();
       group='tabs';
       M.settings.offline_mode=false;choose('scope','tabs');await query('');
       const tabRow=rows().find(n=>Number(n.dataset.id)===tabs[0]);check('open tab is searchable',!!tabRow);

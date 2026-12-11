@@ -4,7 +4,7 @@ set -euo pipefail
 stage=wrapper
 annotate_failure() {
   [[ "$1" != 0 ]] || return 0
-  local message milestone= stage_file
+  local message milestone= timing= stage_file
   case "$stage" in
     bundle) message='Debug bundle preparation or verification failed.' ;;
     media) message='Native media fixture preparation or validation failed.' ;;
@@ -12,10 +12,14 @@ annotate_failure() {
       # Accept only a short, complete ASCII token at EOF, not a NUL or length limit.
       stage_file="$scratch/driver-stage"
       if [[ -f "$stage_file" ]] &&
-         LC_ALL=C IFS= read -r -d '' -n 35 milestone 2>/dev/null < "$stage_file"; then
+         LC_ALL=C IFS= read -r -d '' -n 39 milestone 2>/dev/null < "$stage_file"; then
         milestone=
       fi
       shopt -u nocasematch  # The private token must match exactly.
+      if [[ "$milestone" == lag:search-deadline-fixture-* ]]; then
+        timing=' Substantial cumulative settle-timer lag was observed.'
+        milestone=${milestone#lag:}
+      fi
       case "$milestone" in
         cookie-write) message='First cookie fixture bridge request could not be written.' ;;
         cookie-reply) message='First cookie fixture bridge reply handling failed.' ;;
@@ -47,8 +51,11 @@ annotate_failure() {
         search-tabs) message='Native UI search fixture tabs assertion failed.' ;;
         player-fixture) message='Native UI player fixture phase failed.' ;;
         driver-capture) message='Native UI driver screenshot capture failed.' ;;
-        *) message='Native UI driver failed without a recognized milestone.' ;;
+        *) message='Native UI driver failed without a recognized milestone.'; milestone= ;;
       esac
+      if [[ "$milestone" == search-deadline-fixture-* ]]; then
+        message+="${timing:- Settle-timer lag is unknown.}"
+      fi
       ;;
     system-events) message='System Events key attempt failed.' ;;
     capture) message='Wrapper screenshot capture failed.' ;;

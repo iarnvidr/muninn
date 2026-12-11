@@ -306,7 +306,18 @@ if [[ "$5" == closed ]]; then exec 1>&-; fi
     def test_exact_messages_for_all_driver_phases(self):
         for phase, message in MESSAGES.items():
             with self.subTest(phase=phase):
-                self.assert_exit(phase.encode(), (17, 0, 0), 17, message)
+                if phase.startswith('search-deadline-fixture-'):
+                    self.assert_exit(phase.encode(), (17, 0, 0), 17, message + ' Settle-timer lag is unknown.')
+                    self.assert_exit(('lag:' + phase).encode(), (17, 0, 0), 17,
+                                     message + ' Substantial cumulative settle-timer lag was observed.')
+                else:
+                    self.assert_exit(phase.encode(), (17, 0, 0), 17, message)
+
+    def test_timer_lag_prefix_requires_exact_fixture_deadline_marker(self):
+        for marker in (b'lag:search-reply-io', b'lag:search-deadline-fixture-other',
+                       b'lag:search-deadline-fixture-horizontal\0private'):
+            with self.subTest(marker=marker):
+                self.assert_exit(marker, (17, 0, 0), 17, FALLBACK)
 
     def test_bad_marker_uses_fixed_fallback(self):
         for marker in (None, b'', b'chrome', b'feed-grap', b'FEED-GRAPH', b'feed-graph ',

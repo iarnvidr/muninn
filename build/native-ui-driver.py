@@ -358,7 +358,9 @@ except Exception as exc:
     stage_file = os.environ.get('MUNINN_NATIVE_UI_STAGE_FILE')
     if stage_file:
         try:
-            pathlib.Path(stage_file).write_text(milestone, encoding='ascii')
+            prefix = ('lag:' if milestone.startswith('search-deadline-fixture-') and
+                      search_checkpoint_seen(f'native{seq:04d}', 'timer-lag') else '')
+            pathlib.Path(stage_file).write_text(prefix + milestone, encoding='ascii')
         except OSError:
             pass  # A diagnostic write must not mask the original failure.
     protocol_failure = (milestone in ('search-publish', 'search-reply', 'search-reply-io', 'search-reply-decode')
