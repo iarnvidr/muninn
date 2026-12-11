@@ -16,6 +16,7 @@ MAX_RATE = 300_000
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 DOWNLOAD_HEADROOM = 60
 TRANSFER_PROOF = 'healthy-transfer.json'
+RESUME_HEADERS_MONOTONIC = 'resume_headers_monotonic'
 TRANSFER_REASONS = (
     'unexpected_method', 'extra_request', 'missing_resume_range',
     'wrong_resume_offset', 'wrong_resume_validator', 'unexpected_initial_headers',
@@ -49,6 +50,11 @@ class TransferPlan:
         return self.size / self.rate + DOWNLOAD_HEADROOM
 
 
+def shared_monotonic_clock():
+    # Python guarantees a system-wide monotonic clock on macOS as of 3.10.
+    return sys.platform == 'darwin' and sys.version_info >= (3, 10)
+
+
 def atomic_json(path, value):
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(value) + '\n')
@@ -78,7 +84,7 @@ class SmokeServer(http.server.HTTPServer):
             self.rejection_reason = reason
         self.record()
 
-    def record(self, *, resume_checkpoint=None):
+    def record(self, *, resume_checkpoint=None, headers_at=None):
         proof = {
             'size': self.plan.size,
             'cut': self.plan.cut,
@@ -90,11 +96,20 @@ class SmokeServer(http.server.HTTPServer):
         }
         if resume_checkpoint is not None:
             proof['resume_checkpoint'] = resume_checkpoint
+        if resume_checkpoint == 'headers' and headers_at is not None:
+            proof[RESUME_HEADERS_MONOTONIC] = headers_at
         atomic_json(self.root / TRANSFER_PROOF, proof)
 
     def record_resume_checkpoint(self, stage):
+        headers_at = None
+        if stage == 'headers' and shared_monotonic_clock():
+            # This checkpoint runs just after end_headers(), before the body.
+            try:
+                headers_at = time.monotonic()
+            except (OSError, RuntimeError):
+                pass
         try:
-            self.record(resume_checkpoint=stage)
+            self.record(resume_checkpoint=stage, headers_at=headers_at)
         except OSError:
             pass  # The previous atomic proof remains; this is not transport I/O.
 

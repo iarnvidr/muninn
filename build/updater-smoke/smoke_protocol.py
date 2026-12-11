@@ -8,7 +8,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from time import monotonic, sleep
 
-from throttle_server import ARCHIVE, TRANSFER_PROOF, TRANSFER_REASONS, TransferPlan
+from throttle_server import ARCHIVE, RESUME_HEADERS_MONOTONIC, TRANSFER_PROOF, TRANSFER_REASONS, TransferPlan
 
 AUDIT_CAPTURE = 'healthy-updater.jsonl'
 DOWNLOAD_STAGES = (
@@ -74,8 +74,15 @@ def require_no_transfer_rejection(proof):
 
 
 def read_transfer(root):
+    def proof_object(pairs):
+        proof = dict(pairs)
+        if len(proof) != len(pairs):
+            # Do not use optional timing evidence from an ambiguous proof.
+            proof.pop(RESUME_HEADERS_MONOTONIC, None)
+        return proof
+
     try:
-        return json.loads((root / TRANSFER_PROOF).read_text())
+        return json.loads((root / TRANSFER_PROOF).read_text(), object_pairs_hook=proof_object)
     except (OSError, ValueError, RecursionError):
         raise ProtocolError('transfer_proof_unreadable') from None
 

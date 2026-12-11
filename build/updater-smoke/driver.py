@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the registered updater and application APIs in a real native app."""
-import json, os, pathlib, plistlib, subprocess, sys, time
+import json, math, os, pathlib, plistlib, subprocess, sys, time
 from enum import Enum
 
 from smoke_protocol import (AUDIT_CAPTURE, HEALTHY_FLAGS, ProtocolError, app_logs, capture_audit,
                             diagnose_client_resume, diagnose_transfer_failure, failed_flags, healthy_plan,
                             verify_audit, verify_transfer, wait_install_exit)
+from throttle_server import RESUME_HEADERS_MONOTONIC, shared_monotonic_clock
 
 class _Milestone(Enum):
     BUNDLE_SETUP = 'bundle_setup'
@@ -45,12 +46,17 @@ class _ClientDeadlineProgress(Enum):
     UNKNOWN = 'client_progress_unknown'
 
 
-def _record_failure(root, milestone, progress=None):
+class _ResumeFloor(Enum):
+    AFTER_DEADLINE = 'resume_floor_after_deadline'
+    BEFORE_DEADLINE = 'resume_floor_before_deadline'
+
+
+def _record_failure(root, milestone, progress=None, floor=None):
     # Only the outer wrapper emits an annotation. Keep the first terminal
     # milestone, not exception text or anything read from the app or feed.
     try:
         with (root / '.failure-milestone').open('x', encoding='ascii') as marker:
-            suffix = ' ' + progress.value if progress is not None else ''
+            suffix = ''.join(' ' + label.value for label in (progress, floor) if label is not None)
             marker.write(milestone.value + suffix + '\n')
     except OSError:
         pass  # The diagnostic must not replace the original exit status.
@@ -206,9 +212,24 @@ def _deadline_snapshot_milestone(proof, plan):
     }.get((initial, resume, completed))
 
 
+def _classify_resume_floor(headers_at, started, deadline, proof_read_at, plan):
+    # Finite clock bounds reject NaN, infinity and implausible timestamps
+    # before doing arithmetic with any proof value.
+    if (proof_read_at is None or not math.isfinite(proof_read_at) or not math.isfinite(started)
+            or not started <= deadline <= proof_read_at
+            or type(headers_at) not in (int, float) or not started <= headers_at <= proof_read_at):
+        return None
+    floor = headers_at + (plan.size - plan.cut) / plan.rate
+    if floor > deadline:
+        return _ResumeFloor.AFTER_DEADLINE
+    if floor < deadline:
+        return _ResumeFloor.BEFORE_DEADLINE
+    return None
+
+
 def _wait_download_ready(proc,root,plan,home,bundle_id):
-    global deadline_progress
-    deadline_progress = None
+    global deadline_progress, resume_floor
+    deadline_progress = resume_floor = None
     note_failure=_note_download_failure
     download_started=time.monotonic()
     download_deadline=download_started+plan.deadline_seconds
@@ -237,6 +258,13 @@ def _wait_download_ready(proc,root,plan,home,bundle_id):
         if milestone is _Milestone.READY_DOWNLOAD_DEADLINE_NO_READY:
             refined=_deadline_snapshot_milestone(proof,plan)
             if refined is _Milestone.READY_DOWNLOAD_DEADLINE_RESUME_HEADERS:
+                headers_at = proof.get(RESUME_HEADERS_MONOTONIC)
+                proof_read_at = None
+                if headers_at is not None and shared_monotonic_clock():
+                    try:
+                        proof_read_at = time.monotonic()
+                    except (OSError, RuntimeError):
+                        pass
                 refined={
                     'resumed': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_RESUMED,
                     'progress_early': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_EARLY,
@@ -244,6 +272,9 @@ def _wait_download_ready(proc,root,plan,home,bundle_id):
                     'backoff': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_BACKOFF,
                     'complete': _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_COMPLETE,
                 }.get(diagnose_client_resume(home,bundle_id,plan),refined)
+                if refined is _Milestone.READY_DOWNLOAD_DEADLINE_CLIENT_PROGRESS_LATE:
+                    resume_floor = _classify_resume_floor(headers_at, download_started, download_deadline,
+                                                         proof_read_at, plan)
             deadline_progress = progress.classify()
             if refined is not None:
                 note_failure(refined)
@@ -256,7 +287,7 @@ def wait_bridge(timeout=180):
         except (RuntimeError, OSError, ValueError): time.sleep(.25)
     raise RuntimeError('updater relaunch bridge timeout')
 milestone=_Milestone.BUNDLE_SETUP
-deadline_progress=None
+deadline_progress=resume_floor=None
 proc=None
 failed_before_cleanup=False
 try:
@@ -366,7 +397,7 @@ try:
     else: raise RuntimeError('mode must be healthy or tampered')
 except BaseException as error:
     failed_before_cleanup=True
-    _record_failure(root, milestone, deadline_progress)
+    _record_failure(root, milestone, deadline_progress, resume_floor)
     # Keep the existing ProtocolError handling for the running app only.
     if proc is not None and isinstance(error, ProtocolError):
         raise SystemExit(f'FAIL: {error}') from None

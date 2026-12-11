@@ -1,5 +1,5 @@
 """Host-independent checks for updater evidence contract and fail-closed negatives."""
-import ast,copy,io,json,os,pathlib,re,shutil,subprocess,sys,tempfile,threading,unittest
+import ast,copy,io,json,math,os,pathlib,re,shutil,subprocess,sys,tempfile,threading,unittest
 from contextlib import contextmanager
 from enum import Enum
 from http.client import HTTPConnection, IncompleteRead
@@ -878,11 +878,13 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
   # Exercise the driver helpers without running the native driver entrypoint.
   tree=ast.parse((HERE/'driver.py').read_text())
   names={'_Milestone','_ClientDeadlineProgress','_DownloadPollProgress','bridge','wait_state','_note_download_failure',
-         '_deadline_snapshot_milestone','_wait_download_ready'}
+         '_deadline_snapshot_milestone','_wait_download_ready','_ResumeFloor','_classify_resume_floor'}
   declarations=[node for node in tree.body if isinstance(node,(ast.ClassDef,ast.FunctionDef))
                 and node.name in names]
   self.clock=Mock(monotonic=Mock(return_value=0),time_ns=Mock(return_value=1))
-  self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,
+  self.driver=dict(Enum=Enum,time=self.clock,json=json,pathlib=pathlib,math=math,
+                   RESUME_HEADERS_MONOTONIC='resume_headers_monotonic',
+                   shared_monotonic_clock=Mock(return_value=True),
                    ProtocolError=ProtocolError,diagnose_transfer_failure=diagnose_transfer_failure,
                    diagnose_client_resume=Mock(side_effect=diagnose_client_resume))
   exec(compile(ast.Module(body=declarations,type_ignores=[]),'driver.py','exec'),self.driver)
@@ -1059,6 +1061,18 @@ class ReadyDownloadDiagnostics(unittest.TestCase):
     self.assertEqual(list(logs.iterdir()),[logs/'muninn.jsonl'])
     self.assertFalse((root/AUDIT_CAPTURE).exists())
 
+ def test_resume_floor_observes_deadline_not_proof_read_time(self):
+  classify=self.driver['_classify_resume_floor']
+  plan=TransferPlan(100)  # 65s resumed duration, 190s total deadline.
+  for headers,read_at,expected in (
+      (1124,1192,'resume_floor_before_deadline'),(1126,1192,'resume_floor_after_deadline'),
+      (1125,1192,None),(True,1192,None),(float('nan'),1192,None),
+      (999,1192,None),(1193,1192,None),(1124,None,None),(1124,1189,None),
+  ):
+   with self.subTest(headers=headers,read_at=read_at):
+    label=classify(headers,1000,1190,read_at,plan)
+    self.assertEqual(label.value if label else None,expected)
+
  def test_deadline_progress_distinguishes_offset_from_a_recent_increase(self):
   for samples, expected in (
       ([(184,185,80)],'UNKNOWN'),
@@ -1116,6 +1130,9 @@ exit 17
        'ready_download_deadline_client_progress_late client_progress_advanced_near_deadline'),
       (b'ready_download_deadline_no_ready client_progress_unknown\n',
        'ready_download_deadline_no_ready client_progress_unknown'),
+      (b'ready_download_deadline_client_progress_late client_progress_advanced_near_deadline resume_floor_after_deadline\n',
+       'ready_download_deadline_client_progress_late client_progress_advanced_near_deadline resume_floor_after_deadline'),
+      (b'ready_download_deadline_no_ready client_progress_unknown resume_floor_after_deadline\n','healthy_driver'),
       (b'ready_download_deadline_no_ready client_progress_unknown private\n','healthy_driver'),
       (b'ready_download_deadline_client_backoff\n','ready_download_deadline_client_backoff'),
       (b'ready_download_deadline_client_complete\n','ready_download_deadline_client_complete'),
