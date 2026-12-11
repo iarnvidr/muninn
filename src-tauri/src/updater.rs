@@ -671,10 +671,9 @@ impl RequestGuard {
     }
 
     async fn wait_offline(&self) {
+        let revision = self.offline_revision;
         match &self.core {
-            Some(core) => core
-                .wait_for_offline_transition(self.offline_revision)
-                .await,
+            Some(core) => core.wait_for_offline_transition(revision).await,
             None => pending().await,
         }
     }

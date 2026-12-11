@@ -620,9 +620,8 @@ async fn interrupted_by_offline(fake: &Fake) -> Vec<Event> {
 
 #[tokio::test(start_paused = true)]
 async fn offline_mode_interrupts_pending_headers() {
-    let fake = Fake::new([
-        (Duration::from_secs(9), ok(TAG, vec![Step::Chunk(b"late!")])),
-    ]);
+    let response = ok(TAG, vec![Step::Chunk(b"late!")]);
+    let fake = Fake::new([(Duration::from_secs(9), response)]);
     let events = interrupted_by_offline(&fake).await;
     assert!(matches!(events.as_slice(), [Event::Attempt { .. }]));
 }
