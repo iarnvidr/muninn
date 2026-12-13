@@ -166,8 +166,9 @@
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
-    var unfinishedTitleUrls = new Map(), ambiguousTitleUrls = new Set();
-    var lastStartEvent = null, unresolvedTitleStarts = 0, priorTitle = null;
+    var unfinishedTitleUrls = new Map();
+    var lastStartEvent = null, unresolvedTitleStarts = 0;
+    var priorTitle = null, overlappingTitleStart = false;
     function navigationUrl(e) {
       var detail = e && e.detail;
       var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
@@ -183,9 +184,9 @@
         openVideo(id, false);
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       } else {
+        overlappingTitleStart = unfinishedTitleUrls.size > 0 || unresolvedTitleStarts > 0;
         if (url) {
           var visits = unfinishedTitleUrls.get(url) || 0;
-          if (visits) ambiguousTitleUrls.add(url);
           unfinishedTitleUrls.set(url, visits + 1);
         } else {
           unresolvedTitleStarts++;
@@ -270,16 +271,15 @@
     w.addEventListener('yt-navigate-finish', function (e) {
       var finishedUrl = navigationUrl(e);
       var visits = unfinishedTitleUrls.get(finishedUrl) || 0;
-      var ambiguous = ambiguousTitleUrls.has(finishedUrl);
       if (visits > 1) unfinishedTitleUrls.set(finishedUrl, visits - 1);
-      else if (visits === 1) {
-        unfinishedTitleUrls.delete(finishedUrl);
-        ambiguousTitleUrls.delete(finishedUrl);
+      else if (visits === 1) unfinishedTitleUrls.delete(finishedUrl);
+      // A URL-less finish cannot account for any outstanding visit. A
+      // named finish with no competing start can drain one anonymous visit,
+      // but never authorizes a title for that visit.
+      if (finishedUrl && !visits && !unfinishedTitleUrls.size && unresolvedTitleStarts === 1) {
+        unresolvedTitleStarts = 0;
       }
-      // A named finish for which there is no named start can retire an
-      // anonymous visit; a finish without a destination proves nothing.
-      if (finishedUrl && visits === 0 && unresolvedTitleStarts) unresolvedTitleStarts--;
-      if (visits === 1 && !ambiguous && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+      if (visits === 1 && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
       }
@@ -287,11 +287,6 @@
     }, true);
     w.addEventListener('popstate', soon);
     w.addEventListener('load', function () {
-      titleReadyUrl = w.location.href;
-      priorTitle = null;
-      unfinishedTitleUrls.clear();
-      ambiguousTitleUrls.clear();
-      unresolvedTitleStarts = 0;
       report(true);
     });
     w.document.addEventListener('DOMContentLoaded', function () {

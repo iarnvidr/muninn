@@ -3,7 +3,7 @@
 //! through YouTube's own continuation tokens. Plain HTTPS from Rust with a
 //! consent cookie; nothing here needs the web views or a login.
 
-use crate::capture::decode_body;
+use crate::capture::{decode_body, top_level_comment_page};
 use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::error::{Error, Result};
@@ -16,47 +16,6 @@ const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/60
 /// Continuation state per video: the token for the next page of comments.
 pub const KIND_CONT: &str = "comments-cont";
 const MAX_PAGE_BYTES: u64 = 16 * 1024 * 1024;
-
-fn top_level_comment_bodies(json: &Value) -> impl Iterator<Item = &Value> {
-    ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
-        .iter()
-        .filter_map(|key| json[*key].as_array())
-        .flatten()
-        .flat_map(|action| {
-            ["reloadContinuationItemsCommand", "appendContinuationItemsAction"]
-                .into_iter()
-                .filter_map(move |key| action.get(key))
-        })
-        .filter(|page| {
-            if page["slot"].as_str() == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
-                return false;
-            }
-            let Some(items) = page["continuationItems"].as_array() else {
-                return false;
-            };
-            let section = matches!(
-                page["targetId"].as_str(),
-                Some("comments-section" | "engagement-panel-comments-section")
-            );
-            if page["targetId"].is_string() && !section {
-                return false;
-            }
-            let thread = items.iter().any(|item| {
-                ["commentThreadRenderer", "commentViewModel", "commentRenderer"]
-                    .iter()
-                    .any(|key| item.get(*key).is_some())
-            });
-            let body_slot = page["slot"].as_str() == Some("RELOAD_CONTINUATION_SLOT_BODY");
-            let has_header = items
-                .iter()
-                .any(|item| item.get("commentsHeaderRenderer").is_some());
-            let cursor_only = !items.is_empty()
-                && items.iter().all(|item| item.get("continuationItemRenderer").is_some());
-            thread
-                || (!has_header
-                    && (section && items.is_empty() || (section || body_slot) && cursor_only))
-        })
-}
 
 fn page_headers() -> Vec<(&'static str, String)> {
     vec![
@@ -252,28 +211,18 @@ impl Core {
         let raw =
             decode_body(&resp.body, resp.content_encoding.as_deref()).map_err(Error::other)?;
         let json: Value = serde_json::from_slice(&raw)?;
-        let bodies: Vec<_> = top_level_comment_bodies(&json).collect();
-        if bodies.is_empty() {
-            return Err(Error::other("YouTube returned an unrecognized comments page"));
-        }
+        let page = top_level_comment_page(&json, Some(&token))
+            .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
         self.remember_reply_tokens(video_id, &json, &state)?;
-        let total = extract::extract_comments(&json).total;
-        let scoped = json!({"bodies": bodies, "frameworkUpdates": json["frameworkUpdates"]});
-        let mut found = extract::extract_referenced_comments(&scoped);
-        found.comments.retain(|comment| comment.is_reply != Some(true));
-        let next = bodies
-            .into_iter()
-            .flat_map(extract::extract_comment_continuations)
-            .find(|c| c.kind == ContinuationKind::Page && c.token != token)
-            .map(|c| c.token);
+        let next = page.next;
         let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
         let generation = state["generation"].as_str();
         let result = match self.ingest_comment_session_page(
             CommentsIngest {
                 video_id: video_id.into(),
                 captured_at: Some(now),
-                total,
-                comments: found.comments,
+                total: page.comments.total,
+                comments: page.comments.comments,
             },
             first_page,
             Some(prefix),
@@ -490,8 +439,25 @@ mod tests {
         let page = format!(
             r#"<html><script>var ytInitialData = {data};</script>"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261015.01.00","VISITOR_DATA":"vis"</html>"#
         );
-        let comments = json!({"onResponseReceivedEndpoints": [{"reloadContinuationItemsCommand": {"continuationItems": [comment("c1"), comment("c2"),
-            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "TOKEN-2"}}}}]}}]}).to_string();
+        let comments = json!({"onResponseReceivedEndpoints": [
+            {"reloadContinuationItemsCommand": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [comment("c1"), comment("c2")]
+            }},
+            {"appendContinuationItemsAction": {
+                "targetId": "comment-replies-item-c1",
+                "continuationItems": [comment("reply"), {"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "REPLY"}}
+                }}]
+            }},
+            {"appendContinuationItemsAction": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-2"}}
+                }}]
+            }}
+        ]})
+        .to_string();
         let fake = Arc::new(Fake {
             calls: Mutex::new(vec![]),
             page,
@@ -513,10 +479,12 @@ mod tests {
         assert_eq!(out.related, 1);
         assert!(out.has_comments_token);
         assert_eq!(out.comments, 2, "{out:?}");
-        assert!(
-            core.has_more_comments("aaaaaaaaaaa"),
-            "TOKEN-2 is kept for the next page"
-        );
+        let cursor = core
+            .content
+            .get_json(KIND_CONT, "aaaaaaaaaaa", core.now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor["token"], "TOKEN-2");
         let stored = core
             .content
             .get_json(KIND_COMMENTS, "aaaaaaaaaaa", core.now())
@@ -613,6 +581,28 @@ mod tests {
             2,
             "replies never consume top-level pagination"
         );
+    }
+
+    #[test]
+    fn a_header_only_continuation_does_not_replace_a_saved_cursor() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: String::new(),
+            comments: json!({"onResponseReceivedActions": [{"reloadContinuationItemsCommand": {
+                "targetId": "comments-section",
+                "continuationItems": [{"commentsHeaderRenderer": {}}, {"auxiliaryRenderer": {}}]
+            }}]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        let version = "2.20261015.01.00";
+        core.put_cont(id, "saved", version, "", 1, None).unwrap();
+        assert!(core
+            .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
+            .is_err());
+        let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+        assert_eq!(cursor.unwrap()["token"], "saved");
     }
 
     #[test]

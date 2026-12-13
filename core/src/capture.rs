@@ -10,7 +10,7 @@ use crate::extract::{self, Kind};
 use crate::model::*;
 use crate::util::valid_video_id;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::Read;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -62,21 +62,109 @@ fn is_watch_or_feed_html(url: &str) -> bool {
         && !u.path.starts_with("/embed")
 }
 
-// The initial comment section is itself requested with a continuation token.
-// A reload command replaces the visible section; append commands paginate it.
-fn is_comment_reload(value: &Value) -> bool {
-    ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
+pub(crate) struct TopLevelCommentPage {
+    pub comments: extract::ExtractedComments,
+    pub next: Option<String>,
+    reload: bool,
+}
+
+/// Classify response commands before examining their contents. Only direct
+/// continuation items and the root renderer of a thread belong to this page.
+pub(crate) fn top_level_comment_page(
+    json: &Value,
+    requested: Option<&str>,
+) -> Option<TopLevelCommentPage> {
+    let mut verified = false;
+    let mut reload = false;
+    let mut roots = Vec::new();
+    let mut headers = Vec::new();
+    let mut cursors = Vec::new();
+    let mut anonymous_cursors = Vec::new();
+    let mut has_anonymous_body = false;
+    for action in ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
         .into_iter()
-        .filter_map(|key| value[key].as_array())
+        .filter_map(|key| json[key].as_array())
         .flatten()
-        .filter_map(|command| command.get("reloadContinuationItemsCommand"))
-        .filter_map(|reload| reload["continuationItems"].as_array())
-        .flatten()
-        .any(|item| {
-            ["commentThreadRenderer", "commentRenderer", "commentViewModel"]
-                .iter()
-                .any(|key| item.get(*key).is_some())
-        })
+    {
+        for (command, replaces) in [
+            ("reloadContinuationItemsCommand", true),
+            ("appendContinuationItemsAction", false),
+        ] {
+            let page = &action[command];
+            let Some(items) = page["continuationItems"].as_array() else {
+                continue;
+            };
+            let target = page["targetId"].as_str();
+            let section = matches!(
+                target,
+                Some("comments-section" | "engagement-panel-comments-section")
+            );
+            if target.is_some() && !section {
+                continue;
+            }
+            headers.extend(
+                items
+                    .iter()
+                    .filter(|item| item["commentsHeaderRenderer"].is_object()),
+            );
+            let slot = page["slot"].as_str();
+            if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
+                continue;
+            }
+            let before = roots.len();
+            for item in items {
+                let thread = &item["commentThreadRenderer"];
+                if thread["comment"]["commentRenderer"].is_object() {
+                    roots.push(json!({"commentThreadRenderer": {"comment": {
+                        "commentRenderer": thread["comment"]["commentRenderer"]
+                    }}}));
+                } else if thread["commentViewModel"].is_object() {
+                    roots.push(json!({"commentViewModel": thread["commentViewModel"]}));
+                } else if section && item["commentViewModel"].is_object() {
+                    roots.push(json!({"commentViewModel": item["commentViewModel"]}));
+                }
+            }
+            let has_thread = roots.len() != before;
+            let cursor_only = !items.is_empty()
+                && items.iter().all(|item| item["continuationItemRenderer"].is_object());
+            if has_thread || (section && items.is_empty()) || cursor_only {
+                let tokens: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| item.get("continuationItemRenderer"))
+                    .filter_map(extract::continuation_token)
+                    .filter(|token| Some(token.as_str()) != requested)
+                    .collect();
+                if has_thread || (section && (items.is_empty() || !tokens.is_empty())) {
+                    verified = true;
+                    reload |= replaces && (has_thread || items.is_empty());
+                    has_anonymous_body |= has_thread
+                        && target.is_none()
+                        && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
+                    cursors.extend(tokens);
+                } else if slot == Some("RELOAD_CONTINUATION_SLOT_BODY") && target.is_none() {
+                    anonymous_cursors.extend(tokens);
+                }
+            }
+        }
+    }
+    if !verified {
+        return None;
+    }
+    if !has_anonymous_body {
+        anonymous_cursors.clear();
+    }
+    let scoped = json!({
+        "roots": roots,
+        "headers": headers,
+        "frameworkUpdates": json["frameworkUpdates"],
+    });
+    let mut comments = extract::extract_referenced_comments(&scoped);
+    comments.comments.retain(|comment| comment.is_reply != Some(true));
+    Some(TopLevelCommentPage {
+        comments,
+        next: cursors.into_iter().chain(anonymous_cursors).next(),
+        reload,
+    })
 }
 
 impl Core {
@@ -197,7 +285,14 @@ impl Core {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
                 cap.video_id = Some(id.to_string());
                 self.store_video_meta(json, Some(id), cap)?;
-                let found = extract::extract_comments(json);
+                let (found, refresh) = if continuation {
+                    let Some(page) = top_level_comment_page(json, None) else {
+                        return Ok(());
+                    };
+                    (page.comments, page.reload)
+                } else {
+                    (extract::extract_comments(json), true)
+                };
                 if !found.comments.is_empty() {
                     let result = self
                         .ingest_comment_page(
@@ -207,7 +302,7 @@ impl Core {
                                 total: found.total,
                                 comments: found.comments,
                             },
-                            !continuation || is_comment_reload(json),
+                            refresh,
                         )
                         .map_err(|e| e.to_string())?;
                     cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
@@ -309,7 +404,6 @@ impl Core {
 mod tests {
     use super::*;
     use crate::engine::testutil::test_core;
-    use serde_json::json;
     use std::io::Write;
 
     fn gz(bytes: &[u8]) -> Vec<u8> {
@@ -348,6 +442,28 @@ mod tests {
     }
 
     #[test]
+    fn top_level_page_rejects_anonymous_and_malformed_cursors() {
+        for (target, item) in [
+            (Value::Null, json!({"continuationItemRenderer": {
+                "continuationEndpoint": {"continuationCommand": {"token": "unrelated"}}
+            }})),
+            (json!("comments-section"), json!({"continuationItemRenderer": {}})),
+        ] {
+            let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": target, "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [item]
+            }}]});
+            assert!(top_level_comment_page(&response, None).is_none());
+        }
+        let empty = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": []
+        }}]});
+        let page = top_level_comment_page(&empty, None).unwrap();
+        assert!(page.comments.comments.is_empty());
+        assert!(page.next.is_none());
+    }
+
+    #[test]
     fn captured_comment_reload_refreshes_a_full_cache_but_append_does_not() {
         let (_d, core) = test_core(None, None);
         let id = "aaaaaaaaaaa";
@@ -367,11 +483,14 @@ mod tests {
             ("reloadContinuationItemsCommand", "Fresh"),
         ] {
             let response = json!({"onResponseReceivedEndpoints": [{(command): {
-                "continuationItems": [{"commentRenderer": {
+                "continuationItems": [{"commentThreadRenderer": {"comment": {"commentRenderer": {
                     "commentId": "fresh", "contentText": {"simpleText": "Fresh"}
-                }}]
+                }}}}]
             }}, {"reloadContinuationItemsCommand": {
-                "targetId": "unrelated-panel", "continuationItems": []
+                "targetId": "comment-replies-item-fresh",
+                "continuationItems": [{"commentRenderer": {
+                    "commentId": "reply", "contentText": {"simpleText": "Reply"}
+                }}]
             }}]});
             let mut cap = Capture::default();
             core.store_page_json(&response, Kind::Related, None, Some(id), "", true, &mut cap)

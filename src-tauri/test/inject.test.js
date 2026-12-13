@@ -136,13 +136,13 @@ test('SPA titles wait for navigation finish even when the previous page title ch
   assert.equal(title(), '');
   emit('yt-navigate-start', { detail: { url: '/feed/history' } });
   page.sandbox.location.href = 'https://www.youtube.com/feed/history';
+  page.sandbox.document.title = 'Subscriptions';
   emit('yt-navigate-finish', { detail: { url: '/feed/subscriptions' } });
   assert.equal(title(), '');
   emit('yt-navigate-finish', { detail: { url: '/feed/history' } });
-  assert.equal(title(), '');
-  page.sandbox.document.title = 'History';
-  emit('yt-navigate-finish', { detail: { url: '/feed/history' } });
-  assert.equal(title(), 'History');
+  assert.equal(title(), '', 'a title written by the earlier visit is not owned by History');
+  emit('load');
+  assert.equal(title(), '', 'load must not rebind the title within the same document');
 });
 
 test('an earlier visit cannot publish a title for a repeated pending destination', () => {
@@ -166,6 +166,24 @@ test('a completion cannot label a destination after an unresolved overlapping st
   page.sandbox.location.href = 'https://www.youtube.com/feed/history';
   emit('yt-navigate-finish', { url: '/feed/history' });
   assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
+test('a later isolated SPA visit can report after an anonymous visit drains', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
+  emit('yt-navigate-start', {});
+  page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
+  page.sandbox.document.title = 'Subscriptions';
+  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
+  assert.equal(title(), '');
+  emit('yt-navigate-start', { url: '/feed/history' });
+  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
+  emit('yt-navigate-finish', { url: '/feed/history' });
+  assert.equal(title(), '', 'a matching finish can arrive before its title');
+  page.sandbox.document.title = 'History';
+  emit('yt-navigate-finish', {});
+  assert.equal(title(), 'History');
 });
 
 test('the script never throws into the page when IPC is missing', () => {
