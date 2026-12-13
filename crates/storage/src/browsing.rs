@@ -11,6 +11,22 @@ use std::sync::Mutex;
 
 const HISTORY_MAX: i64 = 5000;
 
+// Conservative URL-only fallback: fragments and known share trackers do not
+// identify a different page. Keep all other path and query information.
+fn title_destination(url: &str) -> (&str, Vec<&str>) {
+    let url = url.split('#').next().unwrap_or(url);
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut params: Vec<_> = query
+        .split('&')
+        .filter(|part| {
+            !part.is_empty()
+                && !matches!(part.split('=').next(), Some("si" | "feature" | "pp"))
+        })
+        .collect();
+    params.sort_unstable();
+    (path, params)
+}
+
 pub struct BrowsingState {
     conn: Mutex<Connection>,
 }
@@ -63,14 +79,17 @@ impl BrowsingState {
             return Ok(TabChange::default());
         }
         let ts = t.ts.unwrap_or(now);
+        let same_title_destination = previous.as_ref().is_some_and(|(url, video)| {
+            *video == t.video_id
+                && (video.is_some() || title_destination(url) == title_destination(&t.url))
+        });
         // Keep known values when a report omits them (a hidden tab reports no scroll).
         conn.execute(
             "INSERT INTO tabs (tab_id, url, title, video_id, scroll_y, position_seconds, duration_seconds, watch_height, state, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(tab_id) DO UPDATE SET
                url = excluded.url,
-               title = CASE WHEN excluded.video_id IS tabs.video_id
-                   AND (excluded.video_id IS NOT NULL OR excluded.url = tabs.url)
+               title = CASE WHEN ?11
                    THEN COALESCE(excluded.title, title) ELSE excluded.title END,
                video_id = excluded.video_id,
                scroll_y = COALESCE(excluded.scroll_y, scroll_y),
@@ -80,7 +99,7 @@ impl BrowsingState {
                    THEN COALESCE(excluded.duration_seconds, duration_seconds) ELSE excluded.duration_seconds END,
                watch_height = COALESCE(excluded.watch_height, watch_height),
                state = excluded.state, updated_at = excluded.updated_at",
-            params![t.tab_id, t.url, t.title, t.video_id, t.scroll_y, t.position_seconds, t.duration_seconds, t.watch_height, t.state, ts],
+            params![t.tab_id, t.url, t.title, t.video_id, t.scroll_y, t.position_seconds, t.duration_seconds, t.watch_height, t.state, ts, same_title_destination],
         )?;
         let url_changed = previous.as_ref().map_or(true, |(u, _)| *u != t.url);
         if url_changed && !t.url.is_empty() {

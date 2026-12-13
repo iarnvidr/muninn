@@ -600,7 +600,9 @@ pub fn reconcile(tabs: Vec<Tab>, active: Option<u64>, playing: &[u64]) -> Reconc
             }
         }
         if w.title.is_empty() {
-            if let Some(l) = losers.iter().find(|l| !l.title.is_empty()) {
+            if let Some(l) = losers.iter().find(|l| {
+                !l.title.is_empty() && (w.face() != Face::Watch || w.video_id == l.video_id)
+            }) {
                 w.title = l.title.clone();
                 changed = true;
             }

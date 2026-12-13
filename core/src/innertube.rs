@@ -100,7 +100,7 @@ impl Core {
             out.related = meta["related"].as_array().map_or(0, |r| r.len());
         }
         if let Some(token) = token.filter(|_| load_comments) {
-            self.put_cont(video_id, &token, &client_version, &visitor)?;
+            self.put_cont(video_id, &token, &client_version, &visitor, 0)?;
             out.comments = self.fetch_comment_page(video_id, true)?;
         }
         if load_comments && out.title.is_empty() {
@@ -117,8 +117,9 @@ impl Core {
         token: &str,
         client_version: &str,
         visitor: &str,
+        fetched: usize,
     ) -> Result<()> {
-        let value = json!({"token": token, "client_version": client_version, "visitor": visitor});
+        let value = json!({"token": token, "client_version": client_version, "visitor": visitor, "fetched": fetched});
         self.content.put_json(
             KIND_CONT,
             video_id,
@@ -186,13 +187,15 @@ impl Core {
             .into_iter()
             .find(|c| c.kind == ContinuationKind::Page && c.token != token)
             .map(|c| c.token);
+        let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
+        let fetched = prefix.saturating_add(found.comments.len());
         let stored = if found.comments.is_empty() {
             self.content
                 .get_json(KIND_COMMENTS, video_id, now)?
                 .and_then(|v| v["comments"].as_array().map(|a| a.len()))
                 .unwrap_or(0)
         } else {
-            let result = self.ingest_comment_page(
+            let result = self.ingest_comment_session_page(
                 CommentsIngest {
                     video_id: video_id.into(),
                     captured_at: Some(now),
@@ -200,13 +203,14 @@ impl Core {
                     comments: found.comments,
                 },
                 first_page,
+                Some(prefix),
             )?;
             result["stored"].as_u64().unwrap_or_default() as usize
         };
-        let next = next.filter(|_| stored < crate::ingest::MAX_COMMENTS);
+        let next = next.filter(|_| fetched < crate::ingest::MAX_COMMENTS);
         match next {
-            Some(t) => self.put_cont(video_id, &t, &client_version, &visitor)?,
-            None => self.put_cont(video_id, "", &client_version, &visitor)?,
+            Some(t) => self.put_cont(video_id, &t, &client_version, &visitor, fetched)?,
+            None => self.put_cont(video_id, "", &client_version, &visitor, fetched)?,
         }
         Ok(stored)
     }

@@ -279,6 +279,15 @@ impl Core {
     }
 
     pub(crate) fn ingest_comment_page(&self, req: CommentsIngest, first_page: bool) -> Result<Value> {
+        self.ingest_comment_session_page(req, first_page, None)
+    }
+
+    pub(crate) fn ingest_comment_session_page(
+        &self,
+        req: CommentsIngest,
+        first_page: bool,
+        prefix: Option<usize>,
+    ) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -297,7 +306,14 @@ impl Core {
                 let (first, rest) = if first_page {
                     (req.comments, old.comments)
                 } else {
-                    (old.comments, req.comments)
+                    let mut old = old.comments;
+                    if let Some(prefix) = prefix {
+                        let tail = old.split_off(prefix.min(old.len()));
+                        old.extend(req.comments);
+                        (old, tail)
+                    } else {
+                        (old, req.comments)
+                    }
                 };
                 let comments: Vec<_> = first
                     .into_iter()
