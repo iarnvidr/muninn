@@ -143,6 +143,19 @@ test('SPA titles wait for navigation finish even when the previous page title ch
   assert.equal(title(), 'Unreported previous title');
 });
 
+test('an earlier visit cannot publish a title for a repeated pending destination', () => {
+  const page = fakePage();
+  const start = url => page.winListeners['yt-navigate-start'].forEach(f => f({ detail: { url } }));
+  const finish = url => page.winListeners['yt-navigate-finish'].forEach(f => f({ detail: { url } }));
+  start('/feed/history');
+  start('/feed/subscriptions');
+  start('/feed/history');
+  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
+  page.sandbox.document.title = 'Subscriptions';
+  finish('/feed/history');
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
 test('the script never throws into the page when IPC is missing', () => {
   const page = fakePage();
   delete page.sandbox.__TAURI_INTERNALS__;

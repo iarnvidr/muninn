@@ -166,6 +166,8 @@
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
+    var unfinishedTitleUrls = new Set(), ambiguousTitleUrls = new Set();
+    var lastStartEvent = null;
     function navigationUrl(e) {
       var detail = e && e.detail;
       var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
@@ -173,12 +175,18 @@
       catch (_) { return null; }
     }
     function onNavigateStart(e) {
+      if (e && e === lastStartEvent) return;
+      lastStartEvent = e;
       var url = navigationUrl(e);
       var id = url ? videoIdFromHref(url, w.location.href) : null;
       if (id) {
         openVideo(id, false);
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       } else {
+        if (url) {
+          if (unfinishedTitleUrls.has(url)) ambiguousTitleUrls.add(url);
+          unfinishedTitleUrls.add(url);
+        }
         pendingTitleUrl = url;
         titleReadyUrl = null;
       }
@@ -255,7 +263,10 @@
     w.addEventListener('scroll', soon, { passive: true });
     w.addEventListener('yt-navigate-finish', function (e) {
       var finishedUrl = navigationUrl(e);
-      if (finishedUrl && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+      if (finishedUrl) unfinishedTitleUrls.delete(finishedUrl);
+      // Events expose a destination but no reliable instance identifier. If
+      // two visits overlap, neither completion can safely label this URL.
+      if (finishedUrl && !ambiguousTitleUrls.has(finishedUrl) && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
       }

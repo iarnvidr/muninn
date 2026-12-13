@@ -17,6 +17,30 @@ const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/60
 pub const KIND_CONT: &str = "comments-cont";
 const MAX_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 
+fn is_top_level_comment_page(json: &Value) -> bool {
+    ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
+        .iter()
+        .filter_map(|key| json[*key].as_array())
+        .flatten()
+        .any(|action| {
+            ["reloadContinuationItemsCommand", "appendContinuationItemsAction"]
+                .iter()
+                .filter_map(|key| action.get(*key))
+                .any(|page| {
+                    let Some(items) = page["continuationItems"].as_array() else {
+                        return false;
+                    };
+                    match page["targetId"].as_str() {
+                        Some("comments-section" | "engagement-panel-comments-section") => true,
+                        Some(_) => false,
+                        None => items
+                            .iter()
+                            .any(|item| item.get("commentThreadRenderer").is_some()),
+                    }
+                })
+        })
+}
+
 fn page_headers() -> Vec<(&'static str, String)> {
     vec![
         ("User-Agent", UA.to_string()),
@@ -105,12 +129,8 @@ impl Core {
                 let initial =
                     json!({"token": token, "client_version": client_version, "visitor": visitor});
                 out.comments = self.fetch_comment_page(video_id, Some(initial))?;
-            } else if data.yt_initial_data.as_ref().is_some_and(|page| {
-                page["currentVideoEndpoint"]["watchEndpoint"]["videoId"].as_str() == Some(video_id)
-                    && page["contents"]["twoColumnWatchNextResults"].is_object()
-            }) {
-                self.put_cont(video_id, "", &client_version, &visitor, 0, None)?;
             }
+            // No recognized section token is inconclusive; leave the saved cursor alone.
         }
         if load_comments && out.title.is_empty() {
             return Err(Error::other(
@@ -215,6 +235,9 @@ impl Core {
         let raw =
             decode_body(&resp.body, resp.content_encoding.as_deref()).map_err(Error::other)?;
         let json: Value = serde_json::from_slice(&raw)?;
+        if !is_top_level_comment_page(&json) {
+            return Err(Error::other("YouTube returned an unrecognized comments page"));
+        }
         self.remember_reply_tokens(video_id, &json, &state)?;
         let found = extract::extract_comments(&json);
         let next = extract::extract_comment_continuations(&json)
