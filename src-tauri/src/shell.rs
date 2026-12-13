@@ -710,9 +710,7 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| {
-                        Self::history_move(t, true, instance, confirmed.as_deref())
-                    })
+                    .and_then(|t| Self::history_move(t, true, instance, confirmed.as_deref()))
             };
             let mv = mv.map(|navigation| Self::reserve_navigation(&mut inner, tab_id, navigation));
             Self::bump(&mut inner);
@@ -745,9 +743,7 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| {
-                        Self::history_move(t, false, instance, confirmed.as_deref())
-                    })
+                    .and_then(|t| Self::history_move(t, false, instance, confirmed.as_deref()))
             };
             let mv = mv.map(|navigation| Self::reserve_navigation(&mut inner, tab_id, navigation));
             Self::bump(&mut inner);
@@ -882,7 +878,11 @@ impl Shell {
     fn reload_browse(self: &Arc<Self>, id: u64, displayed: bool) {
         let (navigation, target) = {
             let mut inner = self.lock();
-            let Some(tab) = inner.tabs.iter().find(|t| t.id == id && t.face() == Face::Yt) else {
+            let Some(tab) = inner
+                .tabs
+                .iter()
+                .find(|t| t.id == id && t.face() == Face::Yt)
+            else {
                 return;
             };
             let instance = inner.view_instances.get(&id).copied().filter(|_| tab.live);
@@ -1009,13 +1009,7 @@ impl Shell {
         true
     }
 
-    fn page_loaded(
-        self: &Arc<Self>,
-        tab_id: u64,
-        instance: u64,
-        url: &Url,
-        restore_url: &Url,
-    ) {
+    fn page_loaded(self: &Arc<Self>, tab_id: u64, instance: u64, url: &Url, restore_url: &Url) {
         let effect = {
             let mut inner = self.lock();
             if inner.view_instances.get(&tab_id) != Some(&instance)
@@ -1135,6 +1129,7 @@ impl Shell {
                     let href = json!(url.as_str());
                     let y = json!(scroll);
                     let handoff = shell.clone();
+                    let view_for_result = view_for_result.clone();
                     let _ = shell.app.run_on_main_thread(move || {
                         {
                             let inner = handoff.lock();
@@ -1418,7 +1413,9 @@ impl Shell {
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
         let initial_url = parsed.clone();
-        let restore_url = destination.parse::<Url>().unwrap_or_else(|_| parsed.clone());
+        let restore_url = destination
+            .parse::<Url>()
+            .unwrap_or_else(|_| parsed.clone());
         let publication_restore_url = restore_url.clone();
         let mut builder = WebviewBuilder::new(label(id, instance), WebviewUrl::External(parsed))
             .user_agent(SAFARI_UA)
@@ -1519,7 +1516,10 @@ impl Shell {
                         let mut inner = self.lock();
                         inner.closing_views.remove(&id);
                         inner.reopen_views.remove(&id);
-                        inner.tabs.iter().any(|t| t.id == id && t.face() == Face::Yt)
+                        inner
+                            .tabs
+                            .iter()
+                            .any(|t| t.id == id && t.face() == Face::Yt)
                     };
                     if retry {
                         self.create_view(id);
@@ -1532,7 +1532,8 @@ impl Shell {
                 t.native_depth = 0;
                 t.native_fwd = 0;
                 let url = inner.early_loads.remove(&id).unwrap_or(initial_url);
-                let effect = Self::apply_load(&mut inner, id, &url, &publication_restore_url, false);
+                let effect =
+                    Self::apply_load(&mut inner, id, &url, &publication_restore_url, false);
                 drop(inner);
                 self.finish_load_event(id, instance, effect);
             }
@@ -1899,7 +1900,8 @@ mod navigation_tests {
         tab.scroll_y = 600.0;
         inner.tabs.push(tab);
         inner.view_instances.insert(7, 42);
-        let Some(LoadEffect::Watchdog(old, _)) = Shell::apply_load(&mut inner, 7, &url, &url, false)
+        let Some(LoadEffect::Watchdog(old, _)) =
+            Shell::apply_load(&mut inner, 7, &url, &url, false)
         else {
             panic!("expected a load watchdog");
         };
@@ -1909,7 +1911,8 @@ mod navigation_tests {
             Some(LoadEffect::Report(_, _, Some(y))) if y == 600.0
         ));
         assert!(!Shell::retire_expired_load(&mut inner, 7, 42, old));
-        let Some(LoadEffect::Watchdog(new, _)) = Shell::apply_load(&mut inner, 7, &url, &url, false)
+        let Some(LoadEffect::Watchdog(new, _)) =
+            Shell::apply_load(&mut inner, 7, &url, &url, false)
         else {
             panic!("expected a new load watchdog");
         };
