@@ -473,8 +473,11 @@ impl Core {
                 let parsed = page.and_then(|page| {
                     let empty =
                         page.reload && page.next.is_none() && page.comments.comments.is_empty();
-                    (empty || !page.comments.comments.is_empty())
-                        .then_some((page.comments, page.reload, empty))
+                    (empty || !page.comments.comments.is_empty()).then_some((
+                        page.comments,
+                        page.reload,
+                        empty,
+                    ))
                 });
                 let Some((found, refresh, verified_empty)) = parsed.or_else(|| {
                     if requested.is_some() {
@@ -895,10 +898,9 @@ mod tests {
         .unwrap();
         assert_eq!(rejected.comments, 0);
         let mut unowned = response.clone();
-        unowned["onResponseReceivedActions"] =
-            json!([{"appendContinuationItemsAction": {
-                "continuationItems": [{"commentViewModel": {"commentKey": "unowned"}}]
-            }}]);
+        unowned["onResponseReceivedActions"] = json!([{"appendContinuationItemsAction": {
+            "continuationItems": [{"commentViewModel": {"commentKey": "unowned"}}]
+        }}]);
         assert!(classify_comment_page(&unowned, None).is_err());
         let mut malformed = response;
         let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]

@@ -90,7 +90,7 @@ pub struct Rect {
 }
 
 enum LoadEffect {
-    Watchdog(u64),
+    Watchdog(u64, Url),
     Report(u64, Url, Option<f64>),
 }
 
@@ -107,7 +107,7 @@ pub struct Inner {
     document_serial: u64,
     documents: HashMap<u64, (u64, u64)>,
     pending_navigation: HashMap<u64, u64>,
-    early_loads: HashMap<u64, (Url, bool)>,
+    early_loads: HashMap<u64, Url>,
     load_attempts: HashMap<u64, u64>,
     confirmed_urls: HashMap<u64, String>,
     view_instances: HashMap<u64, u64>,
@@ -493,7 +493,7 @@ impl Shell {
             }
             Self::bump(&mut inner);
         }
-        self.reload_browse(id);
+        self.reload_browse(id, false);
         if let Some(tab) = self.lock().tabs.iter().find(|t| t.id == id).cloned() {
             self.persist(&tab, "hidden");
         }
@@ -821,6 +821,15 @@ impl Shell {
     // Tauri does not expose a navigation identity in load callbacks. Replace
     // the child for explicit moves so even same-URL loads have distinct owners.
     fn navigate_for_move(self: &Arc<Self>, tab_id: u64, navigation: Option<(u64, u64)>) {
+        self.replace_view(tab_id, navigation, None);
+    }
+
+    fn replace_view(
+        self: &Arc<Self>,
+        tab_id: u64,
+        navigation: Option<(u64, u64)>,
+        reload_target: Option<(String, Url)>,
+    ) {
         let Some((instance, token)) = navigation else {
             return;
         };
@@ -854,7 +863,7 @@ impl Shell {
                 inner.closing_views.remove(&tab_id);
                 inner.reopen_views.remove(&tab_id);
             }
-            shell.create_view(tab_id);
+            shell.create_view_at(tab_id, reload_target);
             shell.sync_native();
         }) {
             eprintln!("muninn: could not schedule navigation for tab {tab_id}: {error}");
@@ -870,17 +879,25 @@ impl Shell {
         }
     }
 
-    fn reload_browse(self: &Arc<Self>, id: u64) {
-        let navigation = {
+    fn reload_browse(self: &Arc<Self>, id: u64, displayed: bool) {
+        let (navigation, target) = {
             let mut inner = self.lock();
             let Some(tab) = inner.tabs.iter().find(|t| t.id == id && t.face() == Face::Yt) else {
                 return;
             };
             let instance = inner.view_instances.get(&id).copied().filter(|_| tab.live);
-            Self::reserve_navigation(&mut inner, id, instance)
+            let target = match (displayed, tab.loc(), tab.other_url.as_deref()) {
+                (true, Loc::Yt(logical), Some(external)) => external
+                    .parse::<Url>()
+                    .ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                    .map(|url| (logical.clone(), url)),
+                _ => None,
+            };
+            (Self::reserve_navigation(&mut inner, id, instance), target)
         };
         if navigation.is_some() {
-            self.navigate_for_move(id, navigation);
+            self.replace_view(id, navigation, target);
         } else {
             self.create_view(id);
             self.sync_native();
@@ -894,7 +911,7 @@ impl Shell {
             .iter()
             .any(|t| t.id == tab_id && t.face() == Face::Yt && t.live);
         if live_browse {
-            self.reload_browse(tab_id);
+            self.reload_browse(tab_id, true);
         } else {
             self.activate(tab_id);
         }
@@ -959,20 +976,33 @@ impl Shell {
             };
             // Keep the accepted snapshot ordered with subsequent tab mutations.
             if let Some(keep) = duplicate_of {
-                let instance = inner.view_instances.get(&tab_id).copied();
+                // Do not automatically reload the original destination: if it
+                // redirects here, that creates another duplicate and steals focus.
                 let tab = inner.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
                 *tab = previous;
-                let navigation = Self::absolute_move(tab, Move::ShowYt, instance, None);
-                let navigation = Self::reserve_navigation(&mut inner, tab_id, navigation);
-                Some((keep, navigation))
+                tab.live = false;
+                tab.loading = false;
+                tab.restoring = false;
+                tab.other_url = None;
+                let tab = tab.clone();
+                inner.view_instances.remove(&tab_id);
+                inner.documents.remove(&tab_id);
+                inner.pending_navigation.remove(&tab_id);
+                inner.confirmed_urls.remove(&tab_id);
+                inner.load_attempts.remove(&tab_id);
+                inner.early_loads.remove(&tab_id);
+                self.persist(&tab, "hidden");
+                Some(keep)
             } else {
                 inner.confirmed_urls.insert(tab_id, url.to_string());
                 self.persist(&tab, "open");
                 None
             }
         };
-        if let Some((keep, navigation)) = bounce {
-            self.navigate_for_move(tab_id, navigation);
+        if let Some(keep) = bounce {
+            if let Some(view) = self.app.get_webview(&label(tab_id, instance)) {
+                Self::close_view(&view);
+            }
             self.activate(keep);
             return false;
         }
@@ -983,10 +1013,8 @@ impl Shell {
         self: &Arc<Self>,
         tab_id: u64,
         instance: u64,
-        webview: &tauri::Webview,
         url: &Url,
         restore_url: &Url,
-        finished: bool,
     ) {
         let effect = {
             let mut inner = self.lock();
@@ -996,12 +1024,12 @@ impl Shell {
                 return;
             }
             if inner.tabs.iter().any(|t| t.id == tab_id && !t.live) {
-                inner.early_loads.insert(tab_id, (url.clone(), finished));
+                inner.early_loads.insert(tab_id, url.clone());
                 return;
             }
-            Self::apply_load(&mut inner, tab_id, url, restore_url, finished)
+            Self::apply_load(&mut inner, tab_id, url, restore_url, false)
         };
-        self.finish_load_event(tab_id, instance, webview, effect);
+        self.finish_load_event(tab_id, instance, effect);
     }
 
     fn apply_load(
@@ -1015,8 +1043,9 @@ impl Shell {
         let outside = !url.host_str().is_some_and(tabs::is_youtube_host);
         tab.other_url = outside.then(|| url.to_string());
         tab.loading = !finished;
-        let scroll = (finished && tab.restoring && url == restore_url && tab.scroll_y > 0.0)
-            .then_some(tab.scroll_y);
+        let scroll =
+            (finished && !outside && tab.restoring && url == restore_url && tab.scroll_y > 0.0)
+                .then_some(tab.scroll_y);
         inner.document_serial += 1;
         let serial = inner.document_serial;
         let effect = if finished {
@@ -1029,47 +1058,101 @@ impl Shell {
             inner.documents.remove(&id);
             inner.confirmed_urls.remove(&id);
             inner.load_attempts.insert(id, serial);
-            LoadEffect::Watchdog(serial)
+            LoadEffect::Watchdog(serial, restore_url.clone())
         };
         Self::bump(inner);
         Some(effect)
     }
 
-    fn finish_load_event(
-        self: &Arc<Self>,
-        id: u64,
-        instance: u64,
-        view: &tauri::Webview,
-        effect: Option<LoadEffect>,
-    ) {
-        match effect {
-            Some(LoadEffect::Watchdog(attempt)) => self.expire_load(id, instance, attempt),
-            Some(LoadEffect::Report(serial, url, scroll)) => {
-                let href = json!(url.as_str());
-                let y = json!(scroll);
-                // Publication can originate off-main; queue both handoff paths on the
-                // native thread and discard work superseded since the state transition.
-                let shell = self.clone();
-                let view = view.clone();
-                let _ = self.app.run_on_main_thread(move || {
-                    let admitted = {
-                        let inner = shell.lock();
-                        inner.view_instances.get(&id) == Some(&instance)
-                            && inner
-                                .documents
-                                .get(&id)
-                                .is_some_and(|(current, _)| *current == serial)
-                    };
-                    if admitted {
-                        let _ = view.eval(format!(
-                            "window.__muninnReportDocument?.({serial}, {href}, {y});"
-                        ));
-                        shell.sync_native();
+    fn finish_load_event(self: &Arc<Self>, id: u64, instance: u64, effect: Option<LoadEffect>) {
+        if let Some(LoadEffect::Watchdog(attempt, restore_url)) = effect {
+            self.expire_load(id, instance, attempt);
+            let weak = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                for _ in 0..60 {
+                    std::thread::sleep(Duration::from_millis(450));
+                    let Some(shell) = weak.upgrade() else { return };
+                    if !Self::current_attempt(&shell.lock(), id, instance, attempt) {
+                        return;
                     }
-                });
-            }
-            None => {}
+                    let app = shell.app.clone();
+                    let restore_url = restore_url.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        shell.probe_document(id, instance, attempt, &restore_url);
+                    });
+                }
+            });
         }
+    }
+
+    fn current_attempt(inner: &Inner, id: u64, instance: u64, attempt: u64) -> bool {
+        inner.view_instances.get(&id) == Some(&instance)
+            && inner.load_attempts.get(&id) == Some(&attempt)
+            && !inner.pending_navigation.contains_key(&id)
+    }
+
+    fn probe_document(self: &Arc<Self>, id: u64, instance: u64, attempt: u64, restore_url: &Url) {
+        if !Self::current_attempt(&self.lock(), id, instance, attempt) {
+            return;
+        }
+        let Some(view) = self.app.get_webview(&label(id, instance)) else {
+            return;
+        };
+        let shell = self.clone();
+        let view_for_result = view.clone();
+        let restore_url = restore_url.clone();
+        let _ = view.eval_with_callback(
+            "({state:document.readyState,url:location.href,nonce:window.__muninnDocumentNonce?.()})",
+            move |result| {
+                let Ok(probe) = serde_json::from_str::<Value>(&result) else {
+                    return;
+                };
+                if probe["state"].as_str() != Some("complete") {
+                    return;
+                }
+                let Some(url) = probe["url"].as_str().and_then(|s| s.parse::<Url>().ok()) else {
+                    return;
+                };
+                if !matches!(url.scheme(), "http" | "https") {
+                    return;
+                }
+                let nonce = probe["nonce"].as_str().filter(|s| !s.is_empty());
+                let youtube = url.host_str().is_some_and(tabs::is_youtube_host);
+                if youtube && nonce.is_none() {
+                    return;
+                }
+                let effect = {
+                    let mut inner = shell.lock();
+                    if !Self::current_attempt(&inner, id, instance, attempt) {
+                        return;
+                    }
+                    Self::apply_load(&mut inner, id, &url, &restore_url, true)
+                };
+                if let (true, Some(nonce), Some(LoadEffect::Report(serial, url, scroll))) =
+                    (youtube, nonce, effect)
+                {
+                    let nonce = json!(nonce);
+                    let href = json!(url.as_str());
+                    let y = json!(scroll);
+                    let handoff = shell.clone();
+                    let _ = shell.app.run_on_main_thread(move || {
+                        {
+                            let inner = handoff.lock();
+                            if inner.view_instances.get(&id) != Some(&instance)
+                                || inner.documents.get(&id).map(|(generation, _)| *generation)
+                                    != Some(serial)
+                            {
+                                return;
+                            }
+                        }
+                        let _ = view_for_result.eval(format!(
+                            "window.__muninnReportDocument?.({serial}, {href}, {y}, {nonce});"
+                        ));
+                    });
+                }
+                shell.sync_native();
+            },
+        );
     }
 
     // Wry does not forward native cancellation/failure with the load identity.
@@ -1267,6 +1350,10 @@ impl Shell {
     }
 
     fn create_view(self: &Arc<Self>, id: u64) {
+        self.create_view_at(id, None);
+    }
+
+    fn create_view_at(self: &Arc<Self>, id: u64, target: Option<(String, Url)>) {
         if self.core.is_offline() {
             let mut inner = self.lock();
             if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) {
@@ -1309,8 +1396,14 @@ impl Shell {
             let Loc::Yt(destination) = tab.loc() else {
                 return;
             };
-            let Ok(parsed) = destination.parse::<Url>() else {
-                return;
+            let parsed = match target {
+                Some((logical, url)) if &logical == destination => url,
+                _ => {
+                    let Ok(url) = destination.parse::<Url>() else {
+                        return;
+                    };
+                    url
+                }
             };
             let destination = destination.clone();
             inner.document_serial += 1;
@@ -1324,8 +1417,9 @@ impl Shell {
         };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
-        let restore_url = parsed.clone();
-        let initial_url = restore_url.clone();
+        let initial_url = parsed.clone();
+        let restore_url = destination.parse::<Url>().unwrap_or_else(|_| parsed.clone());
+        let publication_restore_url = restore_url.clone();
         let mut builder = WebviewBuilder::new(label(id, instance), WebviewUrl::External(parsed))
             .user_agent(SAFARI_UA)
             .initialization_script(init)
@@ -1351,9 +1445,11 @@ impl Shell {
                 }
                 true
             })
-            .on_page_load(move |wv, payload| {
-                let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
-                s_load.page_loaded(id, instance, &wv, payload.url(), &restore_url, finished);
+            .on_page_load(move |_, payload| {
+                // Wry's Started is the commit event. Finished has no load identity.
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    s_load.page_loaded(id, instance, payload.url(), &restore_url);
+                }
             })
             .on_new_window(move |u, _features| {
                 if !s_new.owns_view(id, instance) {
@@ -1435,14 +1531,10 @@ impl Shell {
                 t.yt_url = destination;
                 t.native_depth = 0;
                 t.native_fwd = 0;
-                let effect = match inner.early_loads.remove(&id) {
-                    Some((url, finished)) => {
-                        Self::apply_load(&mut inner, id, &url, &initial_url, finished)
-                    }
-                    None => Self::apply_load(&mut inner, id, &initial_url, &initial_url, false),
-                };
+                let url = inner.early_loads.remove(&id).unwrap_or(initial_url);
+                let effect = Self::apply_load(&mut inner, id, &url, &publication_restore_url, false);
                 drop(inner);
-                self.finish_load_event(id, instance, &wv, effect);
+                self.finish_load_event(id, instance, effect);
             }
             Err(e) => {
                 eprintln!("muninn: could not create the web view for tab {id}: {e}");
@@ -1475,7 +1567,7 @@ impl Shell {
             .collect();
         for (id, face) in ids {
             if face == Face::Yt {
-                self.reload_browse(id);
+                self.reload_browse(id, false);
             } else {
                 self.hibernate_inner(id, false, Some(Face::Watch));
             }
@@ -1798,7 +1890,7 @@ mod navigation_tests {
     }
 
     #[test]
-    fn publication_start_and_live_finish_invalidate_only_the_old_watchdog() {
+    fn document_probe_epochs_invalidate_only_the_old_watchdog() {
         let mut inner = Inner::default();
         let url: Url = HOME_URL.parse().unwrap();
         let mut tab = Tab::new(7, Loc::Yt(HOME_URL.into()), 0);
@@ -1807,19 +1899,22 @@ mod navigation_tests {
         tab.scroll_y = 600.0;
         inner.tabs.push(tab);
         inner.view_instances.insert(7, 42);
-        let Some(LoadEffect::Watchdog(old)) = Shell::apply_load(&mut inner, 7, &url, &url, false)
+        let Some(LoadEffect::Watchdog(old, _)) = Shell::apply_load(&mut inner, 7, &url, &url, false)
         else {
             panic!("expected a load watchdog");
         };
+        assert!(Shell::current_attempt(&inner, 7, 42, old));
         assert!(matches!(
             Shell::apply_load(&mut inner, 7, &url, &url, true),
             Some(LoadEffect::Report(_, _, Some(y))) if y == 600.0
         ));
         assert!(!Shell::retire_expired_load(&mut inner, 7, 42, old));
-        let Some(LoadEffect::Watchdog(new)) = Shell::apply_load(&mut inner, 7, &url, &url, false)
+        let Some(LoadEffect::Watchdog(new, _)) = Shell::apply_load(&mut inner, 7, &url, &url, false)
         else {
             panic!("expected a new load watchdog");
         };
+        assert!(!Shell::current_attempt(&inner, 7, 42, old));
+        assert!(Shell::current_attempt(&inner, 7, 42, new));
         assert!(!Shell::retire_expired_load(&mut inner, 7, 42, old));
         assert!(Shell::retire_expired_load(&mut inner, 7, 42, new));
         assert_eq!(inner.tabs[0].scroll_y, 600.0);

@@ -392,7 +392,9 @@ impl Core {
             .ok()
             .flatten();
         if state.as_ref().is_some_and(|state| {
-            state["token"].as_str().is_some_and(|token| !token.is_empty())
+            state["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
         }) {
             return true;
         }
@@ -777,9 +779,9 @@ mod tests {
             core.put_cont(id, "saved", version, "", 1, None).unwrap();
             assert!(core
                 .fetch_comment_page(
-                id,
-                Some(json!({"token": "TOKEN-1", "client_version": version})),
-            )
+                    id,
+                    Some(json!({"token": "TOKEN-1", "client_version": version})),
+                )
                 .is_err());
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], "saved");
@@ -811,7 +813,11 @@ mod tests {
             assert!(core.has_more_comments(id));
             for result in [core.load_more_comments(id), core.refresh_comments(id)] {
                 let error = result.unwrap_err();
-                assert!(error.to_string().contains("did not return a comments cursor"));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("did not return a comments cursor")
+                );
             }
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], token);
@@ -832,7 +838,10 @@ mod tests {
             ..CommentsIngest::default()
         })
         .unwrap();
-        let cached = core.content.get_json(KIND_COMMENTS, id, core.now()).unwrap();
+        let cached = core
+            .content
+            .get_json(KIND_COMMENTS, id, core.now())
+            .unwrap();
         let generation = cached.as_ref().unwrap()["generation"].as_str().unwrap();
         core.put_cont(id, "", version, "", 1, Some(generation))
             .unwrap();
@@ -840,7 +849,12 @@ mod tests {
         core.put_cont(id, "next", version, "", 1, Some(generation))
             .unwrap();
         let later = core.now() + 3 * crate::util::HOUR_MS;
-        assert!(core.content.get_json(KIND_CONT, id, later).unwrap().is_none());
+        assert!(
+            core.content
+                .get_json(KIND_CONT, id, later)
+                .unwrap()
+                .is_none()
+        );
         assert!(core.has_more_comments_at(id, later));
     }
 

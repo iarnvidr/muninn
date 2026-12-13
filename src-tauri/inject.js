@@ -228,11 +228,13 @@
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
     var documentGeneration = null, reportSequence = 0, pendingRestore = null;
-    w.__muninnReportDocument = function (generation, url, y) {
-      if (url && w.location.href !== url) return;
+    var documentNonce = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    w.__muninnDocumentNonce = function () { return documentNonce; };
+    w.__muninnReportDocument = function (generation, url, y, nonce) {
+      if (nonce !== documentNonce) return;
       documentGeneration = generation;
       pendingRestore = null;
-      if (y > 0 && documentTitleValid && documentUrl === url) {
+      if (y > 0 && documentTitleValid && documentUrl === url && w.location.href === url) {
         var restore = pendingRestore = { generation, url, y };
         // Never send an initial zero before the saved scroll has had a chance
         // to apply. Run the retries in this document, not via a later native eval.

@@ -419,7 +419,9 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let retained_comments = self.content.has(crate::content::KIND_COMMENTS, video_id, now);
+        let retained_comments = self
+            .content
+            .has(crate::content::KIND_COMMENTS, video_id, now);
         let have_comments = self
             .content
             .is_fresh(crate::content::KIND_COMMENTS, video_id, now);

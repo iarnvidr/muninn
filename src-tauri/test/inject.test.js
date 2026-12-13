@@ -188,7 +188,7 @@ test('a document report carries the native generation after assignment', () => {
   page.winListeners.load.forEach(f => f());
   const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1];
   assert.equal(state().generation, null);
-  page.sandbox.__muninnReportDocument(42);
+  page.sandbox.__muninnReportDocument(42, undefined, undefined, page.sandbox.__muninnDocumentNonce());
   assert.equal(state().generation, 42);
   assert.equal(state().sequence, 2);
   assert.equal(state().title, page.sandbox.document.title);
@@ -200,9 +200,9 @@ test('a new document protects saved scroll until the matching restore succeeds',
   const url = sandbox.location.href;
   const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)?.[1];
   sandbox.scrollTo = (_x, y) => { sandbox.scrollY = y; };
-  sandbox.__muninnReportDocument(41, url + 'feed/subscriptions', 100);
+  sandbox.__muninnReportDocument(41, url, 100, 'different-document');
   assert.equal(state(), undefined);
-  sandbox.__muninnReportDocument(42, url, 300);
+  sandbox.__muninnReportDocument(42, url, 300, sandbox.__muninnDocumentNonce());
   assert.equal(state().scroll_y, 0);
   assert.equal(state().scroll_restore_pending, true);
   timers.find(t => t.delay === 0).callback();
@@ -211,16 +211,32 @@ test('a new document protects saved scroll until the matching restore succeeds',
   assert.equal(state().scroll_restore_pending, false);
 });
 
+test('a same-document URL change still accepts report generation but not scroll', () => {
+  const page = fakePage();
+  const { sandbox, timers } = page;
+  const oldUrl = sandbox.location.href;
+  const scrolls = [];
+  sandbox.scrollTo = (...args) => scrolls.push(args);
+  sandbox.History.prototype.pushState.call(sandbox.history, {}, '', '/feed/subscriptions');
+  sandbox.__muninnReportDocument(42, oldUrl, 300, sandbox.__muninnDocumentNonce());
+  const state = page.calls.filter(c => c[0] === 'page_state').at(-1)?.[1];
+  assert.equal(state.generation, 42);
+  assert.equal(state.url, sandbox.location.href);
+  assert.equal(state.scroll_restore_pending, false);
+  timers.forEach(t => t.callback());
+  assert.deepEqual(scrolls, []);
+});
+
 test('a history round trip cancels pending scroll even at the same final URL', () => {
   const { sandbox, timers } = fakePage();
   const { history, location } = sandbox;
   const url = location.href;
   const scrolls = [];
   sandbox.scrollTo = (x, y) => { scrolls.push([x, y]); sandbox.scrollY = y; };
-  sandbox.__muninnReportDocument(42, url, 100);
+  sandbox.__muninnReportDocument(42, url, 100, sandbox.__muninnDocumentNonce());
   history.replaceState({}, '', url);
   timers.find(t => t.delay === 0).callback();
-  sandbox.__muninnReportDocument(43, url, 200);
+  sandbox.__muninnReportDocument(43, url, 200, sandbox.__muninnDocumentNonce());
   sandbox.History.prototype.pushState.call(history, {}, '', '/feed/subscriptions');
   sandbox.History.prototype.replaceState.call(history, {}, '', url);
   timers.forEach(t => t.callback());

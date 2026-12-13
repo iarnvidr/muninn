@@ -278,7 +278,11 @@ impl Core {
         self.ingest_comment_page(req, true)
     }
 
-    pub(crate) fn ingest_comment_page(&self, req: CommentsIngest, first_page: bool) -> Result<Value> {
+    pub(crate) fn ingest_comment_page(
+        &self,
+        req: CommentsIngest,
+        first_page: bool,
+    ) -> Result<Value> {
         self.ingest_comment_session_page(req, first_page, None, None, false)
     }
 
