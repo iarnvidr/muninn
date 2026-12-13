@@ -892,14 +892,16 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
             .is_some_and(|s| !s.trim().is_empty())
     };
     let cached = read()?;
-    if titled(&cached) || core.is_offline() || id.starts_with("tt_") {
+    let offline = core.is_offline();
+    if titled(&cached) || offline || id.starts_with("tt_") {
         return Ok(Json(json!({
-            "meta": cached, "retryable": core.is_offline(), "deferred": core.is_offline(),
+            "meta": cached, "retryable": offline, "deferred": offline,
         })));
     }
     if !core.start_title_backfill(&id) {
+        let offline = core.is_offline();
         return Ok(Json(json!({
-            "meta": cached, "retryable": true, "busy": !core.is_offline(), "deferred": core.is_offline(),
+            "meta": cached, "retryable": true, "busy": !offline, "deferred": offline,
         })));
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);

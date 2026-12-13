@@ -643,7 +643,7 @@ pub fn tab_from_row(id: u64, r: &TabRow) -> Tab {
         }),
     };
     let mut tab = Tab::new(id, loc, r.updated_at);
-    if tab.face() != Face::Watch || tab.video_id == r.video_id {
+    if tab.face() != Face::Watch || r.video_id.is_none() || tab.video_id == r.video_id {
         tab.title = r.title.clone().unwrap_or_default();
     }
     tab.scroll_y = r.scroll_y.unwrap_or(0.0);
@@ -893,6 +893,8 @@ mod tests {
         };
         let mut legacy = row.clone();
         legacy.video_id = None;
+        assert_eq!(tab_from_row(8, &legacy).title, "Saved title");
+        legacy.video_id = Some("bbbbbbbbbbb".into());
         assert!(tab_from_row(8, &legacy).title.is_empty());
         let (restored, _) = restore_from_rows(&[row], None);
         let mut tab = restored.tabs.into_iter().next().unwrap();
