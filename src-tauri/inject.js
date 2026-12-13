@@ -269,6 +269,7 @@
     }, 1200);
     w.addEventListener('scroll', soon, { passive: true });
     w.addEventListener('yt-navigate-finish', function () {
+      invalidateDocumentTitle();
       report(true);
     }, true);
     w.addEventListener('popstate', function () {

@@ -116,7 +116,8 @@ test('page state reports the url, title and scroll position; bursts are throttle
   page.winListeners['yt-navigate-finish'].forEach((f) => f());
   const states = () => page.calls.filter((c) => c[0] === 'page_state');
   assert.strictEqual(states().length, 2);
-  assert.strictEqual(JSON.stringify(states()[1][1]), JSON.stringify({ url: 'https://www.youtube.com/', title: 'YouTube', scroll_y: 1234 }));
+  assert.equal(states()[0][1].title, 'YouTube');
+  assert.strictEqual(JSON.stringify(states()[1][1]), JSON.stringify({ url: 'https://www.youtube.com/', title: '', scroll_y: 1234 }));
   // Scrolling fires constantly: only the first event in a window reports.
   page.sandbox.scrollY = 5000;
   for (let i = 0; i < 20; i++) page.winListeners.scroll.forEach((f) => f());
@@ -151,6 +152,14 @@ test('returning to the initial URL in the SPA cannot restore DOM title trust', (
   emit('yt-navigate-finish', { url: '/' });
   page.sandbox.document.title = 'Unrelated title';
   emit('load');
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
+test('a same-URL finish before load disarms title sampling without a visible start', () => {
+  const page = fakePage();
+  page.winListeners['yt-navigate-finish'].forEach(f => f({ detail: { url: '/' } }));
+  page.sandbox.document.title = 'Late SPA title';
+  page.winListeners.load.forEach(f => f());
   assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
 });
 
