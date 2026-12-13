@@ -685,6 +685,24 @@ mod tests {
                     }}]
                 }}),
             ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": "RELOAD_CONTINUATION_SLOT_HEADER", "continuationItems": [{
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                        }
+                    }]
+                }}),
+            ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "continuationItems": {"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                    }}
+                }}),
+            ],
             vec![json!({"reloadContinuationItemsCommand": {
                 "targetId": "comments-section", "slot": null, "continuationItems": []
             }})],

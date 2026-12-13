@@ -116,6 +116,23 @@ fn classify_comment_page(
             if target.is_some() && !section {
                 continue;
             }
+            let items = &page["continuationItems"];
+            let item_has_evidence = |item: &Value| {
+                [
+                    "commentThreadRenderer",
+                    "commentRenderer",
+                    "commentViewModel",
+                    "continuationItemRenderer",
+                ]
+                .iter()
+                .any(|key| item.get(*key).is_some())
+            };
+            let has_evidence = || {
+                items.as_array().map_or_else(
+                    || item_has_evidence(items),
+                    |items| items.iter().any(item_has_evidence),
+                )
+            };
             let slot = match page.get("slot") {
                 None => None,
                 Some(Value::String(slot))
@@ -126,53 +143,35 @@ fn classify_comment_page(
                 {
                     Some(slot.as_str())
                 }
-                _ => {
-                    let items = &page["continuationItems"];
-                    let has_evidence = |item: &Value| {
-                        [
-                            "commentThreadRenderer",
-                            "commentRenderer",
-                            "commentViewModel",
-                            "continuationItemRenderer",
-                        ]
-                        .iter()
-                        .any(|key| item.get(*key).is_some())
-                    };
-                    if section
-                        || items.as_array().map_or_else(
-                            || has_evidence(items),
-                            |items| items.iter().any(has_evidence),
-                        )
-                    {
-                        return Err(());
-                    }
-                    continue;
-                }
+                _ if section || has_evidence() => return Err(()),
+                _ => continue,
             };
-            let Some(items) = page["continuationItems"].as_array() else {
-                if section || slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
+            let Some(items) = items.as_array() else {
+                if section || has_evidence() || slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
                     return Err(());
                 }
                 continue;
             };
+            if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER")
+                && (has_evidence()
+                    || (section
+                        && items.iter().any(|item| {
+                            !item.as_object().is_some_and(|fields| {
+                                fields.len() == 1
+                                    && fields
+                                        .get("commentsHeaderRenderer")
+                                        .is_some_and(Value::is_object)
+                            })
+                        })))
+            {
+                return Err(());
+            }
             headers.extend(
                 items
                     .iter()
                     .filter_map(|item| item.get("commentsHeaderRenderer")),
             );
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
-                if section
-                    && items.iter().any(|item| {
-                        !item.as_object().is_some_and(|fields| {
-                            fields.len() == 1
-                                && fields
-                                    .get("commentsHeaderRenderer")
-                                    .is_some_and(Value::is_object)
-                        })
-                    })
-                {
-                    return Err(());
-                }
                 continue;
             }
             let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");

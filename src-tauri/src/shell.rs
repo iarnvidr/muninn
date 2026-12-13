@@ -860,6 +860,7 @@ impl Shell {
         instance: u64,
         webview: &tauri::Webview,
         url: &Url,
+        restore_url: &Url,
         finished: bool,
     ) {
         let (generation, scroll) = {
@@ -873,7 +874,8 @@ impl Shell {
             let outside = !url.host_str().is_some_and(tabs::is_youtube_host);
             tab.other_url = outside.then(|| url.to_string());
             tab.loading = !finished;
-            let scroll = (finished && tab.restoring && tab.scroll_y > 0.0).then_some(tab.scroll_y);
+            let scroll = (finished && tab.restoring && url == restore_url && tab.scroll_y > 0.0)
+                .then_some(tab.scroll_y);
             let generation = if finished {
                 tab.restoring = false;
                 inner.document_serial += 1;
@@ -1115,6 +1117,7 @@ impl Shell {
         };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
+        let restore_url = parsed.clone();
         let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(parsed))
             .user_agent(SAFARI_UA)
             .initialization_script(init)
@@ -1140,7 +1143,7 @@ impl Shell {
             })
             .on_page_load(move |wv, payload| {
                 let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
-                s_load.page_loaded(id, instance, &wv, payload.url(), finished);
+                s_load.page_loaded(id, instance, &wv, payload.url(), &restore_url, finished);
             })
             .on_new_window(move |u, _features| {
                 // A requested new YouTube window becomes a new tab in Muninn.
