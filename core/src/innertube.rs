@@ -34,18 +34,23 @@ fn top_level_comment_bodies(json: &Value) -> impl Iterator<Item = &Value> {
             let Some(items) = page["continuationItems"].as_array() else {
                 return false;
             };
-            if !items.is_empty()
-                && items.iter().all(|item| item.get("commentsHeaderRenderer").is_some())
-            {
+            let section = matches!(
+                page["targetId"].as_str(),
+                Some("comments-section" | "engagement-panel-comments-section")
+            );
+            if page["targetId"].is_string() && !section {
                 return false;
             }
-            match page["targetId"].as_str() {
-                Some("comments-section" | "engagement-panel-comments-section") => true,
-                Some(_) => false,
-                None => items
+            let thread = items.iter().any(|item| {
+                ["commentThreadRenderer", "commentViewModel", "commentRenderer"]
                     .iter()
-                    .any(|item| item.get("commentThreadRenderer").is_some()),
-            }
+                    .any(|key| item.get(*key).is_some())
+            });
+            let body_slot = page["slot"].as_str() == Some("RELOAD_CONTINUATION_SLOT_BODY");
+            let has_header = items
+                .iter()
+                .any(|item| item.get("commentsHeaderRenderer").is_some());
+            thread || (!has_header && (section || body_slot))
         })
 }
 

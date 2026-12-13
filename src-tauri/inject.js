@@ -166,8 +166,8 @@
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
-    var unfinishedTitleUrls = new Set(), ambiguousTitleUrls = new Set();
-    var lastStartEvent = null, unresolvedTitleStarts = 0;
+    var unfinishedTitleUrls = new Map(), ambiguousTitleUrls = new Set();
+    var lastStartEvent = null, unresolvedTitleStart = false;
     function navigationUrl(e) {
       var detail = e && e.detail;
       var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
@@ -184,10 +184,11 @@
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       } else {
         if (url) {
-          if (unfinishedTitleUrls.has(url)) ambiguousTitleUrls.add(url);
-          unfinishedTitleUrls.add(url);
+          var visits = unfinishedTitleUrls.get(url) || 0;
+          if (visits) ambiguousTitleUrls.add(url);
+          unfinishedTitleUrls.set(url, visits + 1);
         } else {
-          unresolvedTitleStarts++;
+          unresolvedTitleStart = true;
         }
         pendingTitleUrl = url;
         titleReadyUrl = null;
@@ -265,15 +266,15 @@
     w.addEventListener('scroll', soon, { passive: true });
     w.addEventListener('yt-navigate-finish', function (e) {
       var finishedUrl = navigationUrl(e);
-      if (unresolvedTitleStarts && (!finishedUrl || !unfinishedTitleUrls.has(finishedUrl))) {
-        unresolvedTitleStarts--;
-        report(true);
-        return;
+      var visits = unfinishedTitleUrls.get(finishedUrl) || 0;
+      var ambiguous = ambiguousTitleUrls.has(finishedUrl);
+      if (visits > 1) unfinishedTitleUrls.set(finishedUrl, visits - 1);
+      else if (visits === 1) {
+        unfinishedTitleUrls.delete(finishedUrl);
+        ambiguousTitleUrls.delete(finishedUrl);
       }
-      if (finishedUrl) unfinishedTitleUrls.delete(finishedUrl);
-      // Events expose a destination but no reliable instance identifier. If
-      // two visits overlap, neither completion can safely label this URL.
-      if (finishedUrl && !unresolvedTitleStarts && !ambiguousTitleUrls.has(finishedUrl) && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+      // An unknown start cannot be matched safely within this document.
+      if (visits === 1 && !ambiguous && !unresolvedTitleStart && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
       }

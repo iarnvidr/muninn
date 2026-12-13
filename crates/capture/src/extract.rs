@@ -1641,6 +1641,8 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
             let target = m.get("targetId").and_then(Value::as_str).unwrap_or("");
             let for_comments = target == "comments-section"
                 || target == "engagement-panel-comments-section"
+                || (target.is_empty()
+                    && m.get("slot").and_then(Value::as_str) == Some("RELOAD_CONTINUATION_SLOT_BODY"))
                 || items.iter().take(200).any(is_comment_item);
             if for_comments {
                 for item in items.iter().take(200) {
