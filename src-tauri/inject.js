@@ -168,7 +168,14 @@
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
     var unfinishedTitleUrls = new Map();
     var lastStartEvent = null, unresolvedTitleStarts = 0;
-    var anonymousEndpoints = new Set();
+    var anonymousEndpoints = new WeakSet();
+    var seenTitleUrls = new Set([w.location.href]);
+    var seenEndpoints = new WeakSet();
+    var pendingTitleEndpoint = null, repeatTitleUrl = false;
+    function navigationEndpoint(e) {
+      var endpoint = e && e.detail && e.detail.endpoint;
+      return endpoint && typeof endpoint === 'object' ? endpoint : null;
+    }
     var priorTitle = null, overlappingTitleStart = false;
     function navigationUrl(e) {
       var detail = e && e.detail;
@@ -186,13 +193,18 @@
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       } else {
         overlappingTitleStart = unfinishedTitleUrls.size > 0 || unresolvedTitleStarts > 0;
+        var endpoint = navigationEndpoint(e);
+        var uniqueEndpoint = endpoint && !seenEndpoints.has(endpoint);
+        if (endpoint) seenEndpoints.add(endpoint);
+        pendingTitleEndpoint = uniqueEndpoint ? endpoint : null;
+        repeatTitleUrl = seenTitleUrls.has(url);
         if (url) {
+          seenTitleUrls.add(url);
           var visits = unfinishedTitleUrls.get(url) || 0;
           unfinishedTitleUrls.set(url, visits + 1);
         } else {
           unresolvedTitleStarts++;
-          var endpoint = e && e.detail && e.detail.endpoint;
-          if (endpoint && typeof endpoint === 'object') anonymousEndpoints.add(endpoint);
+          if (uniqueEndpoint) anonymousEndpoints.add(endpoint);
         }
         priorTitle = w.document.title || '';
         pendingTitleUrl = url;
@@ -273,12 +285,16 @@
     w.addEventListener('scroll', soon, { passive: true });
     w.addEventListener('yt-navigate-finish', function (e) {
       var finishedUrl = navigationUrl(e);
+      var endpoint = navigationEndpoint(e);
+      if (finishedUrl === pendingTitleUrl && repeatTitleUrl && (!endpoint || endpoint !== pendingTitleEndpoint)) {
+        report(true);
+        return;
+      }
       var visits = unfinishedTitleUrls.get(finishedUrl) || 0;
       if (visits > 1) unfinishedTitleUrls.set(finishedUrl, visits - 1);
       else if (visits === 1) unfinishedTitleUrls.delete(finishedUrl);
       // Never match an anonymous start with a URL alone. If both events
       // carry the very same endpoint object, retire it without publishing.
-      var endpoint = e && e.detail && e.detail.endpoint;
       if (!visits && anonymousEndpoints.delete(endpoint)) unresolvedTitleStarts--;
       if (visits === 1 && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;

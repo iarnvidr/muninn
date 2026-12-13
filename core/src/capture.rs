@@ -129,13 +129,15 @@ pub(crate) fn top_level_comment_page(
             }
             let has_thread = roots.len() != before;
             let cursor_only = !items.is_empty()
-                && items.iter().all(|item| item["continuationItemRenderer"].is_object());
+                && items
+                    .iter()
+                    .all(|item| item.get("continuationItemRenderer").is_some());
             if has_thread || (section && items.is_empty()) || cursor_only {
                 let tokens = items
                     .iter()
                     .filter_map(|item| item.get("continuationItemRenderer"))
                     .map(|renderer| {
-                        extract::continuation_token(renderer)
+                        extract::unambiguous_continuation_token(renderer)
                             .filter(|token| Some(token.as_str()) != requested)
                     })
                     .collect::<Option<Vec<_>>>();
@@ -171,6 +173,7 @@ pub(crate) fn top_level_comment_page(
     if cursors.iter().any(|token| Some(token) != next.as_ref()) {
         return None;
     }
+    let had_roots = !roots.is_empty();
     let scoped = json!({
         "roots": roots,
         "headers": headers,
@@ -178,6 +181,9 @@ pub(crate) fn top_level_comment_page(
     });
     let mut comments = extract::extract_referenced_comments(&scoped);
     comments.comments.retain(|comment| comment.is_reply != Some(true));
+    if had_roots && comments.comments.is_empty() {
+        return None;
+    }
     Some(TopLevelCommentPage {
         comments,
         next,
@@ -307,7 +313,9 @@ impl Core {
                     action.get("reloadContinuationItemsCommand").is_some()
                         || action.get("appendContinuationItemsAction").is_some()
                 });
-                let (found, refresh) = if continuation || response_continuation {
+                let initial_watch = json["contents"]["twoColumnWatchNextResults"].is_object()
+                    || json["contents"]["singleColumnWatchNextResults"].is_object();
+                let (found, refresh) = if continuation || response_continuation || !initial_watch {
                     let Some(page) = top_level_comment_page(json, None) else {
                         return Ok(());
                     };
@@ -509,6 +517,17 @@ mod tests {
             .unwrap()
             .push(json!({"continuationItemRenderer": {}}));
         let response = json!({"onResponseReceivedActions": [malformed]});
+        assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn top_level_page_requires_resolved_threads() {
+        let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "targetId": "comments-section",
+            "continuationItems": [{"commentThreadRenderer": {
+                "commentViewModel": {"commentKey": "missing"}
+            }}]
+        }}]});
         assert!(top_level_comment_page(&response, None).is_none());
     }
 

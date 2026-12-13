@@ -183,6 +183,31 @@ test('a repeated named finish does not retire an unidentified visit', () => {
   assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
 });
 
+test('a delayed duplicate finish cannot rearm a revisited destination', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
+  const visit = (url, name) => {
+    emit('yt-navigate-start', { url });
+    page.sandbox.location.href = 'https://www.youtube.com' + url;
+    page.sandbox.document.title = name;
+    emit('yt-navigate-finish', { url });
+  };
+  visit('/feed/history', 'History');
+  assert.equal(title(), 'History');
+  visit('/feed/subscriptions', 'Subscriptions');
+  const url = '/feed/history';
+  const endpoint = {};
+  emit('yt-navigate-start', { url, endpoint });
+  page.sandbox.location.href = 'https://www.youtube.com' + url;
+  page.sandbox.document.title = 'Late subscriptions title';
+  emit('yt-navigate-finish', { url });
+  assert.equal(title(), '');
+  page.sandbox.document.title = 'History';
+  emit('yt-navigate-finish', { url, endpoint });
+  assert.equal(title(), 'History');
+});
+
 test('a later isolated SPA visit can report after an anonymous visit drains', () => {
   const page = fakePage();
   const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));

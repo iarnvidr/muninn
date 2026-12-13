@@ -1558,7 +1558,7 @@ pub struct CommentContinuation {
 
 /// First continuation token anywhere in a small subtree
 /// (`continuationCommand.token` or `nextContinuationData.continuation`).
-pub fn continuation_token(v: &Value) -> Option<String> {
+fn continuation_token(v: &Value) -> Option<String> {
     let mut tok: Option<String> = None;
     walk_with(
         v,
@@ -1575,6 +1575,31 @@ pub fn continuation_token(v: &Value) -> Option<String> {
         14,
     );
     tok
+}
+
+/// A scoped page cursor must contain exactly one distinct, nonempty token.
+pub fn unambiguous_continuation_token(renderer: &Value) -> Option<String> {
+    let mut tokens = HashSet::new();
+    walk(renderer, |node| {
+        for path in [
+            ["continuationCommand", "token"],
+            ["nextContinuationData", "continuation"],
+        ] {
+            if let Some(token) = g_str(node, &path).filter(|token| !token.is_empty()) {
+                tokens.insert(token.to_owned());
+            }
+        }
+        if tokens.len() > 1 {
+            Visit::Stop
+        } else {
+            Visit::Continue
+        }
+    });
+    if tokens.len() == 1 {
+        tokens.into_iter().next()
+    } else {
+        None
+    }
 }
 
 fn is_comment_item(item: &Value) -> bool {
