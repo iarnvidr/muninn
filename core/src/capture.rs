@@ -125,17 +125,19 @@ pub(crate) fn top_level_comment_page(
             let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
             has_targeted_body |= section;
             has_targetless_body |= anonymous_body;
-            let before = roots.len();
-            roots.extend(
-                items
-                    .iter()
-                    .filter(|item| is_comment_root(item, section || anonymous_body)),
-            );
-            let has_thread = roots.len() != before;
-            has_targetless_body |= target.is_none() && has_thread;
-            if (section || anonymous_body || has_thread) && !valid_comment_items(items) {
+            let legacy_body = items
+                .iter()
+                .any(|item| item.get("commentThreadRenderer").is_some());
+            let scoped_body = section || anonymous_body || legacy_body;
+            if scoped_body && !valid_comment_items(items) {
                 return None;
             }
+            let before = roots.len();
+            if scoped_body {
+                roots.extend(items.iter().filter(|item| is_comment_root(item)));
+            }
+            let has_thread = roots.len() != before;
+            has_targetless_body |= target.is_none() && has_thread;
             let has_cursor = items
                 .iter()
                 .any(|item| item.get("continuationItemRenderer").is_some());
@@ -206,9 +208,8 @@ pub(crate) fn top_level_comment_page(
     })
 }
 
-fn is_comment_root(item: &Value, allow_view_model: bool) -> bool {
-    item.get("commentThreadRenderer").is_some()
-        || (allow_view_model && item.get("commentViewModel").is_some())
+fn is_comment_root(item: &Value) -> bool {
+    item.get("commentThreadRenderer").is_some() || item.get("commentViewModel").is_some()
 }
 
 fn valid_comment_items(items: &[Value]) -> bool {
@@ -227,6 +228,7 @@ fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
     let mut roots = Vec::new();
     let mut headers = Vec::new();
     let mut malformed = false;
+    let mut cursor = None;
     extract::walk(contents, |node| {
         let section = &node["itemSectionRenderer"];
         if section["sectionIdentifier"].as_str() == Some("comment-item-section")
@@ -240,7 +242,21 @@ fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
                 malformed = true;
                 return extract::Visit::Stop;
             }
-            roots.extend(items.iter().filter(|item| is_comment_root(item, true)));
+            for renderer in items
+                .iter()
+                .filter_map(|item| item.get("continuationItemRenderer"))
+            {
+                let Some(token) = extract::unambiguous_continuation_token(renderer) else {
+                    malformed = true;
+                    return extract::Visit::Stop;
+                };
+                if cursor.as_ref().is_some_and(|existing| existing != &token) {
+                    malformed = true;
+                    return extract::Visit::Stop;
+                }
+                cursor = Some(token);
+            }
+            roots.extend(items.iter().filter(|item| is_comment_root(item)));
             headers.extend(
                 items
                     .iter()
@@ -603,6 +619,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_body_validates_direct_view_models_after_identifying_scope() {
+        let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "continuationItems": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "root", "contentText": {"simpleText": "Root"}
+                }}}},
+                {"commentViewModel": null}
+            ]
+        }}]});
+        assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
     fn mixed_or_malformed_bodies_cannot_end_a_targeted_page() {
         let root = json!({"commentThreadRenderer": {"comment": {"commentRenderer": {
             "commentId": "root", "contentText": {"simpleText": "Root"}
@@ -676,6 +705,14 @@ mod tests {
             .unwrap();
         assert_eq!(cap.comments, 1);
         assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
+        let mut malformed = response;
+        let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]
+            ["results"]["contents"][0]["itemSectionRenderer"]["contents"];
+        section
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"continuationItemRenderer": {}}));
+        assert!(initial_watch_comments(&malformed).is_none());
     }
 
     #[test]

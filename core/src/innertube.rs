@@ -383,15 +383,15 @@ impl Core {
     /// True when a "load more" would fetch something.
     pub fn has_more_comments(&self, video_id: &str) -> bool {
         let now = self.now();
-        let Some(state) = self
+        let state = self
             .content
             .get_json(KIND_CONT, video_id, now)
             .ok()
-            .flatten()
-        else {
-            return false;
-        };
-        if state["token"].as_str().is_some_and(|token| !token.is_empty()) {
+            .flatten();
+        if state
+            .as_ref()
+            .is_some_and(|state| state["token"].as_str().is_some_and(|token| !token.is_empty()))
+        {
             return true;
         }
         let cached = self
@@ -399,7 +399,14 @@ impl Core {
             .get_json(KIND_COMMENTS, video_id, now)
             .ok()
             .flatten();
-        !cursor_matches_cache(&state, cached.as_ref())
+        match state {
+            Some(state) => !cursor_matches_cache(&state, cached.as_ref()),
+            None => cached.is_some_and(|entry| {
+                entry["comments"]
+                    .as_array()
+                    .is_some_and(|comments| !comments.is_empty())
+            }),
+        }
     }
 }
 
@@ -670,6 +677,23 @@ mod tests {
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], token);
         }
+    }
+
+    #[test]
+    fn retained_comments_without_a_cursor_offer_recovery() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        assert!(!core.has_more_comments(id));
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: vec![crate::model::Comment {
+                text: "Retained comment".into(),
+                ..Default::default()
+            }],
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        assert!(core.has_more_comments(id));
     }
 
     #[test]
