@@ -253,12 +253,15 @@ impl Core {
         total: Option<u64>,
         now: i64,
     ) -> crate::error::Result<usize> {
-        let result = self.ingest_comments(CommentsIngest {
-            video_id: video_id.into(),
-            captured_at: Some(now),
-            total,
-            comments: fresh,
-        })?;
+        let result = self.ingest_comment_page(
+            CommentsIngest {
+                video_id: video_id.into(),
+                captured_at: Some(now),
+                total,
+                comments: fresh,
+            },
+            false,
+        )?;
         Ok(result["stored"].as_u64().unwrap_or_default() as usize)
     }
 

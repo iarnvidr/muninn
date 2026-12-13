@@ -155,7 +155,13 @@
   M.api = api;
   M.url = (path) => L.withToken(path, M.token);
 
-  function setOffline(v) { if (M.offline !== v) { M.offline = v; renderStatus(); } }
+  function setOffline(v) {
+    if (M.offline !== v) {
+      M.offline = v;
+      renderStatus();
+      if (!v && M.settings?.offline_mode === false) tabTitles.reconnect();
+    }
+  }
 
   /* ------------------------------------------------------------------ confirm dialog */
 

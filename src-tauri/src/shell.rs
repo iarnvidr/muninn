@@ -810,7 +810,7 @@ impl Shell {
                 tab.scroll_y = scroll_y;
             }
             let clean = title.trim_end_matches(" - YouTube").trim().to_string();
-            if !clean.is_empty() {
+            if tab.face() == Face::Yt && !clean.is_empty() {
                 tab.title = clean;
             }
             let tab = tab.clone();
@@ -877,7 +877,7 @@ impl Shell {
         let mut inner = self.lock();
         if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
             let clean = title.trim_end_matches(" - YouTube").trim();
-            if !clean.is_empty() && tab.title != clean {
+            if tab.face() == Face::Yt && !clean.is_empty() && tab.title != clean {
                 tab.title = clean.to_string();
                 Self::bump(&mut inner);
             }

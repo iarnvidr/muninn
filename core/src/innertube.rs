@@ -8,6 +8,7 @@ use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::error::{Error, Result};
 use crate::extract::{self, ContinuationKind};
+use crate::model::CommentsIngest;
 use crate::util::valid_video_id;
 use serde_json::{json, Value};
 
@@ -101,9 +102,9 @@ impl Core {
         }
         if let Some(token) = token.filter(|_| load_comments) {
             self.put_cont(video_id, &token, &client_version, &visitor)?;
-            out.comments = self.load_more_comments(video_id)?;
+            out.comments = self.fetch_comment_page(video_id, true)?;
         }
-        if out.title.is_empty() {
+        if load_comments && out.title.is_empty() {
             return Err(Error::other(
                 "YouTube returned no data for this video (private, removed or blocked?)",
             ));
@@ -131,6 +132,10 @@ impl Core {
     /// Loads the next page of comments for a video and merges it into the cache.
     /// Returns how many comments are stored afterwards; `Ok(0)` when there is no more.
     pub fn load_more_comments(&self, video_id: &str) -> Result<usize> {
+        self.fetch_comment_page(video_id, false)
+    }
+
+    fn fetch_comment_page(&self, video_id: &str, first_page: bool) -> Result<usize> {
         let now = self.now();
         let Some(state) = self.content.get_json(KIND_CONT, video_id, now)? else {
             return Ok(self.fetch_watch(video_id)?.comments);
@@ -188,7 +193,16 @@ impl Core {
                 .and_then(|v| v["comments"].as_array().map(|a| a.len()))
                 .unwrap_or(0)
         } else {
-            self.merge_comments(video_id, found.comments, found.total, now)?
+            let result = self.ingest_comment_page(
+                CommentsIngest {
+                    video_id: video_id.into(),
+                    captured_at: Some(now),
+                    total: found.total,
+                    comments: found.comments,
+                },
+                first_page,
+            )?;
+            result["stored"].as_u64().unwrap_or_default() as usize
         };
         let next = next.filter(|_| stored < crate::ingest::MAX_COMMENTS);
         match next {

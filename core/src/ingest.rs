@@ -274,6 +274,14 @@ impl Core {
     }
 
     pub fn ingest_comments(&self, req: CommentsIngest) -> Result<Value> {
+        self.ingest_comment_page(req, true)
+    }
+
+    pub(crate) fn ingest_comment_page(
+        &self,
+        req: CommentsIngest,
+        first_page: bool,
+    ) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -288,10 +296,14 @@ impl Core {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
                 let mut seen = std::collections::HashSet::new();
-                let comments: Vec<_> = old
-                    .comments
+                let (first, rest) = if first_page {
+                    (req.comments, old.comments)
+                } else {
+                    (old.comments, req.comments)
+                };
+                let comments: Vec<_> = first
                     .into_iter()
-                    .chain(req.comments)
+                    .chain(rest)
                     .map(|mut c| {
                         c.text.truncate(c.text.floor_char_boundary(4000));
                         c.author.truncate(c.author.floor_char_boundary(200));
@@ -1009,6 +1021,40 @@ mod tests {
             .unwrap();
         assert!(r["queued"].is_null());
         assert!(core.video.list_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn full_comment_cache_accepts_a_new_first_page() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let make = |text: String| Comment {
+            text,
+            ..Comment::default()
+        };
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            total: Some(999),
+            comments: (0..MAX_COMMENTS)
+                .map(|i| make(format!("Old {i}")))
+                .collect(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: vec![make("New first page".into())],
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        let stored = core
+            .content
+            .get_json(KIND_COMMENTS, id, core.now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["total"], 999);
+        assert_eq!(stored["comments"].as_array().unwrap().len(), MAX_COMMENTS);
+        assert_eq!(stored["comments"][0]["text"], "New first page");
+        assert_eq!(stored["comments"][1]["text"], "Old 0");
     }
 
     #[test]

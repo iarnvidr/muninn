@@ -69,7 +69,8 @@ impl BrowsingState {
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(tab_id) DO UPDATE SET
                url = excluded.url,
-               title = COALESCE(excluded.title, title),
+               title = CASE WHEN excluded.video_id IS tabs.video_id
+                   THEN COALESCE(excluded.title, title) ELSE excluded.title END,
                video_id = excluded.video_id,
                scroll_y = COALESCE(excluded.scroll_y, scroll_y),
                position_seconds = CASE WHEN excluded.video_id IS tabs.video_id

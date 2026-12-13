@@ -186,6 +186,9 @@ impl Tab {
             None => Loc::Watch(video_id.to_string()),
         };
         self.push(loc);
+        if self.video_id.as_deref() != Some(video_id) {
+            self.title.clear();
+        }
         self.video_id = Some(video_id.to_string());
     }
 
@@ -193,6 +196,7 @@ impl Tab {
     pub fn go_yt(&mut self, url: &str) {
         self.push(Loc::Yt(url.to_string()));
         self.yt_url = url.to_string();
+        self.title.clear();
         self.video_id = None;
         self.playlist = playlist_context_of_url(url);
         self.native_depth += 1;
@@ -251,16 +255,25 @@ impl Tab {
     fn apply_move(&mut self, from_yt: bool, back: bool) -> Move {
         match self.loc().clone() {
             Loc::Watch(v) => {
+                if self.video_id.as_deref() != Some(v.as_str()) {
+                    self.title.clear();
+                }
                 self.playlist = None;
                 self.video_id = Some(v.clone());
                 Move::ShowWatch(v)
             }
             Loc::WatchInPlaylist { video_id, playlist } => {
+                if self.video_id.as_deref() != Some(video_id.as_str()) {
+                    self.title.clear();
+                }
                 self.playlist = Some(playlist);
                 self.video_id = Some(video_id.clone());
                 Move::ShowWatch(video_id)
             }
             Loc::Yt(u) => {
+                if self.video_id.is_some() {
+                    self.title.clear();
+                }
                 self.video_id = None;
                 if from_yt {
                     // yt -> yt: the page's own history if this view has one, else a full load.
@@ -860,6 +873,22 @@ mod tests {
             search_url("a b&c"),
             "https://www.youtube.com/results?search_query=a+b%26c"
         );
+    }
+
+    #[test]
+    fn saved_watch_title_is_cleared_on_video_change() {
+        let row = TabRow {
+            tab_id: "8".into(),
+            title: Some("Saved title".into()),
+            video_id: Some("aaaaaaaaaaa".into()),
+            state: "hidden".into(),
+            ..TabRow::default()
+        };
+        let (restored, _) = restore_from_rows(&[row], None);
+        let mut tab = restored.tabs.into_iter().next().unwrap();
+        assert_eq!(tab.title, "Saved title");
+        tab.open_video("bbbbbbbbbbb");
+        assert!(tab.title.is_empty());
     }
 
     #[test]

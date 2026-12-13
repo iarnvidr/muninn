@@ -470,6 +470,20 @@ impl Core {
         )
     }
 
+    pub fn title_backfill_retryable(&self, video_id: &str) -> bool {
+        matches!(
+            self.web_meta_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("title:{video_id}")),
+            Some(
+                MetaFetch::Running
+                    | MetaFetch::Busy { .. }
+                    | MetaFetch::Finished { error: Some(_), .. }
+            )
+        )
+    }
+
     /// Bounded metadata admission for web Watch preparation.
     /// False means no metadata worker is available; the caller can retry.
     fn ensure_meta_for_web(self: &Arc<Self>, video_id: &str) -> bool {

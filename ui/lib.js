@@ -85,10 +85,16 @@
 
   // One queue per sidebar, shared by startup and all subsequent renders.
   function tabTitleBackfill({local, remote, online, changed, delay = ms => new Promise(resolve => setTimeout(resolve, ms))}, limit = 3) {
-    const titles = new Map(), pending = new Set(), localMisses = new Set(), attempted = new Set();
-    const queue = [];
+    const titles = new Map(), pending = new Set(), localMisses = new Set(), terminal = new Set();
+    const queue = [], cooldowns = new Set(), retries = new Map();
+    let wanted = new Set();
     let running = 0;
     const titleOf = data => typeof data?.meta?.title === 'string' ? data.meta.title.trim() : '';
+    function enqueue(id) {
+      pending.add(id);
+      queue.push(id);
+      pump();
+    }
     function pump() {
       while (running < limit && queue.length) {
         const id = queue.shift();
@@ -100,17 +106,21 @@
             localMisses.add(id);
             if (online()) {
               let result;
-              for (let attempt = 0; attempt < 2 && online(); attempt++) {
-                attempted.add(id);
-                try { result = await remote(id); }
-                catch (e) { result = {retryable: e?.status === 0}; }
-                title = titleOf(result);
-                if (title || !result?.retryable) break;
-                if (!online()) { attempted.delete(id); break; }
-                if (attempt === 0) {
-                  await delay(750);
-                  if (!online()) attempted.delete(id);
+              try { result = await remote(id); }
+              catch (e) { result = {retryable: e?.status === 0 || e?.status >= 500}; }
+              title = titleOf(result);
+              if (!title && result?.retryable) {
+                const attempts = retries.get(id) || 0;
+                if (attempts < 3) {
+                  retries.set(id, attempts + 1);
+                  cooldowns.add(id);
+                  void delay(10_000 * (2 ** attempts)).then(() => {
+                    cooldowns.delete(id);
+                    if (online() && wanted.has(id) && !pending.has(id) && !titles.has(id)) enqueue(id);
+                  });
                 }
+              } else {
+                terminal.add(id);
               }
             }
           }
@@ -120,14 +130,19 @@
     }
     return {
       title: id => titles.get(id),
-      hydrate(tabs) {
-        for (const {face, video_id: id, title} of tabs) {
-          if (face !== 'watch' || !id || String(title || '').trim() || titles.has(id) || pending.has(id)
-              || attempted.has(id) || (localMisses.has(id) && !online())) continue;
-          pending.add(id);
-          queue.push(id);
+      reconnect() {
+        retries.clear();
+        for (const id of wanted) {
+          if (!terminal.has(id) && !pending.has(id) && !cooldowns.has(id) && !titles.has(id)) enqueue(id);
         }
-        pump();
+      },
+      hydrate(tabs) {
+        wanted = new Set(tabs.filter(t => t.face === 'watch' && t.video_id && !String(t.title || '').trim()).map(t => t.video_id));
+        for (const id of wanted) {
+          if (titles.has(id) || pending.has(id) || (retries.get(id) || 0) >= 3
+              || terminal.has(id) || cooldowns.has(id) || (localMisses.has(id) && !online())) continue;
+          enqueue(id);
+        }
       },
     };
   }

@@ -72,20 +72,22 @@ test('restored titleless tabs hydrate locally offline, then backfill once per mi
 });
 
 
-test('backfill uses one bounded retry if metadata workers are busy', async () => {
+test('busy backfill retries from a cooldown, not from renders', async () => {
   const row = {face: 'watch', video_id: 'abcdefghijk'};
-  let requests = 0, delays = 0;
+  let requests = 0, retry;
   const backfill = L.tabTitleBackfill({
     online: () => true,
     changed() {},
     local: async () => ({}),
-    remote: async () => { requests++; return {retryable: true}; },
-    delay: async () => { delays++; },
+    remote: async () => { requests++; return requests === 1 ? {retryable: true} : {}; },
+    delay: () => new Promise(resolve => { retry = resolve; }),
   });
   backfill.hydrate([row]);
   await new Promise(resolve => setImmediate(resolve));
   backfill.hydrate([row]);
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  retry();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(requests, 2);
-  assert.equal(delays, 1);
 });
