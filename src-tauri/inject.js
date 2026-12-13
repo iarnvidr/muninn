@@ -165,14 +165,21 @@
 
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
-    var titleReadyUrl = w.location.href;
+    var titleReadyUrl = w.location.href, pendingTitleUrl = null;
+    function navigationUrl(e) {
+      var detail = e && e.detail;
+      var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
+      try { return raw ? new URL(raw, w.location.href).href : null; }
+      catch (_) { return null; }
+    }
     function onNavigateStart(e) {
-      var url = e && e.detail && (e.detail.url || (e.detail.endpoint && e.detail.endpoint.commandMetadata && e.detail.endpoint.commandMetadata.webCommandMetadata && e.detail.endpoint.commandMetadata.webCommandMetadata.url));
+      var url = navigationUrl(e);
       var id = url ? videoIdFromHref(url, w.location.href) : null;
       if (id) {
         openVideo(id, false);
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       } else {
+        pendingTitleUrl = url;
         titleReadyUrl = null;
       }
     }
@@ -246,8 +253,12 @@
       report(false);
     }, 1200);
     w.addEventListener('scroll', soon, { passive: true });
-    w.addEventListener('yt-navigate-finish', function () {
-      titleReadyUrl = w.location.href;
+    w.addEventListener('yt-navigate-finish', function (e) {
+      var finishedUrl = navigationUrl(e);
+      if (finishedUrl && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+        titleReadyUrl = finishedUrl;
+        pendingTitleUrl = null;
+      }
       report(true);
     }, true);
     w.addEventListener('popstate', soon);

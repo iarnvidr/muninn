@@ -135,7 +135,11 @@ test('SPA titles wait for navigation finish even when the previous page title ch
   emit('scroll');
   assert.equal(title(), '');
   // The destination may legitimately have the same title as the previous page.
-  emit('yt-navigate-finish');
+  emit('yt-navigate-start', { detail: { url: '/feed/history' } });
+  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
+  emit('yt-navigate-finish', { detail: { url: '/feed/subscriptions' } });
+  assert.equal(title(), '');
+  emit('yt-navigate-finish', { detail: { url: '/feed/history' } });
   assert.equal(title(), 'Unreported previous title');
 });
 

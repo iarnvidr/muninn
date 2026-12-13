@@ -105,7 +105,10 @@ impl Core {
                 let initial =
                     json!({"token": token, "client_version": client_version, "visitor": visitor});
                 out.comments = self.fetch_comment_page(video_id, Some(initial))?;
-            } else if data.yt_initial_data.is_some() && !out.title.is_empty() {
+            } else if data.yt_initial_data.as_ref().is_some_and(|page| {
+                page["currentVideoEndpoint"]["watchEndpoint"]["videoId"].as_str() == Some(video_id)
+                    && page["contents"]["twoColumnWatchNextResults"].is_object()
+            }) {
                 self.put_cont(video_id, "", &client_version, &visitor, 0, None)?;
             }
         }
@@ -168,8 +171,12 @@ impl Core {
         if token.is_empty() {
             return Ok(0);
         }
-        if !first_page && state["generation"].as_str().is_none() {
-            return Ok(self.fetch_watch_inner(video_id, true)?.comments);
+        if !first_page {
+            let cached = self.content.get_json(KIND_COMMENTS, video_id, now)?;
+            let cached_generation = cached.as_ref().and_then(|v| v["generation"].as_str());
+            if cached_generation.is_none() || cached_generation != state["generation"].as_str() {
+                return Ok(self.fetch_watch_inner(video_id, true)?.comments);
+            }
         }
         let client_version = state["client_version"]
             .as_str()
