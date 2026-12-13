@@ -220,7 +220,7 @@
       report(true);
     };
     w.__muninnRestoreScroll = function (generation, url, y) {
-      if (documentGeneration === generation && w.location.href === url) w.scrollTo(0, y);
+      if (documentTitleValid && documentGeneration === generation && w.location.href === url) w.scrollTo(0, y);
     };
     function report(force) {
       var url = w.location.href;

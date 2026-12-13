@@ -197,6 +197,11 @@ test('scroll restoration requires the original document generation and URL', () 
   page.sandbox.__muninnRestoreScroll(41, url, 100);
   page.sandbox.__muninnRestoreScroll(42, url + 'feed/subscriptions', 200);
   page.sandbox.__muninnRestoreScroll(42, url, 300);
+  page.sandbox.location.href = url + 'feed/subscriptions';
+  page.winListeners['yt-navigate-finish'].forEach(f => f());
+  page.sandbox.location.href = url;
+  page.winListeners['yt-navigate-finish'].forEach(f => f());
+  page.sandbox.__muninnRestoreScroll(42, url, 400);
   assert.deepEqual(scrolls, [[0, 300]]);
 });
 

@@ -118,9 +118,7 @@ fn classify_comment_page(
             }
             let slot = page["slot"].as_str();
             let Some(items) = page["continuationItems"].as_array() else {
-                if slot != Some("RELOAD_CONTINUATION_SLOT_HEADER")
-                    && (section || slot == Some("RELOAD_CONTINUATION_SLOT_BODY"))
-                {
+                if section || slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
                     return Err(());
                 }
                 continue;
@@ -341,7 +339,7 @@ impl Core {
                     ctx.query.as_deref(),
                     ctx.video_id.as_deref(),
                     input.url,
-                    false,
+                    None,
                     cap,
                 )?;
             }
@@ -369,7 +367,7 @@ impl Core {
                     classified.query.as_deref(),
                     None,
                     input.referer.unwrap_or(input.url),
-                    classified.continuation,
+                    classified.continuation_token.as_deref(),
                     cap,
                 )?;
             }
@@ -380,7 +378,7 @@ impl Core {
                     None,
                     classified.video_id.as_deref(),
                     input.referer.unwrap_or(input.url),
-                    classified.continuation,
+                    classified.continuation_token.as_deref(),
                     cap,
                 )?;
             }
@@ -399,7 +397,7 @@ impl Core {
         query: Option<&str>,
         video_id: Option<&str>,
         source_url: &str,
-        continuation: bool,
+        requested: Option<&str>,
         cap: &mut Capture,
     ) -> Result<(), String> {
         self.discover_channels(
@@ -412,7 +410,7 @@ impl Core {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
                 cap.video_id = Some(id.to_string());
                 self.store_video_meta(json, Some(id), cap)?;
-                let Ok(page) = classify_comment_page(json, None) else {
+                let Ok(page) = classify_comment_page(json, requested) else {
                     return Ok(());
                 };
                 let parsed = page.and_then(|page| {
@@ -423,7 +421,7 @@ impl Core {
                         .then_some((page.comments, page.reload, empty))
                 });
                 let Some((found, refresh, verified_empty)) = parsed.or_else(|| {
-                    if continuation {
+                    if requested.is_some() {
                         return None;
                     }
                     initial_watch_comments(json).map(|comments| (comments, true, false))
@@ -464,7 +462,7 @@ impl Core {
                 query: query.map(str::to_string),
                 video_id: None,
                 captured_at: Some(now),
-                continuation,
+                continuation: requested.is_some(),
                 items,
             })
             .map_err(|e| e.to_string())?;
@@ -708,6 +706,35 @@ mod tests {
     }
 
     #[test]
+    fn captured_reload_rejects_an_echoed_request_cursor() {
+        let (_d, core) = test_core(None, None);
+        let response = json!({"onResponseReceivedActions": [{"reloadContinuationItemsCommand": {
+            "targetId": "comments-section", "continuationItems": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "fresh", "contentText": {"simpleText": "Fresh"}
+                }}}},
+                {"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "echo"}}
+                }}
+            ]
+        }}]}).to_string();
+        let capture = core.capture(CaptureInput {
+            url: "https://www.youtube.com/youtubei/v1/next",
+            referer: Some("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+            request_body: Some(br#"{"continuation":"echo"}"#),
+            body: response.as_bytes(),
+            content_type: Some("application/json"),
+            content_encoding: None,
+        });
+        assert_eq!(capture.comments, 0);
+        assert!(core
+            .content
+            .get_json(KIND_COMMENTS, "aaaaaaaaaaa", core.now())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn inline_watch_capture_honors_panel_scope_and_explicit_targets() {
         let root = json!({"commentThreadRenderer": {"comment": {"commentRenderer": {
             "commentId": "root", "contentText": {"simpleText": "Panel comment"}
@@ -769,7 +796,7 @@ mod tests {
             }}]
         });
         let mut cap = Capture::default();
-        core.store_page_json(&response, Kind::Related, None, Some(id), "", false, &mut cap)
+        core.store_page_json(&response, Kind::Related, None, Some(id), "", None, &mut cap)
             .unwrap();
         assert_eq!(cap.comments, 1);
         assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
@@ -783,7 +810,7 @@ mod tests {
             None,
             Some(id),
             "",
-            false,
+            None,
             &mut rejected,
         )
         .unwrap();
@@ -849,8 +876,16 @@ mod tests {
                 }}]
             }}]});
             let mut cap = Capture::default();
-            core.store_page_json(&response, Kind::Related, None, Some(id), "", true, &mut cap)
-                .unwrap();
+            core.store_page_json(
+                &response,
+                Kind::Related,
+                None,
+                Some(id),
+                "",
+                Some("requested"),
+                &mut cap,
+            )
+            .unwrap();
             assert_eq!(cap.comments, crate::ingest::MAX_COMMENTS);
             let stored = core
                 .content
