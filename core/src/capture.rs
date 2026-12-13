@@ -126,7 +126,8 @@ pub(crate) fn top_level_comment_page(
             let has_cursor = items
                 .iter()
                 .any(|item| item.get("continuationItemRenderer").is_some());
-            if has_thread || section || (anonymous_body && has_cursor) {
+            let unowned_cursor = target.is_none() && !has_thread && has_cursor;
+            if has_thread || section || unowned_cursor {
                 let mixed_header = !has_thread
                     && has_cursor
                     && items
@@ -134,11 +135,11 @@ pub(crate) fn top_level_comment_page(
                         .any(|item| item.get("commentsHeaderRenderer").is_some());
                 // A targetless split has no section identifier of its own. Only
                 // a cursor-only BODY can accompany a legacy anonymous root body.
-                let anonymous_mixed = anonymous_body
-                    && !has_thread
-                    && items
-                        .iter()
-                        .any(|item| item.get("continuationItemRenderer").is_none());
+                let ambiguous_split = unowned_cursor
+                    && (!anonymous_body
+                        || items
+                            .iter()
+                            .any(|item| item.get("continuationItemRenderer").is_none()));
                 let tokens = items
                     .iter()
                     .filter_map(|item| item.get("continuationItemRenderer"))
@@ -147,11 +148,11 @@ pub(crate) fn top_level_comment_page(
                             .filter(|token| Some(token.as_str()) != requested)
                     })
                     .collect::<Option<Vec<_>>>();
-                let Some(tokens) = tokens.filter(|_| !mixed_header && !anonymous_mixed) else {
+                let Some(tokens) = tokens.filter(|_| !mixed_header && !ambiguous_split) else {
                     if has_thread || section {
                         return None;
                     }
-                    if anonymous_body {
+                    if unowned_cursor {
                         anonymous_cursors.push(None);
                     }
                     continue;
@@ -589,6 +590,12 @@ mod tests {
             }}
         ]});
         assert!(top_level_comment_page(&response, None).is_none());
+        let mut slotless = response;
+        slotless["onResponseReceivedActions"][1]["appendContinuationItemsAction"]
+            .as_object_mut()
+            .unwrap()
+            .remove("slot");
+        assert!(top_level_comment_page(&slotless, None).is_none());
     }
 
     #[test]

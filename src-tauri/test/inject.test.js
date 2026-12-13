@@ -39,13 +39,13 @@ test('everything else is left alone', () => {
 });
 
 // A page just detailed enough for install(): records listeners and IPC calls.
-function fakePage(config) {
+function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
   const calls = [];
   const docListeners = {};
   const winListeners = {};
   const sandbox = {
     __TAURI_INTERNALS__: { invoke: (cmd, args) => { calls.push([cmd, args]); return Promise.resolve(); } },
-    location: { href: 'https://www.youtube.com/' },
+    location: { href: url },
     scrollY: 0,
     setInterval: () => 0,
     setTimeout: () => 0,
@@ -55,7 +55,7 @@ function fakePage(config) {
     Math,
   };
   sandbox.document = {
-    title: 'YouTube',
+    title,
     documentElement: {},
     getElementsByTagName: () => [],
     addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f); },
@@ -123,144 +123,49 @@ test('page state reports the url, title and scroll position; bursts are throttle
   assert.strictEqual(states().length, 3);
 });
 
-test('SPA titles wait for navigation finish even when the previous page title changed', () => {
+test('SPA reports URL and scroll without adopting a late DOM title', () => {
   const page = fakePage();
-  const emit = (event, arg) => page.winListeners[event].forEach(f => f(arg));
-  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1];
   emit('load');
-  assert.equal(title(), 'YouTube');
-  page.sandbox.document.title = 'Unreported previous title';
-  emit('yt-navigate-start', { detail: { url: '/feed/subscriptions' } });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
-  emit('scroll');
-  assert.equal(title(), '');
-  emit('yt-navigate-start', { detail: { url: '/feed/history' } });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
-  page.sandbox.document.title = 'Subscriptions';
-  emit('yt-navigate-finish', { detail: { url: '/feed/subscriptions' } });
-  assert.equal(title(), '');
-  emit('yt-navigate-finish', { detail: { url: '/feed/history' } });
-  assert.equal(title(), '', 'a title written by the earlier visit is not owned by History');
-  emit('load');
-  assert.equal(title(), '', 'load must not rebind the title within the same document');
-});
-
-test('an earlier visit cannot publish a title for a repeated pending destination', () => {
-  const page = fakePage();
-  const start = url => page.winListeners['yt-navigate-start'].forEach(f => f({ detail: { url } }));
-  const finish = url => page.winListeners['yt-navigate-finish'].forEach(f => f({ detail: { url } }));
-  start('/feed/history');
-  start('/feed/subscriptions');
-  start('/feed/history');
-  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
-  page.sandbox.document.title = 'Subscriptions';
-  finish('/feed/history');
-  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
-});
-
-test('a completion cannot label a destination after an unresolved overlapping start', () => {
-  const page = fakePage();
-  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
-  emit('yt-navigate-start', {});
-  emit('yt-navigate-start', { url: '/feed/history' });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
-  emit('yt-navigate-finish', { url: '/feed/history' });
-  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
-});
-
-test('a repeated named finish does not retire an unidentified visit', () => {
-  const page = fakePage();
-  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
-  emit('yt-navigate-start', {});
-  emit('yt-navigate-start', { url: '/feed/subscriptions' });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
-  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
-  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
-  emit('yt-navigate-start', { url: '/feed/history' });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
-  page.sandbox.document.title = 'Unidentified earlier title';
-  emit('yt-navigate-finish', { url: '/feed/history' });
-  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
-});
-
-test('a delayed duplicate finish cannot rearm a revisited destination', () => {
-  const page = fakePage();
-  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
-  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
-  const visit = (url, name) => {
-    emit('yt-navigate-start', { url });
+  assert.equal(state().title, 'YouTube');
+  for (const url of ['/feed/history', '/feed/subscriptions']) {
+    const detail = { url, endpoint: {} };
+    emit('yt-navigate-start', detail);
     page.sandbox.location.href = 'https://www.youtube.com' + url;
-    page.sandbox.document.title = name;
-    emit('yt-navigate-finish', { url });
-  };
-  visit('/feed/history', 'History');
-  assert.equal(title(), 'History');
-  visit('/feed/subscriptions', 'Subscriptions');
-  const url = '/feed/history';
-  const endpoint = {};
-  emit('yt-navigate-start', { url, endpoint });
-  page.sandbox.location.href = 'https://www.youtube.com' + url;
-  page.sandbox.document.title = 'Late subscriptions title';
-  emit('yt-navigate-finish', { url });
-  assert.equal(title(), '');
-  page.sandbox.document.title = 'History';
-  emit('yt-navigate-finish', { url, endpoint });
-  assert.equal(title(), 'History');
+    emit('yt-navigate-finish', detail);
+  }
+  page.sandbox.document.title = 'Late History title';
+  page.sandbox.scrollY = 87;
+  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
+  assert.equal(state().title, '');
+  assert.equal(state().url, 'https://www.youtube.com/feed/subscriptions');
+  assert.equal(state().scroll_y, 87);
 });
 
-test('a later isolated SPA visit can report after an anonymous visit drains', () => {
+test('returning to the initial URL in the SPA cannot restore DOM title trust', () => {
   const page = fakePage();
   const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
-  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
-  const endpoint = {};
-  emit('yt-navigate-start', { endpoint });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
-  page.sandbox.document.title = 'Subscriptions';
-  emit('yt-navigate-finish', { url: '/feed/subscriptions', endpoint });
-  assert.equal(title(), '');
-  emit('yt-navigate-start', { url: '/feed/history' });
-  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
-  emit('yt-navigate-finish', { url: '/feed/history' });
-  assert.equal(title(), '', 'a matching finish can arrive before its title');
-  page.sandbox.document.title = 'History';
-  emit('yt-navigate-finish', {});
-  assert.equal(title(), 'History');
-});
-
-test('identified repeated visits drain independently without publishing an ambiguous title', () => {
-  const page = fakePage();
-  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
-  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
-  const url = '/feed/history';
-  const older = { url, endpoint: {} }, newer = { url, endpoint: {} };
-  emit('yt-navigate-start', older);
-  emit('yt-navigate-start', newer);
-  page.sandbox.location.href = 'https://www.youtube.com' + url;
-  page.sandbox.document.title = 'Ambiguous';
-  emit('yt-navigate-finish', older);
-  emit('yt-navigate-finish', older);
-  emit('yt-navigate-finish', newer);
-  assert.equal(title(), '');
-  const isolated = { url: '/feed/subscriptions' };
-  emit('yt-navigate-start', isolated);
-  page.sandbox.location.href = 'https://www.youtube.com' + isolated.url;
-  page.sandbox.document.title = 'Subscriptions';
-  emit('yt-navigate-finish', isolated);
-  assert.equal(title(), 'Subscriptions');
-});
-
-test('a retired anonymous visit reserves its revealed URL against delayed duplicates', () => {
-  const page = fakePage();
-  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
-  const url = '/feed/history';
-  const endpoint = {};
-  emit('yt-navigate-start', { endpoint });
-  page.sandbox.location.href = 'https://www.youtube.com' + url;
-  emit('yt-navigate-finish', { url, endpoint });
-  emit('yt-navigate-start', { url });
+  emit('load');
+  emit('yt-navigate-start', {});
+  emit('yt-navigate-finish', { url: '/' });
   page.sandbox.document.title = 'Unrelated title';
-  emit('yt-navigate-finish', { url });
+  emit('load');
   assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
+test('a fresh document resynchronizes its title after uncorrelated SPA events', () => {
+  const page = fakePage();
+  const url = 'https://www.youtube.com/feed/subscriptions';
+  page.winListeners['yt-navigate-start'].forEach(f => f({ detail: { endpoint: {} } }));
+  page.sandbox.location.href = url;
+  page.winListeners['yt-navigate-finish'].forEach(f => f({ detail: { url } }));
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+  const reloaded = fakePage(undefined, url, 'Subscriptions - YouTube');
+  reloaded.winListeners.load.forEach(f => f());
+  const state = reloaded.calls.filter(c => c[0] === 'page_state').at(-1)[1];
+  assert.equal(state.url, url);
+  assert.equal(state.title, 'Subscriptions - YouTube');
 });
 
 test('the script never throws into the page when IPC is missing', () => {

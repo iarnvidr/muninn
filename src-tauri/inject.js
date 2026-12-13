@@ -165,20 +165,21 @@
 
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
-    var titleReadyUrl = w.location.href, pendingTitleUrl = null;
-    var unfinishedTitleUrls = new Map();
-    var lastStartEvent = null, unresolvedTitleStarts = 0;
-    var anonymousEndpoints = new WeakSet();
-    var namedEndpoints = new WeakMap();
-    var firstUrlOnlyVisits = new Set();
-    var seenTitleUrls = new Set([w.location.href]);
-    var seenEndpoints = new WeakSet();
-    var pendingTitleEndpoint = null;
-    function navigationEndpoint(e) {
-      var endpoint = e && e.detail && e.detail.endpoint;
-      return endpoint && typeof endpoint === 'object' ? endpoint : null;
+    // DOM titles are document-owned, not visit-owned. YouTube SPA finish
+    // events do not carry the title, and delayed writes can come from an
+    // earlier visit. A real document load is the title resynchronization.
+    var documentUrl = w.location.href, documentTitle = '';
+    var documentTitleValid = true, lastStartEvent = null;
+    function invalidateDocumentTitle() {
+      documentTitleValid = false;
+      documentTitle = '';
     }
-    var priorTitle = null, overlappingTitleStart = false;
+    function reportDocumentLoad() {
+      if (documentTitleValid && w.location.href === documentUrl) {
+        documentTitle = w.document.title || '';
+      }
+      report(true);
+    }
     function navigationUrl(e) {
       var detail = e && e.detail;
       var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
@@ -190,29 +191,10 @@
       lastStartEvent = e;
       var url = navigationUrl(e);
       var id = url ? videoIdFromHref(url, w.location.href) : null;
+      invalidateDocumentTitle();
       if (id) {
         openVideo(id, false);
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-      } else {
-        overlappingTitleStart = unfinishedTitleUrls.size > 0 || unresolvedTitleStarts > 0;
-        var endpoint = navigationEndpoint(e);
-        var uniqueEndpoint = endpoint && !seenEndpoints.has(endpoint);
-        if (endpoint) seenEndpoints.add(endpoint);
-        pendingTitleEndpoint = uniqueEndpoint ? endpoint : null;
-        if (url) {
-          if (seenTitleUrls.has(url)) firstUrlOnlyVisits.delete(url);
-          else if (!uniqueEndpoint) firstUrlOnlyVisits.add(url);
-          seenTitleUrls.add(url);
-          var visits = unfinishedTitleUrls.get(url) || 0;
-          unfinishedTitleUrls.set(url, visits + 1);
-          if (uniqueEndpoint) namedEndpoints.set(endpoint, url);
-        } else {
-          unresolvedTitleStarts++;
-          if (uniqueEndpoint) anonymousEndpoints.add(endpoint);
-        }
-        priorTitle = w.document.title || '';
-        pendingTitleUrl = url;
-        titleReadyUrl = null;
       }
     }
     w.addEventListener('yt-navigate-start', onNavigateStart, true);
@@ -234,9 +216,8 @@
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
     function report(force) {
       var url = w.location.href;
-      var title = w.document.title || '';
-      if (titleReadyUrl !== url || title === priorTitle) title = '';
-      else priorTitle = null;
+      if (url !== documentUrl) invalidateDocumentTitle();
+      var title = documentTitle;
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
       var args = { url: url, title: title, scroll_y: scroll };
@@ -287,54 +268,18 @@
       report(false);
     }, 1200);
     w.addEventListener('scroll', soon, { passive: true });
-    w.addEventListener('yt-navigate-finish', function (e) {
-      var finishedUrl = navigationUrl(e);
-      var endpoint = navigationEndpoint(e);
-      // Endpoint identity takes priority over any coincident named visit.
-      if (anonymousEndpoints.delete(endpoint)) {
-        unresolvedTitleStarts--;
-        if (finishedUrl) {
-          seenTitleUrls.add(finishedUrl);
-          firstUrlOnlyVisits.delete(finishedUrl);
-        }
-        report(true);
-        return;
-      }
-      var namedUrl = namedEndpoints.get(endpoint);
-      var isLatest = endpoint && endpoint === pendingTitleEndpoint;
-      if (namedUrl) {
-        if (finishedUrl && finishedUrl !== namedUrl) {
-          report(true);
-          return;
-        }
-        namedEndpoints.delete(endpoint);
-      } else if ((endpoint && seenEndpoints.has(endpoint)) || !firstUrlOnlyVisits.delete(finishedUrl)) {
-        // A duplicate or uncorrelated finish cannot retire an identified or
-        // repeated visit. A new document starts with a fresh visit ledger.
-        report(true);
-        return;
-      }
-      if (endpoint) seenEndpoints.add(endpoint);
-      var retiredUrl = namedUrl || finishedUrl;
-      var visits = unfinishedTitleUrls.get(retiredUrl) || 0;
-      if (visits > 1) unfinishedTitleUrls.set(retiredUrl, visits - 1);
-      else if (visits === 1) unfinishedTitleUrls.delete(retiredUrl);
-      if (visits === 1 && (!namedUrl || isLatest) && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
-        titleReadyUrl = finishedUrl;
-        pendingTitleUrl = null;
-      }
+    w.addEventListener('yt-navigate-finish', function () {
       report(true);
     }, true);
-    w.addEventListener('popstate', soon);
-    w.addEventListener('load', function () {
-      report(true);
+    w.addEventListener('popstate', function () {
+      invalidateDocumentTitle();
+      soon();
     });
-    w.document.addEventListener('DOMContentLoaded', function () {
-      report(true);
-    });
+    w.addEventListener('load', reportDocumentLoad);
+    w.document.addEventListener('DOMContentLoaded', reportDocumentLoad);
     w.document.addEventListener('visibilitychange', soon);
     setInterval(soon, 4000);
-    // Title changes after SPA navigation.
+    // Page mutations can change account or channel state.
     try {
       new w.MutationObserver(soon).observe(w.document.documentElement, { childList: true, subtree: false });
     } catch (e) {
