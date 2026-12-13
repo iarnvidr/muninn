@@ -83,6 +83,7 @@ pub(crate) fn top_level_comment_page(
 ) -> Option<TopLevelCommentPage> {
     let mut verified = false;
     let mut reload = false;
+    let mut empty_reload = false;
     let mut roots = Vec::new();
     let mut headers = Vec::new();
     let mut cursors = Vec::new();
@@ -114,13 +115,17 @@ pub(crate) fn top_level_comment_page(
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
                 continue;
             }
+            let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
             let before = roots.len();
-            roots.extend(items.iter().filter(|item| is_comment_root(item, section)));
+            roots.extend(
+                items
+                    .iter()
+                    .filter(|item| is_comment_root(item, section || anonymous_body)),
+            );
             let has_thread = roots.len() != before;
             let has_cursor = items
                 .iter()
                 .any(|item| item.get("continuationItemRenderer").is_some());
-            let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
             if has_thread || section || (anonymous_body && has_cursor) {
                 let mixed_header = !has_thread
                     && has_cursor
@@ -146,7 +151,8 @@ pub(crate) fn top_level_comment_page(
                 };
                 if has_thread || (section && (items.is_empty() || !tokens.is_empty())) {
                     verified = true;
-                    reload |= replaces && (has_thread || items.is_empty());
+                    reload |= replaces && has_thread;
+                    empty_reload |= replaces && section && items.is_empty();
                     has_anonymous_body |= has_thread && anonymous_body;
                     cursors.extend(tokens);
                 } else if anonymous_body {
@@ -165,6 +171,7 @@ pub(crate) fn top_level_comment_page(
     if cursors.iter().any(|token| Some(token) != next.as_ref()) {
         return None;
     }
+    reload |= empty_reload && roots.is_empty() && next.is_none();
     let comments = extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"])?;
     Some(TopLevelCommentPage {
         comments,
@@ -322,26 +329,23 @@ impl Core {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
                 cap.video_id = Some(id.to_string());
                 self.store_video_meta(json, Some(id), cap)?;
-                let response_continuation = continuation_actions(json).any(|action| {
-                    action.get("reloadContinuationItemsCommand").is_some()
-                        || action.get("appendContinuationItemsAction").is_some()
-                });
-                let initial_watch = json["contents"]["twoColumnWatchNextResults"].is_object()
-                    || json["contents"]["singleColumnWatchNextResults"].is_object();
-                let (found, refresh) = if continuation || response_continuation || !initial_watch {
-                    let Some(page) = top_level_comment_page(json, None) else {
+                let (found, refresh, verified_empty) =
+                    if let Some(page) = top_level_comment_page(json, None) {
+                        let empty = page.reload
+                            && page.next.is_none()
+                            && page.comments.comments.is_empty();
+                        (page.comments, page.reload, empty)
+                    } else if !continuation {
+                        let Some(comments) = initial_watch_comments(json) else {
+                            return Ok(());
+                        };
+                        (comments, true, false)
+                    } else {
                         return Ok(());
                     };
-                    (page.comments, page.reload)
-                } else {
-                    let Some(comments) = initial_watch_comments(json) else {
-                        return Ok(());
-                    };
-                    (comments, true)
-                };
-                if !found.comments.is_empty() {
+                if verified_empty || !found.comments.is_empty() {
                     let result = self
-                        .ingest_comment_page(
+                        .ingest_comment_session_page(
                             CommentsIngest {
                                 video_id: id.into(),
                                 captured_at: Some(now),
@@ -349,6 +353,9 @@ impl Core {
                                 comments: found.comments,
                             },
                             refresh,
+                            None,
+                            None,
+                            verified_empty,
                         )
                         .map_err(|e| e.to_string())?;
                     cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
@@ -549,6 +556,22 @@ mod tests {
             ]
         }}]});
         assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn empty_reload_does_not_promote_a_separate_append() {
+        let reload = json!({"reloadContinuationItemsCommand": {
+            "targetId": "comments-section", "continuationItems": []
+        }});
+        let append = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [{"commentThreadRenderer": {
+                "comment": {"commentRenderer": {"contentText": {"simpleText": "Later"}}}
+            }}]
+        }});
+        let response = json!({"onResponseReceivedActions": [reload, append]});
+        let page = top_level_comment_page(&response, None).unwrap();
+        assert!(!page.reload);
+        assert_eq!(page.comments.comments[0].text, "Later");
     }
 
     #[test]

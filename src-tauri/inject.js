@@ -286,6 +286,13 @@
     w.addEventListener('yt-navigate-finish', function (e) {
       var finishedUrl = navigationUrl(e);
       var endpoint = navigationEndpoint(e);
+      // Endpoint identity takes priority over any coincident named visit.
+      if (anonymousEndpoints.delete(endpoint)) {
+        unresolvedTitleStarts--;
+        if (finishedUrl) seenTitleUrls.add(finishedUrl);
+        report(true);
+        return;
+      }
       if (finishedUrl === pendingTitleUrl && repeatTitleUrl && (!endpoint || endpoint !== pendingTitleEndpoint)) {
         report(true);
         return;
@@ -293,12 +300,6 @@
       var visits = unfinishedTitleUrls.get(finishedUrl) || 0;
       if (visits > 1) unfinishedTitleUrls.set(finishedUrl, visits - 1);
       else if (visits === 1) unfinishedTitleUrls.delete(finishedUrl);
-      // Never match an anonymous start with a URL alone. If both events
-      // carry the very same endpoint object, retire it without publishing.
-      if (!visits && anonymousEndpoints.delete(endpoint)) {
-        unresolvedTitleStarts--;
-        if (finishedUrl) seenTitleUrls.add(finishedUrl);
-      }
       if (visits === 1 && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
