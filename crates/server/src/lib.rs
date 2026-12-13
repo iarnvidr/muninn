@@ -893,16 +893,19 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
     };
     let cached = read()?;
     if titled(&cached) || core.is_offline() || id.starts_with("tt_") {
-        return Ok(Json(json!({"meta": cached})));
+        return Ok(Json(json!({"meta": cached, "retryable": core.is_offline()})));
     }
     if !core.start_title_backfill(&id) {
-        return Err(Error::other("metadata workers are busy").into());
+        return Ok(Json(json!({"meta": cached, "retryable": true})));
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while core.title_backfill_running(&id) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(Json(json!({"meta": read()?})))
+    Ok(Json(json!({
+        "meta": read()?,
+        "retryable": core.is_offline() || core.title_backfill_running(&id),
+    })))
 }
 
 async fn get_rules(State(core): S) -> Json<Value> {
@@ -1661,6 +1664,22 @@ mod tests {
         assert!(logs.contains("ui.error"));
         assert!(!logs.contains("sig=private"));
         assert!(!logs.contains(&h.core.token()));
+    }
+
+    #[tokio::test]
+    async fn sidebar_metadata_is_local_and_offline_safe() {
+        let h = harness();
+        let mut settings = h.core.video.settings();
+        settings.offline_mode = true;
+        h.core.apply_settings(&settings).unwrap();
+        let (status, body) = h.json("POST", "/api/video/aaaaaaaaaaa/metadata", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"meta": null, "retryable": true}));
+        assert!(!h.core.title_backfill_running("aaaaaaaaaaa"));
+        assert_eq!(
+            h.json("POST", "/api/video/invalid/metadata", "").await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

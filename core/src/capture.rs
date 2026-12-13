@@ -3,10 +3,10 @@
 //! store them in the content cache. Never fails the page: every problem is
 //! reported in the returned [`Capture`] and the caller just logs it.
 
+#[cfg(test)]
 use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::extract::{self, Kind};
-use crate::merge::merge_video_meta;
 use crate::model::*;
 use crate::util::valid_video_id;
 use serde::Serialize;
@@ -239,16 +239,8 @@ impl Core {
         if !valid_video_id(&meta.video_id) || meta.title.is_empty() && meta.related.is_empty() {
             return Ok(());
         }
-        let now = self.now();
-        let old: Option<VideoIngest> = self
-            .content
-            .get_json(KIND_META, &meta.video_id, now)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok());
-        let merged = merge_video_meta(&meta, old.as_ref());
-        cap.video_id = Some(merged.video_id.clone());
-        self.ingest_video(merged).map_err(|e| e.to_string())?;
+        cap.video_id = Some(meta.video_id.clone());
+        self.ingest_video(meta).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -261,26 +253,13 @@ impl Core {
         total: Option<u64>,
         now: i64,
     ) -> crate::error::Result<usize> {
-        let old: Option<CommentsIngest> = self
-            .content
-            .get_json(KIND_COMMENTS, video_id, now)?
-            .and_then(|v| serde_json::from_value(v).ok());
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut all: Vec<Comment> = Vec::new();
-        let old_total = old.as_ref().and_then(|o| o.total);
-        for c in old.into_iter().flat_map(|o| o.comments).chain(fresh) {
-            if seen.insert(extract::comment_key(&c)) {
-                all.push(c);
-            }
-        }
-        let stored = all.len().min(crate::ingest::MAX_COMMENTS);
-        self.ingest_comments(CommentsIngest {
+        let result = self.ingest_comments(CommentsIngest {
             video_id: video_id.into(),
             captured_at: Some(now),
-            total: total.or(old_total),
-            comments: all,
+            total,
+            comments: fresh,
         })?;
-        Ok(stored)
+        Ok(result["stored"].as_u64().unwrap_or_default() as usize)
     }
 
     fn record_capture(&self, cap: &Capture) {

@@ -410,10 +410,10 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
+        let retained_comments = self.content.has(crate::content::KIND_COMMENTS, video_id, now);
         let have_comments = self
             .content
-            .has(crate::content::KIND_COMMENTS, video_id, now)
-            || self.has_more_comments(video_id);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return;
         }
@@ -421,7 +421,7 @@ impl Core {
             let mut f = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner());
             match f.get(video_id) {
                 Some(state) if state.is_empty() => return, // running
-                Some(state) if state == "ok" && have_meta => return, // already tried for comments
+                Some(state) if state == "ok" && have_meta && !retained_comments => return,
                 _ => {}
             }
             f.insert(video_id.to_string(), String::new());
@@ -465,7 +465,7 @@ impl Core {
             self.web_meta_fetches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(video_id),
+                .get(&format!("title:{video_id}")),
             Some(MetaFetch::Running)
         )
     }
@@ -481,12 +481,13 @@ impl Core {
         let have_meta = self.content.has(KIND_META, video_id, now);
         let have_comments = self
             .content
-            .has(crate::content::KIND_COMMENTS, video_id, now)
-            || self.has_more_comments(video_id);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return true;
         }
-        self.start_bounded_metadata(video_id, have_meta, false)
+        let already_tried_without_comments =
+            have_meta && !self.content.has(crate::content::KIND_COMMENTS, video_id, now);
+        self.start_bounded_metadata(video_id, already_tried_without_comments, false)
     }
 
     fn start_bounded_metadata(
@@ -495,12 +496,17 @@ impl Core {
         have_meta: bool,
         title_only: bool,
     ) -> bool {
+        let key = if title_only {
+            format!("title:{video_id}")
+        } else {
+            video_id.to_owned()
+        };
         {
             let mut fetches = self
                 .web_meta_fetches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match reserve_meta(&mut fetches, video_id, have_meta) {
+            match reserve_meta(&mut fetches, &key, have_meta) {
                 Some(true) => (),
                 Some(false) => return true,
                 None => return false,
@@ -508,18 +514,19 @@ impl Core {
         }
         let core = self.clone();
         let id = video_id.to_string();
+        let slot_id = key.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("muninn-meta-{id}"))
             .spawn(move || {
                 let mut slot = MetaReservation {
                     core: &core,
-                    id,
+                    id: slot_id,
                     error: Some(META_WORKER_FAILED.into()),
                 };
                 let result = if title_only {
-                    core.fetch_watch_metadata(&slot.id)
+                    core.fetch_watch_metadata(&id)
                 } else {
-                    core.fetch_watch(&slot.id)
+                    core.fetch_watch(&id)
                 };
                 slot.error = result.err().map(|e| e.to_string());
             });
@@ -527,7 +534,7 @@ impl Core {
             self.web_meta_fetches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(video_id.into(), MetaFetch::Busy { at: Instant::now() });
+                .insert(key, MetaFetch::Busy { at: Instant::now() });
             return false;
         }
         true

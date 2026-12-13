@@ -70,3 +70,22 @@ test('restored titleless tabs hydrate locally offline, then backfill once per mi
   assert.deepEqual(remoteCalls, rows.slice(4).map(row => row.video_id));
   assert.equal(L.tabTitle(rows[11], backfill.title('11')), 'Title not loaded yet');
 });
+
+
+test('backfill uses one bounded retry if metadata workers are busy', async () => {
+  const row = {face: 'watch', video_id: 'abcdefghijk'};
+  let requests = 0, delays = 0;
+  const backfill = L.tabTitleBackfill({
+    online: () => true,
+    changed() {},
+    local: async () => ({}),
+    remote: async () => { requests++; return {retryable: true}; },
+    delay: async () => { delays++; },
+  });
+  backfill.hydrate([row]);
+  await new Promise(resolve => setImmediate(resolve));
+  backfill.hydrate([row]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 2);
+  assert.equal(delays, 1);
+});

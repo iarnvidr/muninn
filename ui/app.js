@@ -259,7 +259,7 @@
   function activeTab() { return M.tabs.list.find((t) => t.id === M.tabs.active) || null; }
   M.activeTab = activeTab;
 
-  let tabPollTimer = null, tabPolling = false, lastHandoffRev = 0, lastMediaFingerprint = '';
+  let tabPollTimer = null, tabPolling = false, lastHandoffRev = 0, lastMediaFingerprint = '', lastTitleFingerprint = '';
   async function pollTabs() {
     if (tabPolling) return;
     tabPolling = true;
@@ -267,6 +267,7 @@
     try {
       const s = await invoke('tabs_state');
       const mediaFingerprint = s ? L.tabMediaFingerprint(s.tabs) : '';
+      const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title]));
       if (s && s.rev !== M.tabs.rev) {
         if ((s.handoff_rev || 0) > lastHandoffRev) {
           lastHandoffRev = s.handoff_rev;
@@ -277,14 +278,18 @@
         M.tabs.active = s.active == null ? null : s.active;
         M.tabs.warm = s.warm_tabs || M.tabs.warm;
         M.tabs.list = s.tabs || [];
+        lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
         render();
-      } else if (s && mediaFingerprint !== lastMediaFingerprint) {
+      } else if (s && (mediaFingerprint !== lastMediaFingerprint || titleFingerprint !== lastTitleFingerprint)) {
         // Download progress and eviction do NOT change the browser-tab revision.
         // Refresh just the tab badges, without resetting the active player.
+        lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
         M.tabs.list = s.tabs || [];
         renderTabs();
+      } else if (s) {
+        tabTitles.hydrate(M.tabs.list);
       }
     } catch (e) { /* the shell is starting or gone; keep trying */ }
     tabPolling = false;

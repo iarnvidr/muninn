@@ -99,11 +99,9 @@ impl Core {
             out.title = meta["title"].as_str().unwrap_or("").to_string();
             out.related = meta["related"].as_array().map_or(0, |r| r.len());
         }
-        if let Some(token) = token {
+        if let Some(token) = token.filter(|_| load_comments) {
             self.put_cont(video_id, &token, &client_version, &visitor)?;
-            if load_comments {
-                out.comments = self.load_more_comments(video_id)?;
-            }
+            out.comments = self.load_more_comments(video_id)?;
         }
         if out.title.is_empty() {
             return Err(Error::other(
@@ -398,6 +396,16 @@ mod tests {
             comments,
         });
         let (_d, core) = test_core(None, Some(fake.clone()));
+        let title = core.fetch_watch_metadata("aaaaaaaaaaa").unwrap();
+        assert_eq!(title.title, "A fine video");
+        assert!(!core.has_more_comments("aaaaaaaaaaa"));
+        assert!(!core.content.has(KIND_COMMENTS, "aaaaaaaaaaa", core.now()));
+        assert!(core
+            .video
+            .entries_for_video("aaaaaaaaaaa")
+            .unwrap()
+            .is_empty());
+
         let out = core.fetch_watch("aaaaaaaaaaa").unwrap();
         assert_eq!(out.title, "A fine video");
         assert_eq!(out.related, 1);
@@ -413,7 +421,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored["comments"][0]["author"], "Alice");
-        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+        assert_eq!(fake.calls.lock().unwrap().len(), 3);
     }
 
     #[test]

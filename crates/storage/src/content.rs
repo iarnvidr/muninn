@@ -1,11 +1,10 @@
 //! (b) The content cache: SQLite with zlib-compressed JSON and per-kind TTLs.
 //!
 //! Holds video metadata (with related videos), comments, search results,
-//! thumbnails, transcripts, feed snapshots and watch progress. Titles,
-//! descriptions and thumbnails live for weeks; the first comments for a day;
-//! search results for two hours; transcripts and progress forever; every feed
-//! snapshot is kept (pruned only by age/count) and the feed is reported stale
-//! after the refresh interval.
+//! thumbnails, transcripts, feed snapshots and watch progress. Video metadata
+//! (including thumbnail URLs) and comments remain readable after their freshness
+//! deadline. Search results and cached image bytes can expire; feed snapshots
+//! are pruned by age/count.
 
 use crate::bridge::{lookup_or_missing, page_interrupted};
 use crate::migrations::{open_db, open_memory, CONTENT_MIGRATIONS};
@@ -189,6 +188,56 @@ impl ContentCache {
         let raw = serde_json::to_vec(value)?;
         let data = compress(&raw);
         self.put_blob(kind, key, &data, true, ttl, now, raw.len() as i64)
+    }
+
+    /// Atomically updates a durable JSON record without losing concurrent partial writes.
+    pub fn update_json(
+        &self,
+        kind: &str,
+        key: &str,
+        ttl: Option<i64>,
+        now: i64,
+        update: impl FnOnce(Option<Value>) -> Value,
+    ) -> Result<Value> {
+        let conn = self.lock();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let old: Option<(Vec<u8>, bool)> = tx
+            .query_row(
+                "SELECT data, compressed FROM content WHERE kind = ?1 AND key = ?2",
+                params![kind, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let old = match old {
+            Some((data, compressed)) => {
+                let raw = if compressed { decompress(&data)? } else { data };
+                Some(serde_json::from_slice(&raw)?)
+            }
+            None => None,
+        };
+        let value = update(old);
+        let data = compress(&serde_json::to_vec(&value)?);
+        tx.execute(
+            "INSERT INTO content (kind, key, data, compressed, fetched_at, expires_at, size)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+             ON CONFLICT(kind, key) DO UPDATE SET data = excluded.data, compressed = 1,
+               fetched_at = excluded.fetched_at, expires_at = excluded.expires_at, size = excluded.size",
+            params![kind, key, data, now, ttl.map(|t| now + t), data.len() as i64],
+        )?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn is_fresh(&self, kind: &str, key: &str, now: i64) -> bool {
+        self.lock()
+            .query_row(
+                "SELECT 1 FROM content WHERE kind = ?1 AND key = ?2
+                 AND (expires_at IS NULL OR expires_at > ?3)",
+                params![kind, key, now],
+                |_| Ok(()),
+            )
+            .is_ok()
     }
 
     pub fn put_raw(
@@ -922,6 +971,7 @@ mod tests {
             .get_json(KIND_TRANSCRIPT, "vid", t0 + 3650 * DAY_MS)
             .unwrap()
             .is_some());
+        assert!(!c.is_fresh(KIND_COMMENTS, "vid", t0 + 24 * HOUR_MS));
         // Purge removes exactly the expired rows.
         let removed = c.purge_expired(t0 + 25 * HOUR_MS).unwrap();
         assert_eq!(removed, 1);

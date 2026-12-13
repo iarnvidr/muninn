@@ -84,7 +84,7 @@
   }
 
   // One queue per sidebar, shared by startup and all subsequent renders.
-  function tabTitleBackfill({local, remote, online, changed}, limit = 3) {
+  function tabTitleBackfill({local, remote, online, changed, delay = ms => new Promise(resolve => setTimeout(resolve, ms))}, limit = 3) {
     const titles = new Map(), pending = new Set(), localMisses = new Set(), attempted = new Set();
     const queue = [];
     let running = 0;
@@ -99,8 +99,19 @@
           if (!title) {
             localMisses.add(id);
             if (online()) {
-              attempted.add(id);
-              try { title = titleOf(await remote(id)); } catch (_) { /* no render-driven retries */ }
+              let result;
+              for (let attempt = 0; attempt < 2 && online(); attempt++) {
+                attempted.add(id);
+                try { result = await remote(id); }
+                catch (e) { result = {retryable: e?.status === 0}; }
+                title = titleOf(result);
+                if (title || !result?.retryable) break;
+                if (!online()) { attempted.delete(id); break; }
+                if (attempt === 0) {
+                  await delay(750);
+                  if (!online()) attempted.delete(id);
+                }
+              }
             }
           }
           if (title) { titles.set(id, title); changed(); }

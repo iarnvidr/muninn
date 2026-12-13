@@ -219,28 +219,28 @@ impl Core {
         }
         let now = self.now();
         let settings = self.video.settings();
-        let old = self
-            .content
-            .get_json(KIND_META, &req.video_id, now)?
-            .and_then(|v| serde_json::from_value(v).ok());
         let mut req = req;
         req.title = req.title.trim().to_owned();
         req.related = clean_items(&req.related);
-        let req = crate::merge::merge_video_meta(&req, old.as_ref());
-        let related = clean_items(&req.related);
-        let meta = json!({
-            "video_id": req.video_id, "title": req.title, "channel": req.channel, "channel_id": req.channel_id,
-            "duration_seconds": req.duration_seconds, "description": req.description.as_deref().map(|d| d.chars().take(5000).collect::<String>()),
-            "thumbnail": req.thumbnail, "view_count": req.view_count, "published_text": req.published_text,
-            "is_live": req.is_live, "related": related, "captured_at": req.captured_at.unwrap_or(now),
-        });
-        self.content.put_json(
+        let key = req.video_id.clone();
+        let meta = self.content.update_json(
             KIND_META,
-            &req.video_id,
-            &meta,
+            &key,
             ttl_ms(KIND_META, &settings),
             now,
+            |old| {
+                let old = old.and_then(|v| serde_json::from_value(v).ok());
+                let req = crate::merge::merge_video_meta(&req, old.as_ref());
+                json!({
+                    "video_id": req.video_id, "title": req.title, "channel": req.channel, "channel_id": req.channel_id,
+                    "duration_seconds": req.duration_seconds, "description": req.description.as_deref().map(|d| d.chars().take(5000).collect::<String>()),
+                    "thumbnail": req.thumbnail, "view_count": req.view_count, "published_text": req.published_text,
+                    "is_live": req.is_live, "related": req.related, "captured_at": req.captured_at.unwrap_or(now),
+                })
+            },
         )?;
+        let req: VideoIngest = serde_json::from_value(meta)?;
+        let related = clean_items(&req.related);
         self.remember_item(
             &Item {
                 video_id: req.video_id.clone(),
@@ -278,21 +278,32 @@ impl Core {
             return Err(Error::bad("invalid video_id"));
         }
         let now = self.now();
-        let mut comments = req.comments;
-        comments.truncate(MAX_COMMENTS);
-        for c in &mut comments {
-            c.text.truncate(c.text.floor_char_boundary(4000));
-            c.author.truncate(c.author.floor_char_boundary(200));
-        }
-        let value = json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total, "comments": comments});
-        self.content.put_json(
+        let value = self.content.update_json(
             KIND_COMMENTS,
             &req.video_id,
-            &value,
             ttl_ms(KIND_COMMENTS, &self.video.settings()),
             now,
+            |old| {
+                let old: CommentsIngest = old
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut seen = std::collections::HashSet::new();
+                let comments: Vec<_> = old
+                    .comments
+                    .into_iter()
+                    .chain(req.comments)
+                    .map(|mut c| {
+                        c.text.truncate(c.text.floor_char_boundary(4000));
+                        c.author.truncate(c.author.floor_char_boundary(200));
+                        c
+                    })
+                    .filter(|c| seen.insert(crate::extract::comment_key(c)))
+                    .take(MAX_COMMENTS)
+                    .collect();
+                json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments})
+            },
         )?;
-        Ok(json!({"ok": true, "stored": comments.len()}))
+        Ok(json!({"ok": true, "stored": value["comments"].as_array().map_or(0, Vec::len)}))
     }
 
     pub fn ingest_tab(&self, mut req: TabIngest) -> Result<Value> {
@@ -1190,6 +1201,9 @@ mod tests {
         use crate::engine::{Core, CoreConfig};
 
         let (dir, core) = test_core(None, None);
+        let mut settings = core.video.settings();
+        settings.auto_prefetch = false;
+        core.apply_settings(&settings).unwrap();
         let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
         let mut expected = Vec::new();
         for (i, id) in ids.iter().enumerate() {
@@ -1209,6 +1223,11 @@ mod tests {
                     text: "Saved comment".into(),
                     ..Comment::default()
                 }],
+                ..CommentsIngest::default()
+            })
+            .unwrap();
+            core.ingest_comments(CommentsIngest {
+                video_id: (*id).into(),
                 ..CommentsIngest::default()
             })
             .unwrap();

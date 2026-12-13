@@ -295,8 +295,9 @@ impl Shell {
                                 .ok()
                                 .flatten()
                         })
-                        .and_then(|m| m["title"].as_str().map(str::to_string))
-                        .unwrap_or_default(),
+                        .and_then(|m| m["title"].as_str().map(|title| title.trim().to_owned()))
+                        .filter(|title| !title.is_empty())
+                        .unwrap_or_else(|| t.title.trim().to_owned()),
                     Face::Yt if t.title.is_empty() => "YouTube".into(),
                     Face::Yt => t.title.clone(),
                 };
