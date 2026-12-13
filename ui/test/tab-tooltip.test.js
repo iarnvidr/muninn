@@ -29,3 +29,44 @@ test('tab tooltip keeps ordinary media states quiet and marks attention states o
   assert.equal(tooltip(sleeping, null, true), title + '\nBrowser view unloaded; page state cached');
   assert.equal(tooltip({face:'yt',state:'restoring'}, null), title + '\nWaking');
 });
+
+
+test('restored titleless tabs hydrate locally offline, then backfill once per miss with a shared cap', async () => {
+  const rows = Array.from({length: 12}, (_, id) => ({
+    face: 'watch', video_id: String(id), media_cache: {state: 'missing'},
+  }));
+  const localCalls = [], remoteCalls = [];
+  let online = false, running = 0, peak = 0;
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const backfill = L.tabTitleBackfill({
+    online: () => online,
+    changed: () => backfill.hydrate(rows),
+    local: async id => {
+      localCalls.push(id);
+      return Number(id) < 4 ? {meta: {title: `Saved ${id}`}} : {};
+    },
+    remote: async id => {
+      remoteCalls.push(id);
+      peak = Math.max(peak, ++running);
+      await turn();
+      running--;
+      return id === '11' ? {} : {meta: {title: `Fetched ${id}`}};
+    },
+  });
+  backfill.hydrate(rows);
+  await turn();
+  assert.equal(localCalls.length, 12);
+  assert.deepEqual(remoteCalls, []);
+  const row = rows[0];
+  const title = L.tabTitle(row, backfill.title(row.video_id));
+  assert.equal(title, 'Saved 0');
+  assert.equal(L.tabTooltip(title, row, L.tabMediaIndicator(row)), 'Saved 0\nMedia not downloaded yet.');
+  online = true;
+  for (let i = 0; i < 10; i++) {
+    backfill.hydrate([...rows, ...rows]);
+    await turn();
+  }
+  assert.equal(peak, 3);
+  assert.deepEqual(remoteCalls, rows.slice(4).map(row => row.video_id));
+  assert.equal(L.tabTitle(rows[11], backfill.title('11')), 'Title not loaded yet');
+});

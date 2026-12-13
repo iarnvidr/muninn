@@ -228,8 +228,9 @@ impl ContentCache {
             .lock()
             .query_row(
                 "SELECT data, compressed, fetched_at FROM content
-                 WHERE kind = ?1 AND key = ?2 AND (expires_at IS NULL OR expires_at > ?3)",
-                params![kind, key, now],
+                 WHERE kind = ?1 AND key = ?2
+                   AND (kind IN (?4, ?5) OR expires_at IS NULL OR expires_at > ?3)",
+                params![kind, key, now, KIND_META, KIND_COMMENTS],
                 |r| {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
@@ -315,12 +316,13 @@ impl ContentCache {
         self.get_blob(kind, key, now).ok().flatten().is_some()
     }
 
-    /// Deletes expired rows and old feed snapshots. Returns the rows removed.
+    /// Deletes expired cache rows and old feed snapshots, not saved video metadata. Returns the rows removed.
     pub fn purge_expired(&self, now: i64) -> Result<usize> {
         let conn = self.lock();
         let mut removed = conn.execute(
-            "DELETE FROM content WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            [now],
+            "DELETE FROM content WHERE expires_at IS NOT NULL AND expires_at <= ?1
+             AND kind NOT IN (?2, ?3)",
+            params![now, KIND_META, KIND_COMMENTS],
         )?;
         removed += conn.execute(
             "DELETE FROM feed_snapshots WHERE captured_at < ?1",
@@ -914,7 +916,7 @@ mod tests {
         assert!(c
             .get_json(KIND_COMMENTS, "vid", t0 + 24 * HOUR_MS)
             .unwrap()
-            .is_none());
+            .is_some());
         // Transcripts never expire.
         assert!(c
             .get_json(KIND_TRANSCRIPT, "vid", t0 + 3650 * DAY_MS)
@@ -922,7 +924,7 @@ mod tests {
             .is_some());
         // Purge removes exactly the expired rows.
         let removed = c.purge_expired(t0 + 25 * HOUR_MS).unwrap();
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 1);
         assert!(c
             .get_json(KIND_TRANSCRIPT, "vid", t0 + 25 * HOUR_MS)
             .unwrap()

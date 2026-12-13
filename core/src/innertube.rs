@@ -42,9 +42,18 @@ pub struct WatchFetch {
 }
 
 impl Core {
+    pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
+        self.require_online()?;
+        self.fetch_watch_inner(video_id, false)
+    }
+
     /// Fetches the watch page, stores metadata + related videos, remembers the comment
     /// continuation and loads the first page of comments.
     pub fn fetch_watch(&self, video_id: &str) -> Result<WatchFetch> {
+        self.fetch_watch_inner(video_id, true)
+    }
+
+    fn fetch_watch_inner(&self, video_id: &str, load_comments: bool) -> Result<WatchFetch> {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -92,7 +101,9 @@ impl Core {
         }
         if let Some(token) = token {
             self.put_cont(video_id, &token, &client_version, &visitor)?;
-            out.comments = self.load_more_comments(video_id)?;
+            if load_comments {
+                out.comments = self.load_more_comments(video_id)?;
+            }
         }
         if out.title.is_empty() {
             return Err(Error::other(

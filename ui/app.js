@@ -395,6 +395,13 @@
   }
 
 
+  const tabTitles = L.tabTitleBackfill({
+    local: id => api('GET', '/api/video/' + encodeURIComponent(id)),
+    remote: id => api('POST', '/api/video/' + encodeURIComponent(id) + '/metadata'),
+    online: () => M.settings?.offline_mode === false && !M.offline,
+    changed: renderTabs,
+  });
+
   function renderTabs() {
     const strip = $('#tabstrip');
     const keep = new Set();
@@ -420,7 +427,7 @@
       let t = tabEls.get(tab.id);
       if (!t) { t = buildTab(tab.id); tabEls.set(tab.id, t); }
       const active = tab.id === M.tabs.active;
-      const title = L.tabTitle(tab);
+      const title = L.tabTitle(tab, tabTitles.title(tab.video_id));
       setText(t.title, title);
       const sleeping = tab.face === 'yt' && tab.state === 'sleeping';
       const cls = 'tab' + (active ? ' active' : '') + (sleeping ? ' sleeping' : '') + (tab.face === 'watch' ? ' watch' : '') + ((tab.state === 'loading' || tab.state === 'restoring') ? ' busy' : '');
@@ -462,6 +469,7 @@
       tabEls.get(M.tabs.active)?.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
     requestAnimationFrame(updateActiveJump);
+    tabTitles.hydrate(list);
   }
 
   // Show where the active tab is if a long scrolling list no longer contains it.

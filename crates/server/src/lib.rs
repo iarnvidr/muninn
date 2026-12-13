@@ -304,6 +304,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/api/feeds/latest", get(feed_latest))
         .route("/api/feeds/{id}", get(feed))
         .route("/api/video/{id}", get(video))
+        .route("/api/video/{id}/metadata", post(video_metadata))
         .route("/api/rules", get(get_rules).put(put_rules))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/disk", get(disk))
@@ -872,6 +873,36 @@ fn bridge_feed(
 
 async fn video(State(core): S, Path(id): Path<String>) -> ApiResult {
     Ok(Json(core.video_detail(&id)?))
+}
+
+// Localhost only: intentionally absent from the web and desktop-bridge allowlists.
+async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
+    use std::time::Duration;
+
+    if !muninn_core::util::valid_video_id(&id) {
+        return Err(Error::bad("invalid video_id").into());
+    }
+    let read = || {
+        core.content
+            .get_json(muninn_core::content::KIND_META, &id, core.now())
+    };
+    let titled = |meta: &Option<Value>| {
+        meta.as_ref()
+            .and_then(|m| m["title"].as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let cached = read()?;
+    if titled(&cached) || core.is_offline() || id.starts_with("tt_") {
+        return Ok(Json(json!({"meta": cached})));
+    }
+    if !core.start_title_backfill(&id) {
+        return Err(Error::other("metadata workers are busy").into());
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while core.title_backfill_running(&id) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(Json(json!({"meta": read()?})))
 }
 
 async fn get_rules(State(core): S) -> Json<Value> {

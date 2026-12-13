@@ -296,7 +296,7 @@ impl Shell {
                                 .flatten()
                         })
                         .and_then(|m| m["title"].as_str().map(str::to_string))
-                        .unwrap_or_else(|| "Video".into()),
+                        .unwrap_or_default(),
                     Face::Yt if t.title.is_empty() => "YouTube".into(),
                     Face::Yt => t.title.clone(),
                 };

@@ -219,6 +219,14 @@ impl Core {
         }
         let now = self.now();
         let settings = self.video.settings();
+        let old = self
+            .content
+            .get_json(KIND_META, &req.video_id, now)?
+            .and_then(|v| serde_json::from_value(v).ok());
+        let mut req = req;
+        req.title = req.title.trim().to_owned();
+        req.related = clean_items(&req.related);
+        let req = crate::merge::merge_video_meta(&req, old.as_ref());
         let related = clean_items(&req.related);
         let meta = json!({
             "video_id": req.video_id, "title": req.title, "channel": req.channel, "channel_id": req.channel_id,
@@ -1148,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_are_capped_and_expire_after_a_day() {
+    fn comments_are_capped_and_retained_after_a_day() {
         let (_d, core) = test_core(None, None);
         core.set_now_for_tests(Some(1_000_000));
         let comments: Vec<Comment> = (0..900)
@@ -1174,7 +1182,90 @@ mod tests {
             .content
             .get_json(KIND_COMMENTS, "aaaaaaaaaaa", 1_000_000 + 24 * 3_600_000)
             .unwrap()
-            .is_none());
+            .is_some());
+    }
+
+    #[test]
+    fn hidden_tabs_keep_metadata_with_no_media_after_restart() {
+        use crate::engine::{Core, CoreConfig};
+
+        let (dir, core) = test_core(None, None);
+        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
+        let mut expected = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let video: VideoIngest = serde_json::from_value(json!({
+                "video_id": id, "title": format!("Title {i}"), "channel": "Channel",
+                "thumbnail": "https://i.ytimg.com/vi/aaaaaaaaaaa/default.jpg",
+                "duration_seconds": 120, "published_text": "2020-01-01",
+                "description": "Description",
+                "related": [{"video_id":"ddddddddddd", "title":"Related"}]
+            }))
+            .unwrap();
+            core.ingest_video(video).unwrap();
+            core.ingest_comments(CommentsIngest {
+                video_id: (*id).into(),
+                comments: vec![Comment {
+                    author: "Author".into(),
+                    text: "Saved comment".into(),
+                    ..Comment::default()
+                }],
+                ..CommentsIngest::default()
+            })
+            .unwrap();
+            let tab = |state: &str| TabIngest {
+                tab_id: (i + 1).to_string(),
+                url: format!("https://www.youtube.com/watch?v={id}"),
+                video_id: Some((*id).into()),
+                state: state.into(),
+                ..TabIngest::default()
+            };
+            core.ingest_tab(tab("open")).unwrap();
+            core.ingest_video(VideoIngest {
+                video_id: (*id).into(),
+                ..VideoIngest::default()
+            })
+            .unwrap();
+            let before = core.video_detail(id).unwrap();
+            assert_eq!(before["meta"]["title"], format!("Title {i}"));
+            assert_eq!(before["meta"]["channel"], "Channel");
+            assert_eq!(before["meta"]["duration_seconds"], 120);
+            assert_eq!(before["meta"]["published_text"], "2020-01-01");
+            assert_eq!(before["meta"]["description"], "Description");
+            assert_eq!(
+                before["meta"]["thumbnail"],
+                "https://i.ytimg.com/vi/aaaaaaaaaaa/default.jpg"
+            );
+            assert_eq!(before["meta"]["related"][0]["title"], "Related");
+            assert_eq!(before["comments"]["comments"][0]["text"], "Saved comment");
+            expected.push((before["meta"].clone(), before["comments"].clone()));
+            core.ingest_tab(tab("hidden")).unwrap();
+            let after = core.video_detail(id).unwrap();
+            assert_eq!(
+                after["meta"], before["meta"],
+                "unload must not delete metadata"
+            );
+            assert_eq!(after["comments"], before["comments"]);
+        }
+        let future = core.now() + 60 * crate::util::DAY_MS;
+        core.content.purge_expired(future).unwrap();
+        drop(core);
+
+        let restored = Core::open(CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            tool_dirs: Some(vec![]),
+            spawn_workers: false,
+            ..CoreConfig::default()
+        })
+        .unwrap();
+        restored.set_now_for_tests(Some(future));
+        let rows = restored.browsing.tabs().unwrap();
+        for (id, (meta, comments)) in ids.into_iter().zip(expected) {
+            assert!(rows.iter().any(|row| row.video_id.as_deref() == Some(id)));
+            assert!(restored.video.entries_for_video(id).unwrap().is_empty());
+            let detail = restored.video_detail(id).unwrap();
+            assert_eq!(detail["meta"], meta);
+            assert_eq!(detail["comments"], comments);
+        }
     }
 
     #[test]

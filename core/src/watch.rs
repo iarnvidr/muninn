@@ -452,7 +452,25 @@ impl Core {
         }
     }
 
-    /// Bounded metadata admission used only by the web adapter.
+    /// Desktop sidebar backfill uses the same worker limit as web metadata prep.
+    pub fn start_title_backfill(self: &Arc<Self>, video_id: &str) -> bool {
+        if self.is_offline() || !valid_video_id(video_id) || video_id.starts_with("tt_") {
+            return false;
+        }
+        self.start_bounded_metadata(video_id, false, true)
+    }
+
+    pub fn title_backfill_running(&self, video_id: &str) -> bool {
+        matches!(
+            self.web_meta_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(video_id),
+            Some(MetaFetch::Running)
+        )
+    }
+
+    /// Bounded metadata admission for web Watch preparation.
     /// False means no metadata worker is available; the caller can retry.
     fn ensure_meta_for_web(self: &Arc<Self>, video_id: &str) -> bool {
         // TikTok metadata arrives through the source capture adapter.
@@ -468,6 +486,15 @@ impl Core {
         if have_meta && have_comments {
             return true;
         }
+        self.start_bounded_metadata(video_id, have_meta, false)
+    }
+
+    fn start_bounded_metadata(
+        self: &Arc<Self>,
+        video_id: &str,
+        have_meta: bool,
+        title_only: bool,
+    ) -> bool {
         {
             let mut fetches = self
                 .web_meta_fetches
@@ -489,7 +516,12 @@ impl Core {
                     id,
                     error: Some(META_WORKER_FAILED.into()),
                 };
-                slot.error = core.fetch_watch(&slot.id).err().map(|e| e.to_string());
+                let result = if title_only {
+                    core.fetch_watch_metadata(&slot.id)
+                } else {
+                    core.fetch_watch(&slot.id)
+                };
+                slot.error = result.err().map(|e| e.to_string());
             });
         if spawned.is_err() {
             self.web_meta_fetches
