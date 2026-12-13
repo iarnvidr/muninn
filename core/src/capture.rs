@@ -62,6 +62,16 @@ fn is_watch_or_feed_html(url: &str) -> bool {
         && !u.path.starts_with("/embed")
 }
 
+// The initial comment section is itself requested with a continuation token.
+// A reload command replaces the visible section; append commands paginate it.
+fn is_comment_reload(value: &Value) -> bool {
+    ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
+        .into_iter()
+        .filter_map(|key| value[key].as_array())
+        .flatten()
+        .any(|command| command.get("reloadContinuationItemsCommand").is_some())
+}
+
 impl Core {
     /// Entry point for the proxy. Safe to call from any thread.
     pub fn capture(&self, input: CaptureInput<'_>) -> Capture {
@@ -190,7 +200,7 @@ impl Core {
                                 total: found.total,
                                 comments: found.comments,
                             },
-                            !continuation,
+                            !continuation || is_comment_reload(json),
                         )
                         .map_err(|e| e.to_string())?;
                     cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
@@ -328,6 +338,43 @@ mod tests {
         let snap = core.content.latest_snapshot("home").unwrap().unwrap();
         assert_eq!(snap.items.len(), 2);
         assert_eq!(core.recent_captures(5).len(), 1);
+    }
+
+    #[test]
+    fn captured_comment_reload_refreshes_a_full_cache_but_append_does_not() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: (0..crate::ingest::MAX_COMMENTS)
+                .map(|i| Comment {
+                    text: format!("Old {i}"),
+                    ..Comment::default()
+                })
+                .collect(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        for (command, first) in [
+            ("appendContinuationItemsAction", "Old 0"),
+            ("reloadContinuationItemsCommand", "Fresh"),
+        ] {
+            let response = json!({"onResponseReceivedEndpoints": [{(command): {
+                "continuationItems": [{"commentRenderer": {
+                    "commentId": "fresh", "contentText": {"simpleText": "Fresh"}
+                }}]
+            }}]});
+            let mut cap = Capture::default();
+            core.store_page_json(&response, Kind::Related, None, Some(id), "", true, &mut cap)
+                .unwrap();
+            assert_eq!(cap.comments, crate::ingest::MAX_COMMENTS);
+            let stored = core
+                .content
+                .get_json(KIND_COMMENTS, id, core.now())
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored["comments"][0]["text"], first);
+        }
     }
 
     #[test]

@@ -95,10 +95,10 @@ test('busy backfill retries from a cooldown, not from renders', async () => {
 test('automatic transport recovery does not reset the title retry budget', async () => {
   const row = {face: 'watch', video_id: 'abcdefghijk'};
   const tick = () => new Promise(resolve => setImmediate(resolve));
-  let requests = 0;
+  let requests = 0, online = true;
   const delays = [];
   const backfill = L.tabTitleBackfill({
-    online: () => true,
+    online: () => online,
     local: async () => ({}),
     remote: async () => { requests++; throw {status: 0}; },
     changed() {},
@@ -106,11 +106,18 @@ test('automatic transport recovery does not reset the title retry budget', async
   });
   backfill.hydrate([row]);
   await tick();
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     backfill.reconnect();
     delays.shift()();
     await tick();
   }
+  online = false;
+  delays.shift()();
+  await tick();
+  assert.equal(requests, 3);
+  online = true;
+  backfill.reconnect();
+  await tick();
   backfill.reconnect();
   backfill.hydrate([row]);
   await tick();

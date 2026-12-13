@@ -111,10 +111,10 @@
               title = titleOf(result);
               if (!title && result?.retryable) {
                 const attempts = retries.get(id) || 0;
+                if (!result.busy) retries.set(id, attempts + 1);
                 if (result.busy || attempts < 3) {
                   const step = result.busy ? (busyRetries.get(id) || 0) : attempts;
                   if (result.busy) busyRetries.set(id, Math.min(step + 1, 3));
-                  else retries.set(id, attempts + 1);
                   cooldowns.add(id);
                   void delay(10_000 * (2 ** step)).then(() => {
                     cooldowns.delete(id);
@@ -136,13 +136,13 @@
         if (resetBudget) retries.clear();
         for (const id of wanted) {
           if (!terminal.has(id) && !pending.has(id) && !cooldowns.has(id) && !titles.has(id)
-              && (retries.get(id) || 0) < 3) enqueue(id);
+              && (retries.get(id) || 0) < 4) enqueue(id);
         }
       },
       hydrate(tabs) {
         wanted = new Set(tabs.filter(t => t.face === 'watch' && t.video_id && !String(t.title || '').trim()).map(t => t.video_id));
         for (const id of wanted) {
-          if (titles.has(id) || pending.has(id) || (retries.get(id) || 0) >= 3
+          if (titles.has(id) || pending.has(id) || (retries.get(id) || 0) >= 4
               || terminal.has(id) || cooldowns.has(id) || (localMisses.has(id) && !online())) continue;
           enqueue(id);
         }
