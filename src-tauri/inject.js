@@ -227,21 +227,36 @@
     w.addEventListener('play', quiet, true);
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
-    var documentGeneration = null, reportSequence = 0;
-    w.__muninnReportDocument = function (generation) {
+    var documentGeneration = null, reportSequence = 0, pendingRestore = null;
+    w.__muninnReportDocument = function (generation, url, y) {
+      if (url && w.location.href !== url) return;
       documentGeneration = generation;
+      pendingRestore = null;
+      if (y > 0 && documentTitleValid && documentUrl === url) {
+        var restore = pendingRestore = { generation, url, y };
+        // Never send an initial zero before the saved scroll has had a chance
+        // to apply. Run the retries in this document, not via a later native eval.
+        for (const delay of [0, 700, 2200, 5200]) setTimeout(function () {
+          if (pendingRestore !== restore) return;
+          if (!documentTitleValid || documentGeneration !== generation || w.location.href !== url) {
+            pendingRestore = null;
+          } else {
+            w.scrollTo(0, y);
+            if (Math.abs((w.scrollY || 0) - y) < 2 || delay === 5200) pendingRestore = null;
+          }
+          report(true);
+        }, delay);
+      }
       report(true);
-    };
-    w.__muninnRestoreScroll = function (generation, url, y) {
-      if (documentTitleValid && documentGeneration === generation && w.location.href === url) w.scrollTo(0, y);
     };
     function report(force) {
       var url = w.location.href;
       if (url !== documentUrl) invalidateDocumentTitle();
+      if (!documentTitleValid) pendingRestore = null;
       var title = documentTitle;
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
-      var args = { url: url, title: title, scroll_y: scroll, generation: documentGeneration };
+      var args = { url: url, title: title, scroll_y: scroll, generation: documentGeneration, scroll_restore_pending: pendingRestore !== null };
       var signedIn=w.ytcfg&&typeof w.ytcfg.get==='function'?w.ytcfg.get('LOGGED_IN'):null;
       if(typeof signedIn==='boolean'){
         var seed=accountSeed(w),signature=String(signedIn)+'|'+(seed||'');

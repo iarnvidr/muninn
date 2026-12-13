@@ -89,19 +89,6 @@ pub struct Rect {
     pub h: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NavigationPhase {
-    Queued,
-    Issued,
-    Started,
-}
-
-struct PendingNavigation {
-    token: u64,
-    target: Url,
-    phase: NavigationPhase,
-}
-
 #[derive(Default)]
 pub struct Inner {
     pub tabs: Vec<Tab>,
@@ -114,7 +101,9 @@ pub struct Inner {
     pub handoff_rev: u64,
     document_serial: u64,
     documents: HashMap<u64, (u64, u64)>,
-    pending_navigation: HashMap<u64, PendingNavigation>,
+    pending_navigation: HashMap<u64, u64>,
+    early_loads: HashMap<u64, (Url, bool)>,
+    confirmed_urls: HashMap<u64, String>,
     view_instances: HashMap<u64, u64>,
     closing_views: HashSet<u64>,
     reopen_views: HashSet<u64>,
@@ -221,8 +210,7 @@ impl Shell {
             return Err("Open YouTube in Browse and sign in before unsubscribing.".into());
         };
         let view = self
-            .app
-            .get_webview(&label(id))
+            .native_view(id)
             .ok_or("YouTube page is no longer open")?;
         let nonce = muninn_core::util::random_token();
         let key = serde_json::to_string(&nonce).map_err(|e| e.to_string())?;
@@ -499,11 +487,7 @@ impl Shell {
             }
             Self::bump(&mut inner);
         }
-        if self.view_exists(id) {
-            self.eval_tab(id, "location.reload()");
-        } else {
-            self.create_view(id);
-        }
+        self.reload_browse(id);
         if let Some(tab) = self.lock().tabs.iter().find(|t| t.id == id).cloned() {
             self.persist(&tab, "hidden");
         }
@@ -569,11 +553,13 @@ impl Shell {
     }
 
     pub fn close_tab(self: &Arc<Self>, id: u64) {
-        let (removed, next) = {
+        let (removed, next, instance) = {
             let mut inner = self.lock();
-            inner.view_instances.remove(&id);
+            let instance = inner.view_instances.remove(&id);
+            inner.early_loads.remove(&id);
             inner.documents.remove(&id);
             inner.pending_navigation.remove(&id);
+            inner.confirmed_urls.remove(&id);
             inner.reopen_views.remove(&id);
             let pos = inner.tabs.iter().position(|t| t.id == id);
             let removed = pos.map(|p| inner.tabs.remove(p));
@@ -592,10 +578,10 @@ impl Shell {
                 None
             };
             Self::bump(&mut inner);
-            (removed, next)
+            (removed, next, instance)
         };
-        if let Some(wv) = self.app.get_webview(&label(id)) {
-            let _ = wv.close();
+        if let Some(wv) = instance.and_then(|instance| self.app.get_webview(&label(id, instance))) {
+            Self::close_view(&wv);
         }
         if let Some(t) = removed {
             self.persist(&t, "closed");
@@ -693,7 +679,7 @@ impl Shell {
             let live = tab.live;
             Self::bump(&mut inner);
             let instance = inner.view_instances.get(&tab_id).copied().filter(|_| live);
-            Self::reserve_navigation(&mut inner, tab_id, instance.map(|i| (i, url.to_string())))
+            Self::reserve_navigation(&mut inner, tab_id, instance)
         };
         self.navigate_for_move(tab_id, instance);
         self.activate(tab_id);
@@ -709,6 +695,7 @@ impl Shell {
                 .and_then(|t| t.peek_back())
                 .and_then(|l| tabs::find_by_dest(&inner.tabs, &tabs::loc_key(l), Some(tab_id)));
             let instance = inner.view_instances.get(&tab_id).copied();
+            let confirmed = inner.confirmed_urls.get(&tab_id).cloned();
             let mv = if other.is_some() {
                 None
             } else {
@@ -716,7 +703,10 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| t.back().map(|mv| Self::absolute_move(t, mv, instance)))
+                    .and_then(|t| {
+                        t.back()
+                            .map(|mv| Self::absolute_move(t, mv, instance, confirmed.as_deref()))
+                    })
             };
             let mv = mv.map(|navigation| Self::reserve_navigation(&mut inner, tab_id, navigation));
             Self::bump(&mut inner);
@@ -741,6 +731,7 @@ impl Shell {
                 .and_then(|t| t.peek_forward())
                 .and_then(|l| tabs::find_by_dest(&inner.tabs, &tabs::loc_key(l), Some(tab_id)));
             let instance = inner.view_instances.get(&tab_id).copied();
+            let confirmed = inner.confirmed_urls.get(&tab_id).cloned();
             let mv = if other.is_some() {
                 None
             } else {
@@ -749,7 +740,8 @@ impl Shell {
                     .iter_mut()
                     .find(|t| t.id == tab_id)
                     .and_then(|t| {
-                        t.forward().map(|mv| Self::absolute_move(t, mv, instance))
+                        t.forward()
+                            .map(|mv| Self::absolute_move(t, mv, instance, confirmed.as_deref()))
                     })
             };
             let mv = mv.map(|navigation| Self::reserve_navigation(&mut inner, tab_id, navigation));
@@ -767,7 +759,12 @@ impl Shell {
 
     // Relative browser history commands cannot safely be coalesced: a skipped
     // Back would change what the next Back means. Use the logical destination.
-    fn absolute_move(tab: &mut Tab, mv: Move, instance: Option<u64>) -> Option<(u64, String)> {
+    fn absolute_move(
+        tab: &mut Tab,
+        mv: Move,
+        instance: Option<u64>,
+        confirmed: Option<&str>,
+    ) -> Option<u64> {
         if !matches!(
             mv,
             Move::HistoryBack | Move::HistoryForward | Move::Navigate(_) | Move::ShowYt
@@ -777,74 +774,107 @@ impl Shell {
         let Loc::Yt(url) = tab.loc().clone() else {
             return None;
         };
+        if matches!(mv, Move::ShowYt | Move::Navigate(_)) && confirmed == Some(url.as_str()) {
+            return None;
+        }
         tab.yt_url.clone_from(&url);
         tab.native_depth = 0;
         tab.native_fwd = 0;
-        instance.filter(|_| tab.live).map(|instance| (instance, url))
+        instance.filter(|_| tab.live)
     }
 
     fn reserve_navigation(
         inner: &mut Inner,
         tab_id: u64,
-        navigation: Option<(u64, String)>,
+        navigation: Option<u64>,
     ) -> Option<(u64, u64)> {
-        let (instance, url) = navigation?;
-        let url = url.parse::<Url>().ok()?;
+        let instance = navigation?;
         inner.document_serial += 1;
         let token = inner.document_serial;
         inner.documents.remove(&tab_id);
-        inner.pending_navigation.insert(
-            tab_id,
-            PendingNavigation {
-                token,
-                target: url,
-                phase: NavigationPhase::Queued,
-            },
-        );
+        inner.confirmed_urls.remove(&tab_id);
+        inner.pending_navigation.insert(tab_id, token);
         Some((instance, token))
     }
 
+    // Tauri does not expose a navigation identity in load callbacks. Replace
+    // the child for explicit moves so even same-URL loads have distinct owners.
     fn navigate_for_move(self: &Arc<Self>, tab_id: u64, navigation: Option<(u64, u64)>) {
         let Some((instance, token)) = navigation else {
             return;
         };
         let shell = self.clone();
-        let _ = self.app.run_on_main_thread(move || {
-            let mut inner = shell.lock();
-            if inner.view_instances.get(&tab_id) != Some(&instance) {
-                return;
+        if let Err(error) = self.app.run_on_main_thread(move || {
+            let view = {
+                let mut inner = shell.lock();
+                if inner.view_instances.get(&tab_id) != Some(&instance)
+                    || inner.pending_navigation.get(&tab_id) != Some(&token)
+                {
+                    return;
+                }
+                let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id && t.live) else {
+                    return;
+                };
+                tab.live = false;
+                tab.loading = tab.face() == Face::Yt;
+                tab.restoring = tab.loading && tab.scroll_y > 0.0;
+                inner.pending_navigation.remove(&tab_id);
+                inner.view_instances.remove(&tab_id);
+                inner.closing_views.insert(tab_id);
+                Self::bump(&mut inner);
+                shell.app.get_webview(&label(tab_id, instance))
+            };
+            if let Some(view) = view {
+                Self::close_view(&view);
             }
-            let Some(pending) = inner.pending_navigation.get_mut(&tab_id) else {
+            {
+                let mut inner = shell.lock();
+                inner.closing_views.remove(&tab_id);
+                inner.reopen_views.remove(&tab_id);
+            }
+            shell.create_view(tab_id);
+            shell.sync_native();
+        }) {
+            eprintln!("muninn: could not schedule navigation for tab {tab_id}: {error}");
+            let mut inner = self.lock();
+            if inner.pending_navigation.get(&tab_id) == Some(&token) {
+                // Keep the outgoing view quarantined until Reload can retry.
+                if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.loading = false;
+                    tab.restoring = false;
+                }
+                Self::bump(&mut inner);
+            }
+        }
+    }
+
+    fn reload_browse(self: &Arc<Self>, id: u64) {
+        let navigation = {
+            let mut inner = self.lock();
+            let Some(tab) = inner.tabs.iter().find(|t| t.id == id && t.face() == Face::Yt) else {
                 return;
             };
-            if pending.token != token || pending.phase != NavigationPhase::Queued {
-                return;
-            }
-            if let Some(view) = shell.app.get_webview(&label(tab_id)) {
-                pending.phase = NavigationPhase::Issued;
-                if let Err(error) = view.navigate(pending.target.clone()) {
-                    pending.phase = NavigationPhase::Queued;
-                    eprintln!("muninn: navigation failed for tab {tab_id}: {error}");
-                    if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.loading = false;
-                    }
-                    Self::bump(&mut inner);
-                }
-            }
-        });
+            let instance = inner.view_instances.get(&id).copied().filter(|_| tab.live);
+            Self::reserve_navigation(&mut inner, id, instance)
+        };
+        if navigation.is_some() {
+            self.navigate_for_move(id, navigation);
+        } else {
+            self.create_view(id);
+            self.sync_native();
+        }
     }
 
     pub fn reload(self: &Arc<Self>, tab_id: u64) {
-        let (face, live) = {
-            let inner = self.lock();
-            match inner.tabs.iter().find(|t| t.id == tab_id) {
-                Some(t) => (t.face(), t.live),
-                None => return,
-            }
-        };
-        match (face, live) {
-            (Face::Yt, true) => self.eval_tab(tab_id, "location.reload()"),
-            _ => self.activate(tab_id),
+        let live_browse = self
+            .lock()
+            .tabs
+            .iter()
+            .any(|t| t.id == tab_id && t.face() == Face::Yt && t.live);
+        if live_browse {
+            self.reload_browse(tab_id);
+        } else {
+            self.activate(tab_id);
         }
     }
 
@@ -853,11 +883,13 @@ impl Shell {
     pub fn page_state(
         self: &Arc<Self>,
         tab_id: u64,
+        instance: u64,
         generation: u64,
         sequence: u64,
         url: &str,
         title: &str,
         scroll_y: f64,
+        scroll_restore_pending: bool,
     ) -> bool {
         let Ok(parsed) = url.parse::<Url>() else {
             return false;
@@ -868,6 +900,9 @@ impl Shell {
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
         let bounce = {
             let mut inner = self.lock();
+            if inner.view_instances.get(&tab_id) != Some(&instance) {
+                return false;
+            }
             let Some((current, last)) = inner.documents.get_mut(&tab_id) else {
                 return false;
             };
@@ -886,7 +921,7 @@ impl Shell {
             let moved = tab.yt_reported(url);
             if moved {
                 tab.scroll_y = 0.0;
-            } else if !tab.restoring {
+            } else if !tab.restoring && !scroll_restore_pending {
                 // While waking up the saved position must survive the new page's first reports.
                 tab.scroll_y = scroll_y;
             }
@@ -905,10 +940,11 @@ impl Shell {
                 let instance = inner.view_instances.get(&tab_id).copied();
                 let tab = inner.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
                 *tab = previous;
-                let navigation = Self::absolute_move(tab, Move::ShowYt, instance);
+                let navigation = Self::absolute_move(tab, Move::ShowYt, instance, None);
                 let navigation = Self::reserve_navigation(&mut inner, tab_id, navigation);
                 Some((keep, navigation))
             } else {
+                inner.confirmed_urls.insert(tab_id, url.to_string());
                 self.persist(&tab, "open");
                 None
             }
@@ -935,18 +971,12 @@ impl Shell {
             if inner.view_instances.get(&tab_id) != Some(&instance) {
                 return;
             }
-            if let Some(pending) = inner.pending_navigation.get_mut(&tab_id) {
-                if &pending.target != url || pending.phase == NavigationPhase::Queued {
-                    return;
-                }
-                if finished {
-                    if pending.phase != NavigationPhase::Started {
-                        return;
-                    }
-                    inner.pending_navigation.remove(&tab_id);
-                } else {
-                    pending.phase = NavigationPhase::Started;
-                }
+            if inner.pending_navigation.contains_key(&tab_id) {
+                return;
+            }
+            if inner.tabs.iter().any(|t| t.id == tab_id && !t.live) {
+                inner.early_loads.insert(tab_id, (url.clone(), finished));
+                return;
             }
             let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) else {
                 return;
@@ -964,39 +994,42 @@ impl Shell {
                 Some(serial)
             } else {
                 inner.documents.remove(&tab_id);
+                inner.confirmed_urls.remove(&tab_id);
                 None
             };
             Self::bump(&mut inner);
             (generation, scroll)
         };
         let Some(serial) = generation else { return };
-        let _ = webview.eval(format!("window.__muninnReportDocument?.({serial});"));
+        let href = json!(url.as_str());
+        let y = json!(scroll);
+        let _ = webview.eval(format!("window.__muninnReportDocument?.({serial}, {href}, {y});"));
         self.sync_native();
-        if let Some(y) = scroll {
-            let shell = self.clone();
-            let webview = webview.clone();
-            let url = url.clone();
-            let href = json!(url.as_str());
-            std::thread::spawn(move || {
-                for delay in [700u64, 1500, 3000] {
-                    std::thread::sleep(Duration::from_millis(delay));
-                    let shell = shell.clone();
-                    let view = webview.clone();
-                    let script = format!("window.__muninnRestoreScroll?.({serial}, {href}, {y});");
-                    let _ = shell.app.clone().run_on_main_thread(move || {
-                        let inner = shell.lock();
-                        if inner.view_instances.get(&tab_id) == Some(&instance)
-                            && inner
-                                .documents
-                                .get(&tab_id)
-                                .is_some_and(|(id, _)| *id == serial)
-                        {
-                            let _ = view.eval(script);
-                        }
-                    });
-                }
-            });
-        }
+    }
+
+    // Wry does not forward native cancellation/failure with the load identity.
+    // Do not leave a cancelled initial load behind the restore overlay forever.
+    // Reload replaces the child, so a late callback cannot complete that retry.
+    fn expire_load(self: &Arc<Self>, id: u64, instance: u64) {
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            let Some(shell) = weak.upgrade() else { return };
+            let mut inner = shell.lock();
+            if inner.view_instances.get(&id) != Some(&instance)
+                || inner.documents.contains_key(&id)
+                || inner.pending_navigation.contains_key(&id)
+            {
+                return;
+            }
+            if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) {
+                tab.loading = false;
+                tab.restoring = false;
+                Self::bump(&mut inner);
+            }
+            drop(inner);
+            shell.sync_native();
+        });
     }
 
     // --- layout ------------------------------------------------------------------------------------------
@@ -1071,25 +1104,28 @@ impl Shell {
         let online = !self.core.is_offline();
         let (plan, rect) = {
             let inner = self.lock();
-            let plan: Vec<(u64, bool)> = inner
+            let plan: Vec<(u64, u64, bool)> = inner
                 .tabs
                 .iter()
                 .filter(|t| t.live)
-                .map(|t| {
-                    (
+                .filter_map(|t| {
+                    let instance = *inner.view_instances.get(&t.id)?;
+                    Some((
                         t.id,
+                        instance,
                         online
+                            && !inner.pending_navigation.contains_key(&t.id)
                             && inner.active == Some(t.id)
                             && t.face() == Face::Yt
                             && !t.restoring
                             && inner.native_visible,
-                    )
+                    ))
                 })
                 .collect();
             (plan, inner.rect)
         };
-        for (id, visible) in plan {
-            let Some(wv) = self.app.get_webview(&label(id)) else {
+        for (id, instance, visible) in plan {
+            let Some(wv) = self.app.get_webview(&label(id, instance)) else {
                 continue;
             };
             #[cfg(target_os = "linux")]
@@ -1126,14 +1162,24 @@ impl Shell {
 
     // --- native views --------------------------------------------------------------------------------------
 
-    fn view_exists(&self, id: u64) -> bool {
-        self.app.get_webview(&label(id)).is_some()
+    fn native_view(&self, id: u64) -> Option<tauri::Webview> {
+        let instance = *self.lock().view_instances.get(&id)?;
+        self.app.get_webview(&label(id, instance))
     }
 
-    fn eval_tab(&self, id: u64, js: &str) {
-        if let Some(wv) = self.app.get_webview(&label(id)) {
-            let _ = wv.eval(js);
+    fn close_view(view: &tauri::Webview) {
+        let _ = view.hide();
+        if let Err(error) = view.close() {
+            // Its unique label is never reused, and callbacks no longer own a tab.
+            eprintln!("muninn: could not close {}: {error}", view.label());
         }
+    }
+
+    pub fn owns_view(&self, id: u64, instance: u64) -> bool {
+        let inner = self.lock();
+        inner.view_instances.get(&id) == Some(&instance)
+            && !inner.pending_navigation.contains_key(&id)
+            && inner.tabs.iter().any(|t| t.id == id && t.live)
     }
 
     fn create_view(self: &Arc<Self>, id: u64) {
@@ -1170,7 +1216,7 @@ impl Shell {
                 inner.reopen_views.insert(id);
                 return;
             }
-            if inner.view_instances.contains_key(&id) || self.view_exists(id) {
+            if inner.view_instances.contains_key(&id) {
                 return;
             }
             let Some(tab) = inner.tabs.iter().find(|t| t.id == id) else {
@@ -1186,12 +1232,17 @@ impl Shell {
             inner.document_serial += 1;
             let instance = inner.document_serial;
             inner.view_instances.insert(id, instance);
+            if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) {
+                tab.loading = true;
+                tab.restoring = tab.scroll_y > 0.0 || !tab.title.is_empty();
+            }
             (instance, parsed, destination, inner.rect)
         };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
         let restore_url = parsed.clone();
-        let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(parsed))
+        let initial_url = restore_url.clone();
+        let mut builder = WebviewBuilder::new(label(id, instance), WebviewUrl::External(parsed))
             .user_agent(SAFARI_UA)
             .initialization_script(init)
             .on_navigation(move |u| {
@@ -1206,9 +1257,11 @@ impl Shell {
                             },
                             None => Loc::Watch(v),
                         };
-                        tauri::async_runtime::spawn(
-                            async move { shell.open_video_loc(id, loc, false) },
-                        );
+                        tauri::async_runtime::spawn(async move {
+                            if shell.owns_view(id, instance) {
+                                shell.open_video_loc(id, loc, false);
+                            }
+                        });
                         return false;
                     }
                 }
@@ -1219,12 +1272,17 @@ impl Shell {
                 s_load.page_loaded(id, instance, &wv, payload.url(), &restore_url, finished);
             })
             .on_new_window(move |u, _features| {
+                if !s_new.owns_view(id, instance) {
+                    return NewWindowResponse::Deny;
+                }
                 // A requested new YouTube window becomes a new tab in Muninn.
                 if u.host_str().is_some_and(tabs::is_youtube_host) {
                     let shell = s_new.clone();
                     let target = u.to_string();
                     tauri::async_runtime::spawn(async move {
-                        shell.new_tab(Some(&target));
+                        if shell.owns_view(id, instance) {
+                            shell.new_tab(Some(&target));
+                        }
                     });
                 } else {
                     let _ = crate::commands::open_in_browser(u.as_str());
@@ -1253,24 +1311,28 @@ impl Shell {
                 let mut inner = self.lock();
                 if inner.view_instances.get(&id) != Some(&instance) {
                     drop(inner);
-                    let _ = wv.close();
+                    Self::close_view(&wv);
                     return;
                 }
                 let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) else {
                     inner.view_instances.remove(&id);
                     inner.documents.remove(&id);
                     inner.pending_navigation.remove(&id);
+                    inner.confirmed_urls.remove(&id);
+                    inner.early_loads.remove(&id);
                     drop(inner);
-                    let _ = wv.close();
+                    Self::close_view(&wv);
                     return;
                 };
                 if !matches!(t.loc(), Loc::Yt(url) if url == &destination) {
                     inner.documents.remove(&id);
                     inner.pending_navigation.remove(&id);
+                    inner.confirmed_urls.remove(&id);
+                    inner.early_loads.remove(&id);
                     inner.closing_views.insert(id);
                     inner.view_instances.remove(&id);
                     drop(inner);
-                    let _ = wv.close();
+                    Self::close_view(&wv);
                     let retry = {
                         let mut inner = self.lock();
                         inner.closing_views.remove(&id);
@@ -1287,7 +1349,13 @@ impl Shell {
                 t.yt_url = destination;
                 t.native_depth = 0;
                 t.native_fwd = 0;
+                let early = inner.early_loads.remove(&id);
                 Self::bump(&mut inner);
+                drop(inner);
+                if let Some((url, finished)) = early {
+                    self.page_loaded(id, instance, &wv, &url, &initial_url, finished);
+                }
+                self.expire_load(id, instance);
             }
             Err(e) => {
                 eprintln!("muninn: could not create the web view for tab {id}: {e}");
@@ -1298,24 +1366,31 @@ impl Shell {
                 inner.view_instances.remove(&id);
                 inner.documents.remove(&id);
                 inner.pending_navigation.remove(&id);
+                inner.confirmed_urls.remove(&id);
+                inner.early_loads.remove(&id);
                 if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
                     t.loading = false;
                     t.restoring = false;
                 }
+                Self::bump(&mut inner);
             }
         }
     }
 
     pub fn reload_live_tabs(self: &Arc<Self>) {
-        let ids: Vec<u64> = self
+        let ids: Vec<(u64, Face)> = self
             .lock()
             .tabs
             .iter()
             .filter(|t| t.live)
-            .map(|t| t.id)
+            .map(|t| (t.id, t.face()))
             .collect();
-        for id in ids {
-            self.eval_tab(id, "location.reload()");
+        for (id, face) in ids {
+            if face == Face::Yt {
+                self.reload_browse(id);
+            } else {
+                self.hibernate_inner(id, false, Some(Face::Watch));
+            }
         }
     }
 
@@ -1359,11 +1434,16 @@ impl Shell {
     // --- hibernation ---------------------------------------------------------------------------------------------
 
     pub fn hibernate(self: &Arc<Self>, id: u64) {
-        self.hibernate_inner(id, false);
+        self.hibernate_inner(id, false, None);
     }
 
-    fn hibernate_inner(self: &Arc<Self>, id: u64, enforce_policy: bool) -> bool {
-        {
+    fn hibernate_inner(
+        self: &Arc<Self>,
+        id: u64,
+        enforce_policy: bool,
+        required_face: Option<Face>,
+    ) -> bool {
+        let instance = {
             let mut inner = self.lock();
             let min_idle_secs = if enforce_policy {
                 let settings = self.core.video.settings();
@@ -1385,6 +1465,9 @@ impl Shell {
             let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id && t.live) else {
                 return false;
             };
+            if required_face.is_some_and(|face| tab.face() != face) {
+                return false;
+            }
             let idle_secs = ((now_ms() - tab.last_active_ms).max(0) / 1000) as u64;
             if min_idle_secs.is_some_and(|minimum| idle_secs < minimum) {
                 return false;
@@ -1394,14 +1477,17 @@ impl Shell {
             tab.restoring = false;
             let tab = tab.clone();
             inner.closing_views.insert(id);
-            inner.view_instances.remove(&id);
+            let instance = inner.view_instances.remove(&id);
+            inner.early_loads.remove(&id);
             inner.documents.remove(&id);
             inner.pending_navigation.remove(&id);
+            inner.confirmed_urls.remove(&id);
             self.persist(&tab, "hidden");
             Self::bump(&mut inner);
-        }
-        if let Some(wv) = self.app.get_webview(&label(id)) {
-            let _ = wv.close();
+            instance
+        };
+        if let Some(wv) = instance.and_then(|instance| self.app.get_webview(&label(id, instance))) {
+            Self::close_view(&wv);
         }
         let reopen = {
             let mut inner = self.lock();
@@ -1447,7 +1533,7 @@ impl Shell {
         };
         victims
             .into_iter()
-            .filter(|id| self.hibernate_inner(*id, true))
+            .filter(|id| self.hibernate_inner(*id, true, None))
             .collect()
     }
 
@@ -1532,12 +1618,13 @@ fn youtube_tab_label(url: &str) -> String {
     }
 }
 
-pub fn label(id: u64) -> String {
-    format!("tab-{id}")
+fn label(id: u64, instance: u64) -> String {
+    format!("tab-{id}-{instance}")
 }
 
-pub fn tab_id_of(label: &str) -> Option<u64> {
-    label.strip_prefix("tab-")?.parse().ok()
+pub fn tab_owner_of(label: &str) -> Option<(u64, u64)> {
+    let (tab, instance) = label.strip_prefix("tab-")?.split_once('-')?;
+    Some((tab.parse().ok()?, instance.parse().ok()?))
 }
 
 pub fn build_chrome(shell: &Arc<Shell>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1564,4 +1651,41 @@ pub fn build_chrome(shell: &Arc<Shell>) -> Result<(), Box<dyn std::error::Error>
     #[cfg(not(target_os = "linux"))]
     let _ = chrome;
     Ok(())
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_revokes_admission_even_for_the_same_url() {
+        let mut inner = Inner::default();
+        inner.document_serial = 2;
+        inner.documents.insert(7, (2, 1));
+        inner.confirmed_urls.insert(7, HOME_URL.into());
+        let first = Shell::reserve_navigation(&mut inner, 7, Some(1)).unwrap();
+        let latest = Shell::reserve_navigation(&mut inner, 7, Some(1)).unwrap();
+        assert_ne!(first, latest);
+        assert_eq!(inner.pending_navigation.get(&7), Some(&latest.1));
+        assert!(!inner.documents.contains_key(&7));
+        assert!(!inner.confirmed_urls.contains_key(&7));
+        assert_ne!(label(7, 1), label(7, 4));
+        assert_eq!(tab_owner_of(&label(7, 4)), Some((7, 4)));
+    }
+
+    #[test]
+    fn watch_return_keeps_only_a_confirmed_warm_browse_document() {
+        let mut tab = Tab::new(7, Loc::Yt(HOME_URL.into()), 0);
+        tab.live = true;
+        tab.scroll_y = 600.0;
+        assert_eq!(
+            Shell::absolute_move(&mut tab, Move::ShowYt, Some(1), Some(HOME_URL)),
+            None
+        );
+        assert_eq!(
+            Shell::absolute_move(&mut tab, Move::ShowYt, Some(1), None),
+            Some(1)
+        );
+        assert_eq!(tab.scroll_y, 600.0);
+    }
 }

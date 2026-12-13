@@ -391,10 +391,9 @@ impl Core {
             .get_json(KIND_CONT, video_id, now)
             .ok()
             .flatten();
-        if state
-            .as_ref()
-            .is_some_and(|state| state["token"].as_str().is_some_and(|token| !token.is_empty()))
-        {
+        if state.as_ref().is_some_and(|state| {
+            state["token"].as_str().is_some_and(|token| !token.is_empty())
+        }) {
             return true;
         }
         let cached = self
@@ -649,7 +648,10 @@ mod tests {
         let version = "2.20261015.01.00";
         core.put_cont(id, "saved", version, "", 1, None).unwrap();
         assert!(core
-            .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
+            .fetch_comment_page(
+                id,
+                Some(json!({"token": "TOKEN-1", "client_version": version})),
+            )
             .is_err());
         let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
         assert_eq!(cursor.unwrap()["token"], "saved");
@@ -680,7 +682,10 @@ mod tests {
                 }}])),
                 body(json!([comment("root")])),
             ],
-            vec![anonymous_header(json!([null])), body(json!([comment("root")]))],
+            vec![
+                anonymous_header(json!([null])),
+                body(json!([comment("root")])),
+            ],
             vec![
                 body(json!([comment("root")])),
                 json!({"reloadContinuationItemsCommand": {
@@ -699,7 +704,10 @@ mod tests {
                     "continuationItems": [{"commentsHeaderRenderer": {}}, null]
                 }}),
             ],
-            vec![anonymous_header(Value::Null), body(json!([comment("root")]))],
+            vec![
+                anonymous_header(Value::Null),
+                body(json!([comment("root")])),
+            ],
             vec![body(json!([
                 {"commentRenderer": {"commentId": "reply"}},
                 {"continuationItemRenderer": {
@@ -768,7 +776,10 @@ mod tests {
             let version = "2.20261015.01.00";
             core.put_cont(id, "saved", version, "", 1, None).unwrap();
             assert!(core
-                .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
+                .fetch_comment_page(
+                id,
+                Some(json!({"token": "TOKEN-1", "client_version": version})),
+            )
                 .is_err());
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], "saved");

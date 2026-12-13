@@ -41,6 +41,7 @@ test('everything else is left alone', () => {
 // A page just detailed enough for install(): records listeners and IPC calls.
 function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
   const calls = [];
+  const timers = [];
   const docListeners = {};
   const winListeners = {};
   const sandbox = {
@@ -48,7 +49,7 @@ function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
     location: { href: url },
     scrollY: 0,
     setInterval: () => 0,
-    setTimeout: () => 0,
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
     MutationObserver: class { observe() {} },
     URL,
     Date,
@@ -69,7 +70,7 @@ function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
   sandbox.globalThis = sandbox;
   if(config){sandbox.ytcfg={get:key=>config[key]};sandbox.crypto=require('node:crypto').webcrypto;sandbox.TextEncoder=TextEncoder;}
   vm.runInNewContext(SOURCE, sandbox);
-  return { calls, docListeners, winListeners, sandbox };
+  return { calls, docListeners, winListeners, sandbox, timers };
 }
 
 function clickOn(page, href, extra = {}) {
@@ -193,35 +194,36 @@ test('a document report carries the native generation after assignment', () => {
   assert.equal(state().title, page.sandbox.document.title);
 });
 
-test('scroll restoration requires the original document generation and URL', () => {
+test('a new document protects saved scroll until the matching restore succeeds', () => {
   const page = fakePage();
-  const url = page.sandbox.location.href;
-  const scrolls = [];
-  page.sandbox.scrollTo = (x, y) => scrolls.push([x, y]);
-  page.sandbox.__muninnReportDocument(42);
-  page.sandbox.__muninnRestoreScroll(41, url, 100);
-  page.sandbox.__muninnRestoreScroll(42, url + 'feed/subscriptions', 200);
-  page.sandbox.__muninnRestoreScroll(42, url, 300);
-  page.sandbox.location.href = url + 'feed/subscriptions';
-  page.winListeners['yt-navigate-finish'].forEach(f => f());
-  page.sandbox.location.href = url;
-  page.winListeners['yt-navigate-finish'].forEach(f => f());
-  page.sandbox.__muninnRestoreScroll(42, url, 400);
-  assert.deepEqual(scrolls, [[0, 300]]);
+  const { sandbox, timers } = page;
+  const url = sandbox.location.href;
+  const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)?.[1];
+  sandbox.scrollTo = (_x, y) => { sandbox.scrollY = y; };
+  sandbox.__muninnReportDocument(41, url + 'feed/subscriptions', 100);
+  assert.equal(state(), undefined);
+  sandbox.__muninnReportDocument(42, url, 300);
+  assert.equal(state().scroll_y, 0);
+  assert.equal(state().scroll_restore_pending, true);
+  timers.find(t => t.delay === 0).callback();
+  assert.equal(state().generation, 42);
+  assert.equal(state().scroll_y, 300);
+  assert.equal(state().scroll_restore_pending, false);
 });
 
-test('a history round trip cancels scroll restoration without YouTube events', () => {
-  const page = fakePage();
-  const { history, location } = page.sandbox;
+test('a history round trip cancels pending scroll even at the same final URL', () => {
+  const { sandbox, timers } = fakePage();
+  const { history, location } = sandbox;
   const url = location.href;
   const scrolls = [];
-  page.sandbox.scrollTo = (x, y) => scrolls.push([x, y]);
-  page.sandbox.__muninnReportDocument(42);
+  sandbox.scrollTo = (x, y) => { scrolls.push([x, y]); sandbox.scrollY = y; };
+  sandbox.__muninnReportDocument(42, url, 100);
   history.replaceState({}, '', url);
-  page.sandbox.__muninnRestoreScroll(42, url, 100);
-  page.sandbox.History.prototype.pushState.call(history, {}, '', '/feed/subscriptions');
-  page.sandbox.History.prototype.replaceState.call(history, {}, '', url);
-  page.sandbox.__muninnRestoreScroll(42, url, 200);
+  timers.find(t => t.delay === 0).callback();
+  sandbox.__muninnReportDocument(43, url, 200);
+  sandbox.History.prototype.pushState.call(history, {}, '', '/feed/subscriptions');
+  sandbox.History.prototype.replaceState.call(history, {}, '', url);
+  timers.forEach(t => t.callback());
   assert.deepEqual(scrolls, [[0, 100]]);
 });
 

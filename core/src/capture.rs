@@ -471,9 +471,8 @@ impl Core {
                     return Ok(());
                 };
                 let parsed = page.and_then(|page| {
-                    let empty = page.reload
-                        && page.next.is_none()
-                        && page.comments.comments.is_empty();
+                    let empty =
+                        page.reload && page.next.is_none() && page.comments.comments.is_empty();
                     (empty || !page.comments.comments.is_empty())
                         .then_some((page.comments, page.reload, empty))
                 });
@@ -638,10 +637,16 @@ mod tests {
     #[test]
     fn top_level_page_rejects_anonymous_and_malformed_cursors() {
         for (target, item) in [
-            (Value::Null, json!({"continuationItemRenderer": {
-                "continuationEndpoint": {"continuationCommand": {"token": "unrelated"}}
-            }})),
-            (json!("comments-section"), json!({"continuationItemRenderer": {}})),
+            (
+                Value::Null,
+                json!({"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "unrelated"}}
+                }}),
+            ),
+            (
+                json!("comments-section"),
+                json!({"continuationItemRenderer": {}}),
+            ),
         ] {
             let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
                 "targetId": target, "slot": "RELOAD_CONTINUATION_SLOT_BODY",
@@ -774,8 +779,12 @@ mod tests {
                     "continuationEndpoint": {"continuationCommand": {"token": "echo"}}
                 }}
             ]
-        }}]}).to_string();
-        let oversized = format!(r#"{{"continuation":"echo","padding":"{}"}}"#, "x".repeat(300_000));
+        }}]})
+        .to_string();
+        let oversized = format!(
+            r#"{{"continuation":"echo","padding":"{}"}}"#,
+            "x".repeat(300_000)
+        );
         for request_body in [
             Some(br#"{"continuation":"echo"}"#.as_slice()),
             Some(oversized.as_bytes()),
@@ -886,9 +895,10 @@ mod tests {
         .unwrap();
         assert_eq!(rejected.comments, 0);
         let mut unowned = response.clone();
-        unowned["onResponseReceivedActions"] = json!([{"appendContinuationItemsAction": {
-            "continuationItems": [{"commentViewModel": {"commentKey": "unowned"}}]
-        }}]);
+        unowned["onResponseReceivedActions"] =
+            json!([{"appendContinuationItemsAction": {
+                "continuationItems": [{"commentViewModel": {"commentKey": "unowned"}}]
+            }}]);
         assert!(classify_comment_page(&unowned, None).is_err());
         let mut malformed = response;
         let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]

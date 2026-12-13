@@ -2,7 +2,7 @@
 //! the chrome page (Muninn's own UI) gets the tab and window commands; YouTube
 //! pages get only `page_open_video` and `page_state` (src-tauri/capabilities).
 
-use crate::shell::{tab_id_of, Rect, Shell};
+use crate::shell::{tab_owner_of, Rect, Shell};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{State, Webview};
@@ -273,11 +273,13 @@ pub async fn page_open_video(
     video_id: String,
     background: Option<bool>,
 ) -> Result<(), String> {
-    let id = tab_id_of(webview.label()).ok_or("not a tab")?;
+    let (id, instance) = tab_owner_of(webview.label()).ok_or("not a tab")?;
     if !muninn_core::util::valid_video_id(&video_id) {
         return Err("invalid video id".into());
     }
-    shell.open_video(id, &video_id, background.unwrap_or(false));
+    if shell.owns_view(id, instance) {
+        shell.open_video(id, &video_id, background.unwrap_or(false));
+    }
     Ok(())
 }
 
@@ -288,6 +290,7 @@ pub async fn page_state(
     url: String,
     title: String,
     scroll_y: f64,
+    scroll_restore_pending: Option<bool>,
     generation: Option<u64>,
     sequence: u64,
     channels: Option<Vec<muninn_core::subscriptions::DiscoveredChannel>>,
@@ -296,7 +299,7 @@ pub async fn page_state(
     account_key: Option<String>,
     account_changed_at: Option<i64>,
 ) -> Result<(), String> {
-    let id = tab_id_of(webview.label()).ok_or("not a tab")?;
+    let (id, instance) = tab_owner_of(webview.label()).ok_or("not a tab")?;
     let Some(generation) = generation else {
         return Ok(());
     };
@@ -307,7 +310,16 @@ pub async fn page_state(
         let result = (|| {
             let actual = webview.url().map_err(|e| e.to_string())?;
             if url.parse::<tauri::Url>().ok().as_ref() != Some(&actual)
-                || !native.page_state(id, generation, sequence, &url, &title, scroll_y)
+                || !native.page_state(
+                    id,
+                    instance,
+                    generation,
+                    sequence,
+                    &url,
+                    &title,
+                    scroll_y,
+                    scroll_restore_pending.unwrap_or(false),
+                )
             {
                 return Ok(());
             }
