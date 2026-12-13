@@ -403,23 +403,6 @@ pub fn video_id_of_url(url: &str) -> Option<String> {
     muninn_domain::util::valid_video_id(&id).then_some(id)
 }
 
-/// Query parameters that only track where a link came from; they never change the page.
-fn is_tracking_param(k: &str) -> bool {
-    let k = k.to_ascii_lowercase();
-    k.starts_with("utm_")
-        || matches!(
-            k.as_str(),
-            "si" | "feature"
-                | "pp"
-                | "fbclid"
-                | "gclid"
-                | "dclid"
-                | "msclkid"
-                | "gbraid"
-                | "wbraid"
-        )
-}
-
 fn encode_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -457,7 +440,7 @@ pub fn normalize_page_url(url: &str) -> String {
     }
     let mut params: Vec<(String, String)> = muninn_capture::extract::parse_query(&u.query)
         .into_iter()
-        .filter(|(k, _)| !is_tracking_param(k))
+        .filter(|(k, _)| !muninn_domain::util::is_tracking_param(k))
         .collect();
     params.sort();
     let mut out = format!("{scheme}://{host}");
@@ -601,7 +584,14 @@ pub fn reconcile(tabs: Vec<Tab>, active: Option<u64>, playing: &[u64]) -> Reconc
         }
         if w.title.is_empty() {
             if let Some(l) = losers.iter().find(|l| {
-                !l.title.is_empty() && (w.face() != Face::Watch || w.video_id == l.video_id)
+                !l.title.is_empty()
+                    && match (w.face(), l.face()) {
+                        (Face::Watch, Face::Watch) => w.video_id == l.video_id,
+                        (Face::Yt, Face::Yt) => {
+                            normalize_page_url(&w.yt_url) == normalize_page_url(&l.yt_url)
+                        }
+                        _ => false,
+                    }
             }) {
                 w.title = l.title.clone();
                 changed = true;

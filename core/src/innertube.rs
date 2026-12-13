@@ -188,7 +188,7 @@ impl Core {
             .find(|c| c.kind == ContinuationKind::Page && c.token != token)
             .map(|c| c.token);
         let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
-        let fetched = prefix.saturating_add(found.comments.len());
+        let mut fetched = prefix;
         let stored = if found.comments.is_empty() {
             self.content
                 .get_json(KIND_COMMENTS, video_id, now)?
@@ -205,6 +205,7 @@ impl Core {
                 first_page,
                 Some(prefix),
             )?;
+            fetched = result["fetched"].as_u64().unwrap_or_default() as usize;
             result["stored"].as_u64().unwrap_or_default() as usize
         };
         let next = next.filter(|_| fetched < crate::ingest::MAX_COMMENTS);

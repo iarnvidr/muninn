@@ -20,10 +20,10 @@ fn title_destination(url: &str) -> (&str, Vec<&str>) {
         .split('&')
         .filter(|part| {
             !part.is_empty()
-                && !matches!(part.split('=').next(), Some("si" | "feature" | "pp"))
+                && !muninn_domain::util::is_tracking_param(part.split('=').next().unwrap_or(""))
         })
         .collect();
-    params.sort_unstable();
+    params.sort_by_key(|part| part.split('=').next().unwrap_or(""));
     (path, params)
 }
 

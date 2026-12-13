@@ -151,3 +151,20 @@ mod tests {
         assert!(free_space(&std::env::temp_dir()).unwrap_or(0) > 0);
     }
 }
+
+/// Query parameters that only track where a link came from; they never change the page.
+pub fn is_tracking_param(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k.starts_with("utm_")
+        || matches!(
+            k.as_str(),
+            "si" | "feature"
+                | "pp"
+                | "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "gbraid"
+                | "wbraid"
+        )
+}

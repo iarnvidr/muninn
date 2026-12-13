@@ -292,6 +292,7 @@ impl Core {
             return Err(Error::bad("invalid video_id"));
         }
         let now = self.now();
+        let mut fetched = 0;
         let value = self.content.update_json(
             KIND_COMMENTS,
             &req.video_id,
@@ -315,21 +316,28 @@ impl Core {
                         (old, req.comments)
                     }
                 };
+                let first_len = first.len();
                 let comments: Vec<_> = first
                     .into_iter()
                     .chain(rest)
-                    .map(|mut c| {
+                    .enumerate()
+                    .filter(|(_, c)| seen.insert(crate::extract::comment_key(c)))
+                    .take(MAX_COMMENTS)
+                    .map(|(index, mut c)| {
+                        fetched += usize::from(index < first_len);
                         c.text.truncate(c.text.floor_char_boundary(4000));
                         c.author.truncate(c.author.floor_char_boundary(200));
                         c
                     })
-                    .filter(|c| seen.insert(crate::extract::comment_key(c)))
-                    .take(MAX_COMMENTS)
                     .collect();
                 json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments})
             },
         )?;
-        Ok(json!({"ok": true, "stored": value["comments"].as_array().map_or(0, Vec::len)}))
+        let mut result = json!({"ok": true, "stored": value["comments"].as_array().map_or(0, Vec::len)});
+        if prefix.is_some() {
+            result["fetched"] = json!(fetched);
+        }
+        Ok(result)
     }
 
     pub fn ingest_tab(&self, mut req: TabIngest) -> Result<Value> {
