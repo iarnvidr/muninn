@@ -806,7 +806,7 @@ impl Shell {
             return false;
         }
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
-        let (persist, duplicate_of) = {
+        let duplicate_of = {
             let mut inner = self.lock();
             if inner.documents.get(&tab_id) != Some(&generation) {
                 return false;
@@ -835,13 +835,16 @@ impl Shell {
             } else {
                 None
             };
-            (tab, duplicate_of)
+            // Keep the accepted snapshot ordered with subsequent tab mutations.
+            if duplicate_of.is_none() {
+                self.persist(&tab, "open");
+            }
+            duplicate_of
         };
         if let Some(keep) = duplicate_of {
             self.yield_to(tab_id, keep);
             return false;
         }
-        self.persist(&persist, "open");
         true
     }
 

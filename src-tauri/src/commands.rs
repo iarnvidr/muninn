@@ -296,15 +296,28 @@ pub async fn page_state(
     account_changed_at: Option<i64>,
 ) -> Result<(), String> {
     let id = tab_id_of(webview.label()).ok_or("not a tab")?;
-    let actual = webview.url().map_err(|e| e.to_string())?;
     let Some(generation) = generation else {
         return Ok(());
     };
-    if url.parse::<tauri::Url>().ok().as_ref() != Some(&actual)
-        || !shell.page_state(id, generation, &url, &title, scroll_y)
-    {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let native = shell.inner().clone();
+    let app = native.app.clone();
+    app.run_on_main_thread(move || {
+        let result = webview.url().map_err(|e| e.to_string()).map(|actual| {
+            if url.parse::<tauri::Url>().ok().as_ref() == Some(&actual)
+                && native.page_state(id, generation, &url, &title, scroll_y)
+            {
+                Some(actual)
+            } else {
+                None
+            }
+        });
+        let _ = send.send(result);
+    })
+    .map_err(|e| e.to_string())?;
+    let Some(actual) = receive.await.map_err(|e| e.to_string())?? else {
         return Ok(());
-    }
+    };
     let youtube = actual.scheme() == "https"
         && actual
             .host_str()

@@ -135,6 +135,15 @@ fn classify_comment_page(
             let legacy_body = items
                 .iter()
                 .any(|item| item.get("commentThreadRenderer").is_some());
+            if !section
+                && !anonymous_body
+                && !legacy_body
+                && items
+                    .iter()
+                    .any(|item| item.get("commentViewModel").is_some())
+            {
+                return Err(());
+            }
             let scoped_body = section || anonymous_body || legacy_body;
             if scoped_body && !valid_comment_items(items) {
                 return Err(());
@@ -738,6 +747,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rejected.comments, 0);
+        let mut unowned = response.clone();
+        unowned["onResponseReceivedActions"] = json!([{"appendContinuationItemsAction": {
+            "continuationItems": [{"commentViewModel": {"commentKey": "unowned"}}]
+        }}]);
+        assert!(classify_comment_page(&unowned, None).is_err());
         let mut malformed = response;
         let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]
             ["results"]["contents"][0]["itemSectionRenderer"]["contents"];

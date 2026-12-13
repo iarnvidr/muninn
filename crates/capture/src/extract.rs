@@ -1767,50 +1767,60 @@ pub fn merge_comment_cursor(cursor: &mut Option<String>, renderer: &Value) -> bo
 
 /// The unambiguous first-page token of a Watch comments section or panel.
 pub fn comments_section_token(json: &Value) -> Option<String> {
-    fn scan(node: &Value, cursor: &mut Option<String>, in_panel: bool) -> bool {
-        let mut valid = true;
-        walk(node, |node| {
-            if is_comment_item(node)
-                || node.get("commentRepliesRenderer").is_some()
-                || node.get("commentsHeaderRenderer").is_some()
-            {
-                return Visit::SkipChildren;
-            }
-            if let Some(section) = node.get("itemSectionRenderer") {
-                if in_panel
-                    || section["sectionIdentifier"].as_str() == Some("comment-item-section")
-                    || section["targetId"].as_str() == Some("comments-section")
-                {
-                    valid = section["contents"].as_array().is_some_and(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| item.get("continuationItemRenderer"))
-                            .all(|renderer| merge_comment_cursor(cursor, renderer))
-                    });
-                    return if valid { Visit::SkipChildren } else { Visit::Stop };
-                }
-            }
-            if let Some(panel) = node.get("engagementPanelSectionListRenderer") {
-                if !in_panel
-                    && panel["panelIdentifier"].as_str() == Some("engagement-panel-comments-section")
-                {
-                    valid = scan(&panel["content"], cursor, true);
-                    return if valid { Visit::SkipChildren } else { Visit::Stop };
-                }
-            }
-            if in_panel {
-                if let Some(renderer) = node.get("continuationItemRenderer") {
-                    valid = merge_comment_cursor(cursor, renderer);
-                    return if valid { Visit::SkipChildren } else { Visit::Stop };
-                }
-            }
-            Visit::Continue
-        });
-        valid
+    fn scan_items(section: &Value, cursor: &mut Option<String>) -> bool {
+        section["contents"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("continuationItemRenderer"))
+                .all(|renderer| merge_comment_cursor(cursor, renderer))
+        })
+    }
+
+    fn scoped_section(section: &Value, panel_child: bool) -> bool {
+        match (section.get("targetId"), section.get("sectionIdentifier")) {
+            (Some(target), _) => matches!(
+                target.as_str(),
+                Some("comments-section" | "engagement-panel-comments-section")
+            ),
+            (None, Some(id)) => id.as_str() == Some("comment-item-section"),
+            (None, None) => panel_child,
+        }
     }
 
     let mut cursor = None;
-    scan(json, &mut cursor, false).then_some(cursor).flatten()
+    let mut valid = true;
+    walk(json, |node| {
+        if is_comment_item(node)
+            || node.get("commentRepliesRenderer").is_some()
+            || node.get("commentsHeaderRenderer").is_some()
+        {
+            return Visit::SkipChildren;
+        }
+        if let Some(section) = node.get("itemSectionRenderer") {
+            if scoped_section(section, false) {
+                valid = scan_items(section, &mut cursor);
+            }
+            return if valid { Visit::SkipChildren } else { Visit::Stop };
+        }
+        if let Some(panel) = node.get("engagementPanelSectionListRenderer") {
+            if panel["panelIdentifier"].as_str() == Some("engagement-panel-comments-section") {
+                let content = &panel["content"];
+                if let Some(section) = content.get("itemSectionRenderer") {
+                    valid = !scoped_section(section, true) || scan_items(section, &mut cursor);
+                } else if let Some(children) = content["sectionListRenderer"]["contents"].as_array()
+                {
+                    valid = children.iter().all(|child| {
+                        child.get("itemSectionRenderer").is_none_or(|section| {
+                            !scoped_section(section, true) || scan_items(section, &mut cursor)
+                        })
+                    });
+                }
+            }
+            return if valid { Visit::SkipChildren } else { Visit::Stop };
+        }
+        Visit::Continue
+    });
+    valid.then_some(cursor).flatten()
 }
 
 /// Associate each reply continuation with its parent, including entity-backed comments.
@@ -2903,6 +2913,25 @@ mod tests {
             }});
             assert!(comments_section_token(&data).is_none());
         }
+    }
+
+    #[test]
+    fn comment_panel_ignores_unrelated_sections_and_descendants() {
+        let mut data = json!({"engagementPanels": [{"engagementPanelSectionListRenderer": {
+            "panelIdentifier": "engagement-panel-comments-section",
+            "content": {"sectionListRenderer": {"contents": [
+                {"itemSectionRenderer": {"targetId": "related", "contents": [cir("OTHER")]}},
+                {"unrelatedRenderer": {"nested": cir("NESTED")}}
+            ]}}
+        }}]});
+        assert!(comments_section_token(&data).is_none());
+        let sections = &mut data["engagementPanels"][0]["engagementPanelSectionListRenderer"]
+            ["content"]["sectionListRenderer"]["contents"];
+        sections
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"itemSectionRenderer": {"contents": [cir("COMMENTS")]}}));
+        assert_eq!(comments_section_token(&data).as_deref(), Some("COMMENTS"));
     }
 
     #[test]
