@@ -168,3 +168,42 @@ pub fn is_tracking_param(k: &str) -> bool {
                 | "wbraid"
         )
 }
+
+fn hex_val(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Percent-decode (lossy UTF-8); malformed `%` sequences stay literal.
+pub fn percent_decode(s: &str, plus_as_space: bool) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len()
+                && hex_val(b[i + 1]).is_some()
+                && hex_val(b[i + 2]).is_some() =>
+            {
+                out.push(hex_val(b[i + 1]).unwrap_or(0) * 16 + hex_val(b[i + 2]).unwrap_or(0));
+                i += 3;
+                continue;
+            }
+            b'+' if plus_as_space => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `application/x-www-form-urlencoded` query parsing (like `URLSearchParams`):
+/// `+` is a space, empty segments are skipped, a key without `=` has value `""`.
+pub fn parse_query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+            (percent_decode(k, true), percent_decode(v, true))
+        })
+        .collect()
+}

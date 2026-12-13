@@ -212,8 +212,13 @@ impl Tab {
             // The page moved while Muninn's player is showing (e.g. a background load): remember it only.
             return false;
         }
-        if self.loc() == &Loc::Yt(url.to_string()) {
-            return false;
+        if let Loc::Yt(old) = self.loc() {
+            if old == url {
+                return false;
+            }
+            if normalize_page_url(old) != normalize_page_url(url) {
+                self.title.clear();
+            }
         }
         if self.idx > 0 && self.hist[self.idx - 1] == Loc::Yt(url.to_string()) {
             self.idx -= 1;
@@ -239,6 +244,7 @@ impl Tab {
             return None;
         }
         let from_yt = self.face() == Face::Yt;
+        self.clear_native_title_on_move(self.idx - 1);
         self.idx -= 1;
         Some(self.apply_move(from_yt, true))
     }
@@ -248,8 +254,17 @@ impl Tab {
             return None;
         }
         let from_yt = self.face() == Face::Yt;
+        self.clear_native_title_on_move(self.idx + 1);
         self.idx += 1;
         Some(self.apply_move(from_yt, false))
+    }
+
+    fn clear_native_title_on_move(&mut self, to: usize) {
+        if let (Loc::Yt(old), Loc::Yt(new)) = (self.loc(), &self.hist[to]) {
+            if normalize_page_url(old) != normalize_page_url(new) {
+                self.title.clear();
+            }
+        }
     }
 
     fn apply_move(&mut self, from_yt: bool, back: bool) -> Move {
@@ -442,7 +457,7 @@ pub fn normalize_page_url(url: &str) -> String {
         .into_iter()
         .filter(|(k, _)| !muninn_domain::util::is_tracking_param(k))
         .collect();
-    params.sort();
+    params.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut out = format!("{scheme}://{host}");
     if let Some(p) = u.port {
         out.push_str(&format!(":{p}"));

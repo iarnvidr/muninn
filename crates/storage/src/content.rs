@@ -199,7 +199,7 @@ impl ContentCache {
         ttl: Option<i64>,
         now: i64,
         refresh: bool,
-        update: impl FnOnce(Option<Value>) -> Value,
+        update: impl FnOnce(Option<Value>) -> Result<Value>,
     ) -> Result<Value> {
         let conn = self.lock();
         let tx =
@@ -218,7 +218,7 @@ impl ContentCache {
             }
             None => None,
         };
-        let value = update(old);
+        let value = update(old)?;
         let data = compress(&serde_json::to_vec(&value)?);
         let deadline = if refresh { ttl.map(|t| now + t) } else { Some(now) };
         tx.execute(

@@ -13,17 +13,13 @@ const HISTORY_MAX: i64 = 5000;
 
 // Conservative URL-only fallback: fragments and known share trackers do not
 // identify a different page. Keep all other path and query information.
-fn title_destination(url: &str) -> (&str, Vec<&str>) {
+fn title_destination(url: &str) -> (&str, Vec<(String, String)>) {
+    use muninn_domain::util::{is_tracking_param, parse_query};
     let url = url.split('#').next().unwrap_or(url);
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    let mut params: Vec<_> = query
-        .split('&')
-        .filter(|part| {
-            !part.is_empty()
-                && !muninn_domain::util::is_tracking_param(part.split('=').next().unwrap_or(""))
-        })
-        .collect();
-    params.sort_by_key(|part| part.split('=').next().unwrap_or(""));
+    let mut params = parse_query(query);
+    params.retain(|(key, _)| !is_tracking_param(key));
+    params.sort_by(|(a, _), (b, _)| a.cmp(b));
     (path, params)
 }
 

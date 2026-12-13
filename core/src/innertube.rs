@@ -100,7 +100,7 @@ impl Core {
             out.related = meta["related"].as_array().map_or(0, |r| r.len());
         }
         if let Some(token) = token.filter(|_| load_comments) {
-            self.put_cont(video_id, &token, &client_version, &visitor, 0)?;
+            self.put_cont(video_id, &token, &client_version, &visitor, 0, None)?;
             out.comments = self.fetch_comment_page(video_id, true)?;
         }
         if load_comments && out.title.is_empty() {
@@ -118,8 +118,9 @@ impl Core {
         client_version: &str,
         visitor: &str,
         fetched: usize,
+        generation: Option<&str>,
     ) -> Result<()> {
-        let value = json!({"token": token, "client_version": client_version, "visitor": visitor, "fetched": fetched});
+        let value = json!({"token": token, "client_version": client_version, "visitor": visitor, "fetched": fetched, "generation": generation});
         self.content.put_json(
             KIND_CONT,
             video_id,
@@ -143,6 +144,9 @@ impl Core {
         let token = state["token"].as_str().unwrap_or("").to_string();
         if token.is_empty() {
             return Ok(0);
+        }
+        if !first_page && state["generation"].as_str().is_none() {
+            return Ok(self.fetch_watch(video_id)?.comments);
         }
         let client_version = state["client_version"]
             .as_str()
@@ -188,31 +192,36 @@ impl Core {
             .find(|c| c.kind == ContinuationKind::Page && c.token != token)
             .map(|c| c.token);
         let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
-        let mut fetched = prefix;
-        let stored = if found.comments.is_empty() {
-            self.content
-                .get_json(KIND_COMMENTS, video_id, now)?
-                .and_then(|v| v["comments"].as_array().map(|a| a.len()))
-                .unwrap_or(0)
-        } else {
-            let result = self.ingest_comment_session_page(
-                CommentsIngest {
-                    video_id: video_id.into(),
-                    captured_at: Some(now),
-                    total: found.total,
-                    comments: found.comments,
-                },
-                first_page,
-                Some(prefix),
-            )?;
-            fetched = result["fetched"].as_u64().unwrap_or_default() as usize;
-            result["stored"].as_u64().unwrap_or_default() as usize
+        let generation = state["generation"].as_str();
+        let result = match self.ingest_comment_session_page(
+            CommentsIngest {
+                video_id: video_id.into(),
+                captured_at: Some(now),
+                total: found.total,
+                comments: found.comments,
+            },
+            first_page,
+            Some(prefix),
+            if first_page { None } else { generation },
+        ) {
+            Ok(result) => result,
+            Err(Error::Conflict(_)) if !first_page => {
+                return Ok(self.fetch_watch(video_id)?.comments);
+            }
+            Err(err) => return Err(err),
         };
+        let generation = result["generation"].as_str();
+        let fetched = result["fetched"].as_u64().unwrap_or_default() as usize;
+        let stored = result["stored"].as_u64().unwrap_or_default() as usize;
         let next = next.filter(|_| fetched < crate::ingest::MAX_COMMENTS);
-        match next {
-            Some(t) => self.put_cont(video_id, &t, &client_version, &visitor, fetched)?,
-            None => self.put_cont(video_id, "", &client_version, &visitor, fetched)?,
-        }
+        self.put_cont(
+            video_id,
+            next.as_deref().unwrap_or(""),
+            &client_version,
+            &visitor,
+            fetched,
+            generation,
+        )?;
         Ok(stored)
     }
 

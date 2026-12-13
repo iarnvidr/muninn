@@ -232,12 +232,12 @@ impl Core {
             |old| {
                 let old = old.and_then(|v| serde_json::from_value(v).ok());
                 let req = crate::merge::merge_video_meta(&req, old.as_ref());
-                json!({
+                Ok(json!({
                     "video_id": req.video_id, "title": req.title, "channel": req.channel, "channel_id": req.channel_id,
                     "duration_seconds": req.duration_seconds, "description": req.description.as_deref().map(|d| d.chars().take(5000).collect::<String>()),
                     "thumbnail": req.thumbnail, "view_count": req.view_count, "published_text": req.published_text,
                     "is_live": req.is_live, "related": req.related, "captured_at": req.captured_at.unwrap_or(now),
-                })
+                }))
             },
         )?;
         let req: VideoIngest = serde_json::from_value(meta)?;
@@ -279,7 +279,7 @@ impl Core {
     }
 
     pub(crate) fn ingest_comment_page(&self, req: CommentsIngest, first_page: bool) -> Result<Value> {
-        self.ingest_comment_session_page(req, first_page, None)
+        self.ingest_comment_session_page(req, first_page, None, None)
     }
 
     pub(crate) fn ingest_comment_session_page(
@@ -287,6 +287,7 @@ impl Core {
         req: CommentsIngest,
         first_page: bool,
         prefix: Option<usize>,
+        expected_generation: Option<&str>,
     ) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
@@ -300,6 +301,11 @@ impl Core {
             now,
             first_page && !req.comments.is_empty(),
             |old| {
+                if let Some(expected) = expected_generation {
+                    if old.as_ref().and_then(|v| v["generation"].as_str()) != Some(expected) {
+                        return Err(Error::Conflict("comments cache changed".into()));
+                    }
+                }
                 let old: CommentsIngest = old
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
@@ -330,12 +336,14 @@ impl Core {
                         c
                     })
                     .collect();
-                json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments})
+                Ok(json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments, "generation": muninn_domain::util::random_token()}))
             },
         )?;
-        let mut result = json!({"ok": true, "stored": value["comments"].as_array().map_or(0, Vec::len)});
+        let mut result =
+            json!({"ok": true, "stored": value["comments"].as_array().map_or(0, Vec::len)});
         if prefix.is_some() {
             result["fetched"] = json!(fetched);
+            result["generation"] = value["generation"].clone();
         }
         Ok(result)
     }
