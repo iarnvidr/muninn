@@ -593,7 +593,10 @@ pub fn reconcile(tabs: Vec<Tab>, active: Option<u64>, playing: &[u64]) -> Reconc
         losers.sort_by_key(|t| (std::cmp::Reverse(t.last_active_ms), t.id));
         let mut changed = false;
         if w.scroll_y <= 0.0 && w.face() == Face::Yt {
-            if let Some(l) = losers.iter().find(|l| l.scroll_y > 0.0) {
+            let page = normalize_page_url(&w.yt_url);
+            if let Some(l) = losers.iter().find(|l| {
+                l.face() == Face::Yt && l.scroll_y > 0.0 && normalize_page_url(&l.yt_url) == page
+            }) {
                 w.scroll_y = l.scroll_y;
                 changed = true;
             }
@@ -1343,6 +1346,24 @@ mod tests {
             (r.tabs.len(), r.removed.len(), r.merged.len(), r.active),
             (2, 0, 0, Some(2))
         );
+    }
+
+    #[test]
+    fn playlist_dedup_never_borrows_scroll_from_a_watch_tab() {
+        let mut browse = Tab::new(
+            1,
+            Loc::Yt("https://www.youtube.com/playlist?list=PLxyz".into()),
+            0,
+        );
+        let mut watch = browse.clone();
+        watch.id = 2;
+        watch.open_video("aaaaaaaaaaa");
+        watch.scroll_y = 500.0;
+        assert_eq!(browse.dest_key(), watch.dest_key());
+        browse.scroll_y = 0.0;
+        let result = reconcile(vec![browse, watch], Some(1), &[]);
+        assert_eq!(result.removed, vec![2]);
+        assert_eq!(result.tabs[0].scroll_y, 0.0);
     }
 
     #[test]

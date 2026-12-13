@@ -695,6 +695,7 @@ impl Shell {
                 .find(|t| t.id == tab_id)
                 .and_then(|t| t.peek_back())
                 .and_then(|l| tabs::find_by_dest(&inner.tabs, &tabs::loc_key(l), Some(tab_id)));
+            let instance = inner.view_instances.get(&tab_id).copied();
             let mv = if other.is_some() {
                 None
             } else {
@@ -702,7 +703,10 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| t.back().map(|mv| (mv, t.live)))
+                    .and_then(|t| {
+                        t.back()
+                            .map(|mv| (mv, instance.filter(|_| t.live), t.loc().clone()))
+                    })
             };
             Self::bump(&mut inner);
             (mv, other)
@@ -710,10 +714,8 @@ impl Shell {
         if let Some(other) = other {
             // The destination is open in another tab: show that one instead of duplicating it.
             self.activate(other);
-        } else if let Some((mv, live)) = mv {
-            if live {
-                self.run_move(tab_id, mv);
-            }
+        } else if let Some((mv, instance, destination)) = mv {
+            self.run_move(tab_id, instance, destination, mv);
             self.activate(tab_id);
         }
     }
@@ -727,6 +729,7 @@ impl Shell {
                 .find(|t| t.id == tab_id)
                 .and_then(|t| t.peek_forward())
                 .and_then(|l| tabs::find_by_dest(&inner.tabs, &tabs::loc_key(l), Some(tab_id)));
+            let instance = inner.view_instances.get(&tab_id).copied();
             let mv = if other.is_some() {
                 None
             } else {
@@ -734,7 +737,10 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| t.forward().map(|mv| (mv, t.live)))
+                    .and_then(|t| {
+                        t.forward()
+                            .map(|mv| (mv, instance.filter(|_| t.live), t.loc().clone()))
+                    })
             };
             Self::bump(&mut inner);
             (mv, other)
@@ -742,25 +748,45 @@ impl Shell {
         if let Some(other) = other {
             // The destination is open in another tab: show that one instead of duplicating it.
             self.activate(other);
-        } else if let Some((mv, live)) = mv {
-            if live {
-                self.run_move(tab_id, mv);
-            }
+        } else if let Some((mv, instance, destination)) = mv {
+            self.run_move(tab_id, instance, destination, mv);
             self.activate(tab_id);
         }
     }
 
-    fn run_move(self: &Arc<Self>, tab_id: u64, mv: Move) {
-        match mv {
-            Move::HistoryBack => self.eval_tab(tab_id, "history.back()"),
-            Move::HistoryForward => self.eval_tab(tab_id, "history.forward()"),
-            Move::Navigate(u) => {
-                if self.view_exists(tab_id) {
-                    self.navigate_view(tab_id, &u);
-                }
+    fn run_move(self: &Arc<Self>, tab_id: u64, instance: Option<u64>, destination: Loc, mv: Move) {
+        let Some(instance) = instance else {
+            return;
+        };
+        let shell = self.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let inner = shell.lock();
+            if inner.view_instances.get(&tab_id) != Some(&instance)
+                || !inner
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == tab_id && t.live && t.loc() == &destination)
+            {
+                return;
             }
-            Move::ShowWatch(_) | Move::ShowYt => {}
-        }
+            let Some(view) = shell.app.get_webview(&label(tab_id)) else {
+                return;
+            };
+            match mv {
+                Move::HistoryBack => {
+                    let _ = view.eval("history.back()");
+                }
+                Move::HistoryForward => {
+                    let _ = view.eval("history.forward()");
+                }
+                Move::Navigate(url) => {
+                    if let Ok(url) = url.parse::<Url>() {
+                        let _ = view.navigate(url);
+                    }
+                }
+                Move::ShowWatch(_) | Move::ShowYt => {}
+            }
+        });
     }
 
     /// The page in `dup` moved by itself (a single-page navigation) to a destination that
@@ -770,15 +796,17 @@ impl Shell {
     fn yield_to(self: &Arc<Self>, dup: u64, keep: u64) {
         let mv = {
             let mut inner = self.lock();
+            let instance = inner.view_instances.get(&dup).copied();
             let mv = inner.tabs.iter_mut().find(|t| t.id == dup).and_then(|t| {
                 t.bounce = Some(t.dest_key());
                 t.back()
+                    .map(|mv| (mv, instance.filter(|_| t.live), t.loc().clone()))
             });
             Self::bump(&mut inner);
             mv
         };
         match mv {
-            Some(mv) => self.run_move(dup, mv),
+            Some((mv, instance, destination)) => self.run_move(dup, instance, destination, mv),
             None => self.close_tab(dup),
         }
         self.activate(keep);
