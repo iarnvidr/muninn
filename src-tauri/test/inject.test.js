@@ -54,6 +54,10 @@ function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
     Date,
     Math,
   };
+  sandbox.history = {
+    pushState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; },
+    replaceState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; },
+  };
   sandbox.document = {
     title,
     documentElement: {},
@@ -203,6 +207,21 @@ test('scroll restoration requires the original document generation and URL', () 
   page.winListeners['yt-navigate-finish'].forEach(f => f());
   page.sandbox.__muninnRestoreScroll(42, url, 400);
   assert.deepEqual(scrolls, [[0, 300]]);
+});
+
+test('a history round trip cancels scroll restoration without YouTube events', () => {
+  const page = fakePage();
+  const { history, location } = page.sandbox;
+  const url = location.href;
+  const scrolls = [];
+  page.sandbox.scrollTo = (x, y) => scrolls.push([x, y]);
+  page.sandbox.__muninnReportDocument(42);
+  history.replaceState({}, '', url);
+  page.sandbox.__muninnRestoreScroll(42, url, 100);
+  history.pushState({}, '', '/feed/subscriptions');
+  history.replaceState({}, '', url);
+  page.sandbox.__muninnRestoreScroll(42, url, 200);
+  assert.deepEqual(scrolls, [[0, 100]]);
 });
 
 test('the script never throws into the page when IPC is missing', () => {

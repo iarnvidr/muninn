@@ -1463,6 +1463,7 @@ pub struct Classified {
     pub video_id: Option<String>,
     pub continuation: bool,
     pub continuation_token: Option<String>,
+    pub continuation_known: bool,
 }
 
 /// Find `/youtubei/v1/<name>` followed by `?`, `/`, `#` or the end.
@@ -1500,6 +1501,7 @@ pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Clas
         video_id: None,
         continuation: false,
         continuation_token: None,
+        continuation_known: false,
     };
     let Some(ep) = youtubei_endpoint(url) else {
         return out;
@@ -1514,6 +1516,10 @@ pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Clas
         .and_then(Value::as_str)
         .map(str::to_string);
     out.video_id = valid_id(body.get("videoId")).map(str::to_string);
+    out.continuation_known = body.is_object()
+        && body.get("continuation").is_none_or(|value| {
+            value.as_str().is_some_and(|token| !token.is_empty())
+        });
     out.continuation_token = body
         .get("continuation")
         .and_then(Value::as_str)

@@ -130,9 +130,14 @@ fn classify_comment_page(
             );
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
                 if section
-                    && items
-                        .iter()
-                        .any(|item| item.get("continuationItemRenderer").is_some())
+                    && items.iter().any(|item| {
+                        !item.as_object().is_some_and(|fields| {
+                            fields.len() == 1
+                                && fields
+                                    .get("commentsHeaderRenderer")
+                                    .is_some_and(Value::is_object)
+                        })
+                    })
                 {
                     return Err(());
                 }
@@ -372,6 +377,9 @@ impl Core {
                 )?;
             }
             "next" => {
+                if !classified.continuation_known {
+                    return self.store_video_meta(&json, classified.video_id.as_deref(), cap);
+                }
                 self.store_page_json(
                     &json,
                     Kind::Related,
@@ -718,20 +726,27 @@ mod tests {
                 }}
             ]
         }}]}).to_string();
-        let capture = core.capture(CaptureInput {
-            url: "https://www.youtube.com/youtubei/v1/next",
-            referer: Some("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
-            request_body: Some(br#"{"continuation":"echo"}"#),
-            body: response.as_bytes(),
-            content_type: Some("application/json"),
-            content_encoding: None,
-        });
-        assert_eq!(capture.comments, 0);
-        assert!(core
-            .content
-            .get_json(KIND_COMMENTS, "aaaaaaaaaaa", core.now())
-            .unwrap()
-            .is_none());
+        let oversized = format!(r#"{{"continuation":"echo","padding":"{}"}}"#, "x".repeat(300_000));
+        for request_body in [
+            Some(br#"{"continuation":"echo"}"#.as_slice()),
+            Some(oversized.as_bytes()),
+            None,
+        ] {
+            let capture = core.capture(CaptureInput {
+                url: "https://www.youtube.com/youtubei/v1/next",
+                referer: Some("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+                request_body,
+                body: response.as_bytes(),
+                content_type: Some("application/json"),
+                content_encoding: None,
+            });
+            assert_eq!(capture.comments, 0);
+            assert!(core
+                .content
+                .get_json(KIND_COMMENTS, "aaaaaaaaaaa", core.now())
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[test]

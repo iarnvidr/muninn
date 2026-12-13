@@ -653,32 +653,43 @@ mod tests {
     }
 
     #[test]
-    fn a_targeted_header_cursor_does_not_retire_the_saved_cursor() {
-        let fake = Arc::new(Fake {
-            calls: Mutex::new(vec![]),
-            page: String::new(),
-            comments: json!({"onResponseReceivedActions": [
-                {"reloadContinuationItemsCommand": {
-                    "targetId": "comments-section", "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
-                    "continuationItems": [{"continuationItemRenderer": {
-                        "continuationEndpoint": {"continuationCommand": {"token": "next"}}
-                    }}]
-                }},
-                {"appendContinuationItemsAction": {
-                    "targetId": "comments-section", "continuationItems": [comment("root")]
-                }}
-            ]})
-            .to_string(),
-        });
-        let (_d, core) = test_core(None, Some(fake));
-        let id = "aaaaaaaaaaa";
-        let version = "2.20261015.01.00";
-        core.put_cont(id, "saved", version, "", 1, None).unwrap();
-        assert!(core
-            .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
-            .is_err());
-        let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
-        assert_eq!(cursor.unwrap()["token"], "saved");
+    fn malformed_comments_commands_do_not_retire_the_saved_cursor() {
+        let header = |items| {
+            json!({"reloadContinuationItemsCommand": {
+                "targetId": "comments-section", "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
+                "continuationItems": items
+            }})
+        };
+        let body = |items| {
+            json!({"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": items
+            }})
+        };
+        for commands in [
+            vec![
+                header(json!([{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                }}])),
+                body(json!([comment("root")])),
+            ],
+            vec![header(json!([null])), body(json!([comment("root")]))],
+            vec![body(json!([comment("root"), {}]))],
+        ] {
+            let fake = Arc::new(Fake {
+                calls: Mutex::new(vec![]),
+                page: String::new(),
+                comments: json!({"onResponseReceivedActions": commands}).to_string(),
+            });
+            let (_d, core) = test_core(None, Some(fake));
+            let id = "aaaaaaaaaaa";
+            let version = "2.20261015.01.00";
+            core.put_cont(id, "saved", version, "", 1, None).unwrap();
+            assert!(core
+                .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
+                .is_err());
+            let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+            assert_eq!(cursor.unwrap()["token"], "saved");
+        }
     }
 
     #[test]

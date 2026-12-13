@@ -174,6 +174,18 @@
       documentTitleValid = false;
       documentTitle = '';
     }
+    // History calls can make a round trip without any YouTube navigation event.
+    if (w.history) {
+      for (const name of ['pushState', 'replaceState']) {
+        const original = w.history[name];
+        w.history[name] = function (...args) {
+          const before = w.location.href;
+          const result = original.apply(this, args);
+          if (name === 'pushState' || w.location.href !== before) invalidateDocumentTitle();
+          return result;
+        };
+      }
+    }
     function reportDocumentLoad() {
       if (documentTitleValid && w.location.href === documentUrl) {
         documentTitle = w.document.title || '';
@@ -282,6 +294,10 @@
       report(true);
     }, true);
     w.addEventListener('popstate', function () {
+      invalidateDocumentTitle();
+      soon();
+    });
+    w.addEventListener('hashchange', function () {
       invalidateDocumentTitle();
       soon();
     });
