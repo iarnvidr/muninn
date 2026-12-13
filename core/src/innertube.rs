@@ -100,9 +100,14 @@ impl Core {
             out.title = meta["title"].as_str().unwrap_or("").to_string();
             out.related = meta["related"].as_array().map_or(0, |r| r.len());
         }
-        if let Some(token) = token.filter(|_| load_comments) {
-            let initial = json!({"token": token, "client_version": client_version, "visitor": visitor});
-            out.comments = self.fetch_comment_page(video_id, Some(initial))?;
+        if load_comments {
+            if let Some(token) = token {
+                let initial =
+                    json!({"token": token, "client_version": client_version, "visitor": visitor});
+                out.comments = self.fetch_comment_page(video_id, Some(initial))?;
+            } else if data.yt_initial_data.is_some() && !out.title.is_empty() {
+                self.put_cont(video_id, "", &client_version, &visitor, 0, None)?;
+            }
         }
         if load_comments && out.title.is_empty() {
             return Err(Error::other(

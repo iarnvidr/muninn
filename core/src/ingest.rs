@@ -306,6 +306,16 @@ impl Core {
                         return Err(Error::Conflict("comments cache changed".into()));
                     }
                 }
+                // Captured appends keep the existing prefix in place. Only
+                // a replacement or a pagination merge needs a new generation.
+                let generation = if !first_page && prefix.is_none() {
+                    old.as_ref()
+                        .and_then(|v| v["generation"].as_str())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+                .unwrap_or_else(muninn_domain::util::random_token);
                 let old: CommentsIngest = old
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
@@ -327,16 +337,19 @@ impl Core {
                     .into_iter()
                     .chain(rest)
                     .enumerate()
-                    .filter(|(_, c)| seen.insert(crate::extract::comment_key(c)))
-                    .take(MAX_COMMENTS)
                     .map(|(index, mut c)| {
-                        fetched += usize::from(index < first_len);
                         c.text.truncate(c.text.floor_char_boundary(4000));
                         c.author.truncate(c.author.floor_char_boundary(200));
+                        (index, c)
+                    })
+                    .filter(|(_, c)| seen.insert(crate::extract::comment_key(c)))
+                    .take(MAX_COMMENTS)
+                    .map(|(index, c)| {
+                        fetched += usize::from(index < first_len);
                         c
                     })
                     .collect();
-                Ok(json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments, "generation": muninn_domain::util::random_token()}))
+                Ok(json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments, "generation": generation}))
             },
         )?;
         let mut result =

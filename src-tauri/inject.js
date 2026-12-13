@@ -165,12 +165,15 @@
 
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
+    var titleReadyUrl = w.location.href;
     function onNavigateStart(e) {
       var url = e && e.detail && (e.detail.url || (e.detail.endpoint && e.detail.endpoint.commandMetadata && e.detail.endpoint.commandMetadata.webCommandMetadata && e.detail.endpoint.commandMetadata.webCommandMetadata.url));
       var id = url ? videoIdFromHref(url, w.location.href) : null;
       if (id) {
         openVideo(id, false);
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      } else {
+        titleReadyUrl = null;
       }
     }
     w.addEventListener('yt-navigate-start', onNavigateStart, true);
@@ -190,17 +193,9 @@
     w.addEventListener('play', quiet, true);
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
-    var lastTitleUrl = null, lastDocumentTitle = null, pendingOldTitle = null;
     function report(force) {
       var url = w.location.href;
-      var title = w.document.title || '';
-      if (lastTitleUrl !== null && lastTitleUrl !== url && title === lastDocumentTitle) {
-        pendingOldTitle = title;
-      }
-      lastTitleUrl = url;
-      lastDocumentTitle = title;
-      if (title !== pendingOldTitle) pendingOldTitle = null;
-      else title = '';
+      var title = titleReadyUrl === url ? (w.document.title || '') : '';
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
       var args = { url: url, title: title, scroll_y: scroll };
@@ -252,6 +247,7 @@
     }, 1200);
     w.addEventListener('scroll', soon, { passive: true });
     w.addEventListener('yt-navigate-finish', function () {
+      titleReadyUrl = w.location.href;
       report(true);
     }, true);
     w.addEventListener('popstate', soon);

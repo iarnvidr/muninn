@@ -123,20 +123,20 @@ test('page state reports the url, title and scroll position; bursts are throttle
   assert.strictEqual(states().length, 3);
 });
 
-test('SPA URL changes do not report the preceding page title', () => {
+test('SPA titles wait for navigation finish even when the previous page title changed', () => {
   const page = fakePage();
-  const report = () => page.winListeners['yt-navigate-finish'].forEach(f => f());
+  const emit = (event, arg) => page.winListeners[event].forEach(f => f(arg));
   const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
-  report();
+  emit('load');
   assert.equal(title(), 'YouTube');
+  page.sandbox.document.title = 'Unreported previous title';
+  emit('yt-navigate-start', { detail: { url: '/feed/subscriptions' } });
   page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
-  report();
+  emit('scroll');
   assert.equal(title(), '');
-  report();
-  assert.equal(title(), '');
-  page.sandbox.document.title = 'Subscriptions - YouTube';
-  report();
-  assert.equal(title(), 'Subscriptions - YouTube');
+  // The destination may legitimately have the same title as the previous page.
+  emit('yt-navigate-finish');
+  assert.equal(title(), 'Unreported previous title');
 });
 
 test('the script never throws into the page when IPC is missing', () => {
