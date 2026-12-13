@@ -123,6 +123,22 @@ test('page state reports the url, title and scroll position; bursts are throttle
   assert.strictEqual(states().length, 3);
 });
 
+test('SPA URL changes do not report the preceding page title', () => {
+  const page = fakePage();
+  const report = () => page.winListeners['yt-navigate-finish'].forEach(f => f());
+  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
+  report();
+  assert.equal(title(), 'YouTube');
+  page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
+  report();
+  assert.equal(title(), '');
+  report();
+  assert.equal(title(), '');
+  page.sandbox.document.title = 'Subscriptions - YouTube';
+  report();
+  assert.equal(title(), 'Subscriptions - YouTube');
+});
+
 test('the script never throws into the page when IPC is missing', () => {
   const page = fakePage();
   delete page.sandbox.__TAURI_INTERNALS__;

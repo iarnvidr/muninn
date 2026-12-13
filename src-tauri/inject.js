@@ -190,9 +190,17 @@
     w.addEventListener('play', quiet, true);
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
+    var lastTitleUrl = null, lastDocumentTitle = null, pendingOldTitle = null;
     function report(force) {
       var url = w.location.href;
       var title = w.document.title || '';
+      if (lastTitleUrl !== null && lastTitleUrl !== url && title === lastDocumentTitle) {
+        pendingOldTitle = title;
+      }
+      lastTitleUrl = url;
+      lastDocumentTitle = title;
+      if (title !== pendingOldTitle) pendingOldTitle = null;
+      else title = '';
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
       var args = { url: url, title: title, scroll_y: scroll };

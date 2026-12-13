@@ -50,6 +50,7 @@ impl Core {
     /// Fetches the watch page, stores metadata + related videos, remembers the comment
     /// continuation and loads the first page of comments.
     pub fn fetch_watch(&self, video_id: &str) -> Result<WatchFetch> {
+        let _gate = self.comment_fetch_gate(video_id);
         self.fetch_watch_inner(video_id, true)
     }
 
@@ -100,8 +101,8 @@ impl Core {
             out.related = meta["related"].as_array().map_or(0, |r| r.len());
         }
         if let Some(token) = token.filter(|_| load_comments) {
-            self.put_cont(video_id, &token, &client_version, &visitor, 0, None)?;
-            out.comments = self.fetch_comment_page(video_id, true)?;
+            let initial = json!({"token": token, "client_version": client_version, "visitor": visitor});
+            out.comments = self.fetch_comment_page(video_id, Some(initial))?;
         }
         if load_comments && out.title.is_empty() {
             return Err(Error::other(
@@ -133,20 +134,37 @@ impl Core {
     /// Loads the next page of comments for a video and merges it into the cache.
     /// Returns how many comments are stored afterwards; `Ok(0)` when there is no more.
     pub fn load_more_comments(&self, video_id: &str) -> Result<usize> {
-        self.fetch_comment_page(video_id, false)
+        let _gate = self.comment_fetch_gate(video_id);
+        self.fetch_comment_page(video_id, None)
     }
 
-    fn fetch_comment_page(&self, video_id: &str, first_page: bool) -> Result<usize> {
+    // Serialize the read/merge/publish sequence for each video without holding
+    // the SQLite lock during network I/O. Capture writes are guarded by generation.
+    fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        video_id.hash(&mut hasher);
+        self.comment_fetch_gates[(hasher.finish() as usize) % self.comment_fetch_gates.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fetch_comment_page(&self, video_id: &str, initial: Option<Value>) -> Result<usize> {
         let now = self.now();
-        let Some(state) = self.content.get_json(KIND_CONT, video_id, now)? else {
-            return Ok(self.fetch_watch(video_id)?.comments);
+        let first_page = initial.is_some();
+        let state = match initial {
+            Some(state) => state,
+            None => match self.content.get_json(KIND_CONT, video_id, now)? {
+                Some(state) => state,
+                None => return Ok(self.fetch_watch_inner(video_id, true)?.comments),
+            },
         };
         let token = state["token"].as_str().unwrap_or("").to_string();
         if token.is_empty() {
             return Ok(0);
         }
         if !first_page && state["generation"].as_str().is_none() {
-            return Ok(self.fetch_watch(video_id)?.comments);
+            return Ok(self.fetch_watch_inner(video_id, true)?.comments);
         }
         let client_version = state["client_version"]
             .as_str()
@@ -206,7 +224,7 @@ impl Core {
         ) {
             Ok(result) => result,
             Err(Error::Conflict(_)) if !first_page => {
-                return Ok(self.fetch_watch(video_id)?.comments);
+                return Ok(self.fetch_watch_inner(video_id, true)?.comments);
             }
             Err(err) => return Err(err),
         };

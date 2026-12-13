@@ -876,17 +876,6 @@ impl Shell {
         }
     }
 
-    pub fn set_title(self: &Arc<Self>, tab_id: u64, title: &str) {
-        let mut inner = self.lock();
-        if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
-            let clean = title.trim_end_matches(" - YouTube").trim();
-            if tab.face() == Face::Yt && !clean.is_empty() && tab.title != clean {
-                tab.title = clean.to_string();
-                Self::bump(&mut inner);
-            }
-        }
-    }
-
     // --- layout ------------------------------------------------------------------------------------------
 
     pub fn set_rect(self: &Arc<Self>, rect: Rect) {
@@ -1077,8 +1066,7 @@ impl Shell {
             return;
         };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
-        let (s_nav, s_load, s_title, s_new) =
-            (self.clone(), self.clone(), self.clone(), self.clone());
+        let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
         let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(parsed))
             .user_agent(SAFARI_UA)
             .initialization_script(init)
@@ -1107,7 +1095,6 @@ impl Shell {
                 s_load.page_url(id, payload.url());
                 s_load.page_loaded(id, finished);
             })
-            .on_document_title_changed(move |_wv, title| s_title.set_title(id, &title))
             .on_new_window(move |u, _features| {
                 // A requested new YouTube window becomes a new tab in Muninn.
                 if u.host_str().is_some_and(tabs::is_youtube_host) {
