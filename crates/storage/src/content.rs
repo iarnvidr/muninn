@@ -191,12 +191,14 @@ impl ContentCache {
     }
 
     /// Atomically updates a durable JSON record without losing concurrent partial writes.
+    /// A non-refreshing update preserves the existing record’s freshness deadline.
     pub fn update_json(
         &self,
         kind: &str,
         key: &str,
         ttl: Option<i64>,
         now: i64,
+        refresh: bool,
         update: impl FnOnce(Option<Value>) -> Value,
     ) -> Result<Value> {
         let conn = self.lock();
@@ -222,8 +224,10 @@ impl ContentCache {
             "INSERT INTO content (kind, key, data, compressed, fetched_at, expires_at, size)
              VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
              ON CONFLICT(kind, key) DO UPDATE SET data = excluded.data, compressed = 1,
-               fetched_at = excluded.fetched_at, expires_at = excluded.expires_at, size = excluded.size",
-            params![kind, key, data, now, ttl.map(|t| now + t), data.len() as i64],
+               fetched_at = CASE WHEN ?7 THEN excluded.fetched_at ELSE content.fetched_at END,
+               expires_at = CASE WHEN ?7 THEN excluded.expires_at ELSE content.expires_at END,
+               size = excluded.size",
+            params![kind, key, data, now, ttl.map(|t| now + t), data.len() as i64, refresh],
         )?;
         tx.commit()?;
         Ok(value)

@@ -1311,7 +1311,7 @@ impl Shell {
                     let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) else {
                         continue;
                     };
-                    tab.title = row.title.clone().unwrap_or_default();
+                    tab.title = tabs::tab_from_row(id, &row).title;
                     tab.last_active_ms = row.updated_at;
                     tab.clone()
                 };

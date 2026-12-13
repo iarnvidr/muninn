@@ -228,6 +228,7 @@ impl Core {
             &key,
             ttl_ms(KIND_META, &settings),
             now,
+            true,
             |old| {
                 let old = old.and_then(|v| serde_json::from_value(v).ok());
                 let req = crate::merge::merge_video_meta(&req, old.as_ref());
@@ -287,6 +288,7 @@ impl Core {
             &req.video_id,
             ttl_ms(KIND_COMMENTS, &self.video.settings()),
             now,
+            first_page && !req.comments.is_empty(),
             |old| {
                 let old: CommentsIngest = old
                     .and_then(|v| serde_json::from_value(v).ok())

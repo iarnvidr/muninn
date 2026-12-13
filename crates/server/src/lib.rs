@@ -893,11 +893,13 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
     };
     let cached = read()?;
     if titled(&cached) || core.is_offline() || id.starts_with("tt_") {
-        return Ok(Json(json!({"meta": cached, "retryable": core.is_offline()})));
+        return Ok(Json(json!({
+            "meta": cached, "retryable": core.is_offline(), "deferred": core.is_offline(),
+        })));
     }
     if !core.start_title_backfill(&id) {
         return Ok(Json(json!({
-            "meta": cached, "retryable": true, "busy": !core.is_offline(),
+            "meta": cached, "retryable": true, "busy": !core.is_offline(), "deferred": core.is_offline(),
         })));
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -907,6 +909,7 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({
         "meta": read()?,
         "retryable": core.is_offline() || core.title_backfill_retryable(&id),
+        "deferred": core.is_offline(),
     })))
 }
 
@@ -1676,7 +1679,7 @@ mod tests {
         h.core.apply_settings(&settings).unwrap();
         let (status, body) = h.json("POST", "/api/video/aaaaaaaaaaa/metadata", "").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({"meta": null, "retryable": true}));
+        assert_eq!(body, json!({"meta": null, "retryable": true, "deferred": true}));
         assert!(!h.core.title_backfill_running("aaaaaaaaaaa"));
         assert_eq!(
             h.json("POST", "/api/video/invalid/metadata", "").await.0,

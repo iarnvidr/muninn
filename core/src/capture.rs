@@ -69,7 +69,12 @@ fn is_comment_reload(value: &Value) -> bool {
         .into_iter()
         .filter_map(|key| value[key].as_array())
         .flatten()
-        .any(|command| command.get("reloadContinuationItemsCommand").is_some())
+        .filter_map(|command| command.get("reloadContinuationItemsCommand"))
+        .any(|reload| {
+            !extract::extract_comments(&reload["continuationItems"])
+                .comments
+                .is_empty()
+        })
 }
 
 impl Core {
@@ -363,6 +368,8 @@ mod tests {
                 "continuationItems": [{"commentRenderer": {
                     "commentId": "fresh", "contentText": {"simpleText": "Fresh"}
                 }}]
+            }}, {"reloadContinuationItemsCommand": {
+                "targetId": "unrelated-panel", "continuationItems": []
             }}]});
             let mut cap = Capture::default();
             core.store_page_json(&response, Kind::Related, None, Some(id), "", true, &mut cap)

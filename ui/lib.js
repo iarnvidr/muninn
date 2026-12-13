@@ -111,8 +111,8 @@
               title = titleOf(result);
               if (!title && result?.retryable) {
                 const attempts = retries.get(id) || 0;
-                if (!result.busy) retries.set(id, attempts + 1);
-                if (result.busy || attempts < 3) {
+                if (!result.busy && !result.deferred) retries.set(id, attempts + 1);
+                if (result.busy || result.deferred || attempts < 3) {
                   const step = result.busy ? (busyRetries.get(id) || 0) : attempts;
                   if (result.busy) busyRetries.set(id, Math.min(step + 1, 3));
                   cooldowns.add(id);
