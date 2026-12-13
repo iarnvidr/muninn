@@ -24,6 +24,7 @@ const META_WORKER_FAILED: &str = "Watch metadata worker failed; try again shortl
 pub(crate) enum MetaFetch {
     Running,
     Busy { at: Instant },
+    Deferred { at: Instant },
     Finished { error: Option<String>, at: Instant },
 }
 
@@ -46,7 +47,9 @@ fn reserve_meta(
         let oldest = fetches
             .iter()
             .filter_map(|(id, state)| match state {
-                MetaFetch::Finished { at, .. } | MetaFetch::Busy { at } => Some((id, *at)),
+                MetaFetch::Finished { at, .. }
+                | MetaFetch::Busy { at }
+                | MetaFetch::Deferred { at } => Some((id, *at)),
                 MetaFetch::Running => None,
             })
             .min_by_key(|(_, at)| *at)
@@ -71,6 +74,7 @@ struct MetaReservation<'a> {
     core: &'a Core,
     id: String,
     error: Option<String>,
+    deferred: bool,
 }
 
 impl Drop for MetaReservation<'_> {
@@ -81,9 +85,14 @@ impl Drop for MetaReservation<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(state) = fetches.get_mut(&self.id) {
-            *state = MetaFetch::Finished {
-                error: self.error.take(),
-                at: Instant::now(),
+            let at = Instant::now();
+            *state = if self.deferred {
+                MetaFetch::Deferred { at }
+            } else {
+                MetaFetch::Finished {
+                    error: self.error.take(),
+                    at,
+                }
             };
         }
     }
@@ -478,9 +487,20 @@ impl Core {
                 .get(&format!("title:{video_id}")),
             Some(
                 MetaFetch::Running
+                    | MetaFetch::Deferred { .. }
                     | MetaFetch::Busy { .. }
                     | MetaFetch::Finished { error: Some(_), .. }
             )
+        )
+    }
+
+    pub fn title_backfill_deferred(&self, video_id: &str) -> bool {
+        matches!(
+            self.web_meta_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("title:{video_id}")),
+            Some(MetaFetch::Deferred { .. })
         )
     }
 
@@ -536,7 +556,11 @@ impl Core {
                     core: &core,
                     id: slot_id,
                     error: Some(META_WORKER_FAILED.into()),
+                    deferred: title_only && core.is_offline(),
                 };
+                if slot.deferred {
+                    return;
+                }
                 let result = if title_only {
                     core.fetch_watch_metadata(&id)
                 } else {

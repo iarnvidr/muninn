@@ -44,7 +44,6 @@ pub struct WatchFetch {
 
 impl Core {
     pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
-        self.require_online()?;
         self.fetch_watch_inner(video_id, false)
     }
 

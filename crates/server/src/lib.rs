@@ -909,7 +909,7 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!({
         "meta": read()?,
         "retryable": core.is_offline() || core.title_backfill_retryable(&id),
-        "deferred": core.is_offline(),
+        "deferred": core.title_backfill_deferred(&id),
     })))
 }
 

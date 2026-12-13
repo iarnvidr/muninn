@@ -70,10 +70,12 @@ fn is_comment_reload(value: &Value) -> bool {
         .filter_map(|key| value[key].as_array())
         .flatten()
         .filter_map(|command| command.get("reloadContinuationItemsCommand"))
-        .any(|reload| {
-            !extract::extract_comments(&reload["continuationItems"])
-                .comments
-                .is_empty()
+        .filter_map(|reload| reload["continuationItems"].as_array())
+        .flatten()
+        .any(|item| {
+            ["commentThreadRenderer", "commentRenderer", "commentViewModel"]
+                .iter()
+                .any(|key| item.get(*key).is_some())
         })
 }
 

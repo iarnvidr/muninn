@@ -2099,8 +2099,13 @@
       c.commentNodes = c.commentNodes || new Map();
       W.comments.replaceChildren(...(list.length ? list.map((cm) => {
         const key = cm.id || cm.author + ':' + cm.text;
-        if (!c.commentNodes.has(key)) c.commentNodes.set(key, commentNode(cm, c, true));
-        return c.commentNodes.get(key);
+        const signature = JSON.stringify(cm);
+        let cached = c.commentNodes.get(key);
+        if (cached?.signature !== signature) {
+          cached = {signature, node: commentNode(cm, c, true)};
+          c.commentNodes.set(key, cached);
+        }
+        return cached.node;
       })
         : [h('p', { class: 'muted comment-empty', text: c.metadataStatus?.meta_state === 'loading' ? 'Loading comments...' : 'No comments cached for this video.' })]));
     }
