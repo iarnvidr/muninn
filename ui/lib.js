@@ -132,10 +132,11 @@
     }
     return {
       title: id => titles.get(id),
-      reconnect() {
-        retries.clear();
+      reconnect(resetBudget = false) {
+        if (resetBudget) retries.clear();
         for (const id of wanted) {
-          if (!terminal.has(id) && !pending.has(id) && !cooldowns.has(id) && !titles.has(id)) enqueue(id);
+          if (!terminal.has(id) && !pending.has(id) && !cooldowns.has(id) && !titles.has(id)
+              && (retries.get(id) || 0) < 3) enqueue(id);
         }
       },
       hydrate(tabs) {

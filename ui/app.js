@@ -232,7 +232,7 @@
   $('#status-action').addEventListener('click', async () => {
     if (status.action === 'settings') { M.page = 'settings'; M.render(); return; }
     if (status.action === 'reconnect') {
-      try { M.settings = await api('PUT', '/api/settings', {offline_mode:false}); tabTitles.reconnect(); render(); renderStatus(); }
+      try { M.settings = await api('PUT', '/api/settings', {offline_mode:false}); tabTitles.reconnect(true); render(); renderStatus(); }
       catch (e) { M.flash('error',errText(e)); }
       return;
     }
