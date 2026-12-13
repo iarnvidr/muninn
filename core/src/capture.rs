@@ -68,6 +68,13 @@ pub(crate) struct TopLevelCommentPage {
     reload: bool,
 }
 
+fn continuation_actions(json: &Value) -> impl Iterator<Item = &Value> {
+    ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
+        .into_iter()
+        .filter_map(|key| json[key].as_array())
+        .flatten()
+}
+
 /// Classify response commands before examining their contents. Only direct
 /// continuation items and the root renderer of a thread belong to this page.
 pub(crate) fn top_level_comment_page(
@@ -81,11 +88,7 @@ pub(crate) fn top_level_comment_page(
     let mut cursors = Vec::new();
     let mut anonymous_cursors = Vec::new();
     let mut has_anonymous_body = false;
-    for action in ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
-        .into_iter()
-        .filter_map(|key| json[key].as_array())
-        .flatten()
-    {
+    for action in continuation_actions(json) {
         for (command, replaces) in [
             ("reloadContinuationItemsCommand", true),
             ("appendContinuationItemsAction", false),
@@ -128,12 +131,23 @@ pub(crate) fn top_level_comment_page(
             let cursor_only = !items.is_empty()
                 && items.iter().all(|item| item["continuationItemRenderer"].is_object());
             if has_thread || (section && items.is_empty()) || cursor_only {
-                let tokens: Vec<_> = items
+                let tokens = items
                     .iter()
                     .filter_map(|item| item.get("continuationItemRenderer"))
-                    .filter_map(extract::continuation_token)
-                    .filter(|token| Some(token.as_str()) != requested)
-                    .collect();
+                    .map(|renderer| {
+                        extract::continuation_token(renderer)
+                            .filter(|token| Some(token.as_str()) != requested)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(tokens) = tokens else {
+                    if has_thread || section {
+                        return None;
+                    }
+                    if target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
+                        anonymous_cursors.push(None);
+                    }
+                    continue;
+                };
                 if has_thread || (section && (items.is_empty() || !tokens.is_empty())) {
                     verified = true;
                     reload |= replaces && (has_thread || items.is_empty());
@@ -142,7 +156,7 @@ pub(crate) fn top_level_comment_page(
                         && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
                     cursors.extend(tokens);
                 } else if slot == Some("RELOAD_CONTINUATION_SLOT_BODY") && target.is_none() {
-                    anonymous_cursors.extend(tokens);
+                    anonymous_cursors.extend(tokens.into_iter().map(Some));
                 }
             }
         }
@@ -150,8 +164,12 @@ pub(crate) fn top_level_comment_page(
     if !verified {
         return None;
     }
-    if !has_anonymous_body {
-        anonymous_cursors.clear();
+    if has_anonymous_body {
+        cursors.extend(anonymous_cursors.into_iter().collect::<Option<Vec<_>>>()?);
+    }
+    let next = cursors.first().cloned();
+    if cursors.iter().any(|token| Some(token) != next.as_ref()) {
+        return None;
     }
     let scoped = json!({
         "roots": roots,
@@ -162,7 +180,7 @@ pub(crate) fn top_level_comment_page(
     comments.comments.retain(|comment| comment.is_reply != Some(true));
     Some(TopLevelCommentPage {
         comments,
-        next: cursors.into_iter().chain(anonymous_cursors).next(),
+        next,
         reload,
     })
 }
@@ -285,7 +303,11 @@ impl Core {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
                 cap.video_id = Some(id.to_string());
                 self.store_video_meta(json, Some(id), cap)?;
-                let (found, refresh) = if continuation {
+                let response_continuation = continuation_actions(json).any(|action| {
+                    action.get("reloadContinuationItemsCommand").is_some()
+                        || action.get("appendContinuationItemsAction").is_some()
+                });
+                let (found, refresh) = if continuation || response_continuation {
                     let Some(page) = top_level_comment_page(json, None) else {
                         return Ok(());
                     };
@@ -461,6 +483,33 @@ mod tests {
         let page = top_level_comment_page(&empty, None).unwrap();
         assert!(page.comments.comments.is_empty());
         assert!(page.next.is_none());
+    }
+
+    #[test]
+    fn top_level_page_rejects_malformed_and_competing_split_cursors() {
+        let thread = json!({"reloadContinuationItemsCommand": {
+            "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+            "continuationItems": [{"commentThreadRenderer": {"comment": {"commentRenderer": {
+                "commentId": "root", "contentText": {"simpleText": "Root"}
+            }}}}]
+        }});
+        let split = |token: &str| {
+            json!({"appendContinuationItemsAction": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": token}}
+                }}]
+            }})
+        };
+        let ambiguous = json!({"onResponseReceivedActions": [thread, split("a"), split("b")]});
+        assert!(top_level_comment_page(&ambiguous, None).is_none());
+        let mut malformed = thread;
+        malformed["reloadContinuationItemsCommand"]["continuationItems"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"continuationItemRenderer": {}}));
+        let response = json!({"onResponseReceivedActions": [malformed]});
+        assert!(top_level_comment_page(&response, None).is_none());
     }
 
     #[test]

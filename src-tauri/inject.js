@@ -168,6 +168,7 @@
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
     var unfinishedTitleUrls = new Map();
     var lastStartEvent = null, unresolvedTitleStarts = 0;
+    var anonymousEndpoints = new Set();
     var priorTitle = null, overlappingTitleStart = false;
     function navigationUrl(e) {
       var detail = e && e.detail;
@@ -190,6 +191,8 @@
           unfinishedTitleUrls.set(url, visits + 1);
         } else {
           unresolvedTitleStarts++;
+          var endpoint = e && e.detail && e.detail.endpoint;
+          if (endpoint && typeof endpoint === 'object') anonymousEndpoints.add(endpoint);
         }
         priorTitle = w.document.title || '';
         pendingTitleUrl = url;
@@ -273,12 +276,10 @@
       var visits = unfinishedTitleUrls.get(finishedUrl) || 0;
       if (visits > 1) unfinishedTitleUrls.set(finishedUrl, visits - 1);
       else if (visits === 1) unfinishedTitleUrls.delete(finishedUrl);
-      // A URL-less finish cannot account for any outstanding visit. A
-      // named finish with no competing start can drain one anonymous visit,
-      // but never authorizes a title for that visit.
-      if (finishedUrl && !visits && !unfinishedTitleUrls.size && unresolvedTitleStarts === 1) {
-        unresolvedTitleStarts = 0;
-      }
+      // Never match an anonymous start with a URL alone. If both events
+      // carry the very same endpoint object, retire it without publishing.
+      var endpoint = e && e.detail && e.detail.endpoint;
+      if (!visits && anonymousEndpoints.delete(endpoint)) unresolvedTitleStarts--;
       if (visits === 1 && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;

@@ -168,14 +168,30 @@ test('a completion cannot label a destination after an unresolved overlapping st
   assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
 });
 
+test('a repeated named finish does not retire an unidentified visit', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  emit('yt-navigate-start', {});
+  emit('yt-navigate-start', { url: '/feed/subscriptions' });
+  page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
+  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
+  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
+  emit('yt-navigate-start', { url: '/feed/history' });
+  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
+  page.sandbox.document.title = 'Unidentified earlier title';
+  emit('yt-navigate-finish', { url: '/feed/history' });
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
 test('a later isolated SPA visit can report after an anonymous visit drains', () => {
   const page = fakePage();
   const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
   const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
-  emit('yt-navigate-start', {});
+  const endpoint = {};
+  emit('yt-navigate-start', { endpoint });
   page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
   page.sandbox.document.title = 'Subscriptions';
-  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
+  emit('yt-navigate-finish', { url: '/feed/subscriptions', endpoint });
   assert.equal(title(), '');
   emit('yt-navigate-start', { url: '/feed/history' });
   page.sandbox.location.href = 'https://www.youtube.com/feed/history';
