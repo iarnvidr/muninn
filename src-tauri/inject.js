@@ -167,7 +167,7 @@
     // back to where we were and open the video in Muninn instead.
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
     var unfinishedTitleUrls = new Map(), ambiguousTitleUrls = new Set();
-    var lastStartEvent = null, unresolvedTitleStart = false;
+    var lastStartEvent = null, unresolvedTitleStarts = 0, priorTitle = null;
     function navigationUrl(e) {
       var detail = e && e.detail;
       var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
@@ -188,8 +188,9 @@
           if (visits) ambiguousTitleUrls.add(url);
           unfinishedTitleUrls.set(url, visits + 1);
         } else {
-          unresolvedTitleStart = true;
+          unresolvedTitleStarts++;
         }
+        priorTitle = w.document.title || '';
         pendingTitleUrl = url;
         titleReadyUrl = null;
       }
@@ -213,7 +214,9 @@
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
     function report(force) {
       var url = w.location.href;
-      var title = titleReadyUrl === url ? (w.document.title || '') : '';
+      var title = w.document.title || '';
+      if (titleReadyUrl !== url || title === priorTitle) title = '';
+      else priorTitle = null;
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
       var args = { url: url, title: title, scroll_y: scroll };
@@ -273,8 +276,10 @@
         unfinishedTitleUrls.delete(finishedUrl);
         ambiguousTitleUrls.delete(finishedUrl);
       }
-      // An unknown start cannot be matched safely within this document.
-      if (visits === 1 && !ambiguous && !unresolvedTitleStart && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+      // A named finish for which there is no named start can retire an
+      // anonymous visit; a finish without a destination proves nothing.
+      if (finishedUrl && visits === 0 && unresolvedTitleStarts) unresolvedTitleStarts--;
+      if (visits === 1 && !ambiguous && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
       }
@@ -282,6 +287,11 @@
     }, true);
     w.addEventListener('popstate', soon);
     w.addEventListener('load', function () {
+      titleReadyUrl = w.location.href;
+      priorTitle = null;
+      unfinishedTitleUrls.clear();
+      ambiguousTitleUrls.clear();
+      unresolvedTitleStarts = 0;
       report(true);
     });
     w.document.addEventListener('DOMContentLoaded', function () {

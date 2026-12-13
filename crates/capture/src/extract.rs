@@ -1143,6 +1143,15 @@ fn comment_from_entity(p: &Value) -> Option<Comment> {
 /// `commentRenderer` (replies) and the newer entity-batch payloads
 /// (`commentViewModel` order + `commentEntityPayload` mutations).
 pub fn extract_comments(json: &Value) -> ExtractedComments {
+    extract_comments_inner(json, true)
+}
+
+/// Resolve only entities referenced by renderers in a vetted comment body.
+pub fn extract_referenced_comments(json: &Value) -> ExtractedComments {
+    extract_comments_inner(json, false)
+}
+
+fn extract_comments_inner(json: &Value, include_unreferenced: bool) -> ExtractedComments {
     let mut list: Vec<Comment> = Vec::new();
     let mut total: Option<u64> = None;
     let mut handled: Vec<&Value> = Vec::new();
@@ -1219,10 +1228,12 @@ pub fn extract_comments(json: &Value) -> ExtractedComments {
             }
         }
     }
-    for k in &entity_order {
-        if !used.contains(k.as_str()) {
-            if let Some(c) = entities.get(k) {
-                list.push(c.clone());
+    if include_unreferenced {
+        for k in &entity_order {
+            if !used.contains(k.as_str()) {
+                if let Some(c) = entities.get(k) {
+                    list.push(c.clone());
+                }
             }
         }
     }

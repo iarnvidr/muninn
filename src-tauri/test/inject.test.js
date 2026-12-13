@@ -134,13 +134,15 @@ test('SPA titles wait for navigation finish even when the previous page title ch
   page.sandbox.location.href = 'https://www.youtube.com/feed/subscriptions';
   emit('scroll');
   assert.equal(title(), '');
-  // The destination may legitimately have the same title as the previous page.
   emit('yt-navigate-start', { detail: { url: '/feed/history' } });
   page.sandbox.location.href = 'https://www.youtube.com/feed/history';
   emit('yt-navigate-finish', { detail: { url: '/feed/subscriptions' } });
   assert.equal(title(), '');
   emit('yt-navigate-finish', { detail: { url: '/feed/history' } });
-  assert.equal(title(), 'Unreported previous title');
+  assert.equal(title(), '');
+  page.sandbox.document.title = 'History';
+  emit('yt-navigate-finish', { detail: { url: '/feed/history' } });
+  assert.equal(title(), 'History');
 });
 
 test('an earlier visit cannot publish a title for a repeated pending destination', () => {

@@ -50,7 +50,11 @@ fn top_level_comment_bodies(json: &Value) -> impl Iterator<Item = &Value> {
             let has_header = items
                 .iter()
                 .any(|item| item.get("commentsHeaderRenderer").is_some());
-            thread || (!has_header && (section || body_slot))
+            let cursor_only = !items.is_empty()
+                && items.iter().all(|item| item.get("continuationItemRenderer").is_some());
+            thread
+                || (!has_header
+                    && (section && items.is_empty() || (section || body_slot) && cursor_only))
         })
 }
 
@@ -248,13 +252,17 @@ impl Core {
         let raw =
             decode_body(&resp.body, resp.content_encoding.as_deref()).map_err(Error::other)?;
         let json: Value = serde_json::from_slice(&raw)?;
-        let mut bodies = top_level_comment_bodies(&json).peekable();
-        if bodies.peek().is_none() {
+        let bodies: Vec<_> = top_level_comment_bodies(&json).collect();
+        if bodies.is_empty() {
             return Err(Error::other("YouTube returned an unrecognized comments page"));
         }
         self.remember_reply_tokens(video_id, &json, &state)?;
-        let found = extract::extract_comments(&json);
+        let total = extract::extract_comments(&json).total;
+        let scoped = json!({"bodies": bodies, "frameworkUpdates": json["frameworkUpdates"]});
+        let mut found = extract::extract_referenced_comments(&scoped);
+        found.comments.retain(|comment| comment.is_reply != Some(true));
         let next = bodies
+            .into_iter()
             .flat_map(extract::extract_comment_continuations)
             .find(|c| c.kind == ContinuationKind::Page && c.token != token)
             .map(|c| c.token);
@@ -264,7 +272,7 @@ impl Core {
             CommentsIngest {
                 video_id: video_id.into(),
                 captured_at: Some(now),
-                total: found.total,
+                total,
                 comments: found.comments,
             },
             first_page,
