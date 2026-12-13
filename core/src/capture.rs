@@ -826,6 +826,12 @@ mod tests {
         response["engagementPanels"][0]["engagementPanelSectionListRenderer"]["content"]
             ["itemSectionRenderer"]["targetId"] = json!("comments-section");
         assert_eq!(initial_watch_comments(&response).unwrap().comments.len(), 1);
+        response["engagementPanels"][0]["engagementPanelSectionListRenderer"]["content"]
+            ["itemSectionRenderer"]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"commentsHeaderRenderer": null}));
+        assert!(initial_watch_comments(&response).is_none());
     }
 
     #[test]

@@ -1822,10 +1822,13 @@ pub fn visit_watch_comment_sections<'a>(
     true
 }
 
-/// A top-level comment item must not be a standalone reply renderer.
+/// A top-level item cannot be a standalone reply or contain a malformed header.
 pub fn valid_top_level_comment_item(item: &Value) -> bool {
     item.as_object().is_some_and(|object| !object.is_empty())
         && item.get("commentRenderer").is_none()
+        && item
+            .get("commentsHeaderRenderer")
+            .is_none_or(Value::is_object)
 }
 
 /// The unambiguous first-page token of a Watch comments section or panel.
@@ -2931,6 +2934,7 @@ mod tests {
             cir("OTHER"),
             json!({"continuationItemRenderer": {}}),
             json!({"commentRenderer": {"commentId": "reply"}}),
+            json!({"commentsHeaderRenderer": null}),
         ] {
             let data = json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"itemSectionRenderer": {
                 "sectionIdentifier": "comment-item-section",
