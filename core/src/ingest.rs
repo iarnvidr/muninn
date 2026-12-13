@@ -277,11 +277,7 @@ impl Core {
         self.ingest_comment_page(req, true)
     }
 
-    pub(crate) fn ingest_comment_page(
-        &self,
-        req: CommentsIngest,
-        first_page: bool,
-    ) -> Result<Value> {
+    pub(crate) fn ingest_comment_page(&self, req: CommentsIngest, first_page: bool) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }

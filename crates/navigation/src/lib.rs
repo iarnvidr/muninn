@@ -882,7 +882,12 @@ mod tests {
             title: Some("Saved title".into()),
             video_id: Some("aaaaaaaaaaa".into()),
             state: "hidden".into(),
-            ..TabRow::default()
+            url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            scroll_y: None,
+            position_seconds: None,
+            duration_seconds: None,
+            watch_height: None,
+            updated_at: 1,
         };
         let (restored, _) = restore_from_rows(&[row], None);
         let mut tab = restored.tabs.into_iter().next().unwrap();
