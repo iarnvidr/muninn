@@ -854,48 +854,66 @@ impl Shell {
         true
     }
 
-    pub fn page_loaded(self: &Arc<Self>, tab_id: u64, finished: bool) {
-        let scroll = {
+    fn page_loaded(
+        self: &Arc<Self>,
+        tab_id: u64,
+        instance: u64,
+        webview: &tauri::Webview,
+        url: &Url,
+        finished: bool,
+    ) {
+        let (generation, scroll) = {
             let mut inner = self.lock();
-            Self::bump(&mut inner);
+            if inner.view_instances.get(&tab_id) != Some(&instance) {
+                return;
+            }
             let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) else {
                 return;
             };
+            let outside = !url.host_str().is_some_and(tabs::is_youtube_host);
+            tab.other_url = outside.then(|| url.to_string());
             tab.loading = !finished;
-            let was_restoring = tab.restoring;
-            if finished {
+            let scroll = (finished && tab.restoring && tab.scroll_y > 0.0).then_some(tab.scroll_y);
+            let generation = if finished {
                 tab.restoring = false;
-            }
-            (finished && was_restoring)
-                .then_some(tab.scroll_y)
-                .filter(|y| *y > 0.0)
+                inner.document_serial += 1;
+                let serial = inner.document_serial;
+                inner.documents.insert(tab_id, (serial, 0));
+                Some(serial)
+            } else {
+                inner.documents.remove(&tab_id);
+                None
+            };
+            Self::bump(&mut inner);
+            (generation, scroll)
         };
-        if finished {
-            self.sync_native();
-        }
+        let Some(serial) = generation else { return };
+        let _ = webview.eval(format!("window.__muninnReportDocument?.({serial});"));
+        self.sync_native();
         if let Some(y) = scroll {
-            // YouTube fills its feeds in after load; try a few times.
             let shell = self.clone();
+            let webview = webview.clone();
+            let url = url.clone();
+            let href = json!(url.as_str());
             std::thread::spawn(move || {
                 for delay in [700u64, 1500, 3000] {
                     std::thread::sleep(Duration::from_millis(delay));
-                    shell.eval_tab(tab_id, &format!("window.scrollTo(0,{y})"));
+                    let shell = shell.clone();
+                    let view = webview.clone();
+                    let script = format!("window.__muninnRestoreScroll?.({serial}, {href}, {y});");
+                    let _ = shell.app.clone().run_on_main_thread(move || {
+                        let inner = shell.lock();
+                        if inner.view_instances.get(&tab_id) == Some(&instance)
+                            && inner
+                                .documents
+                                .get(&tab_id)
+                                .is_some_and(|(id, _)| *id == serial)
+                        {
+                            let _ = view.eval(script);
+                        }
+                    });
                 }
             });
-        }
-    }
-
-    /// A load started or finished at `url`: remember pages outside YouTube (the Google
-    /// sign-in) so the address bar is honest about where the tab is.
-    pub fn page_url(self: &Arc<Self>, tab_id: u64, url: &Url) {
-        let outside = !url.host_str().is_some_and(tabs::is_youtube_host);
-        let mut inner = self.lock();
-        if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
-            let new = outside.then(|| url.to_string());
-            if tab.other_url != new {
-                tab.other_url = new;
-                Self::bump(&mut inner);
-            }
         }
     }
 
@@ -1122,26 +1140,7 @@ impl Shell {
             })
             .on_page_load(move |wv, payload| {
                 let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
-                let generation = {
-                    let mut inner = s_load.lock();
-                    if inner.view_instances.get(&id) != Some(&instance) {
-                        return;
-                    }
-                    if finished {
-                        inner.document_serial += 1;
-                        let serial = inner.document_serial;
-                        inner.documents.insert(id, (serial, 0));
-                        Some(serial)
-                    } else {
-                        inner.documents.remove(&id);
-                        None
-                    }
-                };
-                s_load.page_url(id, payload.url());
-                s_load.page_loaded(id, finished);
-                if let Some(serial) = generation {
-                    let _ = wv.eval(format!("window.__muninnReportDocument?.({serial});"));
-                }
+                s_load.page_loaded(id, instance, &wv, payload.url(), finished);
             })
             .on_new_window(move |u, _features| {
                 // A requested new YouTube window becomes a new tab in Muninn.

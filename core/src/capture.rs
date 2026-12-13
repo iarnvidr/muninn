@@ -131,6 +131,13 @@ fn classify_comment_page(
                     .filter_map(|item| item.get("commentsHeaderRenderer")),
             );
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
+                if section
+                    && items
+                        .iter()
+                        .any(|item| item.get("continuationItemRenderer").is_some())
+                {
+                    return Err(());
+                }
                 continue;
             }
             let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");

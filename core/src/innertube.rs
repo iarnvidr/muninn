@@ -44,7 +44,7 @@ pub struct WatchFetch {
 
 impl Core {
     pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
-        self.fetch_watch_inner(video_id, false, false)
+        self.fetch_watch_inner(video_id, false, true)
     }
 
     /// Fetches the watch page, stores metadata + related videos, remembers the comment
@@ -113,7 +113,7 @@ impl Core {
             }
             // No recognized section token is inconclusive; leave the saved cursor alone.
         }
-        if require_title && out.title.is_empty() {
+        if require_title && out.title.trim().is_empty() {
             return Err(Error::other(
                 "YouTube returned no data for this video (private, removed or blocked?)",
             ));
@@ -653,6 +653,35 @@ mod tests {
     }
 
     #[test]
+    fn a_targeted_header_cursor_does_not_retire_the_saved_cursor() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: String::new(),
+            comments: json!({"onResponseReceivedActions": [
+                {"reloadContinuationItemsCommand": {
+                    "targetId": "comments-section", "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
+                    "continuationItems": [{"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                    }}]
+                }},
+                {"appendContinuationItemsAction": {
+                    "targetId": "comments-section", "continuationItems": [comment("root")]
+                }}
+            ]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        let version = "2.20261015.01.00";
+        core.put_cont(id, "saved", version, "", 1, None).unwrap();
+        assert!(core
+            .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
+            .is_err());
+        let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+        assert_eq!(cursor.unwrap()["token"], "saved");
+    }
+
+    #[test]
     fn an_inconclusive_rebuild_returns_an_error_without_discarding_the_saved_cursor() {
         let fake = Arc::new(Fake {
             calls: Mutex::new(vec![]),
@@ -715,8 +744,11 @@ mod tests {
             }}]})
             .to_string(),
         });
-        let (_d, core) = test_core(None, Some(fake));
-        assert_eq!(core.refresh_comments("aaaaaaaaaaa").unwrap(), 1);
+        let (_d, core) = test_core(None, Some(fake.clone()));
+        let id = "aaaaaaaaaaa";
+        assert!(core.fetch_watch_metadata(id).is_err());
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        assert_eq!(core.refresh_comments(id).unwrap(), 1);
     }
 
     #[test]

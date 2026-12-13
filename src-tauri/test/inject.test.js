@@ -188,6 +188,18 @@ test('a document report carries the native generation after assignment', () => {
   assert.equal(state().title, page.sandbox.document.title);
 });
 
+test('scroll restoration requires the original document generation and URL', () => {
+  const page = fakePage();
+  const url = page.sandbox.location.href;
+  const scrolls = [];
+  page.sandbox.scrollTo = (x, y) => scrolls.push([x, y]);
+  page.sandbox.__muninnReportDocument(42);
+  page.sandbox.__muninnRestoreScroll(41, url, 100);
+  page.sandbox.__muninnRestoreScroll(42, url + 'feed/subscriptions', 200);
+  page.sandbox.__muninnRestoreScroll(42, url, 300);
+  assert.deepEqual(scrolls, [[0, 300]]);
+});
+
 test('the script never throws into the page when IPC is missing', () => {
   const page = fakePage();
   delete page.sandbox.__TAURI_INTERNALS__;
