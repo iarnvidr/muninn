@@ -555,8 +555,15 @@ impl Shell {
     }
 
     pub fn close_tab(self: &Arc<Self>, id: u64) {
+        self.close_tab_if(id, |_| true);
+    }
+
+    fn close_tab_if(self: &Arc<Self>, id: u64, admit: impl FnOnce(&Inner) -> bool) {
         let (removed, next) = {
             let mut inner = self.lock();
+            if !admit(&inner) {
+                return;
+            }
             inner.view_instances.remove(&id);
             inner.documents.remove(&id);
             inner.reopen_views.remove(&id);
@@ -659,7 +666,7 @@ impl Shell {
 
     fn go_yt(self: &Arc<Self>, tab_id: u64, url: &str) {
         let key = tabs::loc_key(&Loc::Yt(url.to_string()));
-        let (live, restoring_needed) = {
+        let instance = {
             let mut inner = self.lock();
             let other = tabs::find_by_dest(&inner.tabs, &key, Some(tab_id));
             if let Some(other) = other {
@@ -677,13 +684,14 @@ impl Shell {
             tab.restoring = false;
             let live = tab.live;
             Self::bump(&mut inner);
-            (live, !live)
+            let instance = inner.view_instances.get(&tab_id).copied().filter(|_| live);
+            if instance.is_some() {
+                inner.documents.remove(&tab_id);
+            }
+            instance
         };
-        if live {
-            self.navigate_view(tab_id, url);
-        }
+        self.navigate_for_move(tab_id, instance, url.to_string());
         self.activate(tab_id);
-        let _ = restoring_needed;
     }
 
     pub fn back(self: &Arc<Self>, tab_id: u64) {
@@ -704,18 +712,22 @@ impl Shell {
                     .iter_mut()
                     .find(|t| t.id == tab_id)
                     .and_then(|t| {
-                        t.back()
-                            .map(|mv| (mv, instance.filter(|_| t.live), t.loc().clone()))
+                        t.back().map(|mv| Self::absolute_move(t, mv, instance))
                     })
             };
+            if matches!(mv, Some(Some(_))) {
+                inner.documents.remove(&tab_id);
+            }
             Self::bump(&mut inner);
             (mv, other)
         };
         if let Some(other) = other {
             // The destination is open in another tab: show that one instead of duplicating it.
             self.activate(other);
-        } else if let Some((mv, instance, destination)) = mv {
-            self.run_move(tab_id, instance, destination, mv);
+        } else if let Some(navigation) = mv {
+            if let Some((instance, url)) = navigation {
+                self.navigate_for_move(tab_id, Some(instance), url);
+            }
             self.activate(tab_id);
         }
     }
@@ -738,78 +750,68 @@ impl Shell {
                     .iter_mut()
                     .find(|t| t.id == tab_id)
                     .and_then(|t| {
-                        t.forward()
-                            .map(|mv| (mv, instance.filter(|_| t.live), t.loc().clone()))
+                        t.forward().map(|mv| Self::absolute_move(t, mv, instance))
                     })
             };
+            if matches!(mv, Some(Some(_))) {
+                inner.documents.remove(&tab_id);
+            }
             Self::bump(&mut inner);
             (mv, other)
         };
         if let Some(other) = other {
             // The destination is open in another tab: show that one instead of duplicating it.
             self.activate(other);
-        } else if let Some((mv, instance, destination)) = mv {
-            self.run_move(tab_id, instance, destination, mv);
+        } else if let Some(navigation) = mv {
+            if let Some((instance, url)) = navigation {
+                self.navigate_for_move(tab_id, Some(instance), url);
+            }
             self.activate(tab_id);
         }
     }
 
-    fn run_move(self: &Arc<Self>, tab_id: u64, instance: Option<u64>, destination: Loc, mv: Move) {
-        let Some(instance) = instance else {
+    // Relative browser history commands cannot safely be coalesced: a skipped
+    // Back would change what the next Back means. Use the logical destination.
+    fn absolute_move(tab: &mut Tab, mv: Move, instance: Option<u64>) -> Option<(u64, String)> {
+        if !matches!(
+            mv,
+            Move::HistoryBack | Move::HistoryForward | Move::Navigate(_)
+        ) {
+            return None;
+        }
+        let Loc::Yt(url) = tab.loc().clone() else {
+            return None;
+        };
+        tab.yt_url.clone_from(&url);
+        tab.native_depth = 0;
+        tab.native_fwd = 0;
+        instance.filter(|_| tab.live).map(|instance| (instance, url))
+    }
+
+    fn navigate_for_move(self: &Arc<Self>, tab_id: u64, instance: Option<u64>, url: String) {
+        let (Some(instance), Ok(parsed)) = (instance, url.parse::<Url>()) else {
             return;
         };
         let shell = self.clone();
         let _ = self.app.run_on_main_thread(move || {
-            let inner = shell.lock();
+            let mut inner = shell.lock();
             if inner.view_instances.get(&tab_id) != Some(&instance)
-                || !inner
-                    .tabs
-                    .iter()
-                    .any(|t| t.id == tab_id && t.live && t.loc() == &destination)
+                || !inner.tabs.iter().any(|t| {
+                    t.id == tab_id && t.live && matches!(t.loc(), Loc::Yt(dest) if dest == &url)
+                })
             {
                 return;
             }
-            let Some(view) = shell.app.get_webview(&label(tab_id)) else {
-                return;
-            };
-            match mv {
-                Move::HistoryBack => {
-                    let _ = view.eval("history.back()");
-                }
-                Move::HistoryForward => {
-                    let _ = view.eval("history.forward()");
-                }
-                Move::Navigate(url) => {
-                    if let Ok(url) = url.parse::<Url>() {
-                        let _ = view.navigate(url);
+            if let Some(view) = shell.app.get_webview(&label(tab_id)) {
+                // Retire the outgoing document before initiating the load.
+                let document = inner.documents.remove(&tab_id);
+                if view.navigate(parsed).is_err() {
+                    if let Some(document) = document {
+                        inner.documents.insert(tab_id, document);
                     }
                 }
-                Move::ShowWatch(_) | Move::ShowYt => {}
             }
         });
-    }
-
-    /// The page in `dup` moved by itself (a single-page navigation) to a destination that
-    /// `keep` already shows. `keep` is focused and `dup` is sent back to where it was; if it
-    /// has nowhere to go back to, it is closed. Reports of the unwanted page are ignored
-    /// while the view is still on it.
-    fn yield_to(self: &Arc<Self>, dup: u64, keep: u64) {
-        let mv = {
-            let mut inner = self.lock();
-            let instance = inner.view_instances.get(&dup).copied();
-            let mv = inner.tabs.iter_mut().find(|t| t.id == dup).and_then(|t| {
-                t.bounce = Some(t.dest_key());
-                t.back()
-                    .map(|mv| (mv, instance.filter(|_| t.live), t.loc().clone()))
-            });
-            Self::bump(&mut inner);
-            mv
-        };
-        match mv {
-            Some((mv, instance, destination)) => self.run_move(dup, instance, destination, mv),
-            None => self.close_tab(dup),
-        }
-        self.activate(keep);
     }
 
     pub fn reload(self: &Arc<Self>, tab_id: u64) {
@@ -844,7 +846,7 @@ impl Shell {
             return false;
         }
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
-        let duplicate_of = {
+        let bounce = {
             let mut inner = self.lock();
             let Some((current, last)) = inner.documents.get_mut(&tab_id) else {
                 return false;
@@ -878,13 +880,36 @@ impl Shell {
                 None
             };
             // Keep the accepted snapshot ordered with subsequent tab mutations.
-            if duplicate_of.is_none() {
+            if let Some(keep) = duplicate_of {
+                let instance = inner.view_instances.get(&tab_id).copied();
+                let tab = inner.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+                let duplicate = tab.dest_key();
+                tab.bounce = Some(duplicate.clone());
+                let step = tab.back().map(|mv| Self::absolute_move(tab, mv, instance));
+                if matches!(step, Some(Some(_))) {
+                    inner.documents.remove(&tab_id);
+                }
+                Some((keep, instance, duplicate, step))
+            } else {
                 self.persist(&tab, "open");
+                None
             }
-            duplicate_of
         };
-        if let Some(keep) = duplicate_of {
-            self.yield_to(tab_id, keep);
+        if let Some((keep, instance, duplicate, step)) = bounce {
+            match step {
+                Some(Some((instance, url))) => self.navigate_for_move(tab_id, Some(instance), url),
+                Some(None) => {}
+                None => self.close_tab_if(tab_id, |inner| {
+                    inner.view_instances.get(&tab_id).copied() == instance
+                        && inner.documents.get(&tab_id) == Some(&(generation, sequence))
+                        && inner.tabs.iter().any(|tab| {
+                            tab.id == tab_id
+                                && tab.dest_key() == duplicate
+                                && tab.bounce.as_ref() == Some(&duplicate)
+                        })
+                }),
+            }
+            self.activate(keep);
             return false;
         }
         true
@@ -1089,12 +1114,6 @@ impl Shell {
     fn eval_tab(&self, id: u64, js: &str) {
         if let Some(wv) = self.app.get_webview(&label(id)) {
             let _ = wv.eval(js);
-        }
-    }
-
-    fn navigate_view(&self, id: u64, url: &str) {
-        if let (Some(wv), Ok(u)) = (self.app.get_webview(&label(id)), url.parse::<Url>()) {
-            let _ = wv.navigate(u);
         }
     }
 
