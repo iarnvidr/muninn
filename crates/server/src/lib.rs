@@ -1062,7 +1062,7 @@ async fn comments_more(
     let refresh = q.get("refresh").is_some_and(|v| v == "1");
     let stored = tokio::task::spawn_blocking(move || {
         if refresh {
-            c.fetch_watch(&id2).map(|f| f.comments)
+            c.refresh_comments(&id2)
         } else {
             c.load_more_comments(&id2)
         }

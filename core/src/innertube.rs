@@ -135,6 +135,11 @@ impl Core {
         )
     }
 
+    pub fn refresh_comments(&self, video_id: &str) -> Result<usize> {
+        let _gate = self.comment_fetch_gate(video_id);
+        self.rebuild_comment_session(video_id)
+    }
+
     /// Loads the next page of comments for a video and merges it into the cache.
     /// Returns how many comments are stored afterwards; `Ok(0)` when there is no more.
     pub fn load_more_comments(&self, video_id: &str) -> Result<usize> {
@@ -174,15 +179,15 @@ impl Core {
             },
         };
         let token = state["token"].as_str().unwrap_or("").to_string();
-        if token.is_empty() {
-            return Ok(0);
-        }
         if !first_page {
             let cached = self.content.get_json(KIND_COMMENTS, video_id, now)?;
             let cached_generation = cached.as_ref().and_then(|v| v["generation"].as_str());
             if cached_generation.is_none() || cached_generation != state["generation"].as_str() {
                 return self.rebuild_comment_session(video_id);
             }
+        }
+        if token.is_empty() {
+            return Ok(0);
         }
         let client_version = state["client_version"]
             .as_str()
@@ -373,11 +378,26 @@ impl Core {
 
     /// True when a "load more" would fetch something.
     pub fn has_more_comments(&self, video_id: &str) -> bool {
-        self.content
-            .get_json(KIND_CONT, video_id, self.now())
+        let now = self.now();
+        let Some(state) = self
+            .content
+            .get_json(KIND_CONT, video_id, now)
             .ok()
             .flatten()
-            .is_some_and(|s| s["token"].as_str().is_some_and(|t| !t.is_empty()))
+        else {
+            return false;
+        };
+        if state["token"].as_str().is_some_and(|token| !token.is_empty()) {
+            return true;
+        }
+        self.content
+            .get_json(KIND_COMMENTS, video_id, now)
+            .ok()
+            .flatten()
+            .is_some_and(|cache| {
+                cache["generation"].as_str().is_some()
+                    && cache["generation"].as_str() != state["generation"].as_str()
+            })
     }
 }
 
@@ -626,12 +646,22 @@ mod tests {
         });
         let (_d, core) = test_core(None, Some(fake));
         let id = "aaaaaaaaaaa";
-        core.put_cont(id, "saved", "2.20261015.01.00", "", 1, None)
-            .unwrap();
-        let error = core.load_more_comments(id).unwrap_err();
-        assert!(error.to_string().contains("did not return a comments cursor"));
-        let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
-        assert_eq!(cursor.unwrap()["token"], "saved");
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        for token in ["saved", ""] {
+            core.put_cont(id, token, "2.20261015.01.00", "", 1, None)
+                .unwrap();
+            assert!(core.has_more_comments(id));
+            for result in [core.load_more_comments(id), core.refresh_comments(id)] {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("did not return a comments cursor"));
+            }
+            let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+            assert_eq!(cursor.unwrap()["token"], token);
+        }
     }
 
     #[test]

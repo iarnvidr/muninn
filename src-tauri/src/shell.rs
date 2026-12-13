@@ -299,7 +299,7 @@ impl Shell {
                         .and_then(|m| m["title"].as_str().map(|title| title.trim().to_owned()))
                         .filter(|title| !title.is_empty())
                         .unwrap_or_default(),
-                    Face::Yt if t.title.is_empty() => "YouTube".into(),
+                    Face::Yt if t.title.is_empty() => youtube_tab_label(&t.yt_url),
                     Face::Yt => t.title.clone(),
                 };
                 TabView {
@@ -1317,6 +1317,28 @@ impl Shell {
                 now_ms(),
             );
         }
+    }
+}
+
+fn youtube_tab_label(url: &str) -> String {
+    let Ok(url) = Url::parse(url) else {
+        return "YouTube".into();
+    };
+    if url.path() == "/results" {
+        if let Some((_, query)) = url.query_pairs().find(|(key, _)| key == "search_query") {
+            if !query.trim().is_empty() {
+                return format!(
+                    "Search: {}",
+                    query.trim().chars().take(100).collect::<String>()
+                );
+            }
+        }
+    }
+    let path = url.path().trim_end_matches('/');
+    if path.is_empty() {
+        "YouTube".into()
+    } else {
+        format!("YouTube {}", path.chars().take(100).collect::<String>())
     }
 }
 

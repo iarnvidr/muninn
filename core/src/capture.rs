@@ -134,7 +134,9 @@ pub(crate) fn top_level_comment_page(
             let has_thread = roots.len() != before;
             has_targetless_body |= target.is_none() && has_thread;
             if (section || anonymous_body || has_thread)
-                && items.iter().any(|item| !item.is_object())
+                && items
+                    .iter()
+                    .any(|item| item.as_object().is_none_or(|object| object.is_empty()))
             {
                 return None;
             }
@@ -611,7 +613,10 @@ mod tests {
         let malformed_item = json!({"appendContinuationItemsAction": {
             "targetId": "comments-section", "continuationItems": [null]
         }});
-        for sibling in [anonymous, malformed, empty_body, malformed_item] {
+        let empty_item = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [{}]
+        }});
+        for sibling in [anonymous, malformed, empty_body, malformed_item, empty_item] {
             let response = json!({"onResponseReceivedActions": [targeted.clone(), sibling]});
             assert!(top_level_comment_page(&response, None).is_none());
         }
