@@ -86,9 +86,7 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let _ = shell.app.run_on_main_thread(move || {
                 let result = (|| -> Result<Value, &'static str> {
-                    let view = native
-                        .native_view(tab)
-                        .ok_or("native focus view missing")?;
+                    let view = native.native_view(tab).ok_or("native focus view missing")?;
                     view.set_focus().map_err(|_| "native focus failed")?;
                     // Inspect the actual Cocoa accelerator and invoke the real
                     // menu action with the YouTube webview holding focus.
