@@ -17,7 +17,7 @@ const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/60
 pub const KIND_CONT: &str = "comments-cont";
 const MAX_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 
-fn top_level_comment_body(json: &Value) -> Option<&Value> {
+fn top_level_comment_bodies(json: &Value) -> impl Iterator<Item = &Value> {
     ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
         .iter()
         .filter_map(|key| json[*key].as_array())
@@ -27,13 +27,18 @@ fn top_level_comment_body(json: &Value) -> Option<&Value> {
                 .into_iter()
                 .filter_map(move |key| action.get(key))
         })
-        .find(|page| {
+        .filter(|page| {
             if page["slot"].as_str() == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
                 return false;
             }
             let Some(items) = page["continuationItems"].as_array() else {
                 return false;
             };
+            if !items.is_empty()
+                && items.iter().all(|item| item.get("commentsHeaderRenderer").is_some())
+            {
+                return false;
+            }
             match page["targetId"].as_str() {
                 Some("comments-section" | "engagement-panel-comments-section") => true,
                 Some(_) => false,
@@ -238,12 +243,14 @@ impl Core {
         let raw =
             decode_body(&resp.body, resp.content_encoding.as_deref()).map_err(Error::other)?;
         let json: Value = serde_json::from_slice(&raw)?;
-        let body = top_level_comment_body(&json)
-            .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
+        let mut bodies = top_level_comment_bodies(&json).peekable();
+        if bodies.peek().is_none() {
+            return Err(Error::other("YouTube returned an unrecognized comments page"));
+        }
         self.remember_reply_tokens(video_id, &json, &state)?;
         let found = extract::extract_comments(&json);
-        let next = extract::extract_comment_continuations(body)
-            .into_iter()
+        let next = bodies
+            .flat_map(extract::extract_comment_continuations)
             .find(|c| c.kind == ContinuationKind::Page && c.token != token)
             .map(|c| c.token);
         let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
