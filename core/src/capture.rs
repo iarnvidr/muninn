@@ -164,10 +164,12 @@ fn classify_comment_page(
                 }
                 continue;
             };
-            if items.iter().any(|item| {
-                item.get("commentsHeaderRenderer")
-                    .is_some_and(|header| !header.is_object())
-            }) {
+            if (header_evidence && !valid_comment_items(items))
+                || items.iter().any(|item| {
+                    item.get("commentsHeaderRenderer")
+                        .is_some_and(|header| !header.is_object())
+                })
+            {
                 return Err(());
             }
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {

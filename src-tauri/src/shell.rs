@@ -702,7 +702,7 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| t.back())
+                    .and_then(|t| t.back().map(|mv| (mv, t.live)))
             };
             Self::bump(&mut inner);
             (mv, other)
@@ -710,8 +710,11 @@ impl Shell {
         if let Some(other) = other {
             // The destination is open in another tab: show that one instead of duplicating it.
             self.activate(other);
-        } else if let Some(mv) = mv {
-            self.apply_move(tab_id, mv);
+        } else if let Some((mv, live)) = mv {
+            if live {
+                self.run_move(tab_id, mv);
+            }
+            self.activate(tab_id);
         }
     }
 
@@ -731,7 +734,7 @@ impl Shell {
                     .tabs
                     .iter_mut()
                     .find(|t| t.id == tab_id)
-                    .and_then(|t| t.forward())
+                    .and_then(|t| t.forward().map(|mv| (mv, t.live)))
             };
             Self::bump(&mut inner);
             (mv, other)
@@ -739,14 +742,12 @@ impl Shell {
         if let Some(other) = other {
             // The destination is open in another tab: show that one instead of duplicating it.
             self.activate(other);
-        } else if let Some(mv) = mv {
-            self.apply_move(tab_id, mv);
+        } else if let Some((mv, live)) = mv {
+            if live {
+                self.run_move(tab_id, mv);
+            }
+            self.activate(tab_id);
         }
-    }
-
-    fn apply_move(self: &Arc<Self>, tab_id: u64, mv: Move) {
-        self.run_move(tab_id, mv);
-        self.activate(tab_id);
     }
 
     fn run_move(self: &Arc<Self>, tab_id: u64, mv: Move) {

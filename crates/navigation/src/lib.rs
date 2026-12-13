@@ -244,7 +244,7 @@ impl Tab {
             return None;
         }
         let from_yt = self.face() == Face::Yt;
-        self.clear_native_title_on_move(self.idx - 1);
+        self.clear_native_state_on_move(self.idx - 1);
         self.idx -= 1;
         Some(self.apply_move(from_yt, true))
     }
@@ -254,15 +254,16 @@ impl Tab {
             return None;
         }
         let from_yt = self.face() == Face::Yt;
-        self.clear_native_title_on_move(self.idx + 1);
+        self.clear_native_state_on_move(self.idx + 1);
         self.idx += 1;
         Some(self.apply_move(from_yt, false))
     }
 
-    fn clear_native_title_on_move(&mut self, to: usize) {
+    fn clear_native_state_on_move(&mut self, to: usize) {
         if let (Loc::Yt(old), Loc::Yt(new)) = (self.loc(), &self.hist[to]) {
             if normalize_page_url(old) != normalize_page_url(new) {
                 self.title.clear();
+                self.scroll_y = 0.0;
             }
         }
     }
@@ -1003,7 +1004,9 @@ mod tests {
         assert_eq!(t.forward(), Some(Move::HistoryForward));
         // A fresh view (after hibernation) has no history of its own: go back by loading.
         t.live = false;
+        t.scroll_y = 200.0;
         assert_eq!(t.back(), Some(Move::Navigate(A.into())));
+        assert_eq!(t.scroll_y, 0.0);
         assert_eq!(t.yt_url, A);
         assert_eq!(t.forward(), Some(Move::Navigate(B.into())));
         assert_eq!(t.yt_url, B);
