@@ -111,6 +111,8 @@ def safe_request_body(value: str | None) -> str | None:
         return None
     if not isinstance(body, dict):
         return None
+    if "continuation" in body and (not isinstance(body["continuation"], str) or not body["continuation"]):
+        return None
     return json.dumps({k: body[k] for k in ("browseId", "query", "videoId", "continuation") if isinstance(body.get(k), str)}, separators=(",", ":"))
 
 

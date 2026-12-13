@@ -674,6 +674,9 @@ mod tests {
             ],
             vec![header(json!([null])), body(json!([comment("root")]))],
             vec![body(json!([comment("root"), {}]))],
+            vec![json!({"reloadContinuationItemsCommand": {
+                "targetId": "comments-section", "slot": null, "continuationItems": []
+            }})],
         ] {
             let fake = Arc::new(Fake {
                 calls: Mutex::new(vec![]),

@@ -116,7 +116,19 @@ fn classify_comment_page(
             if target.is_some() && !section {
                 continue;
             }
-            let slot = page["slot"].as_str();
+            let slot = match page.get("slot") {
+                None => None,
+                Some(Value::String(slot))
+                    if matches!(
+                        slot.as_str(),
+                        "RELOAD_CONTINUATION_SLOT_HEADER" | "RELOAD_CONTINUATION_SLOT_BODY"
+                    ) =>
+                {
+                    Some(slot.as_str())
+                }
+                _ if section => return Err(()),
+                _ => continue,
+            };
             let Some(items) = page["continuationItems"].as_array() else {
                 if section || slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
                     return Err(());

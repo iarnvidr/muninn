@@ -175,10 +175,11 @@
       documentTitle = '';
     }
     // History calls can make a round trip without any YouTube navigation event.
-    if (w.history) {
+    if (w.History) {
+      const historyPrototype = w.History.prototype;
       for (const name of ['pushState', 'replaceState']) {
-        const original = w.history[name];
-        w.history[name] = function (...args) {
+        const original = historyPrototype[name];
+        historyPrototype[name] = function (...args) {
           const before = w.location.href;
           const result = original.apply(this, args);
           if (name === 'pushState' || w.location.href !== before) invalidateDocumentTitle();

@@ -54,10 +54,11 @@ function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
     Date,
     Math,
   };
-  sandbox.history = {
-    pushState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; },
-    replaceState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; },
+  sandbox.History = class {
+    pushState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; }
+    replaceState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; }
   };
+  sandbox.history = new sandbox.History();
   sandbox.document = {
     title,
     documentElement: {},
@@ -218,8 +219,8 @@ test('a history round trip cancels scroll restoration without YouTube events', (
   page.sandbox.__muninnReportDocument(42);
   history.replaceState({}, '', url);
   page.sandbox.__muninnRestoreScroll(42, url, 100);
-  history.pushState({}, '', '/feed/subscriptions');
-  history.replaceState({}, '', url);
+  page.sandbox.History.prototype.pushState.call(history, {}, '', '/feed/subscriptions');
+  page.sandbox.History.prototype.replaceState.call(history, {}, '', url);
   page.sandbox.__muninnRestoreScroll(42, url, 200);
   assert.deepEqual(scrolls, [[0, 100]]);
 });
