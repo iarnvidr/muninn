@@ -76,7 +76,7 @@
   function tabTitle(tab, recoveredTitle) {
     if (!tab) return '';
     if (tab.title && String(tab.title).trim()) return String(tab.title).trim();
-    if (tab.face === 'watch') return recoveredTitle || 'Title not loaded yet';
+    if (tab.face === 'watch') return recoveredTitle || String(tab.saved_title || '').trim() || 'Title not loaded yet';
     if (tab.url) {
       try { return new URL(tab.url).hostname.replace(/^www\./, '') || tab.url; } catch (e) { return tab.url; }
     }

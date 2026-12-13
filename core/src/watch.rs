@@ -566,6 +566,8 @@ impl Core {
                 } else {
                     core.fetch_watch(&id)
                 };
+                slot.deferred = title_only
+                    && matches!(&result, Err(crate::Error::Conflict(message)) if message == crate::offline::OFFLINE_MESSAGE);
                 slot.error = result.err().map(|e| e.to_string());
             });
         if spawned.is_err() {
@@ -697,14 +699,22 @@ impl Core {
                 json!({"state": "none", "ready": false})
             }
         };
-        let comments_count = self
+        let comments = self
             .content
             .get_json(crate::content::KIND_COMMENTS, video_id, now)
             .ok()
-            .flatten()
-            .and_then(|v| v["comments"].as_array().map(|a| a.len()))
-            .unwrap_or(0);
-        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+            .flatten();
+        let comments_count = comments
+            .as_ref()
+            .and_then(|v| v["comments"].as_array())
+            .map_or(0, Vec::len);
+        let comments_revision = comments.as_ref().map(|value| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.to_string().hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        });
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
         if web {
             status["meta_retryable"] = json!(meta_retryable);
         }

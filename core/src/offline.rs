@@ -6,6 +6,9 @@ use crate::{Core, Error, Result};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
+pub(crate) const OFFLINE_MESSAGE: &str =
+    "Offline mode is on. Reconnect in Settings to fetch new content.";
+
 pub(crate) struct OfflineFetcher {
     pub core: Weak<Core>,
     pub inner: Arc<dyn Fetcher>,
@@ -136,9 +139,7 @@ impl Core {
     }
     pub fn require_online(&self) -> Result<()> {
         if self.is_offline() {
-            Err(Error::Conflict(
-                "Offline mode is on. Reconnect in Settings to fetch new content.".into(),
-            ))
+            Err(Error::Conflict(OFFLINE_MESSAGE.into()))
         } else {
             Ok(())
         }

@@ -121,8 +121,7 @@ pub const CONTENT_MIGRATIONS: &[&str] = &[
 ];
 
 /// Browsing state: tiny. Tab URLs, history, scroll and playback position.
-pub const BROWSING_MIGRATIONS: &[&str] = &[
-    r#"
+pub const BROWSING_MIGRATIONS: &[&str] = &[r#"
     CREATE TABLE tabs (
         tab_id TEXT PRIMARY KEY,
         url TEXT NOT NULL,
@@ -143,11 +142,7 @@ pub const BROWSING_MIGRATIONS: &[&str] = &[
         ts INTEGER NOT NULL
     );
     CREATE INDEX history_ts ON history(ts);
-    "#,
-    // Legacy tab titles could be inherited from the preceding video. Canonical
-    // titles are stored separately and are not affected by this migration.
-    "UPDATE tabs SET title = NULL WHERE video_id IS NOT NULL;",
-];
+    "#];
 
 /// Brings `conn` up to the latest schema. Refuses a database written by a newer app.
 pub fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {

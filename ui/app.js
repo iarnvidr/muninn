@@ -273,7 +273,7 @@
     try {
       const s = await invoke('tabs_state');
       const mediaFingerprint = s ? L.tabMediaFingerprint(s.tabs) : '';
-      const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title]));
+      const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title, t.saved_title]));
       if (s && s.rev !== M.tabs.rev) {
         if ((s.handoff_rev || 0) > lastHandoffRev) {
           lastHandoffRev = s.handoff_rev;

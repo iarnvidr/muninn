@@ -114,6 +114,7 @@ pub struct Shell {
 struct TabView {
     id: u64,
     title: String,
+    saved_title: Option<String>,
     url: String,
     face: Face,
     video_id: Option<String>,
@@ -297,13 +298,15 @@ impl Shell {
                         })
                         .and_then(|m| m["title"].as_str().map(|title| title.trim().to_owned()))
                         .filter(|title| !title.is_empty())
-                        .unwrap_or_else(|| t.title.trim().to_owned()),
+                        .unwrap_or_default(),
                     Face::Yt if t.title.is_empty() => "YouTube".into(),
                     Face::Yt => t.title.clone(),
                 };
                 TabView {
                     id: t.id,
                     title,
+                    saved_title: (t.face() == Face::Watch && !t.title.trim().is_empty())
+                        .then(|| t.title.trim().to_owned()),
                     url: t.shown_url(),
                     face: t.face(),
                     video_id: t.video_id.clone(),

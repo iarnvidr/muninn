@@ -1712,15 +1712,15 @@
   function applyMetadataStatus(c, st, commentsRevision) {
     if (c !== cur || !st || (st.video_id != null && st.video_id !== c.videoId)) return;
     const prev = c.metadataStatus;
-    const { meta_state, meta_error, comments_count, comments_loading } = st;
+    const { meta_state, meta_error, comments_count, comments_revision, comments_loading } = st;
     // A pre-mutation Watch response can still update unrelated metadata, but
     // it must not replace the cursor flag returned by successful pagination.
     const has_more_comments = (commentsRevision === c.commentsRevision ? st.has_more_comments : null) ?? prev?.has_more_comments;
-    c.metadataStatus = { meta_state, meta_error, comments_count, comments_loading, has_more_comments };
+    c.metadataStatus = { meta_state, meta_error, comments_count, comments_revision, comments_loading, has_more_comments };
     if (!c.commentsBusy && has_more_comments != null) setHidden(W.commentsMore, !has_more_comments);
     renderMetaState(c);
     if (meta_state === 'ready' && (prev?.meta_state !== 'ready' || prev.comments_count !== comments_count
-        || prev.comments_loading && !comments_loading)) fetchDetail(c);
+        || prev.comments_revision !== comments_revision || prev.comments_loading && !comments_loading)) fetchDetail(c);
   }
 
   const DETAIL_RETRY_MS = 3000;
