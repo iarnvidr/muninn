@@ -555,9 +555,11 @@ impl Shell {
     }
 
     pub fn close_tab(self: &Arc<Self>, id: u64) {
-        self.destroy_view(id);
         let (removed, next) = {
             let mut inner = self.lock();
+            inner.view_instances.remove(&id);
+            inner.documents.remove(&id);
+            inner.reopen_views.remove(&id);
             let pos = inner.tabs.iter().position(|t| t.id == id);
             let removed = pos.map(|p| inner.tabs.remove(p));
             let next = if inner.active == Some(id) {
@@ -577,6 +579,9 @@ impl Shell {
             Self::bump(&mut inner);
             (removed, next)
         };
+        if let Some(wv) = self.app.get_webview(&label(id)) {
+            let _ = wv.close();
+        }
         if let Some(t) = removed {
             self.persist(&t, "closed");
         }
@@ -1092,7 +1097,7 @@ impl Shell {
             Self::bump(&mut inner);
             return;
         };
-        let (instance, parsed, rect) = {
+        let (instance, parsed, destination, rect) = {
             let mut inner = self.lock();
             if inner.closing_views.contains(&id) {
                 inner.reopen_views.insert(id);
@@ -1107,10 +1112,11 @@ impl Shell {
             let Ok(parsed) = tab.yt_url.parse::<Url>() else {
                 return;
             };
+            let destination = tab.yt_url.clone();
             inner.document_serial += 1;
             let instance = inner.document_serial;
             inner.view_instances.insert(id, instance);
-            (instance, parsed, inner.rect)
+            (instance, parsed, destination, inner.rect)
         };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
@@ -1180,11 +1186,34 @@ impl Shell {
                     let _ = wv.close();
                     return;
                 }
-                if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
-                    t.live = true;
-                    t.native_depth = 0;
-                    t.native_fwd = 0;
+                let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) else {
+                    inner.view_instances.remove(&id);
+                    inner.documents.remove(&id);
+                    drop(inner);
+                    let _ = wv.close();
+                    return;
+                };
+                if t.yt_url != destination || t.face() != Face::Yt {
+                    inner.documents.remove(&id);
+                    inner.closing_views.insert(id);
+                    inner.view_instances.remove(&id);
+                    drop(inner);
+                    let _ = wv.close();
+                    let retry = {
+                        let mut inner = self.lock();
+                        inner.closing_views.remove(&id);
+                        inner.reopen_views.remove(&id);
+                        inner.tabs.iter().any(|t| t.id == id && t.face() == Face::Yt)
+                    };
+                    if retry {
+                        self.create_view(id);
+                        self.sync_native();
+                    }
+                    return;
                 }
+                t.live = true;
+                t.native_depth = 0;
+                t.native_fwd = 0;
                 Self::bump(&mut inner);
             }
             Err(e) => {
@@ -1201,24 +1230,6 @@ impl Shell {
                 }
             }
         }
-    }
-
-    fn destroy_view(&self, id: u64) {
-        {
-            let mut inner = self.lock();
-            inner.view_instances.remove(&id);
-            inner.documents.remove(&id);
-        }
-        if let Some(wv) = self.app.get_webview(&label(id)) {
-            let _ = wv.close();
-        }
-        let mut inner = self.lock();
-        if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
-            t.live = false;
-            t.loading = false;
-            t.restoring = false;
-        }
-        Self::bump(&mut inner);
     }
 
     pub fn reload_live_tabs(self: &Arc<Self>) {
@@ -1274,21 +1285,34 @@ impl Shell {
     // --- hibernation ---------------------------------------------------------------------------------------------
 
     pub fn hibernate(self: &Arc<Self>, id: u64) {
-        self.hibernate_if_idle(id, None);
+        self.hibernate_inner(id, false);
     }
 
-    fn hibernate_if_idle(self: &Arc<Self>, id: u64, min_idle_secs: Option<u64>) -> bool {
+    fn hibernate_inner(self: &Arc<Self>, id: u64, enforce_policy: bool) -> bool {
         {
             let mut inner = self.lock();
-            if min_idle_secs.is_some() && inner.active == Some(id) {
-                return false;
-            }
+            let min_idle_secs = if enforce_policy {
+                let settings = self.core.video.settings();
+                if settings.offline_mode {
+                    None
+                } else {
+                    let live_count = inner.tabs.iter().filter(|tab| tab.live).count();
+                    if !settings.auto_hibernate_tabs
+                        || inner.active == Some(id)
+                        || live_count <= (settings.warm_tabs as usize).max(1)
+                    {
+                        return false;
+                    }
+                    Some(settings.hibernate_after_secs as u64)
+                }
+            } else {
+                None
+            };
             let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id && t.live) else {
                 return false;
             };
-            if min_idle_secs.is_some_and(|minimum| {
-                (((now_ms() - tab.last_active_ms).max(0) / 1000) as u64) < minimum
-            }) {
+            let idle_secs = ((now_ms() - tab.last_active_ms).max(0) / 1000) as u64;
+            if min_idle_secs.is_some_and(|minimum| idle_secs < minimum) {
                 return false;
             }
             tab.live = false;
@@ -1346,10 +1370,9 @@ impl Shell {
                 settings.hibernate_after_secs as u64,
             )
         };
-        let minimum = (!settings.offline_mode).then_some(settings.hibernate_after_secs as u64);
         victims
             .into_iter()
-            .filter(|id| self.hibernate_if_idle(*id, minimum))
+            .filter(|id| self.hibernate_inner(*id, true))
             .collect()
     }
 

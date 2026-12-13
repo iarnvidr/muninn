@@ -1822,13 +1822,19 @@ pub fn visit_watch_comment_sections<'a>(
     true
 }
 
+/// A top-level comment item must not be a standalone reply renderer.
+pub fn valid_top_level_comment_item(item: &Value) -> bool {
+    item.as_object().is_some_and(|object| !object.is_empty())
+        && item.get("commentRenderer").is_none()
+}
+
 /// The unambiguous first-page token of a Watch comments section or panel.
 pub fn comments_section_token(json: &Value) -> Option<String> {
     let mut cursor = None;
     let valid = visit_watch_comment_sections(json, |section| {
         section["contents"].as_array().is_some_and(|items| {
             items.iter().all(|item| {
-                item.as_object().is_some_and(|object| !object.is_empty())
+                valid_top_level_comment_item(item)
                     && item
                         .get("continuationItemRenderer")
                         .is_none_or(|renderer| merge_comment_cursor(&mut cursor, renderer))
@@ -2921,7 +2927,11 @@ mod tests {
 
     #[test]
     fn comment_section_rejects_conflicting_or_malformed_cursors() {
-        for sibling in [cir("OTHER"), json!({"continuationItemRenderer": {}})] {
+        for sibling in [
+            cir("OTHER"),
+            json!({"continuationItemRenderer": {}}),
+            json!({"commentRenderer": {"commentId": "reply"}}),
+        ] {
             let data = json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"itemSectionRenderer": {
                 "sectionIdentifier": "comment-item-section",
                 "contents": [cir("FIRST"), sibling]

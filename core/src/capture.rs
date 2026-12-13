@@ -139,6 +139,12 @@ fn classify_comment_page(
                     |items| items.iter().any(item_has_evidence),
                 )
             };
+            let header_evidence = items.get("commentsHeaderRenderer").is_some()
+                || items.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("commentsHeaderRenderer").is_some())
+                });
             let slot = match page.get("slot") {
                 None => None,
                 Some(Value::String(slot))
@@ -149,24 +155,17 @@ fn classify_comment_page(
                 {
                     Some(slot.as_str())
                 }
-                _ if section || has_evidence() => return Err(()),
+                _ if section || has_evidence() || header_evidence => return Err(()),
                 _ => continue,
             };
             let Some(items) = items.as_array() else {
-                if section
-                    || has_evidence()
-                    || items.get("commentsHeaderRenderer").is_some()
-                    || slot.is_some()
-                {
+                if section || has_evidence() || header_evidence || slot.is_some() {
                     return Err(());
                 }
                 continue;
             };
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
-                let comments_header = section
-                    || items
-                        .iter()
-                        .any(|item| item.get("commentsHeaderRenderer").is_some());
+                let comments_header = section || header_evidence;
                 if !valid_comment_items(items)
                     || has_evidence()
                     || (comments_header
@@ -206,10 +205,7 @@ fn classify_comment_page(
                 return Err(());
             }
             let scoped_body = section || anonymous_body || legacy_body;
-            if scoped_body
-                && (!valid_comment_items(items)
-                    || items.iter().any(|item| item.get("commentRenderer").is_some()))
-            {
+            if scoped_body && !valid_comment_items(items) {
                 return Err(());
             }
             let before = roots.len();
@@ -306,9 +302,7 @@ fn is_comment_root(item: &Value) -> bool {
 }
 
 fn valid_comment_items(items: &[Value]) -> bool {
-    items
-        .iter()
-        .all(|item| item.as_object().is_some_and(|object| !object.is_empty()))
+    items.iter().all(extract::valid_top_level_comment_item)
 }
 
 fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
