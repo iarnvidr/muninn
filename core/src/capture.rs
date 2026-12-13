@@ -156,7 +156,7 @@ fn classify_comment_page(
                 if section
                     || has_evidence()
                     || items.get("commentsHeaderRenderer").is_some()
-                    || slot == Some("RELOAD_CONTINUATION_SLOT_BODY")
+                    || slot.is_some()
                 {
                     return Err(());
                 }
@@ -167,7 +167,8 @@ fn classify_comment_page(
                     || items
                         .iter()
                         .any(|item| item.get("commentsHeaderRenderer").is_some());
-                if has_evidence()
+                if !valid_comment_items(items)
+                    || has_evidence()
                     || (comments_header
                         && items.iter().any(|item| {
                             !item.as_object().is_some_and(|fields| {
@@ -205,7 +206,10 @@ fn classify_comment_page(
                 return Err(());
             }
             let scoped_body = section || anonymous_body || legacy_body;
-            if scoped_body && !valid_comment_items(items) {
+            if scoped_body
+                && (!valid_comment_items(items)
+                    || items.iter().any(|item| item.get("commentRenderer").is_some()))
+            {
                 return Err(());
             }
             let before = roots.len();

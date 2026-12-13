@@ -668,6 +668,11 @@ mod tests {
                 "targetId": "comments-section", "continuationItems": items
             }})
         };
+        let anonymous_header = |items| {
+            json!({"reloadContinuationItemsCommand": {
+                "slot": "RELOAD_CONTINUATION_SLOT_HEADER", "continuationItems": items
+            }})
+        };
         let malformed_commands = [
             vec![
                 header(json!([{"continuationItemRenderer": {
@@ -675,6 +680,14 @@ mod tests {
                 }}])),
                 body(json!([comment("root")])),
             ],
+            vec![anonymous_header(json!([null])), body(json!([comment("root")]))],
+            vec![anonymous_header(Value::Null), body(json!([comment("root")]))],
+            vec![body(json!([
+                {"commentRenderer": {"commentId": "reply"}},
+                {"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "reply-next"}}
+                }}
+            ]))],
             vec![header(json!([null])), body(json!([comment("root")]))],
             vec![body(json!([comment("root"), {}]))],
             vec![

@@ -1074,26 +1074,7 @@ impl Shell {
             Self::bump(&mut inner);
             return;
         }
-        let (url, rect) = {
-            let mut inner = self.lock();
-            if inner.closing_views.contains(&id) {
-                inner.reopen_views.insert(id);
-                return;
-            }
-            // A registered native view without a current instance has been
-            // retired and must not be made live again.
-            if self.view_exists(id) {
-                return;
-            }
-            let Some(t) = inner.tabs.iter().find(|t| t.id == id) else {
-                return;
-            };
-            (t.yt_url.clone(), inner.rect)
-        };
         let Some(window) = self.app.get_window(MAIN) else {
-            return;
-        };
-        let Ok(parsed) = url.parse::<Url>() else {
             return;
         };
         // Without the capture proxy a YouTube view would play video in YouTube's own player and
@@ -1111,12 +1092,25 @@ impl Shell {
             Self::bump(&mut inner);
             return;
         };
-        let instance = {
+        let (instance, parsed, rect) = {
             let mut inner = self.lock();
+            if inner.closing_views.contains(&id) {
+                inner.reopen_views.insert(id);
+                return;
+            }
+            if inner.view_instances.contains_key(&id) || self.view_exists(id) {
+                return;
+            }
+            let Some(tab) = inner.tabs.iter().find(|t| t.id == id) else {
+                return;
+            };
+            let Ok(parsed) = tab.yt_url.parse::<Url>() else {
+                return;
+            };
             inner.document_serial += 1;
             let instance = inner.document_serial;
             inner.view_instances.insert(id, instance);
-            instance
+            (instance, parsed, inner.rect)
         };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
@@ -1181,6 +1175,11 @@ impl Shell {
                 crate::linux_overlay::adopt(&wv);
                 let _ = wv.hide();
                 let mut inner = self.lock();
+                if inner.view_instances.get(&id) != Some(&instance) {
+                    drop(inner);
+                    let _ = wv.close();
+                    return;
+                }
                 if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
                     t.live = true;
                     t.native_depth = 0;
@@ -1191,10 +1190,11 @@ impl Shell {
             Err(e) => {
                 eprintln!("muninn: could not create the web view for tab {id}: {e}");
                 let mut inner = self.lock();
-                if inner.view_instances.get(&id) == Some(&instance) {
-                    inner.view_instances.remove(&id);
-                    inner.documents.remove(&id);
+                if inner.view_instances.get(&id) != Some(&instance) {
+                    return;
                 }
+                inner.view_instances.remove(&id);
+                inner.documents.remove(&id);
                 if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
                     t.loading = false;
                     t.restoring = false;
@@ -1274,11 +1274,23 @@ impl Shell {
     // --- hibernation ---------------------------------------------------------------------------------------------
 
     pub fn hibernate(self: &Arc<Self>, id: u64) {
+        self.hibernate_if_idle(id, None);
+    }
+
+    fn hibernate_if_idle(self: &Arc<Self>, id: u64, min_idle_secs: Option<u64>) -> bool {
         {
             let mut inner = self.lock();
+            if min_idle_secs.is_some() && inner.active == Some(id) {
+                return false;
+            }
             let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id && t.live) else {
-                return;
+                return false;
             };
+            if min_idle_secs.is_some_and(|minimum| {
+                (((now_ms() - tab.last_active_ms).max(0) / 1000) as u64) < minimum
+            }) {
+                return false;
+            }
             tab.live = false;
             tab.loading = false;
             tab.restoring = false;
@@ -1301,6 +1313,7 @@ impl Shell {
             self.create_view(id);
         }
         self.sync_native();
+        true
     }
 
     /// One pass of the hibernation policy; returns the tabs put to sleep.
@@ -1333,10 +1346,11 @@ impl Shell {
                 settings.hibernate_after_secs as u64,
             )
         };
-        for id in &victims {
-            self.hibernate(*id);
-        }
+        let minimum = (!settings.offline_mode).then_some(settings.hibernate_after_secs as u64);
         victims
+            .into_iter()
+            .filter(|id| self.hibernate_if_idle(*id, minimum))
+            .collect()
     }
 
     pub fn start_hibernation_thread(self: &Arc<Self>) {
