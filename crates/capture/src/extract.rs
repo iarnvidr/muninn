@@ -1781,38 +1781,35 @@ pub fn visit_watch_comment_sections<'a>(
         }
     }
 
-    let mut valid = true;
-    walk(json, |node| {
-        if is_comment_item(node)
-            || node.get("commentRepliesRenderer").is_some()
-            || node.get("commentsHeaderRenderer").is_some()
-        {
-            return Visit::SkipChildren;
+    let mut scan = |items: &'a [Value], panel_child| {
+        items.iter().all(|item| {
+            item.get("itemSectionRenderer")
+                .is_none_or(|section| !scoped_section(section, panel_child) || visit(section))
+        })
+    };
+    for results in ["twoColumnWatchNextResults", "singleColumnWatchNextResults"] {
+        let results = &json["contents"][results]["results"]["results"]["contents"];
+        if results.as_array().is_some_and(|items| !scan(items, false)) {
+            return false;
         }
-        if let Some(section) = node.get("itemSectionRenderer") {
-            if scoped_section(section, false) {
-                valid = visit(section);
+    }
+    if let Some(panels) = json["engagementPanels"].as_array() {
+        for entry in panels {
+            let panel = &entry["engagementPanelSectionListRenderer"];
+            if panel["panelIdentifier"].as_str() != Some("engagement-panel-comments-section") {
+                continue;
             }
-            return if valid { Visit::SkipChildren } else { Visit::Stop };
-        }
-        if let Some(panel) = node.get("engagementPanelSectionListRenderer") {
-            if panel["panelIdentifier"].as_str() == Some("engagement-panel-comments-section") {
-                let content = &panel["content"];
-                if let Some(section) = content.get("itemSectionRenderer") {
-                    valid = !scoped_section(section, true) || visit(section);
-                } else if let Some(children) = content["sectionListRenderer"]["contents"].as_array() {
-                    valid = children.iter().all(|child| {
-                        child.get("itemSectionRenderer").is_none_or(|section| {
-                            !scoped_section(section, true) || visit(section)
-                        })
-                    });
-                }
+            let content = &panel["content"];
+            if !scan(std::slice::from_ref(content), true)
+                || content["sectionListRenderer"]["contents"]
+                    .as_array()
+                    .is_some_and(|items| !scan(items, true))
+            {
+                return false;
             }
-            return if valid { Visit::SkipChildren } else { Visit::Stop };
         }
-        Visit::Continue
-    });
-    valid
+    }
+    true
 }
 
 /// The unambiguous first-page token of a Watch comments section or panel.
@@ -2915,10 +2912,10 @@ mod tests {
     #[test]
     fn comment_section_rejects_conflicting_or_malformed_cursors() {
         for sibling in [cir("OTHER"), json!({"continuationItemRenderer": {}})] {
-            let data = json!({"itemSectionRenderer": {
+            let data = json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"itemSectionRenderer": {
                 "sectionIdentifier": "comment-item-section",
                 "contents": [cir("FIRST"), sibling]
-            }});
+            }}]}}}}});
             assert!(comments_section_token(&data).is_none());
         }
     }
@@ -2955,7 +2952,7 @@ mod tests {
             [("PANEL_TOKEN".to_string(), ContinuationKind::Section)]
         );
         let old = json!({ "itemSectionRenderer": { "targetId": "comments-section", "contents": [cir("OLD")] } });
-        assert_eq!(comments_section_token(&old).as_deref(), Some("OLD"));
+        assert!(comments_section_token(&old).is_none());
         // the same token found twice is reported once
         let both = json!([data, { "itemSectionRenderer": { "targetId": "comments-section", "contents": [cir("PANEL_TOKEN")] } }]);
         assert_eq!(toks(&both).len(), 1);

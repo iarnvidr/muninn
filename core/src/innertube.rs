@@ -562,7 +562,7 @@ mod tests {
                 _: u64,
             ) -> Result<HttpResponse> {
                 if method == "GET" {
-                    let data = json!({"currentVideoEndpoint":{"watchEndpoint":{"videoId":"aaaaaaaaaaa"}},"contents":{"videoPrimaryInfoRenderer":{"title":{"simpleText":"Example"}},"itemSectionRenderer":{"sectionIdentifier":"comment-item-section","contents":[cir("SECTION")]}}});
+                    let data = json!({"currentVideoEndpoint":{"watchEndpoint":{"videoId":"aaaaaaaaaaa"}},"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"title":{"simpleText":"Example"}}},{"itemSectionRenderer":{"sectionIdentifier":"comment-item-section","contents":[cir("SECTION")]}}]}}}}});
                     return Ok(HttpResponse {
                         status: 200,
                         content_encoding: None,
@@ -698,13 +698,13 @@ mod tests {
 
     #[test]
     fn a_comments_refresh_does_not_require_a_title() {
-        let data = json!({"contents": {"itemSectionRenderer": {
+        let data = json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"itemSectionRenderer": {
             "sectionIdentifier": "comment-item-section", "contents": [{
                 "continuationItemRenderer": {
                     "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-1"}}
                 }
             }]
-        }}});
+        }}]}}}}});
         let fake = Arc::new(Fake {
             calls: Mutex::new(vec![]),
             page: format!(

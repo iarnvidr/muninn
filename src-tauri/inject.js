@@ -214,7 +214,7 @@
     w.addEventListener('play', quiet, true);
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
-    var documentGeneration = null;
+    var documentGeneration = null, reportSequence = 0;
     w.__muninnReportDocument = function (generation) {
       documentGeneration = generation;
       report(true);
@@ -267,6 +267,7 @@
       if (!force && key === last && Date.now()-lastReportAt<30000) return;
       lastReportAt=Date.now();
       last = key;
+      args.sequence = ++reportSequence;
       send('page_state', args);
     }
     var soon = throttle(function () {

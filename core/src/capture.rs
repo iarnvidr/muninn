@@ -104,9 +104,9 @@ fn classify_comment_page(
             ("appendContinuationItemsAction", false),
         ] {
             let page = &action[command];
-            let target = match &page["targetId"] {
-                Value::Null => None,
-                Value::String(target) => Some(target.as_str()),
+            let target = match page.get("targetId") {
+                None => None,
+                Some(Value::String(target)) => Some(target.as_str()),
                 _ => return Err(()),
             };
             let section = matches!(
@@ -715,6 +715,15 @@ mod tests {
                 }}
             }}]
         });
+        response["unrelated"] = json!({"itemSectionRenderer": {
+            "sectionIdentifier": "comment-item-section",
+            "contents": [{"commentThreadRenderer": {"comment": {"commentRenderer": {
+                "commentId": "unrelated", "contentText": {"simpleText": "Ignore me"}
+            }}}}, {"continuationItemRenderer": {
+                "continuationEndpoint": {"continuationCommand": {"token": "unrelated"}}
+            }}]
+        }});
+        assert!(extract::comments_section_token(&response).is_none());
         assert!(initial_watch_comments(&response).is_none());
         response["engagementPanels"][0]["engagementPanelSectionListRenderer"]["content"]
             ["itemSectionRenderer"]["targetId"] = json!("comments-section");
@@ -728,6 +737,10 @@ mod tests {
             "continuationItems": [{"commentViewModel": {"commentKey": "root"}}]
         }}]});
         assert!(classify_comment_page(&response, None).is_err());
+        let mut null_target = response;
+        null_target["onResponseReceivedActions"][0]["reloadContinuationItemsCommand"]["targetId"] =
+            Value::Null;
+        assert!(classify_comment_page(&null_target, None).is_err());
     }
 
     #[test]

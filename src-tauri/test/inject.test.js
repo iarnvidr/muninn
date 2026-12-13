@@ -117,7 +117,7 @@ test('page state reports the url, title and scroll position; bursts are throttle
   const states = () => page.calls.filter((c) => c[0] === 'page_state');
   assert.strictEqual(states().length, 2);
   assert.equal(states()[0][1].title, 'YouTube');
-  assert.strictEqual(JSON.stringify(states()[1][1]), JSON.stringify({ url: 'https://www.youtube.com/', title: '', scroll_y: 1234, generation: null }));
+  assert.strictEqual(JSON.stringify(states()[1][1]), JSON.stringify({ url: 'https://www.youtube.com/', title: '', scroll_y: 1234, generation: null, sequence: 2 }));
   // Scrolling fires constantly: only the first event in a window reports.
   page.sandbox.scrollY = 5000;
   for (let i = 0; i < 20; i++) page.winListeners.scroll.forEach((f) => f());
@@ -184,6 +184,7 @@ test('a document report carries the native generation after assignment', () => {
   assert.equal(state().generation, null);
   page.sandbox.__muninnReportDocument(42);
   assert.equal(state().generation, 42);
+  assert.equal(state().sequence, 2);
   assert.equal(state().title, page.sandbox.document.title);
 });
 

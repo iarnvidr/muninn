@@ -289,6 +289,7 @@ pub async fn page_state(
     title: String,
     scroll_y: f64,
     generation: Option<u64>,
+    sequence: u64,
     channels: Option<Vec<muninn_core::subscriptions::DiscoveredChannel>>,
     channel_status: Option<String>,
     signed_in: Option<bool>,
@@ -306,7 +307,7 @@ pub async fn page_state(
         let result = (|| {
             let actual = webview.url().map_err(|e| e.to_string())?;
             if url.parse::<tauri::Url>().ok().as_ref() != Some(&actual)
-                || !native.page_state(id, generation, &url, &title, scroll_y)
+                || !native.page_state(id, generation, sequence, &url, &title, scroll_y)
             {
                 return Ok(());
             }

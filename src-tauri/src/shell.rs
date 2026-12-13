@@ -100,7 +100,8 @@ pub struct Inner {
     /// Last outside-open revision, retained until the chrome has observed it.
     pub handoff_rev: u64,
     document_serial: u64,
-    documents: HashMap<u64, u64>,
+    documents: HashMap<u64, (u64, u64)>,
+    view_instances: HashMap<u64, u64>,
 }
 
 pub struct Shell {
@@ -795,6 +796,7 @@ impl Shell {
         self: &Arc<Self>,
         tab_id: u64,
         generation: u64,
+        sequence: u64,
         url: &str,
         title: &str,
         scroll_y: f64,
@@ -808,11 +810,15 @@ impl Shell {
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
         let duplicate_of = {
             let mut inner = self.lock();
-            if inner.documents.get(&tab_id) != Some(&generation) {
+            let Some((current, last)) = inner.documents.get_mut(&tab_id) else {
+                return false;
+            };
+            if *current != generation || sequence <= *last {
                 return false;
             }
+            *last = sequence;
             Self::bump(&mut inner);
-            let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id && t.live) else {
                 return false;
             };
             if tab.suppress_report(url) {
@@ -1082,6 +1088,13 @@ impl Shell {
             Self::bump(&mut inner);
             return;
         };
+        let instance = {
+            let mut inner = self.lock();
+            inner.document_serial += 1;
+            let instance = inner.document_serial;
+            inner.view_instances.insert(id, instance);
+            instance
+        };
         let init = format!("{INJECT_JS}\n;window.__MUNINN_TAB_ID__ = {id};");
         let (s_nav, s_load, s_new) = (self.clone(), self.clone(), self.clone());
         let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(parsed))
@@ -1111,10 +1124,13 @@ impl Shell {
                 let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
                 let generation = {
                     let mut inner = s_load.lock();
+                    if inner.view_instances.get(&id) != Some(&instance) {
+                        return;
+                    }
                     if finished {
                         inner.document_serial += 1;
                         let serial = inner.document_serial;
-                        inner.documents.insert(id, serial);
+                        inner.documents.insert(id, (serial, 0));
                         Some(serial)
                     } else {
                         inner.documents.remove(&id);
@@ -1170,6 +1186,10 @@ impl Shell {
             Err(e) => {
                 eprintln!("muninn: could not create the web view for tab {id}: {e}");
                 let mut inner = self.lock();
+                if inner.view_instances.get(&id) == Some(&instance) {
+                    inner.view_instances.remove(&id);
+                    inner.documents.remove(&id);
+                }
                 if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
                     t.loading = false;
                     t.restoring = false;
@@ -1179,7 +1199,11 @@ impl Shell {
     }
 
     fn destroy_view(&self, id: u64) {
-        self.lock().documents.remove(&id);
+        {
+            let mut inner = self.lock();
+            inner.view_instances.remove(&id);
+            inner.documents.remove(&id);
+        }
         if let Some(wv) = self.app.get_webview(&label(id)) {
             let _ = wv.close();
         }
@@ -1254,6 +1278,7 @@ impl Shell {
             tab.loading = false;
             tab.restoring = false;
             let tab = tab.clone();
+            inner.view_instances.remove(&id);
             inner.documents.remove(&id);
             self.persist(&tab, "hidden");
             Self::bump(&mut inner);
