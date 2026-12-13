@@ -135,7 +135,7 @@ impl Core {
             KIND_CONT,
             video_id,
             &value,
-            Some(2 * crate::util::HOUR_MS),
+            (!token.is_empty()).then_some(2 * crate::util::HOUR_MS),
             self.now(),
         )
     }
@@ -382,7 +382,10 @@ impl Core {
 
     /// True when a "load more" would fetch something.
     pub fn has_more_comments(&self, video_id: &str) -> bool {
-        let now = self.now();
+        self.has_more_comments_at(video_id, self.now())
+    }
+
+    fn has_more_comments_at(&self, video_id: &str, now: i64) -> bool {
         let state = self
             .content
             .get_json(KIND_CONT, video_id, now)
@@ -674,6 +677,14 @@ mod tests {
             ],
             vec![header(json!([null])), body(json!([comment("root")]))],
             vec![body(json!([comment("root"), {}]))],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": null, "continuationItems": [{"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                    }}]
+                }}),
+            ],
             vec![json!({"reloadContinuationItemsCommand": {
                 "targetId": "comments-section", "slot": null, "continuationItems": []
             }})],
@@ -692,6 +703,11 @@ mod tests {
                 .is_err());
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], "saved");
+            assert!(core
+                .content
+                .get_json(KIND_COMMENTS, id, core.now())
+                .unwrap()
+                .is_none());
         }
     }
 
@@ -720,6 +736,32 @@ mod tests {
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], token);
         }
+    }
+
+    #[test]
+    fn only_a_usable_cursor_expires_while_its_comments_are_retained() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let version = "2.20261015.01.00";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: vec![crate::model::Comment {
+                text: "Retained comment".into(),
+                ..Default::default()
+            }],
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        let cached = core.content.get_json(KIND_COMMENTS, id, core.now()).unwrap();
+        let generation = cached.as_ref().unwrap()["generation"].as_str().unwrap();
+        core.put_cont(id, "", version, "", 1, Some(generation))
+            .unwrap();
+        assert!(!core.has_more_comments_at(id, core.now() + 3 * crate::util::HOUR_MS));
+        core.put_cont(id, "next", version, "", 1, Some(generation))
+            .unwrap();
+        let later = core.now() + 3 * crate::util::HOUR_MS;
+        assert!(core.content.get_json(KIND_CONT, id, later).unwrap().is_none());
+        assert!(core.has_more_comments_at(id, later));
     }
 
     #[test]

@@ -126,8 +126,28 @@ fn classify_comment_page(
                 {
                     Some(slot.as_str())
                 }
-                _ if section => return Err(()),
-                _ => continue,
+                _ => {
+                    let items = &page["continuationItems"];
+                    let has_evidence = |item: &Value| {
+                        [
+                            "commentThreadRenderer",
+                            "commentRenderer",
+                            "commentViewModel",
+                            "continuationItemRenderer",
+                        ]
+                        .iter()
+                        .any(|key| item.get(*key).is_some())
+                    };
+                    if section
+                        || items.as_array().map_or_else(
+                            || has_evidence(items),
+                            |items| items.iter().any(has_evidence),
+                        )
+                    {
+                        return Err(());
+                    }
+                    continue;
+                }
             };
             let Some(items) = page["continuationItems"].as_array() else {
                 if section || slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
