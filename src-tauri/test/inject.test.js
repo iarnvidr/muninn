@@ -227,6 +227,42 @@ test('a later isolated SPA visit can report after an anonymous visit drains', ()
   assert.equal(title(), 'History');
 });
 
+test('identified repeated visits drain independently without publishing an ambiguous title', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  const title = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title;
+  const url = '/feed/history';
+  const older = { url, endpoint: {} }, newer = { url, endpoint: {} };
+  emit('yt-navigate-start', older);
+  emit('yt-navigate-start', newer);
+  page.sandbox.location.href = 'https://www.youtube.com' + url;
+  page.sandbox.document.title = 'Ambiguous';
+  emit('yt-navigate-finish', older);
+  emit('yt-navigate-finish', older);
+  emit('yt-navigate-finish', newer);
+  assert.equal(title(), '');
+  const isolated = { url: '/feed/subscriptions' };
+  emit('yt-navigate-start', isolated);
+  page.sandbox.location.href = 'https://www.youtube.com' + isolated.url;
+  page.sandbox.document.title = 'Subscriptions';
+  emit('yt-navigate-finish', isolated);
+  assert.equal(title(), 'Subscriptions');
+});
+
+test('a retired anonymous visit reserves its revealed URL against delayed duplicates', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  const url = '/feed/history';
+  const endpoint = {};
+  emit('yt-navigate-start', { endpoint });
+  page.sandbox.location.href = 'https://www.youtube.com' + url;
+  emit('yt-navigate-finish', { url, endpoint });
+  emit('yt-navigate-start', { url });
+  page.sandbox.document.title = 'Unrelated title';
+  emit('yt-navigate-finish', { url });
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
 test('the script never throws into the page when IPC is missing', () => {
   const page = fakePage();
   delete page.sandbox.__TAURI_INTERNALS__;

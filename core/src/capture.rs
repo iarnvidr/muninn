@@ -132,6 +132,13 @@ pub(crate) fn top_level_comment_page(
                     && items
                         .iter()
                         .any(|item| item.get("commentsHeaderRenderer").is_some());
+                // A targetless split has no section identifier of its own. Only
+                // a cursor-only BODY can accompany a legacy anonymous root body.
+                let anonymous_mixed = anonymous_body
+                    && !has_thread
+                    && items
+                        .iter()
+                        .any(|item| item.get("continuationItemRenderer").is_none());
                 let tokens = items
                     .iter()
                     .filter_map(|item| item.get("continuationItemRenderer"))
@@ -140,7 +147,7 @@ pub(crate) fn top_level_comment_page(
                             .filter(|token| Some(token.as_str()) != requested)
                     })
                     .collect::<Option<Vec<_>>>();
-                let Some(tokens) = tokens.filter(|_| !mixed_header) else {
+                let Some(tokens) = tokens.filter(|_| !mixed_header && !anonymous_mixed) else {
                     if has_thread || section {
                         return None;
                     }
@@ -164,7 +171,12 @@ pub(crate) fn top_level_comment_page(
     if !verified {
         return None;
     }
-    if has_anonymous_body {
+    if !anonymous_cursors.is_empty() {
+        if !has_anonymous_body {
+            // We cannot prove the split belongs to this section, but also
+            // cannot prove that the identified body is terminal without it.
+            return None;
+        }
         cursors.extend(anonymous_cursors.into_iter().collect::<Option<Vec<_>>>()?);
     }
     let next = cursors.first().cloned();
@@ -186,9 +198,15 @@ fn is_comment_root(item: &Value, allow_view_model: bool) -> bool {
 }
 
 fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
+    let contents = &json["contents"];
+    if !(contents["twoColumnWatchNextResults"].is_object()
+        || contents["singleColumnWatchNextResults"].is_object())
+    {
+        return None;
+    }
     let mut roots = Vec::new();
     let mut headers = Vec::new();
-    extract::walk(&json["contents"], |node| {
+    extract::walk(contents, |node| {
         let section = &node["itemSectionRenderer"];
         if section["sectionIdentifier"].as_str() == Some("comment-item-section")
             || section["targetId"].as_str() == Some("comments-section")
@@ -329,37 +347,36 @@ impl Core {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
                 cap.video_id = Some(id.to_string());
                 self.store_video_meta(json, Some(id), cap)?;
-                let (found, refresh, verified_empty) =
-                    if let Some(page) = top_level_comment_page(json, None) {
-                        let empty = page.reload
-                            && page.next.is_none()
-                            && page.comments.comments.is_empty();
-                        (page.comments, page.reload, empty)
-                    } else if !continuation {
-                        let Some(comments) = initial_watch_comments(json) else {
-                            return Ok(());
-                        };
-                        (comments, true, false)
-                    } else {
-                        return Ok(());
-                    };
-                if verified_empty || !found.comments.is_empty() {
-                    let result = self
-                        .ingest_comment_session_page(
-                            CommentsIngest {
-                                video_id: id.into(),
-                                captured_at: Some(now),
-                                total: found.total,
-                                comments: found.comments,
-                            },
-                            refresh,
-                            None,
-                            None,
-                            verified_empty,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
-                }
+                let parsed = top_level_comment_page(json, None).and_then(|page| {
+                    let empty = page.reload
+                        && page.next.is_none()
+                        && page.comments.comments.is_empty();
+                    (empty || !page.comments.comments.is_empty())
+                        .then_some((page.comments, page.reload, empty))
+                });
+                let Some((found, refresh, verified_empty)) = parsed.or_else(|| {
+                    if continuation {
+                        return None;
+                    }
+                    initial_watch_comments(json).map(|comments| (comments, true, false))
+                }) else {
+                    return Ok(());
+                };
+                let result = self
+                    .ingest_comment_session_page(
+                        CommentsIngest {
+                            video_id: id.into(),
+                            captured_at: Some(now),
+                            total: found.total,
+                            comments: found.comments,
+                        },
+                        refresh,
+                        None,
+                        None,
+                        verified_empty,
+                    )
+                    .map_err(|e| e.to_string())?;
+                cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
             }
             return Ok(());
         }
@@ -556,6 +573,47 @@ mod tests {
             ]
         }}]});
         assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn targeted_body_with_unowned_split_is_not_terminal() {
+        let response = json!({"onResponseReceivedActions": [
+            {"reloadContinuationItemsCommand": {
+                "targetId": "comments-section", "continuationItems": []
+            }},
+            {"appendContinuationItemsAction": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "split"}}
+                }}]
+            }}
+        ]});
+        assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn inline_watch_roots_survive_a_cursor_only_command() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let response = json!({
+            "contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [
+                {"itemSectionRenderer": {"sectionIdentifier": "comment-item-section", "contents": [
+                    {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                        "commentId": "inline", "contentText": {"simpleText": "Inline"}
+                    }}}}
+                ]}}
+            ]}}}},
+            "onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                }}]
+            }}]
+        });
+        let mut cap = Capture::default();
+        core.store_page_json(&response, Kind::Related, None, Some(id), "", false, &mut cap)
+            .unwrap();
+        assert_eq!(cap.comments, 1);
+        assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
     }
 
     #[test]

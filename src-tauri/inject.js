@@ -169,9 +169,11 @@
     var unfinishedTitleUrls = new Map();
     var lastStartEvent = null, unresolvedTitleStarts = 0;
     var anonymousEndpoints = new WeakSet();
+    var namedEndpoints = new WeakMap();
+    var firstUrlOnlyVisits = new Set();
     var seenTitleUrls = new Set([w.location.href]);
     var seenEndpoints = new WeakSet();
-    var pendingTitleEndpoint = null, repeatTitleUrl = false;
+    var pendingTitleEndpoint = null;
     function navigationEndpoint(e) {
       var endpoint = e && e.detail && e.detail.endpoint;
       return endpoint && typeof endpoint === 'object' ? endpoint : null;
@@ -197,11 +199,13 @@
         var uniqueEndpoint = endpoint && !seenEndpoints.has(endpoint);
         if (endpoint) seenEndpoints.add(endpoint);
         pendingTitleEndpoint = uniqueEndpoint ? endpoint : null;
-        repeatTitleUrl = seenTitleUrls.has(url);
         if (url) {
+          if (seenTitleUrls.has(url)) firstUrlOnlyVisits.delete(url);
+          else if (!uniqueEndpoint) firstUrlOnlyVisits.add(url);
           seenTitleUrls.add(url);
           var visits = unfinishedTitleUrls.get(url) || 0;
           unfinishedTitleUrls.set(url, visits + 1);
+          if (uniqueEndpoint) namedEndpoints.set(endpoint, url);
         } else {
           unresolvedTitleStarts++;
           if (uniqueEndpoint) anonymousEndpoints.add(endpoint);
@@ -289,18 +293,33 @@
       // Endpoint identity takes priority over any coincident named visit.
       if (anonymousEndpoints.delete(endpoint)) {
         unresolvedTitleStarts--;
-        if (finishedUrl) seenTitleUrls.add(finishedUrl);
+        if (finishedUrl) {
+          seenTitleUrls.add(finishedUrl);
+          firstUrlOnlyVisits.delete(finishedUrl);
+        }
         report(true);
         return;
       }
-      if (finishedUrl === pendingTitleUrl && repeatTitleUrl && (!endpoint || endpoint !== pendingTitleEndpoint)) {
+      var namedUrl = namedEndpoints.get(endpoint);
+      var isLatest = endpoint && endpoint === pendingTitleEndpoint;
+      if (namedUrl) {
+        if (finishedUrl && finishedUrl !== namedUrl) {
+          report(true);
+          return;
+        }
+        namedEndpoints.delete(endpoint);
+      } else if ((endpoint && seenEndpoints.has(endpoint)) || !firstUrlOnlyVisits.delete(finishedUrl)) {
+        // A duplicate or uncorrelated finish cannot retire an identified or
+        // repeated visit. A new document starts with a fresh visit ledger.
         report(true);
         return;
       }
-      var visits = unfinishedTitleUrls.get(finishedUrl) || 0;
-      if (visits > 1) unfinishedTitleUrls.set(finishedUrl, visits - 1);
-      else if (visits === 1) unfinishedTitleUrls.delete(finishedUrl);
-      if (visits === 1 && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+      if (endpoint) seenEndpoints.add(endpoint);
+      var retiredUrl = namedUrl || finishedUrl;
+      var visits = unfinishedTitleUrls.get(retiredUrl) || 0;
+      if (visits > 1) unfinishedTitleUrls.set(retiredUrl, visits - 1);
+      else if (visits === 1) unfinishedTitleUrls.delete(retiredUrl);
+      if (visits === 1 && (!namedUrl || isLatest) && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
       }

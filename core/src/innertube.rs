@@ -619,6 +619,12 @@ mod tests {
         });
         let (_d, core) = test_core(None, Some(fake));
         let id = "aaaaaaaaaaa";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        assert!(!core.content.is_fresh(KIND_COMMENTS, id, core.now()));
         let initial = json!({"token": "TOKEN-1", "client_version": "2.20261015.01.00"});
         assert_eq!(core.fetch_comment_page(id, Some(initial)).unwrap(), 0);
         assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
