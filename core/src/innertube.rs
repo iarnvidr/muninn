@@ -668,7 +668,7 @@ mod tests {
                 "targetId": "comments-section", "continuationItems": items
             }})
         };
-        for commands in [
+        let malformed_commands = [
             vec![
                 header(json!([{"continuationItemRenderer": {
                     "continuationEndpoint": {"continuationCommand": {"token": "next"}}
@@ -706,11 +706,31 @@ mod tests {
             vec![json!({"reloadContinuationItemsCommand": {
                 "targetId": "comments-section", "slot": null, "continuationItems": []
             }})],
-        ] {
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
+                    "continuationItems": [{"commentsHeaderRenderer": null}]
+                }}),
+            ],
+        ];
+        let malformed_container = json!({
+            "onResponseReceivedActions": [body(json!([comment("root")]))],
+            "onResponseReceivedEndpoints": {"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                }}]
+            }}
+        });
+        let responses = malformed_commands
+            .into_iter()
+            .map(|commands| json!({"onResponseReceivedActions": commands}))
+            .chain(std::iter::once(malformed_container));
+        for response in responses {
             let fake = Arc::new(Fake {
                 calls: Mutex::new(vec![]),
                 page: String::new(),
-                comments: json!({"onResponseReceivedActions": commands}).to_string(),
+                comments: response.to_string(),
             });
             let (_d, core) = test_core(None, Some(fake));
             let id = "aaaaaaaaaaa";

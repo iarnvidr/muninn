@@ -15,7 +15,7 @@ use muninn_core::Core;
 use muninn_server::{EmbeddedBackend, Service};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, WebviewBuilder};
@@ -102,6 +102,8 @@ pub struct Inner {
     document_serial: u64,
     documents: HashMap<u64, (u64, u64)>,
     view_instances: HashMap<u64, u64>,
+    closing_views: HashSet<u64>,
+    reopen_views: HashSet<u64>,
 }
 
 pub struct Shell {
@@ -1072,16 +1074,17 @@ impl Shell {
             Self::bump(&mut inner);
             return;
         }
-        if self.view_exists(id) {
-            self.lock()
-                .tabs
-                .iter_mut()
-                .filter(|t| t.id == id)
-                .for_each(|t| t.live = true);
-            return;
-        }
         let (url, rect) = {
-            let inner = self.lock();
+            let mut inner = self.lock();
+            if inner.closing_views.contains(&id) {
+                inner.reopen_views.insert(id);
+                return;
+            }
+            // A registered native view without a current instance has been
+            // retired and must not be made live again.
+            if self.view_exists(id) {
+                return;
+            }
             let Some(t) = inner.tabs.iter().find(|t| t.id == id) else {
                 return;
             };
@@ -1280,6 +1283,7 @@ impl Shell {
             tab.loading = false;
             tab.restoring = false;
             let tab = tab.clone();
+            inner.closing_views.insert(id);
             inner.view_instances.remove(&id);
             inner.documents.remove(&id);
             self.persist(&tab, "hidden");
@@ -1287,6 +1291,14 @@ impl Shell {
         }
         if let Some(wv) = self.app.get_webview(&label(id)) {
             let _ = wv.close();
+        }
+        let reopen = {
+            let mut inner = self.lock();
+            inner.closing_views.remove(&id);
+            inner.reopen_views.remove(&id) && inner.tabs.iter().any(|t| t.id == id)
+        };
+        if reopen {
+            self.create_view(id);
         }
         self.sync_native();
     }

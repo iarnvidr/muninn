@@ -68,11 +68,17 @@ pub(crate) struct TopLevelCommentPage {
     reload: bool,
 }
 
-fn continuation_actions(json: &Value) -> impl Iterator<Item = &Value> {
-    ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
-        .into_iter()
-        .filter_map(|key| json[key].as_array())
-        .flatten()
+fn continuation_actions(json: &Value) -> Result<impl Iterator<Item = &Value>, ()> {
+    let mut containers = [None, None];
+    for (container, key) in containers
+        .iter_mut()
+        .zip(["onResponseReceivedEndpoints", "onResponseReceivedActions"])
+    {
+        if let Some(value) = json.get(key) {
+            *container = Some(value.as_array().ok_or(())?);
+        }
+    }
+    Ok(containers.into_iter().flatten().flatten())
 }
 
 /// Classify response commands before examining their contents. Only direct
@@ -98,7 +104,7 @@ fn classify_comment_page(
     let mut has_anonymous_body = false;
     let mut has_targeted_body = false;
     let mut has_targetless_body = false;
-    for action in continuation_actions(json) {
+    for action in continuation_actions(json)? {
         for (command, replaces) in [
             ("reloadContinuationItemsCommand", true),
             ("appendContinuationItemsAction", false),
@@ -147,14 +153,22 @@ fn classify_comment_page(
                 _ => continue,
             };
             let Some(items) = items.as_array() else {
-                if section || has_evidence() || slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
+                if section
+                    || has_evidence()
+                    || items.get("commentsHeaderRenderer").is_some()
+                    || slot == Some("RELOAD_CONTINUATION_SLOT_BODY")
+                {
                     return Err(());
                 }
                 continue;
             };
-            if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER")
-                && (has_evidence()
-                    || (section
+            if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
+                let comments_header = section
+                    || items
+                        .iter()
+                        .any(|item| item.get("commentsHeaderRenderer").is_some());
+                if has_evidence()
+                    || (comments_header
                         && items.iter().any(|item| {
                             !item.as_object().is_some_and(|fields| {
                                 fields.len() == 1
@@ -162,9 +176,10 @@ fn classify_comment_page(
                                         .get("commentsHeaderRenderer")
                                         .is_some_and(Value::is_object)
                             })
-                        })))
-            {
-                return Err(());
+                        }))
+                {
+                    return Err(());
+                }
             }
             headers.extend(
                 items
