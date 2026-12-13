@@ -214,13 +214,18 @@
     w.addEventListener('play', quiet, true);
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
+    var documentGeneration = null;
+    w.__muninnReportDocument = function (generation) {
+      documentGeneration = generation;
+      report(true);
+    };
     function report(force) {
       var url = w.location.href;
       if (url !== documentUrl) invalidateDocumentTitle();
       var title = documentTitle;
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
-      var args = { url: url, title: title, scroll_y: scroll };
+      var args = { url: url, title: title, scroll_y: scroll, generation: documentGeneration };
       var signedIn=w.ytcfg&&typeof w.ytcfg.get==='function'?w.ytcfg.get('LOGGED_IN'):null;
       if(typeof signedIn==='boolean'){
         var seed=accountSeed(w),signature=String(signedIn)+'|'+(seed||'');

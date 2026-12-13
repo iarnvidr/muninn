@@ -1753,13 +1753,64 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
     out
 }
 
-/// The first-page comments token of a watch page's `ytInitialData` (or a
-/// `next` response), if the comments section is present.
+/// Merge a scoped renderer's cursor without accepting missing or conflicting tokens.
+pub fn merge_comment_cursor(cursor: &mut Option<String>, renderer: &Value) -> bool {
+    let Some(token) = unambiguous_continuation_token(renderer) else {
+        return false;
+    };
+    if cursor.as_ref().is_some_and(|existing| existing != &token) {
+        return false;
+    }
+    *cursor = Some(token);
+    true
+}
+
+/// The unambiguous first-page token of a Watch comments section or panel.
 pub fn comments_section_token(json: &Value) -> Option<String> {
-    extract_comment_continuations(json)
-        .into_iter()
-        .find(|c| c.kind == ContinuationKind::Section)
-        .map(|c| c.token)
+    fn scan(node: &Value, cursor: &mut Option<String>, in_panel: bool) -> bool {
+        let mut valid = true;
+        walk(node, |node| {
+            if is_comment_item(node)
+                || node.get("commentRepliesRenderer").is_some()
+                || node.get("commentsHeaderRenderer").is_some()
+            {
+                return Visit::SkipChildren;
+            }
+            if let Some(section) = node.get("itemSectionRenderer") {
+                if in_panel
+                    || section["sectionIdentifier"].as_str() == Some("comment-item-section")
+                    || section["targetId"].as_str() == Some("comments-section")
+                {
+                    valid = section["contents"].as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("continuationItemRenderer"))
+                            .all(|renderer| merge_comment_cursor(cursor, renderer))
+                    });
+                    return if valid { Visit::SkipChildren } else { Visit::Stop };
+                }
+            }
+            if let Some(panel) = node.get("engagementPanelSectionListRenderer") {
+                if !in_panel
+                    && panel["panelIdentifier"].as_str() == Some("engagement-panel-comments-section")
+                {
+                    valid = scan(&panel["content"], cursor, true);
+                    return if valid { Visit::SkipChildren } else { Visit::Stop };
+                }
+            }
+            if in_panel {
+                if let Some(renderer) = node.get("continuationItemRenderer") {
+                    valid = merge_comment_cursor(cursor, renderer);
+                    return if valid { Visit::SkipChildren } else { Visit::Stop };
+                }
+            }
+            Visit::Continue
+        });
+        valid
+    }
+
+    let mut cursor = None;
+    scan(json, &mut cursor, false).then_some(cursor).flatten()
 }
 
 /// Associate each reply continuation with its parent, including entity-backed comments.
@@ -2841,6 +2892,17 @@ mod tests {
             comments_section_token(&data).as_deref(),
             Some("SECTION_TOKEN")
         );
+    }
+
+    #[test]
+    fn comment_section_rejects_conflicting_or_malformed_cursors() {
+        for sibling in [cir("OTHER"), json!({"continuationItemRenderer": {}})] {
+            let data = json!({"itemSectionRenderer": {
+                "sectionIdentifier": "comment-item-section",
+                "contents": [cir("FIRST"), sibling]
+            }});
+            assert!(comments_section_token(&data).is_none());
+        }
     }
 
     #[test]

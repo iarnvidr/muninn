@@ -177,6 +177,16 @@ test('a fresh document resynchronizes its title after uncorrelated SPA events', 
   assert.equal(state.title, 'Subscriptions - YouTube');
 });
 
+test('a document report carries the native generation after assignment', () => {
+  const page = fakePage();
+  page.winListeners.load.forEach(f => f());
+  const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1];
+  assert.equal(state().generation, null);
+  page.sandbox.__muninnReportDocument(42);
+  assert.equal(state().generation, 42);
+  assert.equal(state().title, page.sandbox.document.title);
+});
+
 test('the script never throws into the page when IPC is missing', () => {
   const page = fakePage();
   delete page.sandbox.__TAURI_INTERNALS__;

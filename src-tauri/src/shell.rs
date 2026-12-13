@@ -15,6 +15,7 @@ use muninn_core::Core;
 use muninn_server::{EmbeddedBackend, Service};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, WebviewBuilder};
@@ -98,6 +99,8 @@ pub struct Inner {
     pub native_visible: bool,
     /// Last outside-open revision, retained until the chrome has observed it.
     pub handoff_rev: u64,
+    document_serial: u64,
+    documents: HashMap<u64, u64>,
 }
 
 pub struct Shell {
@@ -788,22 +791,32 @@ impl Shell {
 
     // --- page reports ----------------------------------------------------------------------------------
 
-    pub fn page_state(self: &Arc<Self>, tab_id: u64, url: &str, title: &str, scroll_y: f64) {
+    pub fn page_state(
+        self: &Arc<Self>,
+        tab_id: u64,
+        generation: u64,
+        url: &str,
+        title: &str,
+        scroll_y: f64,
+    ) -> bool {
         let Ok(parsed) = url.parse::<Url>() else {
-            return;
+            return false;
         };
         if !parsed.host_str().is_some_and(tabs::is_youtube_host) {
-            return;
+            return false;
         }
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
         let (persist, duplicate_of) = {
             let mut inner = self.lock();
+            if inner.documents.get(&tab_id) != Some(&generation) {
+                return false;
+            }
             Self::bump(&mut inner);
             let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) else {
-                return;
+                return false;
             };
             if tab.suppress_report(url) {
-                return;
+                return false;
             }
             let moved = tab.yt_reported(url);
             if moved {
@@ -826,9 +839,10 @@ impl Shell {
         };
         if let Some(keep) = duplicate_of {
             self.yield_to(tab_id, keep);
-            return;
+            return false;
         }
         self.persist(&persist, "open");
+        true
     }
 
     pub fn page_loaded(self: &Arc<Self>, tab_id: u64, finished: bool) {
@@ -1090,10 +1104,25 @@ impl Shell {
                 }
                 true
             })
-            .on_page_load(move |_wv, payload| {
+            .on_page_load(move |wv, payload| {
                 let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
+                let generation = {
+                    let mut inner = s_load.lock();
+                    if finished {
+                        inner.document_serial += 1;
+                        let serial = inner.document_serial;
+                        inner.documents.insert(id, serial);
+                        Some(serial)
+                    } else {
+                        inner.documents.remove(&id);
+                        None
+                    }
+                };
                 s_load.page_url(id, payload.url());
                 s_load.page_loaded(id, finished);
+                if let Some(serial) = generation {
+                    let _ = wv.eval(format!("window.__muninnReportDocument?.({serial});"));
+                }
             })
             .on_new_window(move |u, _features| {
                 // A requested new YouTube window becomes a new tab in Muninn.
@@ -1147,6 +1176,7 @@ impl Shell {
     }
 
     fn destroy_view(&self, id: u64) {
+        self.lock().documents.remove(&id);
         if let Some(wv) = self.app.get_webview(&label(id)) {
             let _ = wv.close();
         }

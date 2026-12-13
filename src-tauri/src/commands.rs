@@ -288,6 +288,7 @@ pub async fn page_state(
     url: String,
     title: String,
     scroll_y: f64,
+    generation: Option<u64>,
     channels: Option<Vec<muninn_core::subscriptions::DiscoveredChannel>>,
     channel_status: Option<String>,
     signed_in: Option<bool>,
@@ -295,8 +296,15 @@ pub async fn page_state(
     account_changed_at: Option<i64>,
 ) -> Result<(), String> {
     let id = tab_id_of(webview.label()).ok_or("not a tab")?;
-    shell.page_state(id, &url, &title, scroll_y);
     let actual = webview.url().map_err(|e| e.to_string())?;
+    let Some(generation) = generation else {
+        return Ok(());
+    };
+    if url.parse::<tauri::Url>().ok().as_ref() != Some(&actual)
+        || !shell.page_state(id, generation, &url, &title, scroll_y)
+    {
+        return Ok(());
+    }
     let youtube = actual.scheme() == "https"
         && actual
             .host_str()
