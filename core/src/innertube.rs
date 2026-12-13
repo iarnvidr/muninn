@@ -153,6 +153,16 @@ impl Core {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    fn rebuild_comment_session(&self, video_id: &str) -> Result<usize> {
+        let watch = self.fetch_watch_inner(video_id, true)?;
+        if !watch.has_comments_token {
+            return Err(Error::other(
+                "YouTube did not return a comments cursor; try again later",
+            ));
+        }
+        Ok(watch.comments)
+    }
+
     fn fetch_comment_page(&self, video_id: &str, initial: Option<Value>) -> Result<usize> {
         let now = self.now();
         let first_page = initial.is_some();
@@ -160,7 +170,7 @@ impl Core {
             Some(state) => state,
             None => match self.content.get_json(KIND_CONT, video_id, now)? {
                 Some(state) => state,
-                None => return Ok(self.fetch_watch_inner(video_id, true)?.comments),
+                None => return self.rebuild_comment_session(video_id),
             },
         };
         let token = state["token"].as_str().unwrap_or("").to_string();
@@ -171,7 +181,7 @@ impl Core {
             let cached = self.content.get_json(KIND_COMMENTS, video_id, now)?;
             let cached_generation = cached.as_ref().and_then(|v| v["generation"].as_str());
             if cached_generation.is_none() || cached_generation != state["generation"].as_str() {
-                return Ok(self.fetch_watch_inner(video_id, true)?.comments);
+                return self.rebuild_comment_session(video_id);
             }
         }
         let client_version = state["client_version"]
@@ -232,7 +242,7 @@ impl Core {
         ) {
             Ok(result) => result,
             Err(Error::Conflict(_)) if !first_page => {
-                return Ok(self.fetch_watch_inner(video_id, true)?.comments);
+                return self.rebuild_comment_session(video_id);
             }
             Err(err) => return Err(err),
         };
@@ -603,6 +613,23 @@ mod tests {
         assert!(core
             .fetch_comment_page(id, Some(json!({"token": "TOKEN-1", "client_version": version})))
             .is_err());
+        let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+        assert_eq!(cursor.unwrap()["token"], "saved");
+    }
+
+    #[test]
+    fn an_inconclusive_rebuild_returns_an_error_without_discarding_the_saved_cursor() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: r#"<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"aaaaaaaaaaa","title":"Example"}};</script>"#.into(),
+            comments: String::new(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        core.put_cont(id, "saved", "2.20261015.01.00", "", 1, None)
+            .unwrap();
+        let error = core.load_more_comments(id).unwrap_err();
+        assert!(error.to_string().contains("did not return a comments cursor"));
         let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
         assert_eq!(cursor.unwrap()["token"], "saved");
     }

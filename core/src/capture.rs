@@ -90,7 +90,7 @@ pub(crate) fn top_level_comment_page(
     let mut anonymous_cursors = Vec::new();
     let mut has_anonymous_body = false;
     let mut has_targeted_body = false;
-    let mut has_targetless_roots = false;
+    let mut has_targetless_body = false;
     for action in continuation_actions(json) {
         for (command, replaces) in [
             ("reloadContinuationItemsCommand", true),
@@ -123,6 +123,8 @@ pub(crate) fn top_level_comment_page(
                 continue;
             }
             let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
+            has_targeted_body |= section;
+            has_targetless_body |= anonymous_body;
             let before = roots.len();
             roots.extend(
                 items
@@ -130,6 +132,12 @@ pub(crate) fn top_level_comment_page(
                     .filter(|item| is_comment_root(item, section || anonymous_body)),
             );
             let has_thread = roots.len() != before;
+            has_targetless_body |= target.is_none() && has_thread;
+            if (section || anonymous_body || has_thread)
+                && items.iter().any(|item| !item.is_object())
+            {
+                return None;
+            }
             let has_cursor = items
                 .iter()
                 .any(|item| item.get("continuationItemRenderer").is_some());
@@ -169,8 +177,6 @@ pub(crate) fn top_level_comment_page(
                     reload |= replaces && has_thread;
                     empty_reload |= replaces && section && items.is_empty();
                     has_anonymous_body |= has_thread && anonymous_body;
-                    has_targetless_roots |= has_thread && target.is_none();
-                    has_targeted_body |= section;
                     cursors.extend(tokens);
                 } else if anonymous_body {
                     anonymous_cursors.extend(tokens.into_iter().map(Some));
@@ -178,7 +184,7 @@ pub(crate) fn top_level_comment_page(
             }
         }
     }
-    if !verified || (has_targeted_body && has_targetless_roots) {
+    if !verified || (has_targeted_body && has_targetless_body) {
         return None;
     }
     if !anonymous_cursors.is_empty() {
@@ -599,7 +605,13 @@ mod tests {
         let malformed = json!({"appendContinuationItemsAction": {
             "targetId": "comments-section", "continuationItems": {}
         }});
-        for sibling in [anonymous, malformed] {
+        let empty_body = json!({"reloadContinuationItemsCommand": {
+            "slot": "RELOAD_CONTINUATION_SLOT_BODY", "continuationItems": []
+        }});
+        let malformed_item = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [null]
+        }});
+        for sibling in [anonymous, malformed, empty_body, malformed_item] {
             let response = json!({"onResponseReceivedActions": [targeted.clone(), sibling]});
             assert!(top_level_comment_page(&response, None).is_none());
         }
