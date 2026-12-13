@@ -1139,19 +1139,54 @@ fn comment_from_entity(p: &Value) -> Option<Comment> {
     })
 }
 
+/// Resolve only top-level roots selected by the caller, with no fallback to
+/// unreferenced entities. Reject the page if even one root cannot be resolved.
+pub fn extract_comment_roots(
+    roots: &[&Value],
+    headers: &[&Value],
+    framework: &Value,
+) -> Option<ExtractedComments> {
+    let mut entities = HashMap::new();
+    if let Some(mutations) =
+        g(framework, &["entityBatchUpdate", "mutations"]).and_then(Value::as_array)
+    {
+        for mutation in mutations {
+            let Some(payload) = g(mutation, &["payload", "commentEntityPayload"]) else {
+                continue;
+            };
+            if let Some(key) = g_str(mutation, &["entityKey"]).or_else(|| g_str(payload, &["key"])) {
+                entities.entry(key).or_insert(payload);
+            }
+        }
+    }
+    let mut comments = Vec::new();
+    let mut seen = HashSet::new();
+    for item in roots {
+        let thread = item.get("commentThreadRenderer").unwrap_or(item);
+        let comment = if let Some(renderer) = g(thread, &["comment", "commentRenderer"]) {
+            comment_from_renderer(renderer, false)?
+        } else {
+            let vm = thread.get("commentViewModel")?;
+            let key = g_str(vm.get("commentViewModel").unwrap_or(vm), &["commentKey"])?;
+            comment_from_entity(entities.get(key)?)?
+        };
+        if comment.is_reply == Some(true) {
+            return None;
+        }
+        if seen.insert(comment_key(&comment)) {
+            comments.push(comment);
+        }
+    }
+    let total = headers.iter().find_map(|header| {
+        parse_count_str(&text_or(header.get("countText"), header.get("commentsCount")))
+    });
+    Some(ExtractedComments { comments, total })
+}
+
 /// Handles `commentThreadRenderer` -> `comment.commentRenderer`, stand-alone
 /// `commentRenderer` (replies) and the newer entity-batch payloads
 /// (`commentViewModel` order + `commentEntityPayload` mutations).
 pub fn extract_comments(json: &Value) -> ExtractedComments {
-    extract_comments_inner(json, true)
-}
-
-/// Resolve only entities referenced by renderers in a vetted comment body.
-pub fn extract_referenced_comments(json: &Value) -> ExtractedComments {
-    extract_comments_inner(json, false)
-}
-
-fn extract_comments_inner(json: &Value, include_unreferenced: bool) -> ExtractedComments {
     let mut list: Vec<Comment> = Vec::new();
     let mut total: Option<u64> = None;
     let mut handled: Vec<&Value> = Vec::new();
@@ -1228,12 +1263,10 @@ fn extract_comments_inner(json: &Value, include_unreferenced: bool) -> Extracted
             }
         }
     }
-    if include_unreferenced {
-        for k in &entity_order {
-            if !used.contains(k.as_str()) {
-                if let Some(c) = entities.get(k) {
-                    list.push(c.clone());
-                }
+    for k in &entity_order {
+        if !used.contains(k.as_str()) {
+            if let Some(c) = entities.get(k) {
+                list.push(c.clone());
             }
         }
     }

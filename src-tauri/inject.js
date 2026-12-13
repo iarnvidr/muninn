@@ -295,7 +295,10 @@
       else if (visits === 1) unfinishedTitleUrls.delete(finishedUrl);
       // Never match an anonymous start with a URL alone. If both events
       // carry the very same endpoint object, retire it without publishing.
-      if (!visits && anonymousEndpoints.delete(endpoint)) unresolvedTitleStarts--;
+      if (!visits && anonymousEndpoints.delete(endpoint)) {
+        unresolvedTitleStarts--;
+        if (finishedUrl) seenTitleUrls.add(finishedUrl);
+      }
       if (visits === 1 && !overlappingTitleStart && !unresolvedTitleStarts && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;

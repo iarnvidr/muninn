@@ -10,7 +10,7 @@ use crate::extract::{self, Kind};
 use crate::model::*;
 use crate::util::valid_video_id;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::io::Read;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -108,31 +108,25 @@ pub(crate) fn top_level_comment_page(
             headers.extend(
                 items
                     .iter()
-                    .filter(|item| item["commentsHeaderRenderer"].is_object()),
+                    .filter_map(|item| item.get("commentsHeaderRenderer")),
             );
             let slot = page["slot"].as_str();
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
                 continue;
             }
             let before = roots.len();
-            for item in items {
-                let thread = &item["commentThreadRenderer"];
-                if thread["comment"]["commentRenderer"].is_object() {
-                    roots.push(json!({"commentThreadRenderer": {"comment": {
-                        "commentRenderer": thread["comment"]["commentRenderer"]
-                    }}}));
-                } else if thread["commentViewModel"].is_object() {
-                    roots.push(json!({"commentViewModel": thread["commentViewModel"]}));
-                } else if section && item["commentViewModel"].is_object() {
-                    roots.push(json!({"commentViewModel": item["commentViewModel"]}));
-                }
-            }
+            roots.extend(items.iter().filter(|item| is_comment_root(item, section)));
             let has_thread = roots.len() != before;
-            let cursor_only = !items.is_empty()
-                && items
-                    .iter()
-                    .all(|item| item.get("continuationItemRenderer").is_some());
-            if has_thread || (section && items.is_empty()) || cursor_only {
+            let has_cursor = items
+                .iter()
+                .any(|item| item.get("continuationItemRenderer").is_some());
+            let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
+            if has_thread || section || (anonymous_body && has_cursor) {
+                let mixed_header = !has_thread
+                    && has_cursor
+                    && items
+                        .iter()
+                        .any(|item| item.get("commentsHeaderRenderer").is_some());
                 let tokens = items
                     .iter()
                     .filter_map(|item| item.get("continuationItemRenderer"))
@@ -141,11 +135,11 @@ pub(crate) fn top_level_comment_page(
                             .filter(|token| Some(token.as_str()) != requested)
                     })
                     .collect::<Option<Vec<_>>>();
-                let Some(tokens) = tokens else {
+                let Some(tokens) = tokens.filter(|_| !mixed_header) else {
                     if has_thread || section {
                         return None;
                     }
-                    if target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY") {
+                    if anonymous_body {
                         anonymous_cursors.push(None);
                     }
                     continue;
@@ -153,11 +147,9 @@ pub(crate) fn top_level_comment_page(
                 if has_thread || (section && (items.is_empty() || !tokens.is_empty())) {
                     verified = true;
                     reload |= replaces && (has_thread || items.is_empty());
-                    has_anonymous_body |= has_thread
-                        && target.is_none()
-                        && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
+                    has_anonymous_body |= has_thread && anonymous_body;
                     cursors.extend(tokens);
-                } else if slot == Some("RELOAD_CONTINUATION_SLOT_BODY") && target.is_none() {
+                } else if anonymous_body {
                     anonymous_cursors.extend(tokens.into_iter().map(Some));
                 }
             }
@@ -173,22 +165,43 @@ pub(crate) fn top_level_comment_page(
     if cursors.iter().any(|token| Some(token) != next.as_ref()) {
         return None;
     }
-    let had_roots = !roots.is_empty();
-    let scoped = json!({
-        "roots": roots,
-        "headers": headers,
-        "frameworkUpdates": json["frameworkUpdates"],
-    });
-    let mut comments = extract::extract_referenced_comments(&scoped);
-    comments.comments.retain(|comment| comment.is_reply != Some(true));
-    if had_roots && comments.comments.is_empty() {
-        return None;
-    }
+    let comments = extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"])?;
     Some(TopLevelCommentPage {
         comments,
         next,
         reload,
     })
+}
+
+fn is_comment_root(item: &Value, allow_view_model: bool) -> bool {
+    item.get("commentThreadRenderer").is_some()
+        || (allow_view_model && item.get("commentViewModel").is_some())
+}
+
+fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
+    let mut roots = Vec::new();
+    let mut headers = Vec::new();
+    extract::walk(&json["contents"], |node| {
+        let section = &node["itemSectionRenderer"];
+        if section["sectionIdentifier"].as_str() == Some("comment-item-section")
+            || section["targetId"].as_str() == Some("comments-section")
+        {
+            if let Some(items) = section["contents"].as_array() {
+                roots.extend(items.iter().filter(|item| is_comment_root(item, true)));
+                headers.extend(
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("commentsHeaderRenderer")),
+                );
+            }
+            return extract::Visit::SkipChildren;
+        }
+        extract::Visit::Continue
+    });
+    if roots.is_empty() {
+        return None;
+    }
+    extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"])
 }
 
 impl Core {
@@ -321,7 +334,10 @@ impl Core {
                     };
                     (page.comments, page.reload)
                 } else {
-                    (extract::extract_comments(json), true)
+                    let Some(comments) = initial_watch_comments(json) else {
+                        return Ok(());
+                    };
+                    (comments, true)
                 };
                 if !found.comments.is_empty() {
                     let result = self
@@ -434,6 +450,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::engine::testutil::test_core;
+    use serde_json::json;
     use std::io::Write;
 
     fn gz(bytes: &[u8]) -> Vec<u8> {
@@ -524,9 +541,12 @@ mod tests {
     fn top_level_page_requires_resolved_threads() {
         let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
             "targetId": "comments-section",
-            "continuationItems": [{"commentThreadRenderer": {
-                "commentViewModel": {"commentKey": "missing"}
-            }}]
+            "continuationItems": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "valid", "contentText": {"simpleText": "Valid sibling"}
+                }}}},
+                {"commentThreadRenderer": {"commentViewModel": {"commentKey": "missing"}}}
+            ]
         }}]});
         assert!(top_level_comment_page(&response, None).is_none());
     }

@@ -279,7 +279,7 @@ impl Core {
     }
 
     pub(crate) fn ingest_comment_page(&self, req: CommentsIngest, first_page: bool) -> Result<Value> {
-        self.ingest_comment_session_page(req, first_page, None, None)
+        self.ingest_comment_session_page(req, first_page, None, None, false)
     }
 
     pub(crate) fn ingest_comment_session_page(
@@ -288,6 +288,7 @@ impl Core {
         first_page: bool,
         prefix: Option<usize>,
         expected_generation: Option<&str>,
+        verified_empty: bool,
     ) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
@@ -299,7 +300,7 @@ impl Core {
             &req.video_id,
             ttl_ms(KIND_COMMENTS, &self.video.settings()),
             now,
-            first_page && !req.comments.is_empty(),
+            first_page && (verified_empty || !req.comments.is_empty()),
             |old| {
                 if let Some(expected) = expected_generation {
                     if old.as_ref().and_then(|v| v["generation"].as_str()) != Some(expected) {

@@ -214,6 +214,7 @@ impl Core {
         let page = top_level_comment_page(&json, Some(&token))
             .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
         self.remember_reply_tokens(video_id, &json, &state)?;
+        let verified_empty = page.next.is_none() && page.comments.comments.is_empty();
         let next = page.next;
         let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
         let generation = state["generation"].as_str();
@@ -227,6 +228,7 @@ impl Core {
             first_page,
             Some(prefix),
             if first_page { None } else { generation },
+            verified_empty,
         ) {
             Ok(result) => result,
             Err(Error::Conflict(_)) if !first_page => {
@@ -603,6 +605,24 @@ mod tests {
             .is_err());
         let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
         assert_eq!(cursor.unwrap()["token"], "saved");
+    }
+
+    #[test]
+    fn a_verified_empty_first_page_is_fresh() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: String::new(),
+            comments: json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": []
+            }}]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        let initial = json!({"token": "TOKEN-1", "client_version": "2.20261015.01.00"});
+        assert_eq!(core.fetch_comment_page(id, Some(initial)).unwrap(), 0);
+        assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
+        assert!(!core.has_more_comments(id));
     }
 
     #[test]
