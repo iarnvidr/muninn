@@ -1765,17 +1765,11 @@ pub fn merge_comment_cursor(cursor: &mut Option<String>, renderer: &Value) -> bo
     true
 }
 
-/// The unambiguous first-page token of a Watch comments section or panel.
-pub fn comments_section_token(json: &Value) -> Option<String> {
-    fn scan_items(section: &Value, cursor: &mut Option<String>) -> bool {
-        section["contents"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("continuationItemRenderer"))
-                .all(|renderer| merge_comment_cursor(cursor, renderer))
-        })
-    }
-
+/// Visit directly scoped Watch comments bodies, stopping if the visitor rejects one.
+pub fn visit_watch_comment_sections<'a>(
+    json: &'a Value,
+    mut visit: impl FnMut(&'a Value) -> bool,
+) -> bool {
     fn scoped_section(section: &Value, panel_child: bool) -> bool {
         match (section.get("targetId"), section.get("sectionIdentifier")) {
             (Some(target), _) => matches!(
@@ -1787,7 +1781,6 @@ pub fn comments_section_token(json: &Value) -> Option<String> {
         }
     }
 
-    let mut cursor = None;
     let mut valid = true;
     walk(json, |node| {
         if is_comment_item(node)
@@ -1798,7 +1791,7 @@ pub fn comments_section_token(json: &Value) -> Option<String> {
         }
         if let Some(section) = node.get("itemSectionRenderer") {
             if scoped_section(section, false) {
-                valid = scan_items(section, &mut cursor);
+                valid = visit(section);
             }
             return if valid { Visit::SkipChildren } else { Visit::Stop };
         }
@@ -1806,12 +1799,11 @@ pub fn comments_section_token(json: &Value) -> Option<String> {
             if panel["panelIdentifier"].as_str() == Some("engagement-panel-comments-section") {
                 let content = &panel["content"];
                 if let Some(section) = content.get("itemSectionRenderer") {
-                    valid = !scoped_section(section, true) || scan_items(section, &mut cursor);
-                } else if let Some(children) = content["sectionListRenderer"]["contents"].as_array()
-                {
+                    valid = !scoped_section(section, true) || visit(section);
+                } else if let Some(children) = content["sectionListRenderer"]["contents"].as_array() {
                     valid = children.iter().all(|child| {
                         child.get("itemSectionRenderer").is_none_or(|section| {
-                            !scoped_section(section, true) || scan_items(section, &mut cursor)
+                            !scoped_section(section, true) || visit(section)
                         })
                     });
                 }
@@ -1819,6 +1811,22 @@ pub fn comments_section_token(json: &Value) -> Option<String> {
             return if valid { Visit::SkipChildren } else { Visit::Stop };
         }
         Visit::Continue
+    });
+    valid
+}
+
+/// The unambiguous first-page token of a Watch comments section or panel.
+pub fn comments_section_token(json: &Value) -> Option<String> {
+    let mut cursor = None;
+    let valid = visit_watch_comment_sections(json, |section| {
+        section["contents"].as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item.as_object().is_some_and(|object| !object.is_empty())
+                    && item
+                        .get("continuationItemRenderer")
+                        .is_none_or(|renderer| merge_comment_cursor(&mut cursor, renderer))
+            })
+        })
     });
     valid.then_some(cursor).flatten()
 }

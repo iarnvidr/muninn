@@ -104,7 +104,11 @@ fn classify_comment_page(
             ("appendContinuationItemsAction", false),
         ] {
             let page = &action[command];
-            let target = page["targetId"].as_str();
+            let target = match &page["targetId"] {
+                Value::Null => None,
+                Value::String(target) => Some(target.as_str()),
+                _ => return Err(()),
+            };
             let section = matches!(
                 target,
                 Some("comments-section" | "engagement-panel-comments-section")
@@ -256,41 +260,28 @@ fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
     }
     let mut roots = Vec::new();
     let mut headers = Vec::new();
-    let mut malformed = false;
     let mut cursor = None;
-    extract::walk(contents, |node| {
-        let section = &node["itemSectionRenderer"];
-        if section["sectionIdentifier"].as_str() == Some("comment-item-section")
-            || section["targetId"].as_str() == Some("comments-section")
-        {
-            let Some(items) = section["contents"].as_array() else {
-                malformed = true;
-                return extract::Visit::Stop;
-            };
-            if !valid_comment_items(items) {
-                malformed = true;
-                return extract::Visit::Stop;
-            }
-            for renderer in items
+    let valid = extract::visit_watch_comment_sections(json, |section| {
+        let Some(items) = section["contents"].as_array() else {
+            return false;
+        };
+        if !valid_comment_items(items)
+            || !items
                 .iter()
                 .filter_map(|item| item.get("continuationItemRenderer"))
-            {
-                if !extract::merge_comment_cursor(&mut cursor, renderer) {
-                    malformed = true;
-                    return extract::Visit::Stop;
-                }
-            }
-            roots.extend(items.iter().filter(|item| is_comment_root(item)));
-            headers.extend(
-                items
-                    .iter()
-                    .filter_map(|item| item.get("commentsHeaderRenderer")),
-            );
-            return extract::Visit::SkipChildren;
+                .all(|renderer| extract::merge_comment_cursor(&mut cursor, renderer))
+        {
+            return false;
         }
-        extract::Visit::Continue
+        roots.extend(items.iter().filter(|item| is_comment_root(item)));
+        headers.extend(
+            items
+                .iter()
+                .filter_map(|item| item.get("commentsHeaderRenderer")),
+        );
+        true
     });
-    if malformed || roots.is_empty() {
+    if !valid || roots.is_empty() {
         return None;
     }
     extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"])
@@ -707,6 +698,36 @@ mod tests {
             .unwrap()
             .remove("slot");
         assert!(top_level_comment_page(&slotless, None).is_none());
+    }
+
+    #[test]
+    fn inline_watch_capture_honors_panel_scope_and_explicit_targets() {
+        let root = json!({"commentThreadRenderer": {"comment": {"commentRenderer": {
+            "commentId": "root", "contentText": {"simpleText": "Panel comment"}
+        }}}});
+        let mut response = json!({
+            "contents": {"twoColumnWatchNextResults": {}},
+            "engagementPanels": [{"engagementPanelSectionListRenderer": {
+                "panelIdentifier": "engagement-panel-comments-section",
+                "content": {"itemSectionRenderer": {
+                    "targetId": "related", "sectionIdentifier": "comment-item-section",
+                    "contents": [root]
+                }}
+            }}]
+        });
+        assert!(initial_watch_comments(&response).is_none());
+        response["engagementPanels"][0]["engagementPanelSectionListRenderer"]["content"]
+            ["itemSectionRenderer"]["targetId"] = json!("comments-section");
+        assert_eq!(initial_watch_comments(&response).unwrap().comments.len(), 1);
+    }
+
+    #[test]
+    fn malformed_target_does_not_establish_anonymous_scope() {
+        let response = json!({"onResponseReceivedActions": [{"reloadContinuationItemsCommand": {
+            "targetId": {}, "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+            "continuationItems": [{"commentViewModel": {"commentKey": "root"}}]
+        }}]});
+        assert!(classify_comment_page(&response, None).is_err());
     }
 
     #[test]

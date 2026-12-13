@@ -303,47 +303,43 @@ pub async fn page_state(
     let native = shell.inner().clone();
     let app = native.app.clone();
     app.run_on_main_thread(move || {
-        let result = webview.url().map_err(|e| e.to_string()).map(|actual| {
-            if url.parse::<tauri::Url>().ok().as_ref() == Some(&actual)
-                && native.page_state(id, generation, &url, &title, scroll_y)
+        let result = (|| {
+            let actual = webview.url().map_err(|e| e.to_string())?;
+            if url.parse::<tauri::Url>().ok().as_ref() != Some(&actual)
+                || !native.page_state(id, generation, &url, &title, scroll_y)
             {
-                Some(actual)
-            } else {
-                None
+                return Ok(());
             }
-        });
+            let youtube = actual.scheme() == "https"
+                && actual
+                    .host_str()
+                    .is_some_and(|host| host == "www.youtube.com" || host == "youtube.com");
+            if youtube {
+                if let (Some(signed_in), Some(changed_at)) = (signed_in, account_changed_at) {
+                    let current = native
+                        .core
+                        .observe_youtube_account(signed_in, account_key.as_deref(), changed_at)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(channels) =
+                        channels.filter(|_| current && actual.path() == "/feed/channels")
+                    {
+                        native
+                            .core
+                            .ingest_channel_candidates(
+                                &channels,
+                                channel_status.as_deref().unwrap_or("loading"),
+                                account_key.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok(())
+        })();
         let _ = send.send(result);
     })
     .map_err(|e| e.to_string())?;
-    let Some(actual) = receive.await.map_err(|e| e.to_string())?? else {
-        return Ok(());
-    };
-    let youtube = actual.scheme() == "https"
-        && actual
-            .host_str()
-            .is_some_and(|host| host == "www.youtube.com" || host == "youtube.com");
-    let mut account_current = false;
-    if youtube {
-        if let (Some(signed_in), Some(changed_at)) = (signed_in, account_changed_at) {
-            account_current = shell
-                .core
-                .observe_youtube_account(signed_in, account_key.as_deref(), changed_at)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    if let Some(channels) = channels {
-        if youtube && account_current && actual.path() == "/feed/channels" {
-            shell
-                .core
-                .ingest_channel_candidates(
-                    &channels,
-                    channel_status.as_deref().unwrap_or("loading"),
-                    account_key.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+    receive.await.map_err(|e| e.to_string())?
 }
 
 // --- test automation (only answers when MUNINN_E2E_DIR is set) -------------------------------------

@@ -1245,16 +1245,22 @@ impl Shell {
     // --- hibernation ---------------------------------------------------------------------------------------------
 
     pub fn hibernate(self: &Arc<Self>, id: u64) {
-        let tab = {
-            let inner = self.lock();
-            inner.tabs.iter().find(|t| t.id == id).cloned()
-        };
-        let Some(tab) = tab else { return };
-        if !tab.live {
-            return;
+        {
+            let mut inner = self.lock();
+            let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id && t.live) else {
+                return;
+            };
+            tab.live = false;
+            tab.loading = false;
+            tab.restoring = false;
+            let tab = tab.clone();
+            inner.documents.remove(&id);
+            self.persist(&tab, "hidden");
+            Self::bump(&mut inner);
         }
-        self.persist(&tab, "hidden");
-        self.destroy_view(id);
+        if let Some(wv) = self.app.get_webview(&label(id)) {
+            let _ = wv.close();
+        }
         self.sync_native();
     }
 
