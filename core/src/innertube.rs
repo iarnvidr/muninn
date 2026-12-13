@@ -44,17 +44,22 @@ pub struct WatchFetch {
 
 impl Core {
     pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
-        self.fetch_watch_inner(video_id, false)
+        self.fetch_watch_inner(video_id, false, false)
     }
 
     /// Fetches the watch page, stores metadata + related videos, remembers the comment
     /// continuation and loads the first page of comments.
     pub fn fetch_watch(&self, video_id: &str) -> Result<WatchFetch> {
         let _gate = self.comment_fetch_gate(video_id);
-        self.fetch_watch_inner(video_id, true)
+        self.fetch_watch_inner(video_id, true, true)
     }
 
-    fn fetch_watch_inner(&self, video_id: &str, load_comments: bool) -> Result<WatchFetch> {
+    fn fetch_watch_inner(
+        &self,
+        video_id: &str,
+        load_comments: bool,
+        require_title: bool,
+    ) -> Result<WatchFetch> {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -108,7 +113,7 @@ impl Core {
             }
             // No recognized section token is inconclusive; leave the saved cursor alone.
         }
-        if load_comments && out.title.is_empty() {
+        if require_title && out.title.is_empty() {
             return Err(Error::other(
                 "YouTube returned no data for this video (private, removed or blocked?)",
             ));
@@ -159,7 +164,7 @@ impl Core {
     }
 
     fn rebuild_comment_session(&self, video_id: &str) -> Result<usize> {
-        let watch = self.fetch_watch_inner(video_id, true)?;
+        let watch = self.fetch_watch_inner(video_id, true, false)?;
         if !watch.has_comments_token {
             return Err(Error::other(
                 "YouTube did not return a comments cursor; try again later",
@@ -181,8 +186,7 @@ impl Core {
         let token = state["token"].as_str().unwrap_or("").to_string();
         if !first_page {
             let cached = self.content.get_json(KIND_COMMENTS, video_id, now)?;
-            let cached_generation = cached.as_ref().and_then(|v| v["generation"].as_str());
-            if cached_generation.is_none() || cached_generation != state["generation"].as_str() {
+            if !cursor_matches_cache(&state, cached.as_ref()) {
                 return self.rebuild_comment_session(video_id);
             }
         }
@@ -390,15 +394,19 @@ impl Core {
         if state["token"].as_str().is_some_and(|token| !token.is_empty()) {
             return true;
         }
-        self.content
+        let cached = self
+            .content
             .get_json(KIND_COMMENTS, video_id, now)
             .ok()
-            .flatten()
-            .is_some_and(|cache| {
-                cache["generation"].as_str().is_some()
-                    && cache["generation"].as_str() != state["generation"].as_str()
-            })
+            .flatten();
+        !cursor_matches_cache(&state, cached.as_ref())
     }
+}
+
+fn cursor_matches_cache(state: &Value, cached: Option<&Value>) -> bool {
+    cached
+        .and_then(|cache| cache["generation"].as_str())
+        .is_some_and(|generation| state["generation"].as_str() == Some(generation))
 }
 
 #[cfg(test)]
@@ -662,6 +670,29 @@ mod tests {
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], token);
         }
+    }
+
+    #[test]
+    fn a_comments_refresh_does_not_require_a_title() {
+        let data = json!({"contents": {"itemSectionRenderer": {
+            "sectionIdentifier": "comment-item-section", "contents": [{
+                "continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-1"}}
+                }
+            }]
+        }}});
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: format!(
+                r#"<script>var ytInitialData = {data};</script>"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261015.01.00""#
+            ),
+            comments: json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": [comment("root")]
+            }}]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        assert_eq!(core.refresh_comments("aaaaaaaaaaa").unwrap(), 1);
     }
 
     #[test]

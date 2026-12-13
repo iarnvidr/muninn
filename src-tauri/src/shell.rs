@@ -299,7 +299,7 @@ impl Shell {
                         .and_then(|m| m["title"].as_str().map(|title| title.trim().to_owned()))
                         .filter(|title| !title.is_empty())
                         .unwrap_or_default(),
-                    Face::Yt if t.title.is_empty() => youtube_tab_label(&t.yt_url),
+                    Face::Yt if t.title.is_empty() => youtube_tab_label(&t.url()),
                     Face::Yt => t.title.clone(),
                 };
                 TabView {

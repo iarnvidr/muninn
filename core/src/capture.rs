@@ -133,11 +133,7 @@ pub(crate) fn top_level_comment_page(
             );
             let has_thread = roots.len() != before;
             has_targetless_body |= target.is_none() && has_thread;
-            if (section || anonymous_body || has_thread)
-                && items
-                    .iter()
-                    .any(|item| item.as_object().is_none_or(|object| object.is_empty()))
-            {
+            if (section || anonymous_body || has_thread) && !valid_comment_items(items) {
                 return None;
             }
             let has_cursor = items
@@ -215,6 +211,12 @@ fn is_comment_root(item: &Value, allow_view_model: bool) -> bool {
         || (allow_view_model && item.get("commentViewModel").is_some())
 }
 
+fn valid_comment_items(items: &[Value]) -> bool {
+    items
+        .iter()
+        .all(|item| item.as_object().is_some_and(|object| !object.is_empty()))
+}
+
 fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
     let contents = &json["contents"];
     if !(contents["twoColumnWatchNextResults"].is_object()
@@ -224,24 +226,31 @@ fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
     }
     let mut roots = Vec::new();
     let mut headers = Vec::new();
+    let mut malformed = false;
     extract::walk(contents, |node| {
         let section = &node["itemSectionRenderer"];
         if section["sectionIdentifier"].as_str() == Some("comment-item-section")
             || section["targetId"].as_str() == Some("comments-section")
         {
-            if let Some(items) = section["contents"].as_array() {
-                roots.extend(items.iter().filter(|item| is_comment_root(item, true)));
-                headers.extend(
-                    items
-                        .iter()
-                        .filter_map(|item| item.get("commentsHeaderRenderer")),
-                );
+            let Some(items) = section["contents"].as_array() else {
+                malformed = true;
+                return extract::Visit::Stop;
+            };
+            if !valid_comment_items(items) {
+                malformed = true;
+                return extract::Visit::Stop;
             }
+            roots.extend(items.iter().filter(|item| is_comment_root(item, true)));
+            headers.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item.get("commentsHeaderRenderer")),
+            );
             return extract::Visit::SkipChildren;
         }
         extract::Visit::Continue
     });
-    if roots.is_empty() {
+    if malformed || roots.is_empty() {
         return None;
     }
     extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"])
