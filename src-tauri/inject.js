@@ -167,7 +167,7 @@
     // back to where we were and open the video in Muninn instead.
     var titleReadyUrl = w.location.href, pendingTitleUrl = null;
     var unfinishedTitleUrls = new Set(), ambiguousTitleUrls = new Set();
-    var lastStartEvent = null;
+    var lastStartEvent = null, unresolvedTitleStart = false;
     function navigationUrl(e) {
       var detail = e && e.detail;
       var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
@@ -186,6 +186,8 @@
         if (url) {
           if (unfinishedTitleUrls.has(url)) ambiguousTitleUrls.add(url);
           unfinishedTitleUrls.add(url);
+        } else {
+          unresolvedTitleStart = true;
         }
         pendingTitleUrl = url;
         titleReadyUrl = null;
@@ -266,7 +268,7 @@
       if (finishedUrl) unfinishedTitleUrls.delete(finishedUrl);
       // Events expose a destination but no reliable instance identifier. If
       // two visits overlap, neither completion can safely label this URL.
-      if (finishedUrl && !ambiguousTitleUrls.has(finishedUrl) && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
+      if (finishedUrl && !unresolvedTitleStart && !ambiguousTitleUrls.has(finishedUrl) && finishedUrl === pendingTitleUrl && finishedUrl === w.location.href) {
         titleReadyUrl = finishedUrl;
         pendingTitleUrl = null;
       }

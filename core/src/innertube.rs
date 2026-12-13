@@ -17,27 +17,30 @@ const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/60
 pub const KIND_CONT: &str = "comments-cont";
 const MAX_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 
-fn is_top_level_comment_page(json: &Value) -> bool {
+fn top_level_comment_body(json: &Value) -> Option<&Value> {
     ["onResponseReceivedEndpoints", "onResponseReceivedActions"]
         .iter()
         .filter_map(|key| json[*key].as_array())
         .flatten()
-        .any(|action| {
+        .flat_map(|action| {
             ["reloadContinuationItemsCommand", "appendContinuationItemsAction"]
-                .iter()
-                .filter_map(|key| action.get(*key))
-                .any(|page| {
-                    let Some(items) = page["continuationItems"].as_array() else {
-                        return false;
-                    };
-                    match page["targetId"].as_str() {
-                        Some("comments-section" | "engagement-panel-comments-section") => true,
-                        Some(_) => false,
-                        None => items
-                            .iter()
-                            .any(|item| item.get("commentThreadRenderer").is_some()),
-                    }
-                })
+                .into_iter()
+                .filter_map(move |key| action.get(key))
+        })
+        .find(|page| {
+            if page["slot"].as_str() == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
+                return false;
+            }
+            let Some(items) = page["continuationItems"].as_array() else {
+                return false;
+            };
+            match page["targetId"].as_str() {
+                Some("comments-section" | "engagement-panel-comments-section") => true,
+                Some(_) => false,
+                None => items
+                    .iter()
+                    .any(|item| item.get("commentThreadRenderer").is_some()),
+            }
         })
 }
 
@@ -235,12 +238,11 @@ impl Core {
         let raw =
             decode_body(&resp.body, resp.content_encoding.as_deref()).map_err(Error::other)?;
         let json: Value = serde_json::from_slice(&raw)?;
-        if !is_top_level_comment_page(&json) {
-            return Err(Error::other("YouTube returned an unrecognized comments page"));
-        }
+        let body = top_level_comment_body(&json)
+            .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
         self.remember_reply_tokens(video_id, &json, &state)?;
         let found = extract::extract_comments(&json);
-        let next = extract::extract_comment_continuations(&json)
+        let next = extract::extract_comment_continuations(body)
             .into_iter()
             .find(|c| c.kind == ContinuationKind::Page && c.token != token)
             .map(|c| c.token);

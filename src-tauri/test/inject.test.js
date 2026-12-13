@@ -156,6 +156,16 @@ test('an earlier visit cannot publish a title for a repeated pending destination
   assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
 });
 
+test('a completion cannot label a destination after an unresolved overlapping start', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  emit('yt-navigate-start', {});
+  emit('yt-navigate-start', { url: '/feed/history' });
+  page.sandbox.location.href = 'https://www.youtube.com/feed/history';
+  emit('yt-navigate-finish', { url: '/feed/history' });
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
 test('the script never throws into the page when IPC is missing', () => {
   const page = fakePage();
   delete page.sandbox.__TAURI_INTERNALS__;
