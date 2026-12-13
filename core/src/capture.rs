@@ -182,9 +182,18 @@ impl Core {
                 self.store_video_meta(json, Some(id), cap)?;
                 let found = extract::extract_comments(json);
                 if !found.comments.is_empty() {
-                    cap.comments = self
-                        .merge_comments(id, found.comments, found.total, now)
+                    let result = self
+                        .ingest_comment_page(
+                            CommentsIngest {
+                                video_id: id.into(),
+                                captured_at: Some(now),
+                                total: found.total,
+                                comments: found.comments,
+                            },
+                            !continuation,
+                        )
                         .map_err(|e| e.to_string())?;
+                    cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
                 }
             }
             return Ok(());

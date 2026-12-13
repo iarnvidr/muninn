@@ -86,7 +86,7 @@
   // One queue per sidebar, shared by startup and all subsequent renders.
   function tabTitleBackfill({local, remote, online, changed, delay = ms => new Promise(resolve => setTimeout(resolve, ms))}, limit = 3) {
     const titles = new Map(), pending = new Set(), localMisses = new Set(), terminal = new Set();
-    const queue = [], cooldowns = new Set(), retries = new Map();
+    const queue = [], cooldowns = new Set(), retries = new Map(), busyRetries = new Map();
     let wanted = new Set();
     let running = 0;
     const titleOf = data => typeof data?.meta?.title === 'string' ? data.meta.title.trim() : '';
@@ -111,10 +111,12 @@
               title = titleOf(result);
               if (!title && result?.retryable) {
                 const attempts = retries.get(id) || 0;
-                if (attempts < 3) {
-                  retries.set(id, attempts + 1);
+                if (result.busy || attempts < 3) {
+                  const step = result.busy ? (busyRetries.get(id) || 0) : attempts;
+                  if (result.busy) busyRetries.set(id, Math.min(step + 1, 3));
+                  else retries.set(id, attempts + 1);
                   cooldowns.add(id);
-                  void delay(10_000 * (2 ** attempts)).then(() => {
+                  void delay(10_000 * (2 ** step)).then(() => {
                     cooldowns.delete(id);
                     if (online() && wanted.has(id) && !pending.has(id) && !titles.has(id)) enqueue(id);
                   });

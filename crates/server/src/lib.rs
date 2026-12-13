@@ -896,7 +896,9 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
         return Ok(Json(json!({"meta": cached, "retryable": core.is_offline()})));
     }
     if !core.start_title_backfill(&id) {
-        return Ok(Json(json!({"meta": cached, "retryable": true})));
+        return Ok(Json(json!({
+            "meta": cached, "retryable": true, "busy": !core.is_offline(),
+        })));
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while core.title_backfill_running(&id) && tokio::time::Instant::now() < deadline {

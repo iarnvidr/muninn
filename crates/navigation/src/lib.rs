@@ -891,6 +891,7 @@ mod tests {
         };
         let (restored, _) = restore_from_rows(&[row], None);
         let mut tab = restored.tabs.into_iter().next().unwrap();
+        assert_eq!(tab.video_id.as_deref(), Some("aaaaaaaaaaa"));
         assert_eq!(tab.title, "Saved title");
         tab.open_video("bbbbbbbbbbb");
         assert!(tab.title.is_empty());
