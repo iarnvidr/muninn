@@ -1725,7 +1725,8 @@
   }
 
   function pendingCommentsDetail(c) {
-    return c.metadataStatus?.comments_revision !== c.appliedCommentsRevision;
+    return c.metadataStatus?.comments_revision !== c.appliedCommentsRevision
+      || (c.commentsRevision || 0) !== (c.appliedCommentsMutation || 0);
   }
   const DETAIL_RETRY_MS = 3000;
   const METADATA_POLL_LIMIT = 6;
@@ -1865,7 +1866,11 @@
   }
 
   async function fetchDetail(c) {
-    const request = c.detailRequest = { selection: c.sourceGeneration || 0, commentsRevision: c.metadataStatus?.comments_revision };
+    const request = c.detailRequest = {
+      selection: c.sourceGeneration || 0,
+      commentsRevision: c.metadataStatus?.comments_revision,
+      commentsMutation: c.commentsRevision || 0,
+    };
     const current = () => c === cur && c.detailRequest === request && (c.sourceGeneration || 0) === request.selection;
     try {
       const d = await M.api('GET', '/api/video/' + c.videoId);
@@ -1873,6 +1878,7 @@
       if (!d) throw new Error('Empty video detail');
       c.detail = d;
       c.appliedCommentsRevision = request.commentsRevision;
+      c.appliedCommentsMutation = request.commentsMutation;
       c.detailFailed = false;
       c.detailAt = Date.now();
       renderDetail(c);

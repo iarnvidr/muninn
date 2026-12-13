@@ -908,10 +908,11 @@ async fn video_metadata(State(core): S, Path(id): Path<String>) -> ApiResult {
     while core.title_backfill_running(&id) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let deferred = core.is_offline() || core.title_backfill_deferred(&id);
     Ok(Json(json!({
         "meta": read()?,
-        "retryable": core.is_offline() || core.title_backfill_retryable(&id),
-        "deferred": core.title_backfill_deferred(&id),
+        "retryable": deferred || core.title_backfill_retryable(&id),
+        "deferred": deferred,
     })))
 }
 
