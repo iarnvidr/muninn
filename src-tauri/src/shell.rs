@@ -1109,10 +1109,13 @@ impl Shell {
             let Some(tab) = inner.tabs.iter().find(|t| t.id == id) else {
                 return;
             };
-            let Ok(parsed) = tab.yt_url.parse::<Url>() else {
+            let Loc::Yt(destination) = tab.loc() else {
                 return;
             };
-            let destination = tab.yt_url.clone();
+            let Ok(parsed) = destination.parse::<Url>() else {
+                return;
+            };
+            let destination = destination.clone();
             inner.document_serial += 1;
             let instance = inner.document_serial;
             inner.view_instances.insert(id, instance);
@@ -1193,7 +1196,7 @@ impl Shell {
                     let _ = wv.close();
                     return;
                 };
-                if t.yt_url != destination || t.face() != Face::Yt {
+                if !matches!(t.loc(), Loc::Yt(url) if url == &destination) {
                     inner.documents.remove(&id);
                     inner.closing_views.insert(id);
                     inner.view_instances.remove(&id);
@@ -1212,6 +1215,7 @@ impl Shell {
                     return;
                 }
                 t.live = true;
+                t.yt_url = destination;
                 t.native_depth = 0;
                 t.native_fwd = 0;
                 Self::bump(&mut inner);

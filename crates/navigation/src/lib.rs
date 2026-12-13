@@ -292,11 +292,11 @@ impl Tab {
                 self.video_id = None;
                 if from_yt {
                     // yt -> yt: the page's own history if this view has one, else a full load.
-                    if back && self.native_depth > 0 {
+                    if self.live && back && self.native_depth > 0 {
                         self.native_depth -= 1;
                         self.native_fwd += 1;
                         Move::HistoryBack
-                    } else if !back && self.native_fwd > 0 {
+                    } else if self.live && !back && self.native_fwd > 0 {
                         self.native_fwd -= 1;
                         self.native_depth += 1;
                         Move::HistoryForward
@@ -997,13 +997,16 @@ mod tests {
         assert!(t.yt_reported(B));
         assert!(!t.yt_reported(B), "same url twice is not a move");
         assert_eq!((t.idx, t.native_depth), (1, 1));
+        t.live = true;
         assert_eq!(t.back(), Some(Move::HistoryBack));
         assert_eq!(t.native_depth, 0);
         assert_eq!(t.forward(), Some(Move::HistoryForward));
         // A fresh view (after hibernation) has no history of its own: go back by loading.
-        t.native_depth = 0;
-        t.native_fwd = 0;
+        t.live = false;
         assert_eq!(t.back(), Some(Move::Navigate(A.into())));
+        assert_eq!(t.yt_url, A);
+        assert_eq!(t.forward(), Some(Move::Navigate(B.into())));
+        assert_eq!(t.yt_url, B);
         // The page itself reports it went back/forward (user pressed a YouTube control).
         let mut t2 = Tab::new(2, Loc::Yt(A.into()), 0);
         t2.yt_reported(B);

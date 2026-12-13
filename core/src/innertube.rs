@@ -687,6 +687,12 @@ mod tests {
                     "slot": null, "continuationItems": [{"commentsHeaderRenderer": null}]
                 }}),
             ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "continuationItems": [{"commentsHeaderRenderer": null}]
+                }}),
+            ],
             vec![anonymous_header(Value::Null), body(json!([comment("root")]))],
             vec![body(json!([
                 {"commentRenderer": {"commentId": "reply"}},

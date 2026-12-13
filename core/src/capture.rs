@@ -164,6 +164,12 @@ fn classify_comment_page(
                 }
                 continue;
             };
+            if items.iter().any(|item| {
+                item.get("commentsHeaderRenderer")
+                    .is_some_and(|header| !header.is_object())
+            }) {
+                return Err(());
+            }
             if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
                 let comments_header = section || header_evidence;
                 if !valid_comment_items(items)
@@ -171,10 +177,7 @@ fn classify_comment_page(
                     || (comments_header
                         && items.iter().any(|item| {
                             !item.as_object().is_some_and(|fields| {
-                                fields.len() == 1
-                                    && fields
-                                        .get("commentsHeaderRenderer")
-                                        .is_some_and(Value::is_object)
+                                fields.len() == 1 && fields.contains_key("commentsHeaderRenderer")
                             })
                         }))
                 {
