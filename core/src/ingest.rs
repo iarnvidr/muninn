@@ -219,20 +219,29 @@ impl Core {
         }
         let now = self.now();
         let settings = self.video.settings();
-        let related = clean_items(&req.related);
-        let meta = json!({
-            "video_id": req.video_id, "title": req.title, "channel": req.channel, "channel_id": req.channel_id,
-            "duration_seconds": req.duration_seconds, "description": req.description.as_deref().map(|d| d.chars().take(5000).collect::<String>()),
-            "thumbnail": req.thumbnail, "view_count": req.view_count, "published_text": req.published_text,
-            "is_live": req.is_live, "related": related, "captured_at": req.captured_at.unwrap_or(now),
-        });
-        self.content.put_json(
+        let mut req = req;
+        req.title = req.title.trim().to_owned();
+        req.related = clean_items(&req.related);
+        let key = req.video_id.clone();
+        let meta = self.content.update_json(
             KIND_META,
-            &req.video_id,
-            &meta,
+            &key,
             ttl_ms(KIND_META, &settings),
             now,
+            true,
+            |old| {
+                let old = old.and_then(|v| serde_json::from_value(v).ok());
+                let req = crate::merge::merge_video_meta(&req, old.as_ref());
+                Ok(json!({
+                    "video_id": req.video_id, "title": req.title, "channel": req.channel, "channel_id": req.channel_id,
+                    "duration_seconds": req.duration_seconds, "description": req.description.as_deref().map(|d| d.chars().take(5000).collect::<String>()),
+                    "thumbnail": req.thumbnail, "view_count": req.view_count, "published_text": req.published_text,
+                    "is_live": req.is_live, "related": req.related, "captured_at": req.captured_at.unwrap_or(now),
+                }))
+            },
         )?;
+        let req: VideoIngest = serde_json::from_value(meta)?;
+        let related = clean_items(&req.related);
         self.remember_item(
             &Item {
                 video_id: req.video_id.clone(),
@@ -266,25 +275,95 @@ impl Core {
     }
 
     pub fn ingest_comments(&self, req: CommentsIngest) -> Result<Value> {
+        self.ingest_comment_page(req, true)
+    }
+
+    pub(crate) fn ingest_comment_page(
+        &self,
+        req: CommentsIngest,
+        first_page: bool,
+    ) -> Result<Value> {
+        self.ingest_comment_session_page(req, first_page, None, None, false)
+    }
+
+    pub(crate) fn ingest_comment_session_page(
+        &self,
+        req: CommentsIngest,
+        first_page: bool,
+        prefix: Option<usize>,
+        expected_generation: Option<&str>,
+        verified_empty: bool,
+    ) -> Result<Value> {
         if !valid_video_id(&req.video_id) {
             return Err(Error::bad("invalid video_id"));
         }
         let now = self.now();
-        let mut comments = req.comments;
-        comments.truncate(MAX_COMMENTS);
-        for c in &mut comments {
-            c.text.truncate(c.text.floor_char_boundary(4000));
-            c.author.truncate(c.author.floor_char_boundary(200));
-        }
-        let value = json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total, "comments": comments});
-        self.content.put_json(
+        let mut fetched = 0;
+        let value = self.content.update_json(
             KIND_COMMENTS,
             &req.video_id,
-            &value,
             ttl_ms(KIND_COMMENTS, &self.video.settings()),
             now,
+            first_page && (verified_empty || !req.comments.is_empty()),
+            |old| {
+                if let Some(expected) = expected_generation {
+                    if old.as_ref().and_then(|v| v["generation"].as_str()) != Some(expected) {
+                        return Err(Error::Conflict("comments cache changed".into()));
+                    }
+                }
+                // Captured appends keep the existing prefix in place. Only
+                // a replacement or a pagination merge needs a new generation.
+                let generation = if !first_page && prefix.is_none() {
+                    old.as_ref()
+                        .and_then(|v| v["generation"].as_str())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+                .unwrap_or_else(muninn_domain::util::random_token);
+                let old: CommentsIngest = old
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let mut seen = std::collections::HashSet::new();
+                let (first, rest) = if first_page {
+                    (req.comments, old.comments)
+                } else {
+                    let mut old = old.comments;
+                    if let Some(prefix) = prefix {
+                        let tail = old.split_off(prefix.min(old.len()));
+                        old.extend(req.comments);
+                        (old, tail)
+                    } else {
+                        (old, req.comments)
+                    }
+                };
+                let first_len = first.len();
+                let comments: Vec<_> = first
+                    .into_iter()
+                    .chain(rest)
+                    .enumerate()
+                    .map(|(index, mut c)| {
+                        c.text.truncate(c.text.floor_char_boundary(4000));
+                        c.author.truncate(c.author.floor_char_boundary(200));
+                        (index, c)
+                    })
+                    .filter(|(_, c)| seen.insert(crate::extract::comment_key(c)))
+                    .take(MAX_COMMENTS)
+                    .map(|(index, c)| {
+                        fetched += usize::from(index < first_len);
+                        c
+                    })
+                    .collect();
+                Ok(json!({"video_id": req.video_id, "captured_at": req.captured_at.unwrap_or(now), "total": req.total.or(old.total), "comments": comments, "generation": generation}))
+            },
         )?;
-        Ok(json!({"ok": true, "stored": comments.len()}))
+        let mut result =
+            json!({"ok": true, "stored": value["comments"].as_array().map_or(0, Vec::len)});
+        if prefix.is_some() {
+            result["fetched"] = json!(fetched);
+            result["generation"] = value["generation"].clone();
+        }
+        Ok(result)
     }
 
     pub fn ingest_tab(&self, mut req: TabIngest) -> Result<Value> {
@@ -993,6 +1072,40 @@ mod tests {
     }
 
     #[test]
+    fn full_comment_cache_accepts_a_new_first_page() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let make = |text: String| Comment {
+            text,
+            ..Comment::default()
+        };
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            total: Some(999),
+            comments: (0..MAX_COMMENTS)
+                .map(|i| make(format!("Old {i}")))
+                .collect(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: vec![make("New first page".into())],
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        let stored = core
+            .content
+            .get_json(KIND_COMMENTS, id, core.now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["total"], 999);
+        assert_eq!(stored["comments"].as_array().unwrap().len(), MAX_COMMENTS);
+        assert_eq!(stored["comments"][0]["text"], "New first page");
+        assert_eq!(stored["comments"][1]["text"], "Old 0");
+    }
+
+    #[test]
     fn opening_a_podcast_tab_queues_audio_only() {
         let (_d, core) = test_core(None, None);
         core.ingest_video(VideoIngest {
@@ -1148,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_are_capped_and_expire_after_a_day() {
+    fn comments_are_capped_and_retained_after_a_day() {
         let (_d, core) = test_core(None, None);
         core.set_now_for_tests(Some(1_000_000));
         let comments: Vec<Comment> = (0..900)
@@ -1174,7 +1287,98 @@ mod tests {
             .content
             .get_json(KIND_COMMENTS, "aaaaaaaaaaa", 1_000_000 + 24 * 3_600_000)
             .unwrap()
-            .is_none());
+            .is_some());
+    }
+
+    #[test]
+    fn hidden_tabs_keep_metadata_with_no_media_after_restart() {
+        use crate::engine::{Core, CoreConfig};
+
+        let (dir, core) = test_core(None, None);
+        let mut settings = core.video.settings();
+        settings.auto_prefetch = false;
+        core.apply_settings(&settings).unwrap();
+        let ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"];
+        let mut expected = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let video: VideoIngest = serde_json::from_value(json!({
+                "video_id": id, "title": format!("Title {i}"), "channel": "Channel",
+                "thumbnail": "https://i.ytimg.com/vi/aaaaaaaaaaa/default.jpg",
+                "duration_seconds": 120, "published_text": "2020-01-01",
+                "description": "Description",
+                "related": [{"video_id":"ddddddddddd", "title":"Related"}]
+            }))
+            .unwrap();
+            core.ingest_video(video).unwrap();
+            core.ingest_comments(CommentsIngest {
+                video_id: (*id).into(),
+                comments: vec![Comment {
+                    author: "Author".into(),
+                    text: "Saved comment".into(),
+                    ..Comment::default()
+                }],
+                ..CommentsIngest::default()
+            })
+            .unwrap();
+            core.ingest_comments(CommentsIngest {
+                video_id: (*id).into(),
+                ..CommentsIngest::default()
+            })
+            .unwrap();
+            let tab = |state: &str| TabIngest {
+                tab_id: (i + 1).to_string(),
+                url: format!("https://www.youtube.com/watch?v={id}"),
+                video_id: Some((*id).into()),
+                state: state.into(),
+                ..TabIngest::default()
+            };
+            core.ingest_tab(tab("open")).unwrap();
+            core.ingest_video(VideoIngest {
+                video_id: (*id).into(),
+                ..VideoIngest::default()
+            })
+            .unwrap();
+            let before = core.video_detail(id).unwrap();
+            assert_eq!(before["meta"]["title"], format!("Title {i}"));
+            assert_eq!(before["meta"]["channel"], "Channel");
+            assert_eq!(before["meta"]["duration_seconds"], 120);
+            assert_eq!(before["meta"]["published_text"], "2020-01-01");
+            assert_eq!(before["meta"]["description"], "Description");
+            assert_eq!(
+                before["meta"]["thumbnail"],
+                "https://i.ytimg.com/vi/aaaaaaaaaaa/default.jpg"
+            );
+            assert_eq!(before["meta"]["related"][0]["title"], "Related");
+            assert_eq!(before["comments"]["comments"][0]["text"], "Saved comment");
+            expected.push((before["meta"].clone(), before["comments"].clone()));
+            core.ingest_tab(tab("hidden")).unwrap();
+            let after = core.video_detail(id).unwrap();
+            assert_eq!(
+                after["meta"], before["meta"],
+                "unload must not delete metadata"
+            );
+            assert_eq!(after["comments"], before["comments"]);
+        }
+        let future = core.now() + 60 * crate::util::DAY_MS;
+        core.content.purge_expired(future).unwrap();
+        drop(core);
+
+        let restored = Core::open(CoreConfig {
+            data_dir: dir.path().to_path_buf(),
+            tool_dirs: Some(vec![]),
+            spawn_workers: false,
+            ..CoreConfig::default()
+        })
+        .unwrap();
+        restored.set_now_for_tests(Some(future));
+        let rows = restored.browsing.tabs().unwrap();
+        for (id, (meta, comments)) in ids.into_iter().zip(expected) {
+            assert!(rows.iter().any(|row| row.video_id.as_deref() == Some(id)));
+            assert!(restored.video.entries_for_video(id).unwrap().is_empty());
+            let detail = restored.video_detail(id).unwrap();
+            assert_eq!(detail["meta"], meta);
+            assert_eq!(detail["comments"], comments);
+        }
     }
 
     #[test]

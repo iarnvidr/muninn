@@ -158,6 +158,9 @@ class PolicyTests(unittest.TestCase):
         body=json.loads(safe_request_body('{"videoId":"aaaaaaaaaaa","context":{"user":"private"},"continuation":"next"}'))
         self.assertEqual(body, {'videoId':'aaaaaaaaaaa','continuation':'next'})
         self.assertIsNone(safe_request_body('not-json'))
+        self.assertEqual(json.loads(safe_request_body('{"videoId":"aaaaaaaaaaa"}')), {"videoId": "aaaaaaaaaaa"})
+        for invalid in ('null', '[]', '42', '""'):
+            self.assertIsNone(safe_request_body('{"continuation":' + invalid + '}'))
 
     def test_public_urls_do_not_leak_login_queries(self):
         self.assertEqual(public_url('https://accounts.google.com/signin?email=private&token=secret'), 'https://accounts.google.com/signin')

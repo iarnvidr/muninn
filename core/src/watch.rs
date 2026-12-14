@@ -24,6 +24,7 @@ const META_WORKER_FAILED: &str = "Watch metadata worker failed; try again shortl
 pub(crate) enum MetaFetch {
     Running,
     Busy { at: Instant },
+    Deferred { at: Instant },
     Finished { error: Option<String>, at: Instant },
 }
 
@@ -46,7 +47,9 @@ fn reserve_meta(
         let oldest = fetches
             .iter()
             .filter_map(|(id, state)| match state {
-                MetaFetch::Finished { at, .. } | MetaFetch::Busy { at } => Some((id, *at)),
+                MetaFetch::Finished { at, .. }
+                | MetaFetch::Busy { at }
+                | MetaFetch::Deferred { at } => Some((id, *at)),
                 MetaFetch::Running => None,
             })
             .min_by_key(|(_, at)| *at)
@@ -71,6 +74,7 @@ struct MetaReservation<'a> {
     core: &'a Core,
     id: String,
     error: Option<String>,
+    deferred: bool,
 }
 
 impl Drop for MetaReservation<'_> {
@@ -81,9 +85,14 @@ impl Drop for MetaReservation<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(state) = fetches.get_mut(&self.id) {
-            *state = MetaFetch::Finished {
-                error: self.error.take(),
-                at: Instant::now(),
+            let at = Instant::now();
+            *state = if self.deferred {
+                MetaFetch::Deferred { at }
+            } else {
+                MetaFetch::Finished {
+                    error: self.error.take(),
+                    at,
+                }
             };
         }
     }
@@ -410,10 +419,12 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
+        let retained_comments = self
+            .content
+            .has(crate::content::KIND_COMMENTS, video_id, now);
         let have_comments = self
             .content
-            .has(crate::content::KIND_COMMENTS, video_id, now)
-            || self.has_more_comments(video_id);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return;
         }
@@ -421,7 +432,7 @@ impl Core {
             let mut f = self.meta_fetches.lock().unwrap_or_else(|e| e.into_inner());
             match f.get(video_id) {
                 Some(state) if state.is_empty() => return, // running
-                Some(state) if state == "ok" && have_meta => return, // already tried for comments
+                Some(state) if state == "ok" && have_meta && !retained_comments => return,
                 _ => {}
             }
             f.insert(video_id.to_string(), String::new());
@@ -452,7 +463,50 @@ impl Core {
         }
     }
 
-    /// Bounded metadata admission used only by the web adapter.
+    /// Desktop sidebar backfill uses the same worker limit as web metadata prep.
+    pub fn start_title_backfill(self: &Arc<Self>, video_id: &str) -> bool {
+        if self.is_offline() || !valid_video_id(video_id) || video_id.starts_with("tt_") {
+            return false;
+        }
+        self.start_bounded_metadata(video_id, false, true)
+    }
+
+    pub fn title_backfill_running(&self, video_id: &str) -> bool {
+        matches!(
+            self.web_meta_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("title:{video_id}")),
+            Some(MetaFetch::Running)
+        )
+    }
+
+    pub fn title_backfill_retryable(&self, video_id: &str) -> bool {
+        matches!(
+            self.web_meta_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("title:{video_id}")),
+            Some(
+                MetaFetch::Running
+                    | MetaFetch::Deferred { .. }
+                    | MetaFetch::Busy { .. }
+                    | MetaFetch::Finished { error: Some(_), .. }
+            )
+        )
+    }
+
+    pub fn title_backfill_deferred(&self, video_id: &str) -> bool {
+        matches!(
+            self.web_meta_fetches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format!("title:{video_id}")),
+            Some(MetaFetch::Deferred { .. })
+        )
+    }
+
+    /// Bounded metadata admission for web Watch preparation.
     /// False means no metadata worker is available; the caller can retry.
     fn ensure_meta_for_web(self: &Arc<Self>, video_id: &str) -> bool {
         // TikTok metadata arrives through the source capture adapter.
@@ -463,17 +517,34 @@ impl Core {
         let have_meta = self.content.has(KIND_META, video_id, now);
         let have_comments = self
             .content
-            .has(crate::content::KIND_COMMENTS, video_id, now)
-            || self.has_more_comments(video_id);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return true;
         }
+        let already_tried_without_comments = have_meta
+            && !self
+                .content
+                .has(crate::content::KIND_COMMENTS, video_id, now);
+        self.start_bounded_metadata(video_id, already_tried_without_comments, false)
+    }
+
+    fn start_bounded_metadata(
+        self: &Arc<Self>,
+        video_id: &str,
+        have_meta: bool,
+        title_only: bool,
+    ) -> bool {
+        let key = if title_only {
+            format!("title:{video_id}")
+        } else {
+            video_id.to_owned()
+        };
         {
             let mut fetches = self
                 .web_meta_fetches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match reserve_meta(&mut fetches, video_id, have_meta) {
+            match reserve_meta(&mut fetches, &key, have_meta) {
                 Some(true) => (),
                 Some(false) => return true,
                 None => return false,
@@ -481,21 +552,33 @@ impl Core {
         }
         let core = self.clone();
         let id = video_id.to_string();
+        let slot_id = key.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("muninn-meta-{id}"))
             .spawn(move || {
                 let mut slot = MetaReservation {
                     core: &core,
-                    id,
+                    id: slot_id,
                     error: Some(META_WORKER_FAILED.into()),
+                    deferred: title_only && core.is_offline(),
                 };
-                slot.error = core.fetch_watch(&slot.id).err().map(|e| e.to_string());
+                if slot.deferred {
+                    return;
+                }
+                let result = if title_only {
+                    core.fetch_watch_metadata(&id)
+                } else {
+                    core.fetch_watch(&id)
+                };
+                slot.deferred = title_only
+                    && matches!(&result, Err(crate::Error::Conflict(message)) if message == crate::offline::OFFLINE_MESSAGE);
+                slot.error = result.err().map(|e| e.to_string());
             });
         if spawned.is_err() {
             self.web_meta_fetches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(video_id.into(), MetaFetch::Busy { at: Instant::now() });
+                .insert(key, MetaFetch::Busy { at: Instant::now() });
             return false;
         }
         true
@@ -620,14 +703,22 @@ impl Core {
                 json!({"state": "none", "ready": false})
             }
         };
-        let comments_count = self
+        let comments = self
             .content
             .get_json(crate::content::KIND_COMMENTS, video_id, now)
             .ok()
-            .flatten()
-            .and_then(|v| v["comments"].as_array().map(|a| a.len()))
-            .unwrap_or(0);
-        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+            .flatten();
+        let comments_count = comments
+            .as_ref()
+            .and_then(|v| v["comments"].as_array())
+            .map_or(0, Vec::len);
+        let comments_revision = comments.as_ref().map(|value| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.to_string().hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        });
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
         if web {
             status["meta_retryable"] = json!(meta_retryable);
         }

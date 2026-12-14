@@ -3,10 +3,10 @@
 //! store them in the content cache. Never fails the page: every problem is
 //! reported in the returned [`Capture`] and the caller just logs it.
 
+#[cfg(test)]
 use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::extract::{self, Kind};
-use crate::merge::merge_video_meta;
 use crate::model::*;
 use crate::util::valid_video_id;
 use serde::Serialize;
@@ -62,6 +62,290 @@ fn is_watch_or_feed_html(url: &str) -> bool {
         && !u.path.starts_with("/embed")
 }
 
+pub(crate) struct TopLevelCommentPage {
+    pub comments: extract::ExtractedComments,
+    pub next: Option<String>,
+    reload: bool,
+}
+
+fn continuation_actions(json: &Value) -> Result<impl Iterator<Item = &Value>, ()> {
+    let mut containers = [None, None];
+    for (container, key) in containers
+        .iter_mut()
+        .zip(["onResponseReceivedEndpoints", "onResponseReceivedActions"])
+    {
+        if let Some(value) = json.get(key) {
+            *container = Some(value.as_array().ok_or(())?);
+        }
+    }
+    Ok(containers.into_iter().flatten().flatten())
+}
+
+/// Classify response commands before examining their contents. Only direct
+/// continuation items and the root renderer of a thread belong to this page.
+pub(crate) fn top_level_comment_page(
+    json: &Value,
+    requested: Option<&str>,
+) -> Option<TopLevelCommentPage> {
+    classify_comment_page(json, requested).ok().flatten()
+}
+
+fn classify_comment_page(
+    json: &Value,
+    requested: Option<&str>,
+) -> Result<Option<TopLevelCommentPage>, ()> {
+    let mut verified = false;
+    let mut reload = false;
+    let mut empty_reload = false;
+    let mut roots = Vec::new();
+    let mut headers = Vec::new();
+    let mut cursors = Vec::new();
+    let mut anonymous_cursors = Vec::new();
+    let mut has_anonymous_body = false;
+    let mut has_targeted_body = false;
+    let mut has_targetless_body = false;
+    for action in continuation_actions(json)? {
+        for (command, replaces) in [
+            ("reloadContinuationItemsCommand", true),
+            ("appendContinuationItemsAction", false),
+        ] {
+            let page = &action[command];
+            let target = match page.get("targetId") {
+                None => None,
+                Some(Value::String(target)) => Some(target.as_str()),
+                _ => return Err(()),
+            };
+            let section = matches!(
+                target,
+                Some("comments-section" | "engagement-panel-comments-section")
+            );
+            if target.is_some() && !section {
+                continue;
+            }
+            let items = &page["continuationItems"];
+            let item_has_evidence = |item: &Value| {
+                [
+                    "commentThreadRenderer",
+                    "commentRenderer",
+                    "commentViewModel",
+                    "continuationItemRenderer",
+                ]
+                .iter()
+                .any(|key| item.get(*key).is_some())
+            };
+            let has_evidence = || {
+                items.as_array().map_or_else(
+                    || item_has_evidence(items),
+                    |items| items.iter().any(item_has_evidence),
+                )
+            };
+            let header_evidence = items.get("commentsHeaderRenderer").is_some()
+                || items.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("commentsHeaderRenderer").is_some())
+                });
+            let slot = match page.get("slot") {
+                None => None,
+                Some(Value::String(slot))
+                    if matches!(
+                        slot.as_str(),
+                        "RELOAD_CONTINUATION_SLOT_HEADER" | "RELOAD_CONTINUATION_SLOT_BODY"
+                    ) =>
+                {
+                    Some(slot.as_str())
+                }
+                _ if section || has_evidence() || header_evidence => return Err(()),
+                _ => continue,
+            };
+            let Some(items) = items.as_array() else {
+                if section || has_evidence() || header_evidence || slot.is_some() {
+                    return Err(());
+                }
+                continue;
+            };
+            if (header_evidence && !valid_comment_items(items))
+                || items.iter().any(|item| {
+                    item.get("commentsHeaderRenderer")
+                        .is_some_and(|header| !header.is_object())
+                })
+            {
+                return Err(());
+            }
+            if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
+                let comments_header = section || header_evidence;
+                if !valid_comment_items(items)
+                    || has_evidence()
+                    || (comments_header
+                        && items.iter().any(|item| {
+                            !item.as_object().is_some_and(|fields| {
+                                fields.len() == 1 && fields.contains_key("commentsHeaderRenderer")
+                            })
+                        }))
+                {
+                    return Err(());
+                }
+            }
+            headers.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item.get("commentsHeaderRenderer")),
+            );
+            if slot == Some("RELOAD_CONTINUATION_SLOT_HEADER") {
+                continue;
+            }
+            let anonymous_body = target.is_none() && slot == Some("RELOAD_CONTINUATION_SLOT_BODY");
+            has_targeted_body |= section;
+            has_targetless_body |= anonymous_body;
+            let legacy_body = items
+                .iter()
+                .any(|item| item.get("commentThreadRenderer").is_some());
+            if !section
+                && !anonymous_body
+                && !legacy_body
+                && items
+                    .iter()
+                    .any(|item| item.get("commentViewModel").is_some())
+            {
+                return Err(());
+            }
+            let scoped_body = section || anonymous_body || legacy_body;
+            if scoped_body && !valid_comment_items(items) {
+                return Err(());
+            }
+            let before = roots.len();
+            if scoped_body {
+                roots.extend(items.iter().filter(|item| is_comment_root(item)));
+            }
+            let has_thread = roots.len() != before;
+            has_targetless_body |= target.is_none() && has_thread;
+            let has_cursor = items
+                .iter()
+                .any(|item| item.get("continuationItemRenderer").is_some());
+            let unowned_cursor = target.is_none() && !has_thread && has_cursor;
+            if has_thread || section || unowned_cursor {
+                let mixed_header = !has_thread
+                    && has_cursor
+                    && items
+                        .iter()
+                        .any(|item| item.get("commentsHeaderRenderer").is_some());
+                // A targetless split has no section identifier of its own. Only
+                // a cursor-only BODY can accompany a legacy anonymous root body.
+                let ambiguous_split = unowned_cursor
+                    && (!anonymous_body
+                        || items
+                            .iter()
+                            .any(|item| item.get("continuationItemRenderer").is_none()));
+                let tokens = items
+                    .iter()
+                    .filter_map(|item| item.get("continuationItemRenderer"))
+                    .map(|renderer| {
+                        extract::unambiguous_continuation_token(renderer)
+                            .filter(|token| Some(token.as_str()) != requested)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(tokens) = tokens.filter(|_| !mixed_header && !ambiguous_split) else {
+                    if has_thread || section {
+                        return Err(());
+                    }
+                    if unowned_cursor {
+                        anonymous_cursors.push(None);
+                    }
+                    continue;
+                };
+                if has_thread || (section && (items.is_empty() || !tokens.is_empty())) {
+                    verified = true;
+                    reload |= replaces && has_thread;
+                    empty_reload |= replaces && section && items.is_empty();
+                    has_anonymous_body |= has_thread && anonymous_body;
+                    cursors.extend(tokens);
+                } else if anonymous_body {
+                    anonymous_cursors.extend(tokens.into_iter().map(Some));
+                }
+            }
+        }
+    }
+    if has_targeted_body && has_targetless_body {
+        return Err(());
+    }
+    if !verified {
+        return if has_targetless_body || !anonymous_cursors.is_empty() {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    }
+    if !anonymous_cursors.is_empty() {
+        if !has_anonymous_body {
+            // We cannot prove the split belongs to this section, but also
+            // cannot prove that the identified body is terminal without it.
+            return Err(());
+        }
+        cursors.extend(
+            anonymous_cursors
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or(())?,
+        );
+    }
+    let next = cursors.first().cloned();
+    if cursors.iter().any(|token| Some(token) != next.as_ref()) {
+        return Err(());
+    }
+    reload |= empty_reload && roots.is_empty() && next.is_none();
+    let comments =
+        extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"]).ok_or(())?;
+    Ok(Some(TopLevelCommentPage {
+        comments,
+        next,
+        reload,
+    }))
+}
+
+fn is_comment_root(item: &Value) -> bool {
+    item.get("commentThreadRenderer").is_some() || item.get("commentViewModel").is_some()
+}
+
+fn valid_comment_items(items: &[Value]) -> bool {
+    items.iter().all(extract::valid_top_level_comment_item)
+}
+
+fn initial_watch_comments(json: &Value) -> Option<extract::ExtractedComments> {
+    let contents = &json["contents"];
+    if !(contents["twoColumnWatchNextResults"].is_object()
+        || contents["singleColumnWatchNextResults"].is_object())
+    {
+        return None;
+    }
+    let mut roots = Vec::new();
+    let mut headers = Vec::new();
+    let mut cursor = None;
+    let valid = extract::visit_watch_comment_sections(json, |section| {
+        let Some(items) = section["contents"].as_array() else {
+            return false;
+        };
+        if !valid_comment_items(items)
+            || !items
+                .iter()
+                .filter_map(|item| item.get("continuationItemRenderer"))
+                .all(|renderer| extract::merge_comment_cursor(&mut cursor, renderer))
+        {
+            return false;
+        }
+        roots.extend(items.iter().filter(|item| is_comment_root(item)));
+        headers.extend(
+            items
+                .iter()
+                .filter_map(|item| item.get("commentsHeaderRenderer")),
+        );
+        true
+    });
+    if !valid || roots.is_empty() {
+        return None;
+    }
+    extract::extract_comment_roots(&roots, &headers, &json["frameworkUpdates"])
+}
+
 impl Core {
     /// Entry point for the proxy. Safe to call from any thread.
     pub fn capture(&self, input: CaptureInput<'_>) -> Capture {
@@ -109,7 +393,7 @@ impl Core {
                     ctx.query.as_deref(),
                     ctx.video_id.as_deref(),
                     input.url,
-                    false,
+                    None,
                     cap,
                 )?;
             }
@@ -137,18 +421,21 @@ impl Core {
                     classified.query.as_deref(),
                     None,
                     input.referer.unwrap_or(input.url),
-                    classified.continuation,
+                    classified.continuation_token.as_deref(),
                     cap,
                 )?;
             }
             "next" => {
+                if !classified.continuation_known {
+                    return self.store_video_meta(&json, classified.video_id.as_deref(), cap);
+                }
                 self.store_page_json(
                     &json,
                     Kind::Related,
                     None,
                     classified.video_id.as_deref(),
                     input.referer.unwrap_or(input.url),
-                    classified.continuation,
+                    classified.continuation_token.as_deref(),
                     cap,
                 )?;
             }
@@ -167,7 +454,7 @@ impl Core {
         query: Option<&str>,
         video_id: Option<&str>,
         source_url: &str,
-        continuation: bool,
+        requested: Option<&str>,
         cap: &mut Capture,
     ) -> Result<(), String> {
         self.discover_channels(
@@ -180,12 +467,41 @@ impl Core {
             if let Some(id) = video_id.filter(|v| valid_video_id(v)) {
                 cap.video_id = Some(id.to_string());
                 self.store_video_meta(json, Some(id), cap)?;
-                let found = extract::extract_comments(json);
-                if !found.comments.is_empty() {
-                    cap.comments = self
-                        .merge_comments(id, found.comments, found.total, now)
-                        .map_err(|e| e.to_string())?;
-                }
+                let Ok(page) = classify_comment_page(json, requested) else {
+                    return Ok(());
+                };
+                let parsed = page.and_then(|page| {
+                    let empty =
+                        page.reload && page.next.is_none() && page.comments.comments.is_empty();
+                    (empty || !page.comments.comments.is_empty()).then_some((
+                        page.comments,
+                        page.reload,
+                        empty,
+                    ))
+                });
+                let Some((found, refresh, verified_empty)) = parsed.or_else(|| {
+                    if requested.is_some() {
+                        return None;
+                    }
+                    initial_watch_comments(json).map(|comments| (comments, true, false))
+                }) else {
+                    return Ok(());
+                };
+                let result = self
+                    .ingest_comment_session_page(
+                        CommentsIngest {
+                            video_id: id.into(),
+                            captured_at: Some(now),
+                            total: found.total,
+                            comments: found.comments,
+                        },
+                        refresh,
+                        None,
+                        None,
+                        verified_empty,
+                    )
+                    .map_err(|e| e.to_string())?;
+                cap.comments = result["stored"].as_u64().unwrap_or_default() as usize;
             }
             return Ok(());
         }
@@ -205,7 +521,7 @@ impl Core {
                 query: query.map(str::to_string),
                 video_id: None,
                 captured_at: Some(now),
-                continuation,
+                continuation: requested.is_some(),
                 items,
             })
             .map_err(|e| e.to_string())?;
@@ -239,16 +555,8 @@ impl Core {
         if !valid_video_id(&meta.video_id) || meta.title.is_empty() && meta.related.is_empty() {
             return Ok(());
         }
-        let now = self.now();
-        let old: Option<VideoIngest> = self
-            .content
-            .get_json(KIND_META, &meta.video_id, now)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok());
-        let merged = merge_video_meta(&meta, old.as_ref());
-        cap.video_id = Some(merged.video_id.clone());
-        self.ingest_video(merged).map_err(|e| e.to_string())?;
+        cap.video_id = Some(meta.video_id.clone());
+        self.ingest_video(meta).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -261,26 +569,16 @@ impl Core {
         total: Option<u64>,
         now: i64,
     ) -> crate::error::Result<usize> {
-        let old: Option<CommentsIngest> = self
-            .content
-            .get_json(KIND_COMMENTS, video_id, now)?
-            .and_then(|v| serde_json::from_value(v).ok());
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut all: Vec<Comment> = Vec::new();
-        let old_total = old.as_ref().and_then(|o| o.total);
-        for c in old.into_iter().flat_map(|o| o.comments).chain(fresh) {
-            if seen.insert(extract::comment_key(&c)) {
-                all.push(c);
-            }
-        }
-        let stored = all.len().min(crate::ingest::MAX_COMMENTS);
-        self.ingest_comments(CommentsIngest {
-            video_id: video_id.into(),
-            captured_at: Some(now),
-            total: total.or(old_total),
-            comments: all,
-        })?;
-        Ok(stored)
+        let result = self.ingest_comment_page(
+            CommentsIngest {
+                video_id: video_id.into(),
+                captured_at: Some(now),
+                total,
+                comments: fresh,
+            },
+            false,
+        )?;
+        Ok(result["stored"].as_u64().unwrap_or_default() as usize)
     }
 
     fn record_capture(&self, cap: &Capture) {
@@ -337,6 +635,347 @@ mod tests {
         let snap = core.content.latest_snapshot("home").unwrap().unwrap();
         assert_eq!(snap.items.len(), 2);
         assert_eq!(core.recent_captures(5).len(), 1);
+    }
+
+    #[test]
+    fn top_level_page_rejects_anonymous_and_malformed_cursors() {
+        for (target, item) in [
+            (
+                Value::Null,
+                json!({"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "unrelated"}}
+                }}),
+            ),
+            (
+                json!("comments-section"),
+                json!({"continuationItemRenderer": {}}),
+            ),
+        ] {
+            let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": target, "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [item]
+            }}]});
+            assert!(top_level_comment_page(&response, None).is_none());
+        }
+        let empty = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": []
+        }}]});
+        let page = top_level_comment_page(&empty, None).unwrap();
+        assert!(page.comments.comments.is_empty());
+        assert!(page.next.is_none());
+    }
+
+    #[test]
+    fn top_level_page_rejects_malformed_and_competing_split_cursors() {
+        let thread = json!({"reloadContinuationItemsCommand": {
+            "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+            "continuationItems": [{"commentThreadRenderer": {"comment": {"commentRenderer": {
+                "commentId": "root", "contentText": {"simpleText": "Root"}
+            }}}}]
+        }});
+        let split = |token: &str| {
+            json!({"appendContinuationItemsAction": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": token}}
+                }}]
+            }})
+        };
+        let ambiguous = json!({"onResponseReceivedActions": [thread, split("a"), split("b")]});
+        assert!(top_level_comment_page(&ambiguous, None).is_none());
+        let mut malformed = thread;
+        malformed["reloadContinuationItemsCommand"]["continuationItems"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"continuationItemRenderer": {}}));
+        let response = json!({"onResponseReceivedActions": [malformed]});
+        assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn top_level_page_requires_resolved_threads() {
+        let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "targetId": "comments-section",
+            "continuationItems": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "valid", "contentText": {"simpleText": "Valid sibling"}
+                }}}},
+                {"commentThreadRenderer": {"commentViewModel": {"commentKey": "missing"}}}
+            ]
+        }}]});
+        assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn legacy_body_validates_direct_view_models_after_identifying_scope() {
+        let response = json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+            "continuationItems": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "root", "contentText": {"simpleText": "Root"}
+                }}}},
+                {"commentViewModel": null}
+            ]
+        }}]});
+        assert!(top_level_comment_page(&response, None).is_none());
+    }
+
+    #[test]
+    fn mixed_or_malformed_bodies_cannot_end_a_targeted_page() {
+        let root = json!({"commentThreadRenderer": {"comment": {"commentRenderer": {
+            "commentId": "root", "contentText": {"simpleText": "Root"}
+        }}}});
+        let targeted = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [root.clone()]
+        }});
+        let anonymous = json!({"reloadContinuationItemsCommand": {
+            "slot": "RELOAD_CONTINUATION_SLOT_BODY", "continuationItems": [root]
+        }});
+        let malformed = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": {}
+        }});
+        let empty_body = json!({"reloadContinuationItemsCommand": {
+            "slot": "RELOAD_CONTINUATION_SLOT_BODY", "continuationItems": []
+        }});
+        let malformed_item = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [null]
+        }});
+        let empty_item = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [{}]
+        }});
+        for sibling in [anonymous, malformed, empty_body, malformed_item, empty_item] {
+            let response = json!({"onResponseReceivedActions": [targeted.clone(), sibling]});
+            assert!(top_level_comment_page(&response, None).is_none());
+        }
+    }
+
+    #[test]
+    fn targeted_body_with_unowned_split_is_not_terminal() {
+        let response = json!({"onResponseReceivedActions": [
+            {"reloadContinuationItemsCommand": {
+                "targetId": "comments-section", "continuationItems": []
+            }},
+            {"appendContinuationItemsAction": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "split"}}
+                }}]
+            }}
+        ]});
+        assert!(top_level_comment_page(&response, None).is_none());
+        let mut slotless = response;
+        slotless["onResponseReceivedActions"][1]["appendContinuationItemsAction"]
+            .as_object_mut()
+            .unwrap()
+            .remove("slot");
+        assert!(top_level_comment_page(&slotless, None).is_none());
+    }
+
+    #[test]
+    fn captured_reload_rejects_an_echoed_request_cursor() {
+        let (_d, core) = test_core(None, None);
+        let response = json!({"onResponseReceivedActions": [{"reloadContinuationItemsCommand": {
+            "targetId": "comments-section", "continuationItems": [
+                {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "fresh", "contentText": {"simpleText": "Fresh"}
+                }}}},
+                {"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "echo"}}
+                }}
+            ]
+        }}]})
+        .to_string();
+        let oversized = format!(
+            r#"{{"continuation":"echo","padding":"{}"}}"#,
+            "x".repeat(300_000)
+        );
+        for request_body in [
+            Some(br#"{"continuation":"echo"}"#.as_slice()),
+            Some(oversized.as_bytes()),
+            None,
+        ] {
+            let capture = core.capture(CaptureInput {
+                url: "https://www.youtube.com/youtubei/v1/next",
+                referer: Some("https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+                request_body,
+                body: response.as_bytes(),
+                content_type: Some("application/json"),
+                content_encoding: None,
+            });
+            assert_eq!(capture.comments, 0);
+            assert!(core
+                .content
+                .get_json(KIND_COMMENTS, "aaaaaaaaaaa", core.now())
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn inline_watch_capture_honors_panel_scope_and_explicit_targets() {
+        let root = json!({"commentThreadRenderer": {"comment": {"commentRenderer": {
+            "commentId": "root", "contentText": {"simpleText": "Panel comment"}
+        }}}});
+        let mut response = json!({
+            "contents": {"twoColumnWatchNextResults": {}},
+            "engagementPanels": [{"engagementPanelSectionListRenderer": {
+                "panelIdentifier": "engagement-panel-comments-section",
+                "content": {"itemSectionRenderer": {
+                    "targetId": "related", "sectionIdentifier": "comment-item-section",
+                    "contents": [root]
+                }}
+            }}]
+        });
+        response["unrelated"] = json!({"itemSectionRenderer": {
+            "sectionIdentifier": "comment-item-section",
+            "contents": [{"commentThreadRenderer": {"comment": {"commentRenderer": {
+                "commentId": "unrelated", "contentText": {"simpleText": "Ignore me"}
+            }}}}, {"continuationItemRenderer": {
+                "continuationEndpoint": {"continuationCommand": {"token": "unrelated"}}
+            }}]
+        }});
+        assert!(extract::comments_section_token(&response).is_none());
+        assert!(initial_watch_comments(&response).is_none());
+        response["engagementPanels"][0]["engagementPanelSectionListRenderer"]["content"]
+            ["itemSectionRenderer"]["targetId"] = json!("comments-section");
+        assert_eq!(initial_watch_comments(&response).unwrap().comments.len(), 1);
+        response["engagementPanels"][0]["engagementPanelSectionListRenderer"]["content"]
+            ["itemSectionRenderer"]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"commentsHeaderRenderer": null}));
+        assert!(initial_watch_comments(&response).is_none());
+    }
+
+    #[test]
+    fn malformed_target_does_not_establish_anonymous_scope() {
+        let response = json!({"onResponseReceivedActions": [{"reloadContinuationItemsCommand": {
+            "targetId": {}, "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+            "continuationItems": [{"commentViewModel": {"commentKey": "root"}}]
+        }}]});
+        assert!(classify_comment_page(&response, None).is_err());
+        let mut null_target = response;
+        null_target["onResponseReceivedActions"][0]["reloadContinuationItemsCommand"]["targetId"] =
+            Value::Null;
+        assert!(classify_comment_page(&null_target, None).is_err());
+    }
+
+    #[test]
+    fn inline_watch_roots_survive_a_cursor_only_command() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let response = json!({
+            "contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [
+                {"itemSectionRenderer": {"sectionIdentifier": "comment-item-section", "contents": [
+                    {"commentThreadRenderer": {"comment": {"commentRenderer": {
+                        "commentId": "inline", "contentText": {"simpleText": "Inline"}
+                    }}}}
+                ]}}
+            ]}}}},
+            "onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                }}]
+            }}]
+        });
+        let mut cap = Capture::default();
+        core.store_page_json(&response, Kind::Related, None, Some(id), "", None, &mut cap)
+            .unwrap();
+        assert_eq!(cap.comments, 1);
+        assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
+        let mut bad_command = response.clone();
+        bad_command["onResponseReceivedActions"][0]["appendContinuationItemsAction"]
+            ["continuationItems"] = json!([{}]);
+        let mut rejected = Capture::default();
+        core.store_page_json(
+            &bad_command,
+            Kind::Related,
+            None,
+            Some(id),
+            "",
+            None,
+            &mut rejected,
+        )
+        .unwrap();
+        assert_eq!(rejected.comments, 0);
+        let mut unowned = response.clone();
+        unowned["onResponseReceivedActions"] = json!([{"appendContinuationItemsAction": {
+            "continuationItems": [{"commentViewModel": {"commentKey": "unowned"}}]
+        }}]);
+        assert!(classify_comment_page(&unowned, None).is_err());
+        let mut malformed = response;
+        let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]["results"]
+            ["contents"][0]["itemSectionRenderer"]["contents"];
+        section
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"continuationItemRenderer": {}}));
+        assert!(initial_watch_comments(&malformed).is_none());
+    }
+
+    #[test]
+    fn empty_reload_does_not_promote_a_separate_append() {
+        let reload = json!({"reloadContinuationItemsCommand": {
+            "targetId": "comments-section", "continuationItems": []
+        }});
+        let append = json!({"appendContinuationItemsAction": {
+            "targetId": "comments-section", "continuationItems": [{"commentThreadRenderer": {
+                "comment": {"commentRenderer": {"contentText": {"simpleText": "Later"}}}
+            }}]
+        }});
+        let response = json!({"onResponseReceivedActions": [reload, append]});
+        let page = top_level_comment_page(&response, None).unwrap();
+        assert!(!page.reload);
+        assert_eq!(page.comments.comments[0].text, "Later");
+    }
+
+    #[test]
+    fn captured_comment_reload_refreshes_a_full_cache_but_append_does_not() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: (0..crate::ingest::MAX_COMMENTS)
+                .map(|i| Comment {
+                    text: format!("Old {i}"),
+                    ..Comment::default()
+                })
+                .collect(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        for (command, first) in [
+            ("appendContinuationItemsAction", "Old 0"),
+            ("reloadContinuationItemsCommand", "Fresh"),
+        ] {
+            let response = json!({"onResponseReceivedEndpoints": [{(command): {
+                "continuationItems": [{"commentThreadRenderer": {"comment": {"commentRenderer": {
+                    "commentId": "fresh", "contentText": {"simpleText": "Fresh"}
+                }}}}]
+            }}, {"reloadContinuationItemsCommand": {
+                "targetId": "comment-replies-item-fresh",
+                "continuationItems": [{"commentRenderer": {
+                    "commentId": "reply", "contentText": {"simpleText": "Reply"}
+                }}]
+            }}]});
+            let mut cap = Capture::default();
+            core.store_page_json(
+                &response,
+                Kind::Related,
+                None,
+                Some(id),
+                "",
+                Some("requested"),
+                &mut cap,
+            )
+            .unwrap();
+            assert_eq!(cap.comments, crate::ingest::MAX_COMMENTS);
+            let stored = core
+                .content
+                .get_json(KIND_COMMENTS, id, core.now())
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored["comments"][0]["text"], first);
+        }
     }
 
     #[test]

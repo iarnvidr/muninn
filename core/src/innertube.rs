@@ -3,11 +3,12 @@
 //! through YouTube's own continuation tokens. Plain HTTPS from Rust with a
 //! consent cookie; nothing here needs the web views or a login.
 
-use crate::capture::decode_body;
+use crate::capture::{decode_body, top_level_comment_page};
 use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::error::{Error, Result};
 use crate::extract::{self, ContinuationKind};
+use crate::model::CommentsIngest;
 use crate::util::valid_video_id;
 use serde_json::{json, Value};
 
@@ -42,9 +43,23 @@ pub struct WatchFetch {
 }
 
 impl Core {
+    pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
+        self.fetch_watch_inner(video_id, false, true)
+    }
+
     /// Fetches the watch page, stores metadata + related videos, remembers the comment
     /// continuation and loads the first page of comments.
     pub fn fetch_watch(&self, video_id: &str) -> Result<WatchFetch> {
+        let _gate = self.comment_fetch_gate(video_id);
+        self.fetch_watch_inner(video_id, true, true)
+    }
+
+    fn fetch_watch_inner(
+        &self,
+        video_id: &str,
+        load_comments: bool,
+        require_title: bool,
+    ) -> Result<WatchFetch> {
         if !valid_video_id(video_id) {
             return Err(Error::bad("invalid video_id"));
         }
@@ -90,11 +105,15 @@ impl Core {
             out.title = meta["title"].as_str().unwrap_or("").to_string();
             out.related = meta["related"].as_array().map_or(0, |r| r.len());
         }
-        if let Some(token) = token {
-            self.put_cont(video_id, &token, &client_version, &visitor)?;
-            out.comments = self.load_more_comments(video_id)?;
+        if load_comments {
+            if let Some(token) = token {
+                let initial =
+                    json!({"token": token, "client_version": client_version, "visitor": visitor});
+                out.comments = self.fetch_comment_page(video_id, Some(initial))?;
+            }
+            // No recognized section token is inconclusive; leave the saved cursor alone.
         }
-        if out.title.is_empty() {
+        if require_title && out.title.trim().is_empty() {
             return Err(Error::other(
                 "YouTube returned no data for this video (private, removed or blocked?)",
             ));
@@ -108,25 +127,69 @@ impl Core {
         token: &str,
         client_version: &str,
         visitor: &str,
+        fetched: usize,
+        generation: Option<&str>,
     ) -> Result<()> {
-        let value = json!({"token": token, "client_version": client_version, "visitor": visitor});
+        let value = json!({"token": token, "client_version": client_version, "visitor": visitor, "fetched": fetched, "generation": generation});
         self.content.put_json(
             KIND_CONT,
             video_id,
             &value,
-            Some(2 * crate::util::HOUR_MS),
+            (!token.is_empty()).then_some(2 * crate::util::HOUR_MS),
             self.now(),
         )
+    }
+
+    pub fn refresh_comments(&self, video_id: &str) -> Result<usize> {
+        let _gate = self.comment_fetch_gate(video_id);
+        self.rebuild_comment_session(video_id)
     }
 
     /// Loads the next page of comments for a video and merges it into the cache.
     /// Returns how many comments are stored afterwards; `Ok(0)` when there is no more.
     pub fn load_more_comments(&self, video_id: &str) -> Result<usize> {
+        let _gate = self.comment_fetch_gate(video_id);
+        self.fetch_comment_page(video_id, None)
+    }
+
+    // Serialize the read/merge/publish sequence for each video without holding
+    // the SQLite lock during network I/O. Capture writes are guarded by generation.
+    fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        video_id.hash(&mut hasher);
+        self.comment_fetch_gates[(hasher.finish() as usize) % self.comment_fetch_gates.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn rebuild_comment_session(&self, video_id: &str) -> Result<usize> {
+        let watch = self.fetch_watch_inner(video_id, true, false)?;
+        if !watch.has_comments_token {
+            return Err(Error::other(
+                "YouTube did not return a comments cursor; try again later",
+            ));
+        }
+        Ok(watch.comments)
+    }
+
+    fn fetch_comment_page(&self, video_id: &str, initial: Option<Value>) -> Result<usize> {
         let now = self.now();
-        let Some(state) = self.content.get_json(KIND_CONT, video_id, now)? else {
-            return Ok(self.fetch_watch(video_id)?.comments);
+        let first_page = initial.is_some();
+        let state = match initial {
+            Some(state) => state,
+            None => match self.content.get_json(KIND_CONT, video_id, now)? {
+                Some(state) => state,
+                None => return self.rebuild_comment_session(video_id),
+            },
         };
         let token = state["token"].as_str().unwrap_or("").to_string();
+        if !first_page {
+            let cached = self.content.get_json(KIND_COMMENTS, video_id, now)?;
+            if !cursor_matches_cache(&state, cached.as_ref()) {
+                return self.rebuild_comment_session(video_id);
+            }
+        }
         if token.is_empty() {
             return Ok(0);
         }
@@ -167,25 +230,43 @@ impl Core {
         let raw =
             decode_body(&resp.body, resp.content_encoding.as_deref()).map_err(Error::other)?;
         let json: Value = serde_json::from_slice(&raw)?;
+        let page = top_level_comment_page(&json, Some(&token))
+            .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
         self.remember_reply_tokens(video_id, &json, &state)?;
-        let found = extract::extract_comments(&json);
-        let next = extract::extract_comment_continuations(&json)
-            .into_iter()
-            .find(|c| c.kind == ContinuationKind::Page && c.token != token)
-            .map(|c| c.token);
-        let stored = if found.comments.is_empty() {
-            self.content
-                .get_json(KIND_COMMENTS, video_id, now)?
-                .and_then(|v| v["comments"].as_array().map(|a| a.len()))
-                .unwrap_or(0)
-        } else {
-            self.merge_comments(video_id, found.comments, found.total, now)?
+        let verified_empty = page.next.is_none() && page.comments.comments.is_empty();
+        let next = page.next;
+        let prefix = state["fetched"].as_u64().unwrap_or(0) as usize;
+        let generation = state["generation"].as_str();
+        let result = match self.ingest_comment_session_page(
+            CommentsIngest {
+                video_id: video_id.into(),
+                captured_at: Some(now),
+                total: page.comments.total,
+                comments: page.comments.comments,
+            },
+            first_page,
+            Some(prefix),
+            if first_page { None } else { generation },
+            verified_empty,
+        ) {
+            Ok(result) => result,
+            Err(Error::Conflict(_)) if !first_page => {
+                return self.rebuild_comment_session(video_id);
+            }
+            Err(err) => return Err(err),
         };
-        let next = next.filter(|_| stored < crate::ingest::MAX_COMMENTS);
-        match next {
-            Some(t) => self.put_cont(video_id, &t, &client_version, &visitor)?,
-            None => self.put_cont(video_id, "", &client_version, &visitor)?,
-        }
+        let generation = result["generation"].as_str();
+        let fetched = result["fetched"].as_u64().unwrap_or_default() as usize;
+        let stored = result["stored"].as_u64().unwrap_or_default() as usize;
+        let next = next.filter(|_| fetched < crate::ingest::MAX_COMMENTS);
+        self.put_cont(
+            video_id,
+            next.as_deref().unwrap_or(""),
+            &client_version,
+            &visitor,
+            fetched,
+            generation,
+        )?;
         Ok(stored)
     }
 
@@ -301,12 +382,42 @@ impl Core {
 
     /// True when a "load more" would fetch something.
     pub fn has_more_comments(&self, video_id: &str) -> bool {
-        self.content
-            .get_json(KIND_CONT, video_id, self.now())
-            .ok()
-            .flatten()
-            .is_some_and(|s| s["token"].as_str().is_some_and(|t| !t.is_empty()))
+        self.has_more_comments_at(video_id, self.now())
     }
+
+    fn has_more_comments_at(&self, video_id: &str, now: i64) -> bool {
+        let state = self
+            .content
+            .get_json(KIND_CONT, video_id, now)
+            .ok()
+            .flatten();
+        if state.as_ref().is_some_and(|state| {
+            state["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+        }) {
+            return true;
+        }
+        let cached = self
+            .content
+            .get_json(KIND_COMMENTS, video_id, now)
+            .ok()
+            .flatten();
+        match state {
+            Some(state) => !cursor_matches_cache(&state, cached.as_ref()),
+            None => cached.is_some_and(|entry| {
+                entry["comments"]
+                    .as_array()
+                    .is_some_and(|comments| !comments.is_empty())
+            }),
+        }
+    }
+}
+
+fn cursor_matches_cache(state: &Value, cached: Option<&Value>) -> bool {
+    cached
+        .and_then(|cache| cache["generation"].as_str())
+        .is_some_and(|generation| state["generation"].as_str() == Some(generation))
 }
 
 #[cfg(test)]
@@ -379,30 +490,59 @@ mod tests {
         let page = format!(
             r#"<html><script>var ytInitialData = {data};</script>"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261015.01.00","VISITOR_DATA":"vis"</html>"#
         );
-        let comments = json!({"onResponseReceivedEndpoints": [{"reloadContinuationItemsCommand": {"continuationItems": [comment("c1"), comment("c2"),
-            {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "TOKEN-2"}}}}]}}]}).to_string();
+        let comments = json!({"onResponseReceivedEndpoints": [
+            {"reloadContinuationItemsCommand": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [comment("c1"), comment("c2")]
+            }},
+            {"appendContinuationItemsAction": {
+                "targetId": "comment-replies-item-c1",
+                "continuationItems": [comment("reply"), {"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "REPLY"}}
+                }}]
+            }},
+            {"appendContinuationItemsAction": {
+                "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+                "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-2"}}
+                }}]
+            }}
+        ]})
+        .to_string();
         let fake = Arc::new(Fake {
             calls: Mutex::new(vec![]),
             page,
             comments,
         });
         let (_d, core) = test_core(None, Some(fake.clone()));
+        let title = core.fetch_watch_metadata("aaaaaaaaaaa").unwrap();
+        assert_eq!(title.title, "A fine video");
+        assert!(!core.has_more_comments("aaaaaaaaaaa"));
+        assert!(!core.content.has(KIND_COMMENTS, "aaaaaaaaaaa", core.now()));
+        assert!(core
+            .video
+            .entries_for_video("aaaaaaaaaaa")
+            .unwrap()
+            .is_empty());
+
         let out = core.fetch_watch("aaaaaaaaaaa").unwrap();
         assert_eq!(out.title, "A fine video");
         assert_eq!(out.related, 1);
         assert!(out.has_comments_token);
         assert_eq!(out.comments, 2, "{out:?}");
-        assert!(
-            core.has_more_comments("aaaaaaaaaaa"),
-            "TOKEN-2 is kept for the next page"
-        );
+        let cursor = core
+            .content
+            .get_json(KIND_CONT, "aaaaaaaaaaa", core.now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor["token"], "TOKEN-2");
         let stored = core
             .content
             .get_json(KIND_COMMENTS, "aaaaaaaaaaa", core.now())
             .unwrap()
             .unwrap();
         assert_eq!(stored["comments"][0]["author"], "Alice");
-        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+        assert_eq!(fake.calls.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -426,7 +566,7 @@ mod tests {
                 _: u64,
             ) -> Result<HttpResponse> {
                 if method == "GET" {
-                    let data = json!({"currentVideoEndpoint":{"watchEndpoint":{"videoId":"aaaaaaaaaaa"}},"contents":{"videoPrimaryInfoRenderer":{"title":{"simpleText":"Example"}},"itemSectionRenderer":{"sectionIdentifier":"comment-item-section","contents":[cir("SECTION")]}}});
+                    let data = json!({"currentVideoEndpoint":{"watchEndpoint":{"videoId":"aaaaaaaaaaa"}},"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"title":{"simpleText":"Example"}}},{"itemSectionRenderer":{"sectionIdentifier":"comment-item-section","contents":[cir("SECTION")]}}]}}}}});
                     return Ok(HttpResponse {
                         status: 200,
                         content_encoding: None,
@@ -492,6 +632,294 @@ mod tests {
             2,
             "replies never consume top-level pagination"
         );
+    }
+
+    #[test]
+    fn a_header_only_continuation_does_not_replace_a_saved_cursor() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: String::new(),
+            comments: json!({"onResponseReceivedActions": [{"reloadContinuationItemsCommand": {
+                "targetId": "comments-section",
+                "continuationItems": [{"commentsHeaderRenderer": {}}, {"auxiliaryRenderer": {}}]
+            }}]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        let version = "2.20261015.01.00";
+        core.put_cont(id, "saved", version, "", 1, None).unwrap();
+        assert!(core
+            .fetch_comment_page(
+                id,
+                Some(json!({"token": "TOKEN-1", "client_version": version})),
+            )
+            .is_err());
+        let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+        assert_eq!(cursor.unwrap()["token"], "saved");
+    }
+
+    #[test]
+    fn malformed_comments_commands_do_not_retire_the_saved_cursor() {
+        let header = |items| {
+            json!({"reloadContinuationItemsCommand": {
+                "targetId": "comments-section", "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
+                "continuationItems": items
+            }})
+        };
+        let body = |items| {
+            json!({"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": items
+            }})
+        };
+        let anonymous_header = |items| {
+            json!({"reloadContinuationItemsCommand": {
+                "slot": "RELOAD_CONTINUATION_SLOT_HEADER", "continuationItems": items
+            }})
+        };
+        let malformed_commands = [
+            vec![
+                header(json!([{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                }}])),
+                body(json!([comment("root")])),
+            ],
+            vec![
+                anonymous_header(json!([null])),
+                body(json!([comment("root")])),
+            ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": null, "continuationItems": [{"commentsHeaderRenderer": null}]
+                }}),
+            ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "continuationItems": [{"commentsHeaderRenderer": null}]
+                }}),
+            ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "continuationItems": [{"commentsHeaderRenderer": {}}, null]
+                }}),
+            ],
+            vec![
+                anonymous_header(Value::Null),
+                body(json!([comment("root")])),
+            ],
+            vec![body(json!([
+                {"commentRenderer": {"commentId": "reply"}},
+                {"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "reply-next"}}
+                }}
+            ]))],
+            vec![header(json!([null])), body(json!([comment("root")]))],
+            vec![body(json!([comment("root"), {}]))],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": null, "continuationItems": [{"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                    }}]
+                }}),
+            ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": "RELOAD_CONTINUATION_SLOT_HEADER", "continuationItems": [{
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                        }
+                    }]
+                }}),
+            ],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "continuationItems": {"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                    }}
+                }}),
+            ],
+            vec![json!({"reloadContinuationItemsCommand": {
+                "targetId": "comments-section", "slot": null, "continuationItems": []
+            }})],
+            vec![
+                body(json!([comment("root")])),
+                json!({"reloadContinuationItemsCommand": {
+                    "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
+                    "continuationItems": [{"commentsHeaderRenderer": null}]
+                }}),
+            ],
+        ];
+        let malformed_container = json!({
+            "onResponseReceivedActions": [body(json!([comment("root")]))],
+            "onResponseReceivedEndpoints": {"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": [{"continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "next"}}
+                }}]
+            }}
+        });
+        let responses = malformed_commands
+            .into_iter()
+            .map(|commands| json!({"onResponseReceivedActions": commands}))
+            .chain(std::iter::once(malformed_container));
+        for response in responses {
+            let fake = Arc::new(Fake {
+                calls: Mutex::new(vec![]),
+                page: String::new(),
+                comments: response.to_string(),
+            });
+            let (_d, core) = test_core(None, Some(fake));
+            let id = "aaaaaaaaaaa";
+            let version = "2.20261015.01.00";
+            core.put_cont(id, "saved", version, "", 1, None).unwrap();
+            assert!(core
+                .fetch_comment_page(
+                    id,
+                    Some(json!({"token": "TOKEN-1", "client_version": version})),
+                )
+                .is_err());
+            let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+            assert_eq!(cursor.unwrap()["token"], "saved");
+            assert!(core
+                .content
+                .get_json(KIND_COMMENTS, id, core.now())
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn an_inconclusive_rebuild_returns_an_error_without_discarding_the_saved_cursor() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: r#"<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"aaaaaaaaaaa","title":"Example"}};</script>"#.into(),
+            comments: String::new(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        for token in ["saved", ""] {
+            core.put_cont(id, token, "2.20261015.01.00", "", 1, None)
+                .unwrap();
+            assert!(core.has_more_comments(id));
+            for result in [core.load_more_comments(id), core.refresh_comments(id)] {
+                let error = result.unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("did not return a comments cursor"));
+            }
+            let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
+            assert_eq!(cursor.unwrap()["token"], token);
+        }
+    }
+
+    #[test]
+    fn only_a_usable_cursor_expires_while_its_comments_are_retained() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let version = "2.20261015.01.00";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: vec![crate::model::Comment {
+                text: "Retained comment".into(),
+                ..Default::default()
+            }],
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        let cached = core
+            .content
+            .get_json(KIND_COMMENTS, id, core.now())
+            .unwrap();
+        let generation = cached.as_ref().unwrap()["generation"].as_str().unwrap();
+        core.put_cont(id, "", version, "", 1, Some(generation))
+            .unwrap();
+        assert!(!core.has_more_comments_at(id, core.now() + 3 * crate::util::HOUR_MS));
+        core.put_cont(id, "next", version, "", 1, Some(generation))
+            .unwrap();
+        let later = core.now() + 3 * crate::util::HOUR_MS;
+        assert!(core
+            .content
+            .get_json(KIND_CONT, id, later)
+            .unwrap()
+            .is_none());
+        assert!(core.has_more_comments_at(id, later));
+    }
+
+    #[test]
+    fn retained_comments_without_a_cursor_offer_recovery() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        assert!(!core.has_more_comments(id));
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            comments: vec![crate::model::Comment {
+                text: "Retained comment".into(),
+                ..Default::default()
+            }],
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        assert!(core.has_more_comments(id));
+    }
+
+    #[test]
+    fn a_comments_refresh_does_not_require_a_title() {
+        let data = json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"itemSectionRenderer": {
+            "sectionIdentifier": "comment-item-section", "contents": [{
+                "continuationItemRenderer": {
+                    "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-1"}}
+                }
+            }]
+        }}]}}}}});
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: format!(
+                r#"<script>var ytInitialData = {data};</script>"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261015.01.00""#
+            ),
+            comments: json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": [comment("root")]
+            }}]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake.clone()));
+        let id = "aaaaaaaaaaa";
+        assert!(core.fetch_watch_metadata(id).is_err());
+        assert_eq!(fake.calls.lock().unwrap().len(), 1);
+        assert_eq!(core.refresh_comments(id).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_verified_empty_first_page_is_fresh() {
+        let fake = Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            page: String::new(),
+            comments: json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                "targetId": "comments-section", "continuationItems": []
+            }}]})
+            .to_string(),
+        });
+        let (_d, core) = test_core(None, Some(fake));
+        let id = "aaaaaaaaaaa";
+        core.ingest_comments(CommentsIngest {
+            video_id: id.into(),
+            ..CommentsIngest::default()
+        })
+        .unwrap();
+        assert!(!core.content.is_fresh(KIND_COMMENTS, id, core.now()));
+        let initial = json!({"token": "TOKEN-1", "client_version": "2.20261015.01.00"});
+        assert_eq!(core.fetch_comment_page(id, Some(initial)).unwrap(), 0);
+        assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
+        assert!(!core.has_more_comments(id));
     }
 
     #[test]
