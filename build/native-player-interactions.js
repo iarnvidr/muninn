@@ -20,9 +20,25 @@
     const mediaUrl = URL.createObjectURL(new Blob([mediaBytes], {type:'video/mp4'}));
     const sourceProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
     const fixtureMediaPrefix = M.origin + '/media/native-smoke-';
+    // The fixture serves the media from a blob URL, but the production player (since #188) only treats an
+    // attachment as ready when its nativeSrc equals video.currentSrc. Report the requested fixture URL as
+    // currentSrc for elements whose src the fixture substituted, so that check keeps running unmodified.
+    const requestedFixtureSrc = new WeakMap();
+    const currentSrcProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentSrc');
     Object.defineProperty(HTMLMediaElement.prototype, 'src', {
       ...sourceProperty,
-      set(value) { sourceProperty.set.call(this, String(value).startsWith(fixtureMediaPrefix) ? mediaUrl : value); },
+      set(value) {
+        const requested = String(value), substituted = requested.startsWith(fixtureMediaPrefix);
+        if (substituted) requestedFixtureSrc.set(this, requested); else requestedFixtureSrc.delete(this);
+        sourceProperty.set.call(this, substituted ? mediaUrl : value);
+      },
+    });
+    Object.defineProperty(HTMLMediaElement.prototype, 'currentSrc', {
+      ...currentSrcProperty,
+      get() {
+        const real = currentSrcProperty.get.call(this);
+        return real && real === mediaUrl && requestedFixtureSrc.has(this) ? requestedFixtureSrc.get(this) : real;
+      },
     });
     const originalApi = M.api;
     const originalTabLayout=M.settings.tab_layout||'horizontal';
@@ -224,6 +240,7 @@
     } finally {
       M.api = originalApi; M.invoke=originalInvoke;
       Object.defineProperty(HTMLMediaElement.prototype, 'src', sourceProperty);
+      Object.defineProperty(HTMLMediaElement.prototype, 'currentSrc', currentSrcProperty);
       URL.revokeObjectURL(mediaUrl);
     }
   };
