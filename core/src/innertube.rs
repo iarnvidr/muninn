@@ -813,11 +813,9 @@ mod tests {
             assert!(core.has_more_comments(id));
             for result in [core.load_more_comments(id), core.refresh_comments(id)] {
                 let error = result.unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("did not return a comments cursor")
-                );
+                assert!(error
+                    .to_string()
+                    .contains("did not return a comments cursor"));
             }
             let cursor = core.content.get_json(KIND_CONT, id, core.now()).unwrap();
             assert_eq!(cursor.unwrap()["token"], token);
@@ -849,12 +847,11 @@ mod tests {
         core.put_cont(id, "next", version, "", 1, Some(generation))
             .unwrap();
         let later = core.now() + 3 * crate::util::HOUR_MS;
-        assert!(
-            core.content
-                .get_json(KIND_CONT, id, later)
-                .unwrap()
-                .is_none()
-        );
+        assert!(core
+            .content
+            .get_json(KIND_CONT, id, later)
+            .unwrap()
+            .is_none());
         assert!(core.has_more_comments_at(id, later));
     }
 

@@ -903,8 +903,8 @@ mod tests {
         }}]);
         assert!(classify_comment_page(&unowned, None).is_err());
         let mut malformed = response;
-        let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]
-            ["results"]["contents"][0]["itemSectionRenderer"]["contents"];
+        let section = &mut malformed["contents"]["twoColumnWatchNextResults"]["results"]["results"]
+            ["contents"][0]["itemSectionRenderer"]["contents"];
         section
             .as_array_mut()
             .unwrap()

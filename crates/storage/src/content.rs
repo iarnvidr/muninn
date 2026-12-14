@@ -220,7 +220,11 @@ impl ContentCache {
         };
         let value = update(old)?;
         let data = compress(&serde_json::to_vec(&value)?);
-        let deadline = if refresh { ttl.map(|t| now + t) } else { Some(now) };
+        let deadline = if refresh {
+            ttl.map(|t| now + t)
+        } else {
+            Some(now)
+        };
         tx.execute(
             "INSERT INTO content (kind, key, data, compressed, fetched_at, expires_at, size)
              VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)

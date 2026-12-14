@@ -521,8 +521,10 @@ impl Core {
         if have_meta && have_comments {
             return true;
         }
-        let already_tried_without_comments =
-            have_meta && !self.content.has(crate::content::KIND_COMMENTS, video_id, now);
+        let already_tried_without_comments = have_meta
+            && !self
+                .content
+                .has(crate::content::KIND_COMMENTS, video_id, now);
         self.start_bounded_metadata(video_id, already_tried_without_comments, false)
     }
 

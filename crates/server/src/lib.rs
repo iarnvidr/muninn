@@ -1682,7 +1682,10 @@ mod tests {
         h.core.apply_settings(&settings).unwrap();
         let (status, body) = h.json("POST", "/api/video/aaaaaaaaaaa/metadata", "").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({"meta": null, "retryable": true, "deferred": true}));
+        assert_eq!(
+            body,
+            json!({"meta": null, "retryable": true, "deferred": true})
+        );
         assert!(!h.core.title_backfill_running("aaaaaaaaaaa"));
         assert_eq!(
             h.json("POST", "/api/video/invalid/metadata", "").await.0,

@@ -1154,7 +1154,8 @@ pub fn extract_comment_roots(
             let Some(payload) = g(mutation, &["payload", "commentEntityPayload"]) else {
                 continue;
             };
-            if let Some(key) = g_str(mutation, &["entityKey"]).or_else(|| g_str(payload, &["key"])) {
+            if let Some(key) = g_str(mutation, &["entityKey"]).or_else(|| g_str(payload, &["key"]))
+            {
                 entities.entry(key).or_insert(payload);
             }
         }
@@ -1178,7 +1179,10 @@ pub fn extract_comment_roots(
         }
     }
     let total = headers.iter().find_map(|header| {
-        parse_count_str(&text_or(header.get("countText"), header.get("commentsCount")))
+        parse_count_str(&text_or(
+            header.get("countText"),
+            header.get("commentsCount"),
+        ))
     });
     Some(ExtractedComments { comments, total })
 }
@@ -1517,9 +1521,9 @@ pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Clas
         .map(str::to_string);
     out.video_id = valid_id(body.get("videoId")).map(str::to_string);
     out.continuation_known = body.is_object()
-        && body.get("continuation").is_none_or(|value| {
-            value.as_str().is_some_and(|token| !token.is_empty())
-        });
+        && body
+            .get("continuation")
+            .is_none_or(|value| value.as_str().is_some_and(|token| !token.is_empty()));
     out.continuation_token = body
         .get("continuation")
         .and_then(Value::as_str)
