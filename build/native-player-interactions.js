@@ -20,6 +20,7 @@
     const L = M.L;
     const originalMediaUrl = L.mediaUrl;
     const originalApi = M.api;
+    const originalFetch = root.fetch;
     const originalTabLayout=M.settings.tab_layout||'horizontal';
     const calls = [], routing = [], seekLogs = [];
     const originalInvoke = M.invoke;
@@ -81,10 +82,27 @@
         seekableRanges:media?.seekable?.length,
         activeTab:M.tabs.active?.id||M.tabs.active, page:M.page,
         openDialogs:[...document.querySelectorAll('dialog[open]')].map(dialog=>dialog.id),
-        seekLog:seekLogs.map(e => ({outcome:e.seek_outcome, reason:e.reason, target:e.seek_target, mediaTarget:e.seek_media_target, kind:e.kind, readyState:e.readyState, paused:e.paused})),
+        seekLog:seekLogs.map(e => e.unparsed !== undefined ? {unparsed:e.unparsed} : ({outcome:e.seek_outcome, reason:e.reason, target:e.seek_target, mediaTarget:e.seek_media_target, kind:e.kind, readyState:e.ready_state, paused:e.paused})),
       }));
     };
     try {
+      // Title backfill calls the lexical API, not M.api. Serve titles before
+      // opening any synthetic tabs, without sending their IDs to the service.
+      const fixtureTitles = new Map(items.map(item => ['/api/video/' + item.id, item.title]));
+      root.fetch = function fixtureTitleFetch(input, init) {
+        if (typeof input === 'string') {
+          const url = new URL(input, root.location.href);
+          const method = init?.method || 'GET';
+          const key = method === 'POST' && url.pathname.endsWith('/metadata')
+            ? url.pathname.slice(0, -'/metadata'.length) : url.pathname;
+          if (url.origin === root.location.origin && ((method === 'GET') || key !== url.pathname) && fixtureTitles.has(key)) {
+            return Promise.resolve(new Response(JSON.stringify({meta:{title:fixtureTitles.get(key)}}), {
+              headers:{'Content-Type':'application/json'},
+            }));
+          }
+        }
+        return originalFetch.call(this, input, init);
+      };
       // Substitute after production validation but before Watch records nativeSrc.
       // Rewriting the DOM setter alone leaves nativeSrc unequal to currentSrc.
       L.mediaUrl = function fixtureMediaUrl(playback, origin, token) {
@@ -226,6 +244,7 @@
       await M.activateTab(tabId);await settle();
       return {passed:results.every(x=>x.passed), results, calls, routing, tabId};
     } finally {
+      root.fetch = originalFetch;
       M.api = originalApi; M.invoke=originalInvoke;
       L.mediaUrl = originalMediaUrl;
       URL.revokeObjectURL(mediaUrl);

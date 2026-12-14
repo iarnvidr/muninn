@@ -329,9 +329,6 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
     }
 }
 
-    }
-}
-
 fn automation_view(shell: &Shell, target: &str) -> Option<tauri::Webview> {
     match target {
         "chrome" => shell.app.get_webview(crate::shell::CHROME),
