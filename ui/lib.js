@@ -73,14 +73,81 @@
     return tab.live ? 'native' : 'restore';
   }
 
-  function tabTitle(tab) {
+  function tabTitle(tab, recoveredTitle) {
     if (!tab) return '';
     if (tab.title && String(tab.title).trim()) return String(tab.title).trim();
-    if (tab.face === 'watch') return 'Video';
+    if (tab.face === 'watch') return recoveredTitle || String(tab.saved_title || '').trim() || 'Title not loaded yet';
     if (tab.url) {
       try { return new URL(tab.url).hostname.replace(/^www\./, '') || tab.url; } catch (e) { return tab.url; }
     }
     return 'New tab';
+  }
+
+  // One queue per sidebar, shared by startup and all subsequent renders.
+  function tabTitleBackfill({local, remote, online, changed, delay = ms => new Promise(resolve => setTimeout(resolve, ms))}, limit = 3) {
+    const titles = new Map(), pending = new Set(), localMisses = new Set(), terminal = new Set();
+    const queue = [], cooldowns = new Set(), retries = new Map(), busyRetries = new Map();
+    let wanted = new Set();
+    let running = 0;
+    const titleOf = data => typeof data?.meta?.title === 'string' ? data.meta.title.trim() : '';
+    function enqueue(id) {
+      pending.add(id);
+      queue.push(id);
+      pump();
+    }
+    function pump() {
+      while (running < limit && queue.length) {
+        const id = queue.shift();
+        running++;
+        (async () => {
+          let title = '';
+          try { title = titleOf(await local(id)); } catch (_) { /* local service unavailable */ }
+          if (!title) {
+            localMisses.add(id);
+            if (online()) {
+              let result;
+              try { result = await remote(id); }
+              catch (e) { result = {retryable: e?.status === 0 || e?.status >= 500}; }
+              title = titleOf(result);
+              if (!title && result?.retryable) {
+                const attempts = retries.get(id) || 0;
+                if (!result.busy && !result.deferred) retries.set(id, attempts + 1);
+                if (result.busy || result.deferred || attempts < 3) {
+                  const step = result.busy ? (busyRetries.get(id) || 0) : attempts;
+                  if (result.busy) busyRetries.set(id, Math.min(step + 1, 3));
+                  cooldowns.add(id);
+                  void delay(10_000 * (2 ** step)).then(() => {
+                    cooldowns.delete(id);
+                    if (online() && wanted.has(id) && !pending.has(id) && !titles.has(id)) enqueue(id);
+                  });
+                }
+              } else {
+                terminal.add(id);
+              }
+            }
+          }
+          if (title) { titles.set(id, title); changed(); }
+        })().finally(() => { pending.delete(id); running--; pump(); });
+      }
+    }
+    return {
+      title: id => titles.get(id),
+      reconnect(resetBudget = false) {
+        if (resetBudget) retries.clear();
+        for (const id of wanted) {
+          if (!terminal.has(id) && !pending.has(id) && !cooldowns.has(id) && !titles.has(id)
+              && (retries.get(id) || 0) < 4) enqueue(id);
+        }
+      },
+      hydrate(tabs) {
+        wanted = new Set(tabs.filter(t => t.face === 'watch' && t.video_id && !String(t.title || '').trim()).map(t => t.video_id));
+        for (const id of wanted) {
+          if (titles.has(id) || pending.has(id) || (retries.get(id) || 0) >= 4
+              || terminal.has(id) || cooldowns.has(id) || (localMisses.has(id) && !online())) continue;
+          enqueue(id);
+        }
+      },
+    };
   }
 
   /** What the address bar shows for a tab. */
@@ -130,7 +197,7 @@
       case 'failed':
         return {state:'failed', label:'!', description:'Media download failed; no complete local copy', icon:'alert'};
       case 'missing':
-        return {state:'missing', label:'↓', description:'Video not downloaded; opening requires a media download', icon:'download'};
+        return {state:'missing', label:'↓', description:'Media not downloaded yet.', icon:'download'};
       default:
         return {state:'unknown', label:'?', description:'Media cache status unavailable', icon:'play'};
     }
@@ -883,9 +950,9 @@
     { group: 'Browsing', key: 'hibernate_after_secs', label: 'Hibernate after', unit: 'seconds', kind: 'int', min: 5, hint: 'Background time before a tab may sleep' },
     { group: 'Freshness', key: 'feed_refresh_minutes', label: 'Feed refresh', unit: 'minutes', kind: 'int', min: 5 },
     { group: 'Freshness', key: 'channel_list_ttl_hours', label: 'Channel video lists', unit: 'hours', kind: 'int', min: 1, max: 720, hint: 'Stale lists stay visible while refreshing. Cached pages remain available offline.' },
-    { group: 'Freshness', key: 'comments_ttl_hours', label: 'Comments kept', unit: 'hours', kind: 'int', min: 1 },
+    { group: 'Freshness', key: 'comments_ttl_hours', label: 'Comments freshness', unit: 'hours', kind: 'int', min: 1 },
     { group: 'Freshness', key: 'search_ttl_hours', label: 'Searches kept', unit: 'hours', kind: 'int', min: 1 },
-    { group: 'Freshness', key: 'metadata_ttl_days', label: 'Video info kept', unit: 'days', kind: 'int', min: 1 },
+    { group: 'Freshness', key: 'metadata_ttl_days', label: 'Video item and thumbnail cache', unit: 'days', kind: 'int', min: 1 },
     { group: 'Updates and diagnostics', key: 'ytdlp_request_context', label: 'Use browser-like YouTube request context (experimental)', kind: 'bool', hint: 'May improve YouTube compatibility by making yt-dlp requests resemble a browser.' },
     { group: 'Developer', key: 'developer_mode', label: 'Developer mode', kind: 'bool', hint: 'Shows detailed diagnostics, raw technical status and logs, and lets you export a support package. Muninn keeps its short, redacted activity log either way.' },
   ];
@@ -1109,7 +1176,7 @@
     playbackStallSample,
     observedAccountState, youtubeSessionLabel, settingsReadiness,
     fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
-    chooseView, tabTitle, addressText, channelUrl, extractVideoId, feedProvenance, feedCapturedAt, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
+    chooseView, tabTitle, tabTitleBackfill, addressText, channelUrl, extractVideoId, feedProvenance, feedCapturedAt, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
     SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, manualSeekReadiness, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,
     cacheBadge, itemView, commentView, viewsLine, entryView, promotableEntry, inLibrary, cleanupPoint, pickSnapshot,

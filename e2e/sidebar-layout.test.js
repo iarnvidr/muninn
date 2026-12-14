@@ -238,7 +238,7 @@ test('watch-tab badges update as download progresses without a new tab revision'
     const badge = page.locator('.tab[data-id="5"] .tab-media');
     await page.waitForFunction(() => document.querySelector('.tab[data-id="5"] .tab-media')?.textContent === '↓');
     const rev = await page.evaluate(() => window.Muninn.tabs.rev);
-    assert.equal(await badge.getAttribute('title'), 'Video not downloaded; opening requires a media download');
+    assert.equal(await badge.getAttribute('title'), 'Media not downloaded yet.');
     await page.evaluate(() => window.__mock.setMediaCache(5,{state:'downloading',progress_percent:42}));
     await page.evaluate(() => window.Muninn.refreshTabs());
     await page.waitForFunction(() => document.querySelector('.tab[data-id="5"] .tab-media')?.textContent === '42%');

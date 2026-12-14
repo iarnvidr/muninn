@@ -1712,17 +1712,22 @@
   function applyMetadataStatus(c, st, commentsRevision) {
     if (c !== cur || !st || (st.video_id != null && st.video_id !== c.videoId)) return;
     const prev = c.metadataStatus;
-    const { meta_state, meta_error, comments_count, comments_loading } = st;
+    const { meta_state, meta_error, comments_count, comments_revision, comments_loading } = st;
     // A pre-mutation Watch response can still update unrelated metadata, but
     // it must not replace the cursor flag returned by successful pagination.
     const has_more_comments = (commentsRevision === c.commentsRevision ? st.has_more_comments : null) ?? prev?.has_more_comments;
-    c.metadataStatus = { meta_state, meta_error, comments_count, comments_loading, has_more_comments };
+    c.metadataStatus = { meta_state, meta_error, comments_count, comments_revision, comments_loading, has_more_comments };
     if (!c.commentsBusy && has_more_comments != null) setHidden(W.commentsMore, !has_more_comments);
     renderMetaState(c);
     if (meta_state === 'ready' && (prev?.meta_state !== 'ready' || prev.comments_count !== comments_count
         || prev.comments_loading && !comments_loading)) fetchDetail(c);
+    else if (pendingCommentsDetail(c) && !c.detailRequest && Date.now() - c.detailAt >= DETAIL_RETRY_MS) fetchDetail(c);
   }
 
+  function pendingCommentsDetail(c) {
+    return c.metadataStatus?.comments_revision !== c.appliedCommentsRevision
+      || (c.commentsRevision || 0) !== (c.appliedCommentsMutation || 0);
+  }
   const DETAIL_RETRY_MS = 3000;
   const METADATA_POLL_LIMIT = 6;
   function needsMetadataPoll(c) {
@@ -1748,7 +1753,7 @@
       const current = () => c === cur && !c.localPreparing && (c.sourceGeneration || 0) === selection && c.pollTimer === timer;
       if (!current()) return;
       const active = c.detail?.entries?.some(L.isActiveEntry);
-      if ((active || !c.detail || c.resumeFromFallback) && Date.now() - c.detailAt >= DETAIL_RETRY_MS
+      if ((active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c)) && Date.now() - c.detailAt >= DETAIL_RETRY_MS
           && c.detailRequest?.selection !== selection) fetchDetail(c);
       const metadataOnly = c.windowOwnershipLost;
       if (!metadataOnly || needsMetadataPoll(c)) {
@@ -1861,13 +1866,19 @@
   }
 
   async function fetchDetail(c) {
-    const request = c.detailRequest = { selection: c.sourceGeneration || 0 };
+    const request = c.detailRequest = {
+      selection: c.sourceGeneration || 0,
+      commentsRevision: c.metadataStatus?.comments_revision,
+      commentsMutation: c.commentsRevision || 0,
+    };
     const current = () => c === cur && c.detailRequest === request && (c.sourceGeneration || 0) === request.selection;
     try {
       const d = await M.api('GET', '/api/video/' + c.videoId);
       if (!current()) return;
       if (!d) throw new Error('Empty video detail');
       c.detail = d;
+      c.appliedCommentsRevision = request.commentsRevision;
+      c.appliedCommentsMutation = request.commentsMutation;
       c.detailFailed = false;
       c.detailAt = Date.now();
       renderDetail(c);
@@ -2038,7 +2049,7 @@
   }
   function needsWatchPoll(c) {
     const active = !!c.detail?.entries?.some(L.isActiveEntry);
-    const needsDetail = active || !c.detail || c.resumeFromFallback;
+    const needsDetail = active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c);
     if (c.windowOwnershipLost) return needsDetail || needsMetadataPoll(c);
     const playback = c.status?.playback;
     return needsDetail || c.loadingEngine || c.windowMismatchSince != null || !!c.status && (!L.watchSettled({ ...c.metadataStatus, playback }) ||
@@ -2099,8 +2110,13 @@
       c.commentNodes = c.commentNodes || new Map();
       W.comments.replaceChildren(...(list.length ? list.map((cm) => {
         const key = cm.id || cm.author + ':' + cm.text;
-        if (!c.commentNodes.has(key)) c.commentNodes.set(key, commentNode(cm, c, true));
-        return c.commentNodes.get(key);
+        const signature = JSON.stringify(cm);
+        let cached = c.commentNodes.get(key);
+        if (cached?.signature !== signature) {
+          cached = {signature, node: commentNode(cm, c, true)};
+          c.commentNodes.set(key, cached);
+        }
+        return cached.node;
       })
         : [h('p', { class: 'muted comment-empty', text: c.metadataStatus?.meta_state === 'loading' ? 'Loading comments...' : 'No comments cached for this video.' })]));
     }

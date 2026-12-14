@@ -155,7 +155,13 @@
   M.api = api;
   M.url = (path) => L.withToken(path, M.token);
 
-  function setOffline(v) { if (M.offline !== v) { M.offline = v; renderStatus(); } }
+  function setOffline(v) {
+    if (M.offline !== v) {
+      M.offline = v;
+      renderStatus();
+      if (!v && M.settings?.offline_mode === false) tabTitles.reconnect();
+    }
+  }
 
   /* ------------------------------------------------------------------ confirm dialog */
 
@@ -227,7 +233,7 @@
   $('#status-action').addEventListener('click', async () => {
     if (status.action === 'settings') { M.page = 'settings'; M.render(); return; }
     if (status.action === 'reconnect') {
-      try { M.settings = await api('PUT', '/api/settings', {offline_mode:false}); render(); renderStatus(); }
+      try { M.settings = await api('PUT', '/api/settings', {offline_mode:false}); tabTitles.reconnect(true); render(); renderStatus(); }
       catch (e) { M.flash('error',errText(e)); }
       return;
     }
@@ -260,7 +266,7 @@
   function activeTab() { return M.tabs.list.find((t) => t.id === M.tabs.active) || null; }
   M.activeTab = activeTab;
 
-  let tabPollTimer = null, tabPolling = false, lastHandoffRev = 0, lastMediaFingerprint = '';
+  let tabPollTimer = null, tabPolling = false, lastHandoffRev = 0, lastMediaFingerprint = '', lastTitleFingerprint = '';
   async function pollTabs() {
     if (tabPolling) return;
     tabPolling = true;
@@ -268,6 +274,7 @@
     try {
       const s = await invoke('tabs_state');
       const mediaFingerprint = s ? L.tabMediaFingerprint(s.tabs) : '';
+      const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title, t.saved_title]));
       if (s && s.rev !== M.tabs.rev) {
         if ((s.handoff_rev || 0) > lastHandoffRev) {
           lastHandoffRev = s.handoff_rev;
@@ -278,14 +285,18 @@
         M.tabs.active = s.active == null ? null : s.active;
         M.tabs.warm = s.warm_tabs || M.tabs.warm;
         M.tabs.list = s.tabs || [];
+        lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
         render();
-      } else if (s && mediaFingerprint !== lastMediaFingerprint) {
+      } else if (s && (mediaFingerprint !== lastMediaFingerprint || titleFingerprint !== lastTitleFingerprint)) {
         // Download progress and eviction do NOT change the browser-tab revision.
         // Refresh just the tab badges, without resetting the active player.
+        lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
         M.tabs.list = s.tabs || [];
         renderTabs();
+      } else if (s) {
+        tabTitles.hydrate(M.tabs.list);
       }
     } catch (e) { /* the shell is starting or gone; keep trying */ }
     tabPolling = false;
@@ -396,6 +407,13 @@
   }
 
 
+  const tabTitles = L.tabTitleBackfill({
+    local: id => api('GET', '/api/video/' + encodeURIComponent(id)),
+    remote: id => api('POST', '/api/video/' + encodeURIComponent(id) + '/metadata'),
+    online: () => M.settings?.offline_mode === false && !M.offline,
+    changed: renderTabs,
+  });
+
   function renderTabs() {
     const strip = $('#tabstrip');
     const keep = new Set();
@@ -421,7 +439,7 @@
       let t = tabEls.get(tab.id);
       if (!t) { t = buildTab(tab.id); tabEls.set(tab.id, t); }
       const active = tab.id === M.tabs.active;
-      const title = L.tabTitle(tab);
+      const title = L.tabTitle(tab, tabTitles.title(tab.video_id));
       setText(t.title, title);
       const sleeping = tab.face === 'yt' && tab.state === 'sleeping';
       const cls = 'tab' + (active ? ' active' : '') + (sleeping ? ' sleeping' : '') + (tab.face === 'watch' ? ' watch' : '') + ((tab.state === 'loading' || tab.state === 'restoring') ? ' busy' : '');
@@ -463,6 +481,7 @@
       tabEls.get(M.tabs.active)?.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
     requestAnimationFrame(updateActiveJump);
+    tabTitles.hydrate(list);
   }
 
   // Show where the active tab is if a long scrolling list no longer contains it.

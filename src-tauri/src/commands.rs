@@ -2,7 +2,7 @@
 //! the chrome page (Muninn's own UI) gets the tab and window commands; YouTube
 //! pages get only `page_open_video` and `page_state` (src-tauri/capabilities).
 
-use crate::shell::{tab_id_of, Rect, Shell};
+use crate::shell::{tab_owner_of, Rect, Shell};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{State, Webview};
@@ -273,11 +273,13 @@ pub async fn page_open_video(
     video_id: String,
     background: Option<bool>,
 ) -> Result<(), String> {
-    let id = tab_id_of(webview.label()).ok_or("not a tab")?;
+    let (id, instance) = tab_owner_of(webview.label()).ok_or("not a tab")?;
     if !muninn_core::util::valid_video_id(&video_id) {
         return Err("invalid video id".into());
     }
-    shell.open_video(id, &video_id, background.unwrap_or(false));
+    if shell.owns_view(id, instance) {
+        shell.open_video(id, &video_id, background.unwrap_or(false));
+    }
     Ok(())
 }
 
@@ -288,41 +290,69 @@ pub async fn page_state(
     url: String,
     title: String,
     scroll_y: f64,
+    scroll_restore_pending: Option<bool>,
+    generation: Option<u64>,
+    sequence: u64,
     channels: Option<Vec<muninn_core::subscriptions::DiscoveredChannel>>,
     channel_status: Option<String>,
     signed_in: Option<bool>,
     account_key: Option<String>,
     account_changed_at: Option<i64>,
 ) -> Result<(), String> {
-    let id = tab_id_of(webview.label()).ok_or("not a tab")?;
-    shell.page_state(id, &url, &title, scroll_y);
-    let actual = webview.url().map_err(|e| e.to_string())?;
-    let youtube = actual.scheme() == "https"
-        && actual
-            .host_str()
-            .is_some_and(|host| host == "www.youtube.com" || host == "youtube.com");
-    let mut account_current = false;
-    if youtube {
-        if let (Some(signed_in), Some(changed_at)) = (signed_in, account_changed_at) {
-            account_current = shell
-                .core
-                .observe_youtube_account(signed_in, account_key.as_deref(), changed_at)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    if let Some(channels) = channels {
-        if youtube && account_current && actual.path() == "/feed/channels" {
-            shell
-                .core
-                .ingest_channel_candidates(
-                    &channels,
-                    channel_status.as_deref().unwrap_or("loading"),
-                    account_key.as_deref(),
+    let (id, instance) = tab_owner_of(webview.label()).ok_or("not a tab")?;
+    let Some(generation) = generation else {
+        return Ok(());
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let native = shell.inner().clone();
+    let app = native.app.clone();
+    app.run_on_main_thread(move || {
+        let result = (|| {
+            let actual = webview.url().map_err(|e| e.to_string())?;
+            if url.parse::<tauri::Url>().ok().as_ref() != Some(&actual)
+                || !native.page_state(
+                    id,
+                    instance,
+                    generation,
+                    sequence,
+                    &url,
+                    &title,
+                    scroll_y,
+                    scroll_restore_pending.unwrap_or(false),
                 )
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+            {
+                return Ok(());
+            }
+            let youtube = actual.scheme() == "https"
+                && actual
+                    .host_str()
+                    .is_some_and(|host| host == "www.youtube.com" || host == "youtube.com");
+            if youtube {
+                if let (Some(signed_in), Some(changed_at)) = (signed_in, account_changed_at) {
+                    let current = native
+                        .core
+                        .observe_youtube_account(signed_in, account_key.as_deref(), changed_at)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(channels) =
+                        channels.filter(|_| current && actual.path() == "/feed/channels")
+                    {
+                        native
+                            .core
+                            .ingest_channel_candidates(
+                                &channels,
+                                channel_status.as_deref().unwrap_or("loading"),
+                                account_key.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = send.send(result);
+    })
+    .map_err(|e| e.to_string())?;
+    receive.await.map_err(|e| e.to_string())?
 }
 
 // --- test automation (only answers when MUNINN_E2E_DIR is set) -------------------------------------

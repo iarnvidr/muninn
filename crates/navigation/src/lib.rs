@@ -186,6 +186,9 @@ impl Tab {
             None => Loc::Watch(video_id.to_string()),
         };
         self.push(loc);
+        if self.video_id.as_deref() != Some(video_id) {
+            self.title.clear();
+        }
         self.video_id = Some(video_id.to_string());
     }
 
@@ -193,6 +196,7 @@ impl Tab {
     pub fn go_yt(&mut self, url: &str) {
         self.push(Loc::Yt(url.to_string()));
         self.yt_url = url.to_string();
+        self.title.clear();
         self.video_id = None;
         self.playlist = playlist_context_of_url(url);
         self.native_depth += 1;
@@ -208,8 +212,13 @@ impl Tab {
             // The page moved while Muninn's player is showing (e.g. a background load): remember it only.
             return false;
         }
-        if self.loc() == &Loc::Yt(url.to_string()) {
-            return false;
+        if let Loc::Yt(old) = self.loc() {
+            if old == url {
+                return false;
+            }
+            if normalize_page_url(old) != normalize_page_url(url) {
+                self.title.clear();
+            }
         }
         if self.idx > 0 && self.hist[self.idx - 1] == Loc::Yt(url.to_string()) {
             self.idx -= 1;
@@ -235,6 +244,7 @@ impl Tab {
             return None;
         }
         let from_yt = self.face() == Face::Yt;
+        self.clear_native_state_on_move(self.idx - 1);
         self.idx -= 1;
         Some(self.apply_move(from_yt, true))
     }
@@ -244,31 +254,50 @@ impl Tab {
             return None;
         }
         let from_yt = self.face() == Face::Yt;
+        self.clear_native_state_on_move(self.idx + 1);
         self.idx += 1;
         Some(self.apply_move(from_yt, false))
+    }
+
+    fn clear_native_state_on_move(&mut self, to: usize) {
+        if let (Loc::Yt(old), Loc::Yt(new)) = (self.loc(), &self.hist[to]) {
+            if normalize_page_url(old) != normalize_page_url(new) {
+                self.title.clear();
+                self.scroll_y = 0.0;
+            }
+        }
     }
 
     fn apply_move(&mut self, from_yt: bool, back: bool) -> Move {
         match self.loc().clone() {
             Loc::Watch(v) => {
+                if self.video_id.as_deref() != Some(v.as_str()) {
+                    self.title.clear();
+                }
                 self.playlist = None;
                 self.video_id = Some(v.clone());
                 Move::ShowWatch(v)
             }
             Loc::WatchInPlaylist { video_id, playlist } => {
+                if self.video_id.as_deref() != Some(video_id.as_str()) {
+                    self.title.clear();
+                }
                 self.playlist = Some(playlist);
                 self.video_id = Some(video_id.clone());
                 Move::ShowWatch(video_id)
             }
             Loc::Yt(u) => {
+                if self.video_id.is_some() {
+                    self.title.clear();
+                }
                 self.video_id = None;
                 if from_yt {
                     // yt -> yt: the page's own history if this view has one, else a full load.
-                    if back && self.native_depth > 0 {
+                    if self.live && back && self.native_depth > 0 {
                         self.native_depth -= 1;
                         self.native_fwd += 1;
                         Move::HistoryBack
-                    } else if !back && self.native_fwd > 0 {
+                    } else if self.live && !back && self.native_fwd > 0 {
                         self.native_fwd -= 1;
                         self.native_depth += 1;
                         Move::HistoryForward
@@ -390,23 +419,6 @@ pub fn video_id_of_url(url: &str) -> Option<String> {
     muninn_domain::util::valid_video_id(&id).then_some(id)
 }
 
-/// Query parameters that only track where a link came from; they never change the page.
-fn is_tracking_param(k: &str) -> bool {
-    let k = k.to_ascii_lowercase();
-    k.starts_with("utm_")
-        || matches!(
-            k.as_str(),
-            "si" | "feature"
-                | "pp"
-                | "fbclid"
-                | "gclid"
-                | "dclid"
-                | "msclkid"
-                | "gbraid"
-                | "wbraid"
-        )
-}
-
 fn encode_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -444,9 +456,9 @@ pub fn normalize_page_url(url: &str) -> String {
     }
     let mut params: Vec<(String, String)> = muninn_capture::extract::parse_query(&u.query)
         .into_iter()
-        .filter(|(k, _)| !is_tracking_param(k))
+        .filter(|(k, _)| !muninn_domain::util::is_tracking_param(k))
         .collect();
-    params.sort();
+    params.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut out = format!("{scheme}://{host}");
     if let Some(p) = u.port {
         out.push_str(&format!(":{p}"));
@@ -581,13 +593,25 @@ pub fn reconcile(tabs: Vec<Tab>, active: Option<u64>, playing: &[u64]) -> Reconc
         losers.sort_by_key(|t| (std::cmp::Reverse(t.last_active_ms), t.id));
         let mut changed = false;
         if w.scroll_y <= 0.0 && w.face() == Face::Yt {
-            if let Some(l) = losers.iter().find(|l| l.scroll_y > 0.0) {
+            let page = normalize_page_url(&w.yt_url);
+            if let Some(l) = losers.iter().find(|l| {
+                l.face() == Face::Yt && l.scroll_y > 0.0 && normalize_page_url(&l.yt_url) == page
+            }) {
                 w.scroll_y = l.scroll_y;
                 changed = true;
             }
         }
         if w.title.is_empty() {
-            if let Some(l) = losers.iter().find(|l| !l.title.is_empty()) {
+            if let Some(l) = losers.iter().find(|l| {
+                !l.title.is_empty()
+                    && match (w.face(), l.face()) {
+                        (Face::Watch, Face::Watch) => w.video_id == l.video_id,
+                        (Face::Yt, Face::Yt) => {
+                            normalize_page_url(&w.yt_url) == normalize_page_url(&l.yt_url)
+                        }
+                        _ => false,
+                    }
+            }) {
                 w.title = l.title.clone();
                 changed = true;
             }
@@ -630,7 +654,9 @@ pub fn tab_from_row(id: u64, r: &TabRow) -> Tab {
         }),
     };
     let mut tab = Tab::new(id, loc, r.updated_at);
-    tab.title = r.title.clone().unwrap_or_default();
+    if tab.face() != Face::Watch || r.video_id.is_none() || tab.video_id == r.video_id {
+        tab.title = r.title.clone().unwrap_or_default();
+    }
     tab.scroll_y = r.scroll_y.unwrap_or(0.0);
     tab
 }
@@ -863,6 +889,33 @@ mod tests {
     }
 
     #[test]
+    fn saved_watch_title_is_cleared_on_video_change() {
+        let row = TabRow {
+            tab_id: "8".into(),
+            title: Some("Saved title".into()),
+            video_id: Some("aaaaaaaaaaa".into()),
+            state: "hidden".into(),
+            url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            scroll_y: None,
+            position_seconds: None,
+            duration_seconds: None,
+            watch_height: None,
+            updated_at: 1,
+        };
+        let mut legacy = row.clone();
+        legacy.video_id = None;
+        assert_eq!(tab_from_row(8, &legacy).title, "Saved title");
+        legacy.video_id = Some("bbbbbbbbbbb".into());
+        assert!(tab_from_row(8, &legacy).title.is_empty());
+        let (restored, _) = restore_from_rows(&[row], None);
+        let mut tab = restored.tabs.into_iter().next().unwrap();
+        assert_eq!(tab.video_id.as_deref(), Some("aaaaaaaaaaa"));
+        assert_eq!(tab.title, "Saved title");
+        tab.open_video("bbbbbbbbbbb");
+        assert!(tab.title.is_empty());
+    }
+
+    #[test]
     fn playlist_context_survives_navigation_dedup_and_restore() {
         let url = "https://www.youtube.com/watch?v=aaaaaaaaaaa&list=PLxyz&index=3";
         let mut t = Tab::new(1, Loc::Yt(url.into()), 0);
@@ -948,13 +1001,18 @@ mod tests {
         assert!(t.yt_reported(B));
         assert!(!t.yt_reported(B), "same url twice is not a move");
         assert_eq!((t.idx, t.native_depth), (1, 1));
+        t.live = true;
         assert_eq!(t.back(), Some(Move::HistoryBack));
         assert_eq!(t.native_depth, 0);
         assert_eq!(t.forward(), Some(Move::HistoryForward));
         // A fresh view (after hibernation) has no history of its own: go back by loading.
-        t.native_depth = 0;
-        t.native_fwd = 0;
+        t.live = false;
+        t.scroll_y = 200.0;
         assert_eq!(t.back(), Some(Move::Navigate(A.into())));
+        assert_eq!(t.scroll_y, 0.0);
+        assert_eq!(t.yt_url, A);
+        assert_eq!(t.forward(), Some(Move::Navigate(B.into())));
+        assert_eq!(t.yt_url, B);
         // The page itself reports it went back/forward (user pressed a YouTube control).
         let mut t2 = Tab::new(2, Loc::Yt(A.into()), 0);
         t2.yt_reported(B);
@@ -1288,6 +1346,24 @@ mod tests {
             (r.tabs.len(), r.removed.len(), r.merged.len(), r.active),
             (2, 0, 0, Some(2))
         );
+    }
+
+    #[test]
+    fn playlist_dedup_never_borrows_scroll_from_a_watch_tab() {
+        let mut browse = Tab::new(
+            1,
+            Loc::Yt("https://www.youtube.com/playlist?list=PLxyz".into()),
+            0,
+        );
+        let mut watch = browse.clone();
+        watch.id = 2;
+        watch.open_video("aaaaaaaaaaa");
+        watch.scroll_y = 500.0;
+        assert_eq!(browse.dest_key(), watch.dest_key());
+        browse.scroll_y = 0.0;
+        let result = reconcile(vec![browse, watch], Some(1), &[]);
+        assert_eq!(result.removed, vec![2]);
+        assert_eq!(result.tabs[0].scroll_y, 0.0);
     }
 
     #[test]

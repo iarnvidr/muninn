@@ -6,7 +6,7 @@
 //! real window (open tabs, navigate, hibernate, read page values) while a script
 //! takes screenshots.
 
-use crate::shell::{label, Shell};
+use crate::shell::Shell;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -101,13 +101,11 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             let search = cmd["op"] == "search_menu";
             let address = cmd["op"] == "address_menu";
             let tab = cmd["tab_id"].as_u64().unwrap_or(0);
-            let app = shell.app.clone();
+            let native = shell.clone();
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let _ = shell.app.run_on_main_thread(move || {
                 let result = (|| -> Result<Value, &'static str> {
-                    let view = app
-                        .get_webview(&label(tab))
-                        .ok_or("native focus view missing")?;
+                    let view = native.native_view(tab).ok_or("native focus view missing")?;
                     view.set_focus().map_err(|_| "native focus failed")?;
                     // Inspect the actual Cocoa accelerator and invoke the real
                     // menu action with the YouTube webview holding focus.
@@ -171,7 +169,7 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             let tab = shell.new_tab(Some("https://www.youtube.com/"));
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let webview = loop {
-                if let Some(view) = shell.app.get_webview(&label(tab)) {
+                if let Some(view) = shell.native_view(tab) {
                     break Some(view);
                 }
                 if std::time::Instant::now() > deadline {
@@ -286,23 +284,11 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
         }
         "eval" => {
             let target = cmd["target"].as_str().unwrap_or("chrome");
-            let wlabel = match target {
-                "chrome" => crate::shell::CHROME.to_string(),
-                "active" => match shell.tabs_state()["active"].as_u64() {
-                    Some(a) => label(a),
-                    None => return respond(d, id, &json!({"ok": false, "error": "no active tab"})),
-                },
-                t => label(
-                    t.strip_prefix("tab:")
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or(0),
-                ),
-            };
-            let Some(wv) = shell.app.get_webview(&wlabel) else {
+            let Some(wv) = automation_view(shell, target) else {
                 return respond(
                     d,
                     id,
-                    &json!({"ok": false, "error": format!("no web view {wlabel}")}),
+                    &json!({"ok": false, "error": format!("no web view {target}")}),
                 );
             };
             let js = cmd["js"].as_str().unwrap_or("null");
@@ -318,23 +304,11 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
         // pages without IPC access (Google sign-in).
         "evalsync" => {
             let target = cmd["target"].as_str().unwrap_or("active");
-            let wlabel = match target {
-                "chrome" => crate::shell::CHROME.to_string(),
-                "active" => match shell.tabs_state()["active"].as_u64() {
-                    Some(a) => label(a),
-                    None => return respond(d, id, &json!({"ok": false, "error": "no active tab"})),
-                },
-                t => label(
-                    t.strip_prefix("tab:")
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or(0),
-                ),
-            };
-            let Some(wv) = shell.app.get_webview(&wlabel) else {
+            let Some(wv) = automation_view(shell, target) else {
                 return respond(
                     d,
                     id,
-                    &json!({"ok": false, "error": format!("no web view {wlabel}")}),
+                    &json!({"ok": false, "error": format!("no web view {target}")}),
                 );
             };
             let js = cmd["js"].as_str().unwrap_or("null");
@@ -352,6 +326,17 @@ fn run(shell: &Arc<Shell>, d: &std::path::Path, id: &str, cmd: &Value) {
             id,
             &json!({"ok": false, "error": format!("unknown op {other}")}),
         ),
+    }
+}
+
+    }
+}
+
+fn automation_view(shell: &Shell, target: &str) -> Option<tauri::Webview> {
+    match target {
+        "chrome" => shell.app.get_webview(crate::shell::CHROME),
+        "active" => shell.native_view(shell.tabs_state()["active"].as_u64()?),
+        target => shell.native_view(target.strip_prefix("tab:")?.parse().ok()?),
     }
 }
 

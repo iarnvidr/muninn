@@ -39,23 +39,29 @@ test('everything else is left alone', () => {
 });
 
 // A page just detailed enough for install(): records listeners and IPC calls.
-function fakePage(config) {
+function fakePage(config, url = 'https://www.youtube.com/', title = 'YouTube') {
   const calls = [];
+  const timers = [];
   const docListeners = {};
   const winListeners = {};
   const sandbox = {
     __TAURI_INTERNALS__: { invoke: (cmd, args) => { calls.push([cmd, args]); return Promise.resolve(); } },
-    location: { href: 'https://www.youtube.com/' },
+    location: { href: url },
     scrollY: 0,
     setInterval: () => 0,
-    setTimeout: () => 0,
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
     MutationObserver: class { observe() {} },
     URL,
     Date,
     Math,
   };
+  sandbox.History = class {
+    pushState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; }
+    replaceState(_state, _unused, href) { sandbox.location.href = new URL(href, sandbox.location.href).href; }
+  };
+  sandbox.history = new sandbox.History();
   sandbox.document = {
-    title: 'YouTube',
+    title,
     documentElement: {},
     getElementsByTagName: () => [],
     addEventListener: (n, f) => { (docListeners[n] = docListeners[n] || []).push(f); },
@@ -64,7 +70,7 @@ function fakePage(config) {
   sandbox.globalThis = sandbox;
   if(config){sandbox.ytcfg={get:key=>config[key]};sandbox.crypto=require('node:crypto').webcrypto;sandbox.TextEncoder=TextEncoder;}
   vm.runInNewContext(SOURCE, sandbox);
-  return { calls, docListeners, winListeners, sandbox };
+  return { calls, docListeners, winListeners, sandbox, timers };
 }
 
 function clickOn(page, href, extra = {}) {
@@ -116,11 +122,125 @@ test('page state reports the url, title and scroll position; bursts are throttle
   page.winListeners['yt-navigate-finish'].forEach((f) => f());
   const states = () => page.calls.filter((c) => c[0] === 'page_state');
   assert.strictEqual(states().length, 2);
-  assert.strictEqual(JSON.stringify(states()[1][1]), JSON.stringify({ url: 'https://www.youtube.com/', title: 'YouTube', scroll_y: 1234 }));
+  assert.equal(states()[0][1].title, 'YouTube');
+  assert.strictEqual(JSON.stringify(states()[1][1]), JSON.stringify({ url: 'https://www.youtube.com/', title: '', scroll_y: 1234, generation: null, scroll_restore_pending: false, sequence: 2 }));
   // Scrolling fires constantly: only the first event in a window reports.
   page.sandbox.scrollY = 5000;
   for (let i = 0; i < 20; i++) page.winListeners.scroll.forEach((f) => f());
   assert.strictEqual(states().length, 3);
+});
+
+test('SPA reports URL and scroll without adopting a late DOM title', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1];
+  emit('load');
+  assert.equal(state().title, 'YouTube');
+  for (const url of ['/feed/history', '/feed/subscriptions']) {
+    const detail = { url, endpoint: {} };
+    emit('yt-navigate-start', detail);
+    page.sandbox.location.href = 'https://www.youtube.com' + url;
+    emit('yt-navigate-finish', detail);
+  }
+  page.sandbox.document.title = 'Late History title';
+  page.sandbox.scrollY = 87;
+  emit('yt-navigate-finish', { url: '/feed/subscriptions' });
+  assert.equal(state().title, '');
+  assert.equal(state().url, 'https://www.youtube.com/feed/subscriptions');
+  assert.equal(state().scroll_y, 87);
+});
+
+test('returning to the initial URL in the SPA cannot restore DOM title trust', () => {
+  const page = fakePage();
+  const emit = (event, detail) => page.winListeners[event].forEach(f => f({ detail }));
+  emit('load');
+  emit('yt-navigate-start', {});
+  emit('yt-navigate-finish', { url: '/' });
+  page.sandbox.document.title = 'Unrelated title';
+  emit('load');
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
+test('a same-URL finish before load disarms title sampling without a visible start', () => {
+  const page = fakePage();
+  page.winListeners['yt-navigate-finish'].forEach(f => f({ detail: { url: '/' } }));
+  page.sandbox.document.title = 'Late SPA title';
+  page.winListeners.load.forEach(f => f());
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+});
+
+test('a fresh document resynchronizes its title after uncorrelated SPA events', () => {
+  const page = fakePage();
+  const url = 'https://www.youtube.com/feed/subscriptions';
+  page.winListeners['yt-navigate-start'].forEach(f => f({ detail: { endpoint: {} } }));
+  page.sandbox.location.href = url;
+  page.winListeners['yt-navigate-finish'].forEach(f => f({ detail: { url } }));
+  assert.equal(page.calls.filter(c => c[0] === 'page_state').at(-1)[1].title, '');
+  const reloaded = fakePage(undefined, url, 'Subscriptions - YouTube');
+  reloaded.winListeners.load.forEach(f => f());
+  const state = reloaded.calls.filter(c => c[0] === 'page_state').at(-1)[1];
+  assert.equal(state.url, url);
+  assert.equal(state.title, 'Subscriptions - YouTube');
+});
+
+test('a document report carries the native generation after assignment', () => {
+  const page = fakePage();
+  page.winListeners.load.forEach(f => f());
+  const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)[1];
+  assert.equal(state().generation, null);
+  page.sandbox.__muninnReportDocument(42, undefined, undefined, page.sandbox.__muninnDocumentNonce());
+  assert.equal(state().generation, 42);
+  assert.equal(state().sequence, 2);
+  assert.equal(state().title, page.sandbox.document.title);
+});
+
+test('a new document protects saved scroll until the matching restore succeeds', () => {
+  const page = fakePage();
+  const { sandbox, timers } = page;
+  const url = sandbox.location.href;
+  const state = () => page.calls.filter(c => c[0] === 'page_state').at(-1)?.[1];
+  sandbox.scrollTo = (_x, y) => { sandbox.scrollY = y; };
+  sandbox.__muninnReportDocument(41, url, 100, 'different-document');
+  assert.equal(state(), undefined);
+  sandbox.__muninnReportDocument(42, url, 300, sandbox.__muninnDocumentNonce());
+  assert.equal(state().scroll_y, 0);
+  assert.equal(state().scroll_restore_pending, true);
+  timers.find(t => t.delay === 0).callback();
+  assert.equal(state().generation, 42);
+  assert.equal(state().scroll_y, 300);
+  assert.equal(state().scroll_restore_pending, false);
+});
+
+test('a same-document URL change still accepts report generation but not scroll', () => {
+  const page = fakePage();
+  const { sandbox, timers } = page;
+  const oldUrl = sandbox.location.href;
+  const scrolls = [];
+  sandbox.scrollTo = (...args) => scrolls.push(args);
+  sandbox.History.prototype.pushState.call(sandbox.history, {}, '', '/feed/subscriptions');
+  sandbox.__muninnReportDocument(42, oldUrl, 300, sandbox.__muninnDocumentNonce());
+  const state = page.calls.filter(c => c[0] === 'page_state').at(-1)?.[1];
+  assert.equal(state.generation, 42);
+  assert.equal(state.url, sandbox.location.href);
+  assert.equal(state.scroll_restore_pending, false);
+  timers.forEach(t => t.callback());
+  assert.deepEqual(scrolls, []);
+});
+
+test('a history round trip cancels pending scroll even at the same final URL', () => {
+  const { sandbox, timers } = fakePage();
+  const { history, location } = sandbox;
+  const url = location.href;
+  const scrolls = [];
+  sandbox.scrollTo = (x, y) => { scrolls.push([x, y]); sandbox.scrollY = y; };
+  sandbox.__muninnReportDocument(42, url, 100, sandbox.__muninnDocumentNonce());
+  history.replaceState({}, '', url);
+  timers.find(t => t.delay === 0).callback();
+  sandbox.__muninnReportDocument(43, url, 200, sandbox.__muninnDocumentNonce());
+  sandbox.History.prototype.pushState.call(history, {}, '', '/feed/subscriptions');
+  sandbox.History.prototype.replaceState.call(history, {}, '', url);
+  timers.forEach(t => t.callback());
+  assert.deepEqual(scrolls, [[0, 100]]);
 });
 
 test('the script never throws into the page when IPC is missing', () => {

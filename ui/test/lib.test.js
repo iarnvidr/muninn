@@ -278,7 +278,7 @@ test('address text and tab titles', () => {
   assert.equal(L.addressText({ face: 'yt', url: 'https://www.youtube.com/' }), 'https://www.youtube.com/');
   assert.equal(L.tabTitle({ title: '  Home  ' }), 'Home');
   assert.equal(L.tabTitle({ face: 'yt', url: 'https://www.youtube.com/feed' }), 'youtube.com');
-  assert.equal(L.tabTitle({ face: 'watch' }), 'Video');
+  assert.equal(L.tabTitle({ face: 'watch' }), 'Title not loaded yet');
   assert.equal(L.tabTitle({}), 'New tab');
   assert.equal(L.channelUrl('UC123'), 'https://www.youtube.com/channel/UC123');
 });

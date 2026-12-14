@@ -165,9 +165,46 @@
 
     // YouTube's own navigation (autoplay, programmatic): cannot be cancelled, so go
     // back to where we were and open the video in Muninn instead.
+    // DOM titles are document-owned, not visit-owned. YouTube SPA finish
+    // events do not carry the title, and delayed writes can come from an
+    // earlier visit. A real document load is the title resynchronization.
+    var documentUrl = w.location.href, documentTitle = '';
+    var documentTitleValid = true, lastStartEvent = null;
+    function invalidateDocumentTitle() {
+      documentTitleValid = false;
+      documentTitle = '';
+    }
+    // History calls can make a round trip without any YouTube navigation event.
+    if (w.History) {
+      const historyPrototype = w.History.prototype;
+      for (const name of ['pushState', 'replaceState']) {
+        const original = historyPrototype[name];
+        historyPrototype[name] = function (...args) {
+          const before = w.location.href;
+          const result = original.apply(this, args);
+          if (name === 'pushState' || w.location.href !== before) invalidateDocumentTitle();
+          return result;
+        };
+      }
+    }
+    function reportDocumentLoad() {
+      if (documentTitleValid && w.location.href === documentUrl) {
+        documentTitle = w.document.title || '';
+      }
+      report(true);
+    }
+    function navigationUrl(e) {
+      var detail = e && e.detail;
+      var raw = detail && (detail.url || (detail.endpoint && detail.endpoint.commandMetadata && detail.endpoint.commandMetadata.webCommandMetadata && detail.endpoint.commandMetadata.webCommandMetadata.url));
+      try { return raw ? new URL(raw, w.location.href).href : null; }
+      catch (_) { return null; }
+    }
     function onNavigateStart(e) {
-      var url = e && e.detail && (e.detail.url || (e.detail.endpoint && e.detail.endpoint.commandMetadata && e.detail.endpoint.commandMetadata.webCommandMetadata && e.detail.endpoint.commandMetadata.webCommandMetadata.url));
+      if (e && e === lastStartEvent) return;
+      lastStartEvent = e;
+      var url = navigationUrl(e);
       var id = url ? videoIdFromHref(url, w.location.href) : null;
+      invalidateDocumentTitle();
       if (id) {
         openVideo(id, false);
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
@@ -190,12 +227,38 @@
     w.addEventListener('play', quiet, true);
 
     var last = '', lastReportAt=0, channelScan = null, authSignature=null, authSeed=null, authSignedIn=null, authKey=null, authPending=null, authChangedAt=0, authContextChanged=false, documentStartedAt=Date.now();
+    var documentGeneration = null, reportSequence = 0, pendingRestore = null;
+    var documentNonce = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    w.__muninnDocumentNonce = function () { return documentNonce; };
+    w.__muninnReportDocument = function (generation, url, y, nonce) {
+      if (nonce !== documentNonce) return;
+      documentGeneration = generation;
+      pendingRestore = null;
+      if (y > 0 && documentTitleValid && documentUrl === url && w.location.href === url) {
+        var restore = pendingRestore = { generation, url, y };
+        // Never send an initial zero before the saved scroll has had a chance
+        // to apply. Run the retries in this document, not via a later native eval.
+        for (const delay of [0, 700, 2200, 5200]) setTimeout(function () {
+          if (pendingRestore !== restore) return;
+          if (!documentTitleValid || documentGeneration !== generation || w.location.href !== url) {
+            pendingRestore = null;
+          } else {
+            w.scrollTo(0, y);
+            if (Math.abs((w.scrollY || 0) - y) < 2 || delay === 5200) pendingRestore = null;
+          }
+          report(true);
+        }, delay);
+      }
+      report(true);
+    };
     function report(force) {
       var url = w.location.href;
-      var title = w.document.title || '';
+      if (url !== documentUrl) invalidateDocumentTitle();
+      if (!documentTitleValid) pendingRestore = null;
+      var title = documentTitle;
       var scroll = Math.round(w.scrollY || 0);
       var key = url + '|' + title + '|' + Math.round(scroll / 40);
-      var args = { url: url, title: title, scroll_y: scroll };
+      var args = { url: url, title: title, scroll_y: scroll, generation: documentGeneration, scroll_restore_pending: pendingRestore !== null };
       var signedIn=w.ytcfg&&typeof w.ytcfg.get==='function'?w.ytcfg.get('LOGGED_IN'):null;
       if(typeof signedIn==='boolean'){
         var seed=accountSeed(w),signature=String(signedIn)+'|'+(seed||'');
@@ -237,6 +300,7 @@
       if (!force && key === last && Date.now()-lastReportAt<30000) return;
       lastReportAt=Date.now();
       last = key;
+      args.sequence = ++reportSequence;
       send('page_state', args);
     }
     var soon = throttle(function () {
@@ -244,18 +308,22 @@
     }, 1200);
     w.addEventListener('scroll', soon, { passive: true });
     w.addEventListener('yt-navigate-finish', function () {
+      invalidateDocumentTitle();
       report(true);
     }, true);
-    w.addEventListener('popstate', soon);
-    w.addEventListener('load', function () {
-      report(true);
+    w.addEventListener('popstate', function () {
+      invalidateDocumentTitle();
+      soon();
     });
-    w.document.addEventListener('DOMContentLoaded', function () {
-      report(true);
+    w.addEventListener('hashchange', function () {
+      invalidateDocumentTitle();
+      soon();
     });
+    w.addEventListener('load', reportDocumentLoad);
+    w.document.addEventListener('DOMContentLoaded', reportDocumentLoad);
     w.document.addEventListener('visibilitychange', soon);
     setInterval(soon, 4000);
-    // Title changes after SPA navigation.
+    // Page mutations can change account or channel state.
     try {
       new w.MutationObserver(soon).observe(w.document.documentElement, { childList: true, subtree: false });
     } catch (e) {

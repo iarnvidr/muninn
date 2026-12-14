@@ -21,7 +21,7 @@
     const originalMediaUrl = L.mediaUrl;
     const originalApi = M.api;
     const originalTabLayout=M.settings.tab_layout||'horizontal';
-    const calls = [], routing = [];
+    const calls = [], routing = [], seekLogs = [];
     const originalInvoke = M.invoke;
     const queueIds = [videoId, 'Sm0keVid002', 'Sm0keVid003'];
     if (queueIds.some(id => !/^[A-Za-z0-9_-]{11}$/.test(id))) throw new Error('fixture queue IDs must each be 11 characters');
@@ -47,6 +47,12 @@
         const activeIndex = matchedIndex >= 0 ? matchedIndex : queueIds.indexOf(activeId);
         calls.push({method, path, requestedVideo, activeIndex});
         return { list_id: options.playlistId, items, active_index: activeIndex, truncated: false };
+      }
+      // Keep the production player's own seek log lines (queued/applied/ignored with reasons) so a failed
+      // native seek reports why the player did not assign the position, not only the media element's state.
+      if (path === '/api/logs' && method === 'POST' && body && /^ui\.playback\.seek/.test(String(body.event))) {
+        try { seekLogs.push(JSON.parse(body.message)); } catch (_) { seekLogs.push({unparsed: String(body.message).slice(0, 200)}); }
+        if (seekLogs.length > 12) seekLogs.shift();
       }
       return originalApi(method, path, body, extra);
     };
@@ -75,6 +81,7 @@
         seekableRanges:media?.seekable?.length,
         activeTab:M.tabs.active?.id||M.tabs.active, page:M.page,
         openDialogs:[...document.querySelectorAll('dialog[open]')].map(dialog=>dialog.id),
+        seekLog:seekLogs.map(e => ({outcome:e.seek_outcome, reason:e.reason, target:e.seek_target, mediaTarget:e.seek_media_target, kind:e.kind, readyState:e.readyState, paused:e.paused})),
       }));
     };
     try {

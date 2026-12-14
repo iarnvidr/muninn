@@ -1139,6 +1139,54 @@ fn comment_from_entity(p: &Value) -> Option<Comment> {
     })
 }
 
+/// Resolve only top-level roots selected by the caller, with no fallback to
+/// unreferenced entities. Reject the page if even one root cannot be resolved.
+pub fn extract_comment_roots(
+    roots: &[&Value],
+    headers: &[&Value],
+    framework: &Value,
+) -> Option<ExtractedComments> {
+    let mut entities = HashMap::new();
+    if let Some(mutations) =
+        g(framework, &["entityBatchUpdate", "mutations"]).and_then(Value::as_array)
+    {
+        for mutation in mutations {
+            let Some(payload) = g(mutation, &["payload", "commentEntityPayload"]) else {
+                continue;
+            };
+            if let Some(key) = g_str(mutation, &["entityKey"]).or_else(|| g_str(payload, &["key"]))
+            {
+                entities.entry(key).or_insert(payload);
+            }
+        }
+    }
+    let mut comments = Vec::new();
+    let mut seen = HashSet::new();
+    for item in roots {
+        let thread = item.get("commentThreadRenderer").unwrap_or(item);
+        let comment = if let Some(renderer) = g(thread, &["comment", "commentRenderer"]) {
+            comment_from_renderer(renderer, false)?
+        } else {
+            let vm = thread.get("commentViewModel")?;
+            let key = g_str(vm.get("commentViewModel").unwrap_or(vm), &["commentKey"])?;
+            comment_from_entity(entities.get(key)?)?
+        };
+        if comment.is_reply == Some(true) {
+            return None;
+        }
+        if seen.insert(comment_key(&comment)) {
+            comments.push(comment);
+        }
+    }
+    let total = headers.iter().find_map(|header| {
+        parse_count_str(&text_or(
+            header.get("countText"),
+            header.get("commentsCount"),
+        ))
+    });
+    Some(ExtractedComments { comments, total })
+}
+
 /// Handles `commentThreadRenderer` -> `comment.commentRenderer`, stand-alone
 /// `commentRenderer` (replies) and the newer entity-batch payloads
 /// (`commentViewModel` order + `commentEntityPayload` mutations).
@@ -1308,44 +1356,7 @@ pub fn parse_url(input: &str) -> Option<Url> {
     })
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).map(|d| d as u8)
-}
-
-/// Percent-decode (lossy UTF-8); malformed `%` sequences stay literal.
-pub fn percent_decode(s: &str, plus_as_space: bool) -> String {
-    let b = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' if i + 2 < b.len()
-                && hex_val(b[i + 1]).is_some()
-                && hex_val(b[i + 2]).is_some() =>
-            {
-                out.push(hex_val(b[i + 1]).unwrap_or(0) * 16 + hex_val(b[i + 2]).unwrap_or(0));
-                i += 3;
-                continue;
-            }
-            b'+' if plus_as_space => out.push(b' '),
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// `application/x-www-form-urlencoded` query parsing (like `URLSearchParams`):
-/// `+` is a space, empty segments are skipped, a key without `=` has value `""`.
-pub fn parse_query(q: &str) -> Vec<(String, String)> {
-    q.split('&')
-        .filter(|seg| !seg.is_empty())
-        .map(|seg| {
-            let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
-            (percent_decode(k, true), percent_decode(v, true))
-        })
-        .collect()
-}
+pub use muninn_domain::util::{parse_query, percent_decode};
 
 // ---- request / page classification -------------------------------------------------------
 
@@ -1455,6 +1466,8 @@ pub struct Classified {
     pub query: Option<String>,
     pub video_id: Option<String>,
     pub continuation: bool,
+    pub continuation_token: Option<String>,
+    pub continuation_known: bool,
 }
 
 /// Find `/youtubei/v1/<name>` followed by `?`, `/`, `#` or the end.
@@ -1491,6 +1504,8 @@ pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Clas
         query: None,
         video_id: None,
         continuation: false,
+        continuation_token: None,
+        continuation_known: false,
     };
     let Some(ep) = youtubei_endpoint(url) else {
         return out;
@@ -1505,10 +1520,16 @@ pub fn classify_request(url: &str, body: &Value, page_url: Option<&str>) -> Clas
         .and_then(Value::as_str)
         .map(str::to_string);
     out.video_id = valid_id(body.get("videoId")).map(str::to_string);
-    out.continuation = body
+    out.continuation_known = body.is_object()
+        && body
+            .get("continuation")
+            .is_none_or(|value| value.as_str().is_some_and(|token| !token.is_empty()));
+    out.continuation_token = body
         .get("continuation")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    out.continuation = out.continuation_token.is_some();
     let page = page_url.map(page_context).unwrap_or(PageContext {
         kind: Kind::Other,
         query: None,
@@ -1601,6 +1622,31 @@ fn continuation_token(v: &Value) -> Option<String> {
         14,
     );
     tok
+}
+
+/// A scoped page cursor must contain exactly one distinct, nonempty token.
+pub fn unambiguous_continuation_token(renderer: &Value) -> Option<String> {
+    let mut tokens = HashSet::new();
+    walk(renderer, |node| {
+        for path in [
+            ["continuationCommand", "token"],
+            ["nextContinuationData", "continuation"],
+        ] {
+            if let Some(token) = g_str(node, &path).filter(|token| !token.is_empty()) {
+                tokens.insert(token.to_owned());
+            }
+        }
+        if tokens.len() > 1 {
+            Visit::Stop
+        } else {
+            Visit::Continue
+        }
+    });
+    if tokens.len() == 1 {
+        tokens.into_iter().next()
+    } else {
+        None
+    }
 }
 
 fn is_comment_item(item: &Value) -> bool {
@@ -1721,13 +1767,88 @@ pub fn extract_comment_continuations(json: &Value) -> Vec<CommentContinuation> {
     out
 }
 
-/// The first-page comments token of a watch page's `ytInitialData` (or a
-/// `next` response), if the comments section is present.
+/// Merge a scoped renderer's cursor without accepting missing or conflicting tokens.
+pub fn merge_comment_cursor(cursor: &mut Option<String>, renderer: &Value) -> bool {
+    let Some(token) = unambiguous_continuation_token(renderer) else {
+        return false;
+    };
+    if cursor.as_ref().is_some_and(|existing| existing != &token) {
+        return false;
+    }
+    *cursor = Some(token);
+    true
+}
+
+/// Visit directly scoped Watch comments bodies, stopping if the visitor rejects one.
+pub fn visit_watch_comment_sections<'a>(
+    json: &'a Value,
+    mut visit: impl FnMut(&'a Value) -> bool,
+) -> bool {
+    fn scoped_section(section: &Value, panel_child: bool) -> bool {
+        match (section.get("targetId"), section.get("sectionIdentifier")) {
+            (Some(target), _) => matches!(
+                target.as_str(),
+                Some("comments-section" | "engagement-panel-comments-section")
+            ),
+            (None, Some(id)) => id.as_str() == Some("comment-item-section"),
+            (None, None) => panel_child,
+        }
+    }
+
+    let mut scan = |items: &'a [Value], panel_child| {
+        items.iter().all(|item| {
+            item.get("itemSectionRenderer")
+                .is_none_or(|section| !scoped_section(section, panel_child) || visit(section))
+        })
+    };
+    for results in ["twoColumnWatchNextResults", "singleColumnWatchNextResults"] {
+        let results = &json["contents"][results]["results"]["results"]["contents"];
+        if results.as_array().is_some_and(|items| !scan(items, false)) {
+            return false;
+        }
+    }
+    if let Some(panels) = json["engagementPanels"].as_array() {
+        for entry in panels {
+            let panel = &entry["engagementPanelSectionListRenderer"];
+            if panel["panelIdentifier"].as_str() != Some("engagement-panel-comments-section") {
+                continue;
+            }
+            let content = &panel["content"];
+            if !scan(std::slice::from_ref(content), true)
+                || content["sectionListRenderer"]["contents"]
+                    .as_array()
+                    .is_some_and(|items| !scan(items, true))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// A top-level item cannot be a standalone reply or contain a malformed header.
+pub fn valid_top_level_comment_item(item: &Value) -> bool {
+    item.as_object().is_some_and(|object| !object.is_empty())
+        && item.get("commentRenderer").is_none()
+        && item
+            .get("commentsHeaderRenderer")
+            .is_none_or(Value::is_object)
+}
+
+/// The unambiguous first-page token of a Watch comments section or panel.
 pub fn comments_section_token(json: &Value) -> Option<String> {
-    extract_comment_continuations(json)
-        .into_iter()
-        .find(|c| c.kind == ContinuationKind::Section)
-        .map(|c| c.token)
+    let mut cursor = None;
+    let valid = visit_watch_comment_sections(json, |section| {
+        section["contents"].as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                valid_top_level_comment_item(item)
+                    && item
+                        .get("continuationItemRenderer")
+                        .is_none_or(|renderer| merge_comment_cursor(&mut cursor, renderer))
+            })
+        })
+    });
+    valid.then_some(cursor).flatten()
 }
 
 /// Associate each reply continuation with its parent, including entity-backed comments.
@@ -2812,6 +2933,41 @@ mod tests {
     }
 
     #[test]
+    fn comment_section_rejects_conflicting_or_malformed_cursors() {
+        for sibling in [
+            cir("OTHER"),
+            json!({"continuationItemRenderer": {}}),
+            json!({"commentRenderer": {"commentId": "reply"}}),
+            json!({"commentsHeaderRenderer": null}),
+        ] {
+            let data = json!({"contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [{"itemSectionRenderer": {
+                "sectionIdentifier": "comment-item-section",
+                "contents": [cir("FIRST"), sibling]
+            }}]}}}}});
+            assert!(comments_section_token(&data).is_none());
+        }
+    }
+
+    #[test]
+    fn comment_panel_ignores_unrelated_sections_and_descendants() {
+        let mut data = json!({"engagementPanels": [{"engagementPanelSectionListRenderer": {
+            "panelIdentifier": "engagement-panel-comments-section",
+            "content": {"sectionListRenderer": {"contents": [
+                {"itemSectionRenderer": {"targetId": "related", "contents": [cir("OTHER")]}},
+                {"unrelatedRenderer": {"nested": cir("NESTED")}}
+            ]}}
+        }}]});
+        assert!(comments_section_token(&data).is_none());
+        let sections = &mut data["engagementPanels"][0]["engagementPanelSectionListRenderer"]
+            ["content"]["sectionListRenderer"]["contents"];
+        sections
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"itemSectionRenderer": {"contents": [cir("COMMENTS")]}}));
+        assert_eq!(comments_section_token(&data).as_deref(), Some("COMMENTS"));
+    }
+
+    #[test]
     fn comment_section_token_from_engagement_panel_and_target_id() {
         let data = json!({ "engagementPanels": [
             { "engagementPanelSectionListRenderer": { "panelIdentifier": "engagement-panel-structured-description", "content": { "x": cir("DESC") } } },
@@ -2824,7 +2980,7 @@ mod tests {
             [("PANEL_TOKEN".to_string(), ContinuationKind::Section)]
         );
         let old = json!({ "itemSectionRenderer": { "targetId": "comments-section", "contents": [cir("OLD")] } });
-        assert_eq!(comments_section_token(&old).as_deref(), Some("OLD"));
+        assert!(comments_section_token(&old).is_none());
         // the same token found twice is reported once
         let both = json!([data, { "itemSectionRenderer": { "targetId": "comments-section", "contents": [cir("PANEL_TOKEN")] } }]);
         assert_eq!(toks(&both).len(), 1);

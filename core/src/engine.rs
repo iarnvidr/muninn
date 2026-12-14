@@ -131,6 +131,7 @@ pub struct Core {
     pub(crate) setup: Mutex<crate::tools_setup::ToolsSetup>,
     pub streams: crate::stream::Streams,
     pub(crate) meta_fetches: Mutex<HashMap<String, String>>,
+    pub(crate) comment_fetch_gates: [Mutex<()>; 32],
     pub(crate) web_meta_fetches: Mutex<HashMap<String, crate::watch::MetaFetch>>,
 }
 
@@ -213,6 +214,7 @@ impl Core {
             setup: Mutex::new(Default::default()),
             streams: Default::default(),
             meta_fetches: Mutex::new(HashMap::new()),
+            comment_fetch_gates: std::array::from_fn(|_| Mutex::new(())),
             web_meta_fetches: Mutex::new(HashMap::new()),
         });
         core.clear_hls();
