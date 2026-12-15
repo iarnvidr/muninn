@@ -2239,7 +2239,13 @@
           await commentDelay(attempt);
         }
       }
-      if (c !== cur) return;
+      if (c !== cur) {
+        unconfirmedPagination.add(c.videoId);
+        if (cur?.videoId === c.videoId) {
+          commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
+        }
+        return;
+      }
       c.commentsMutationApplied = true;
       c.commentsRevision++;
       c.metadataStatus = { ...c.metadataStatus, ...(refresh ? { comments_failed: false } : {}), has_more_comments: !!r.has_more };
