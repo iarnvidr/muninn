@@ -1931,9 +1931,13 @@
         c.detailAt = Date.now();
         renderDetail(c);
         if (c.commentsRetryAction === 'detail') {
-          c.commentsRetryAction = null;
-          setText(W.commentsMsg, '');
-          setHidden(W.commentsRetry, true);
+          if (c.metadataStatus?.comments_failed) {
+            commentFailure(c, 'refresh', { reason: 'background_fetch' });
+          } else {
+            c.commentsRetryAction = null;
+            setText(W.commentsMsg, '');
+            setHidden(W.commentsRetry, true);
+          }
         }
         commentDiagnostic('loaded', { action: 'detail', count: d.comments?.comments?.filter(cm => !cm.is_reply).length || 0 });
         maybeResume();

@@ -1165,6 +1165,21 @@ test('initial detail transport failure retries with settled playback and replace
   assert.equal(h.reports().at(-1).position_seconds, 18);
 });
 
+test('a recovered detail read preserves Retry for a failed background fetch', async () => {
+  let reads = 0;
+  const h = watchHarness(undefined, { seed: false,
+    detail: () => ++reads <= 3 ? Promise.reject(new Error('unavailable')) : detailAt('recovered'),
+    status: { playback: finished, meta_state: 'loading', comments_failed: true } });
+  await flush();
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments').emit('click');
+  await flush();
+  assert.equal(h.state.detail.meta.title, 'recovered');
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+});
+
 test('foreign Watch metadata is independent of playback and policy, including while comments are busy', async () => {
   let pollStatus, localStatus = compatibility, details = 0;
   const comments = deferred(), afterComments = deferred();
