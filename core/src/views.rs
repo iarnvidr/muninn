@@ -330,11 +330,12 @@ impl Core {
         }
         let now = if self.is_offline() { 0 } else { self.now() };
         let meta = self.content.get_json(KIND_META, video_id, now)?;
-        let (comments, has_more_comments) = {
+        let (comments, has_more_comments, comments_fresh) = {
             let gate = self.try_comment_fetch_gate(video_id);
             let comments = self.content.get_json(KIND_COMMENTS, video_id, now)?;
             let cursor = gate.as_ref().map(|_| self.has_more_comments(video_id));
-            (comments, cursor)
+            let fresh = gate.is_some() && comments.is_some() && now != 0;
+            (comments, cursor, fresh)
         };
         let related: Vec<Item> = meta
             .as_ref()
@@ -366,7 +367,7 @@ impl Core {
         );
         Ok(json!({
             "video_id": video_id, "meta": meta, "comments": comments,
-            "has_more_comments": has_more_comments,
+            "has_more_comments": has_more_comments, "comments_fresh": comments_fresh,
             "related": related.iter().map(|i| self.item_view(i, &by_video)).collect::<Vec<_>>(),
             "entries": entries.iter().map(|e| self.entry_view(e)).collect::<Vec<_>>(),
             "position_seconds": progress.as_ref().map(|p| p.position_seconds), "watch_height": watch_height, "serves": serve,

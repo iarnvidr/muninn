@@ -1943,6 +1943,7 @@
         const reconciled = reconcileCursor && typeof d.has_more_comments === 'boolean';
         if (reconciled) {
           unconfirmedPagination.delete(c.videoId);
+          syncCommentMutationControls(c);
           c.commentsRevision++;
           request.commentsMutation = c.commentsRevision;
           c.metadataStatus = { ...c.metadataStatus, has_more_comments: d.has_more_comments };
@@ -2149,6 +2150,15 @@
 
   let commentsSig = '';
   const commentMutations = new Set(), unconfirmedPagination = new Set();
+  function syncCommentMutationControls(c) {
+    W.commentsMore.disabled = W.commentsRefresh.disabled =
+      commentMutations.has(c.videoId) || unconfirmedPagination.has(c.videoId);
+  }
+  function releaseCommentMutation(c) {
+    if (c.commentsMutationReleased) return;
+    c.commentsMutationReleased = true;
+    commentMutations.delete(c.videoId);
+  }
   function commentNode(cm, c, withReplies) {
     const article = window.MuninnComments.render(cm);
     if (!withReplies) article.classList.add('reply');
@@ -2218,6 +2228,7 @@
       return;
     }
     commentMutations.add(c.videoId);
+    c.commentsMutationReleased = false;
     c.commentsBusy = true;
     c.commentsMutationApplied = false;
     W.commentsMore.disabled = W.commentsRefresh.disabled = true;
@@ -2256,17 +2267,18 @@
         if (cur?.videoId === c.videoId) commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
       } else if (c === cur) commentFailure(c, action, error);
     } finally {
-      if (c !== cur && c.commentsMutationApplied) {
+      const ownsMutation = !c.commentsMutationReleased;
+      if (ownsMutation && c !== cur && c.commentsMutationApplied) {
         unconfirmedPagination.add(c.videoId);
         if (cur?.videoId === c.videoId) {
           commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
         }
       }
-      commentMutations.delete(c.videoId);
+      releaseCommentMutation(c);
       c.commentsBusy = false;
       c.commentsMutationApplied = false;
-      if (cur?.videoId === c.videoId && cur !== c) {
-        W.commentsMore.disabled = W.commentsRefresh.disabled = false;
+      if (ownsMutation && cur?.videoId === c.videoId && cur !== c) {
+        syncCommentMutationControls(cur);
         fetchDetail(cur);
       }
       if (c === cur) {
@@ -2274,7 +2286,7 @@
           commentFailure(c, 'refresh', { reason: 'background_fetch' });
         }
         pollKick(c);
-        W.commentsMore.disabled = W.commentsRefresh.disabled = false;
+        syncCommentMutationControls(c);
         const hasMore = c.metadataStatus?.has_more_comments ?? c.detail?.has_more_comments;
         if (hasMore != null || c.commentsRetryReason === 'pagination_unconfirmed') {
           setHidden(W.commentsMore, !hasMore || c.commentsRetryReason === 'pagination_unconfirmed');
@@ -2421,7 +2433,7 @@
     };
     cur = c;
     resetUi();
-    W.commentsMore.disabled = W.commentsRefresh.disabled = commentMutations.has(c.videoId);
+    syncCommentMutationControls(c);
     if (unconfirmedPagination.has(c.videoId)) commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
     updateOverlay();
     updateControls();
@@ -2435,6 +2447,10 @@
   function leave() {
     const c = cur;
     if (!c) return;
+    if (c.commentsMutationApplied && !c.commentsMutationReleased) {
+      unconfirmedPagination.add(c.videoId);
+      releaseCommentMutation(c);
+    }
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     if (c.sourceSet) report();
     finishSeek(c, 'ignored', 'watch_closed');

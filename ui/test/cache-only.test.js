@@ -1267,6 +1267,40 @@ test('a pagination response without a cursor keeps mutations blocked until recon
   assert.equal(h.state.metadataStatus.has_more_comments, false);
 });
 
+for (const resetBeforeAck of [true, false]) {
+  test(`playback Retry reconciles pagination when reset ${resetBeforeAck ? 'before ack' : 'during the follow-up read'}`, async () => {
+    const post = deferred();
+    let details = 0;
+    const h = watchHarness(undefined, { seed: false,
+      detail: () => {
+        const n = details++;
+        if (!resetBeforeAck && n === 1) return new Promise(() => {});
+        return { ...detailAt('fixture'), has_more_comments: n === 0 ? true : n >= 3 ? false : null };
+      },
+      status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+      request: (_method, url) => url.includes('/comments/more') ? post.promise : undefined });
+    await flush();
+    const more = h.elements.find(el => el.props.text === 'Load more comments');
+    const refresh = h.elements.find(el => el.props.text === 'Refresh comments');
+    const retry = h.elements.find(el => el.props['aria-label'] === 'Retry comments');
+    more.emit('click');
+    if (!resetBeforeAck) { post.resolve({ ok: true, has_more: false }); await flush(); }
+    h.M.watch.retry();
+    await flush();
+    if (resetBeforeAck) { post.resolve({ ok: true, has_more: false }); await flush(); }
+    assert.equal(h.state.commentsRetryReason, 'pagination_unconfirmed');
+    assert.equal(refresh.disabled, true);
+    more.emit('click');
+    refresh.emit('click');
+    assert.equal(h.calls.filter(c => c.url.includes('/comments/more')).length, 1);
+    retry.emit('click');
+    await flush();
+    assert.equal(more.hidden, true);
+    assert.equal(refresh.disabled, false);
+    assert.equal(h.calls.filter(c => c.url.includes('/comments/more')).length, 1);
+  });
+}
+
 test('a Watch poll issued before pagination cannot overwrite the successful cursor mutation', async () => {
   const oldPoll = deferred(), mutation = deferred(), refreshed = deferred();
   let reads = 0, detailReads = 0;

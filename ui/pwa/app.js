@@ -255,6 +255,9 @@
         return result;
       },controller,'detail',current);
       if(!current())return;
+      if(supported&&detail.comments_fresh===true){
+        commentsNeedBackgroundRetry=false;loading=false;backgroundFailed=false;
+      }
       const comments=(detail.comments?.comments||[]).filter(comment=>!comment.is_reply);
       const list=panel.querySelector('.comments');
       if((!loading&&!backgroundFailed&&!commentsNeedBackgroundRetry)||comments.length&&!list.childElementCount)list.replaceChildren(...comments.map(comment=>
