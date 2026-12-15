@@ -115,8 +115,8 @@ pub async fn tab_activate(shell: Sh<'_>, id: u64) -> Result<(), String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn tab_close(shell: Sh<'_>, id: u64) -> Result<(), String> {
-    shell.close_tab(id);
+pub async fn tab_close(shell: Sh<'_>, id: u64, successor: Option<u64>) -> Result<(), String> {
+    shell.close_tab_selecting(id, successor);
     Ok(())
 }
 

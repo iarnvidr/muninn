@@ -326,12 +326,21 @@
   };
   M.closeTab = async function (id) {
     M.watch?.closeTab(id);
-    const index = M.tabs.list.findIndex(t => t.id === id);
-    const list = M.tabs.list.filter((t) => t.id !== id);
-    if (id === M.tabs.active) M.tabs.active = list[Math.min(index, list.length - 1)]?.id ?? null;
+    const list = M.tabs.list.filter(t => t.id !== id);
+    let successor;
+    if (id === M.tabs.active) {
+      const visible = M.orderedTabs().filter(t => t.id === id || !M.organization.tab_groups[M.tabGroup(t.id)]?.collapsed);
+      const index = visible.findIndex(t => t.id === id);
+      successor = (visible[index + 1] || visible[index - 1])?.id;
+      if (successor == null) {
+        const nativeIndex = M.tabs.list.findIndex(t => t.id === id);
+        successor = list[Math.min(nativeIndex, list.length - 1)]?.id;
+      }
+      M.tabs.active = successor ?? null;
+    }
     M.tabs.list = list;
     render();
-    await cmd('tab_close', { id });
+    await cmd('tab_close', { id, successor });
   };
   M.newTab = async function (url) {
     M.watch?.prepareBackground();

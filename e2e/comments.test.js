@@ -149,7 +149,7 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
   const server = http.createServer((req, res) => serve(req, res, (url, request) => {
     if (url.pathname === watch) {
       if (request.method === 'POST') opens++;
-      return { body: { ...routes[watch], comments_failed: !recovered } };
+      return { body: { ...routes[watch], comments_failed: request.method === 'POST', comments_cached: recovered } };
     }
     if (url.pathname === '/api/video/' + video && !recovered) return { body: { comments: { comments: [] } } };
   }));

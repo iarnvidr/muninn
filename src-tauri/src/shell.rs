@@ -568,6 +568,10 @@ impl Shell {
     }
 
     pub fn close_tab(self: &Arc<Self>, id: u64) {
+        self.close_tab_selecting(id, None);
+    }
+
+    pub fn close_tab_selecting(self: &Arc<Self>, id: u64, successor: Option<u64>) {
         let (removed, next, instance) = {
             let mut inner = self.lock();
             let instance = inner.view_instances.remove(&id);
@@ -580,14 +584,17 @@ impl Shell {
             let pos = inner.tabs.iter().position(|t| t.id == id);
             let removed = pos.map(|p| inner.tabs.remove(p));
             let next = if inner.active == Some(id) {
-                let n = pos
-                    .and_then(|p| {
-                        inner
-                            .tabs
-                            .get(p)
-                            .or_else(|| inner.tabs.get(p.saturating_sub(1)))
-                    })
-                    .map(|t| t.id);
+                let n = successor
+                    .filter(|next| inner.tabs.iter().any(|t| t.id == *next))
+                    .or_else(|| {
+                        pos.and_then(|p| {
+                            inner
+                                .tabs
+                                .get(p)
+                                .or_else(|| inner.tabs.get(p.saturating_sub(1)))
+                                .map(|t| t.id)
+                        })
+                    });
                 inner.active = n;
                 n
             } else {

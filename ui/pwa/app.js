@@ -225,7 +225,7 @@
         let result=await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
         if(!current())return;
         // Observe first: a previous POST may have succeeded despite a lost response.
-        if(restartPending && result.comments_failed===true && result.comments_loading!==true){
+        if(restartPending && result.comments_cached!==true && result.comments_loading!==true){
           console.info('ui.comments.requested',{action:'retry_background',attempt:1});
           result=await api('/api/watch/'+id+'/comments/retry',{...options,method:'POST'});
           if(!current())return;

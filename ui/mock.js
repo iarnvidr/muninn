@@ -110,7 +110,7 @@
     tab_close(a) {
       const i = tabs.findIndex((t) => t.id === a.id); if (i < 0) return;
       tabs.splice(i, 1);
-      if (active === a.id) active = tabs.length ? tabs[Math.min(i, tabs.length - 1)].id : null;
+      if (active === a.id) active = find(a.successor)?.id ?? tabs[Math.min(i, tabs.length - 1)]?.id ?? null;
       bump();
     },
     tab_go(a) { const t = find(a.id); if (!t) throw 'no such tab'; navigate(t, classify(a.input)); },

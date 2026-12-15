@@ -70,6 +70,9 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
       const ipc = window.__TAURI_INTERNALS__;
       const invoke = ipc.invoke.bind(ipc);
       ipc.invoke = async (command, args) => {
+        if (command === 'tab_close' && [6, 7].includes(args.successor)) {
+          args = { ...args, successor: window.__fixtureTabIds[args.successor - 6] };
+        }
         const result = await invoke(command, args);
         if (command !== 'tabs_state') return result;
         const ids = window.__fixtureTabIds || [];
@@ -115,11 +118,17 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
     assert.equal(await close.evaluate(el => getComputedStyle(el).opacity), '1');
     assert.ok(await titleWidth() < idle);
     await page.mouse.move(1100, 750);
+    await page.evaluate(() => {
+      const M = window.Muninn;
+      M.organization.tab_order = ['1', '2', '3', '5', '7', '6'];
+      M.organization.tab_groups = { Hidden: { tab_ids: ['4'], collapsed: true } };
+      M.refreshTabAppearance();
+    });
     await row.getByRole('tab').focus();
     await page.keyboard.press('Tab');
     assert.equal(await close.evaluate(el => el === document.activeElement && getComputedStyle(el).opacity === '1'), true);
     await page.keyboard.press('Enter');
     await page.locator('#tabstrip [data-id="5"]').waitFor({ state: 'detached' });
-    await page.waitForFunction(() => document.activeElement?.closest('.tab')?.dataset.id === '6' && document.activeElement.getAttribute('aria-selected') === 'true');
+    await page.waitForFunction(() => document.activeElement?.closest('.tab')?.dataset.id === '7' && document.activeElement.getAttribute('aria-selected') === 'true');
   } finally { await browser.close(); }
 });

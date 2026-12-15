@@ -173,6 +173,7 @@ fn project_status(core: &Core, id: &str, status: &Value) -> Value {
         &[
             "comments_loading",
             "comments_failed",
+            "comments_cached",
             "comments_count",
             "has_more_comments",
             "meta_retryable",
