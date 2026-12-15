@@ -151,13 +151,6 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
       if (request.method === 'POST') opens++;
       return { body: { ...routes[watch], comments_failed: !recovered } };
     }
-    if (url.pathname === watch + '/comments/retry' && request.method === 'POST') {
-      retries++;
-      if (retries === 1) return { status: 409, body: { error: 'Cooldown' } };
-      recovered = true;
-      request.socket.destroy(); // Server accepted the work, but the client never got the response.
-      return { body: {} };
-    }
     if (url.pathname === '/api/video/' + video && !recovered) return { body: { comments: { comments: [] } } };
   }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -165,6 +158,14 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({ serviceWorkers: 'block' });
+    await page.route('**' + watch + '/comments/retry', async route => {
+      assert.equal(route.request().method(), 'POST');
+      retries++;
+      if (retries === 1) return route.fulfill({ status: 409, json: { error: 'Cooldown' } });
+      // Model admission with no usable response, without TCP-level retransmission by Chromium.
+      recovered = true;
+      return route.abort('failed');
+    });
     await page.goto(`http://127.0.0.1:${server.address().port}/app/`);
     await page.getByRole('button', { name: 'Play from server', exact: true }).click();
     const retry = page.getByRole('button', { name: 'Retry comments', exact: true });
