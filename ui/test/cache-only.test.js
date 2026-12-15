@@ -1235,6 +1235,10 @@ test('Retry after an ambiguous pagination POST reconciles without replaying it',
   mutation.reject(new Error('response lost after commit'));
   await flush();
   assert.equal(h.state.commentsRetryAction, 'detail');
+  const more = h.elements.find(el => el.props.text === 'Load more comments');
+  assert.equal(more.hidden, true);
+  more.emit('click');
+  assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
   h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments').emit('click');
   await flush();
   assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);

@@ -1734,7 +1734,7 @@
     // it must not replace the cursor flag returned by successful pagination.
     const has_more_comments = (commentsRevision === c.commentsRevision ? st.has_more_comments : null) ?? prev?.has_more_comments;
     c.metadataStatus = { meta_state, meta_error, comments_count, comments_revision, comments_loading, comments_failed, has_more_comments };
-    if (!c.commentsBusy && has_more_comments != null) setHidden(W.commentsMore, !has_more_comments);
+    if (!c.commentsBusy && has_more_comments != null) setHidden(W.commentsMore, !has_more_comments || c.commentsRetryReason === 'pagination_unconfirmed');
     renderMetaState(c);
     if (comments_failed && !prev?.comments_failed && !c.commentsBusy && !c.commentsRetryAction) {
       commentFailure(c, 'refresh', { reason: 'background_fetch' });
@@ -1896,7 +1896,7 @@
     M.api('POST', '/api/logs', { event: 'ui.comments.' + event, message: JSON.stringify(fields) }).catch(() => {});
   }
   function commentFailure(c, action, error) {
-    if (action !== 'detail' || !c.commentsRetryAction || c.commentsRetryReason === 'background_fetch') {
+    if (action !== 'detail' || error?.reason === 'pagination_unconfirmed' || !c.commentsRetryAction || c.commentsRetryReason === 'background_fetch') {
       c.commentsRetryAction = action;
       c.commentsRetryReason = error?.reason || (action === 'detail' ? c.commentsRetryReason : null);
     }
@@ -1940,7 +1940,8 @@
         if (!current()) return false;
         if (c.detail?.comments && d.comments == null) d.comments = c.detail.comments;
         c.detail = d;
-        if (reconcileCursor && typeof d.has_more_comments === 'boolean') {
+        const reconciled = reconcileCursor && typeof d.has_more_comments === 'boolean';
+        if (reconciled) {
           c.commentsRevision++;
           request.commentsMutation = c.commentsRevision;
           c.metadataStatus = { ...c.metadataStatus, has_more_comments: d.has_more_comments };
@@ -1949,10 +1950,9 @@
         c.appliedCommentsMutation = request.commentsMutation;
         c.detailFailed = false;
         c.detailAt = Date.now();
-        renderDetail(c);
         if (c.commentsRetryAction === 'detail' &&
             (c.commentsRetryReason !== 'pagination_unconfirmed' ||
-             (reconcileCursor && typeof d.has_more_comments === 'boolean'))) {
+             reconciled)) {
           if (c.metadataStatus?.comments_failed) {
             commentFailure(c, 'refresh', { reason: 'background_fetch' });
           } else {
@@ -1961,6 +1961,7 @@
             setHidden(W.commentsRetry, true);
           }
         }
+        renderDetail(c);
         commentDiagnostic('loaded', { action: 'detail', count: d.comments?.comments?.filter(cm => !cm.is_reply).length || 0 });
         maybeResume();
         return true;
@@ -2203,13 +2204,13 @@
       })
         : [h('p', { class: 'muted comment-empty', text: placeholder })]));
     }
-    if (c.detail && !c.commentsBusy) setHidden(W.commentsMore, !(c.metadataStatus?.has_more_comments ?? c.detail.has_more_comments));
+    if (c.detail && !c.commentsBusy) setHidden(W.commentsMore, c.commentsRetryReason === 'pagination_unconfirmed' || !(c.metadataStatus?.has_more_comments ?? c.detail.has_more_comments));
   }
 
   async function loadComments(refresh) {
     const c = cur;
     if (!c) return;
-    if (c.commentsBusy) return;
+    if (c.commentsBusy || c.commentsRetryReason === 'pagination_unconfirmed') return;
     if (M.settings?.offline_mode || window.navigator?.onLine === false) {
       commentFailure(c, refresh ? 'refresh' : 'more', { reason: 'offline' });
       return;
@@ -2262,7 +2263,9 @@
         pollKick(c);
         W.commentsMore.disabled = W.commentsRefresh.disabled = false;
         const hasMore = c.metadataStatus?.has_more_comments ?? c.detail?.has_more_comments;
-        if (hasMore != null) setHidden(W.commentsMore, !hasMore);
+        if (hasMore != null || c.commentsRetryReason === 'pagination_unconfirmed') {
+          setHidden(W.commentsMore, !hasMore || c.commentsRetryReason === 'pagination_unconfirmed');
+        }
       }
     }
   }

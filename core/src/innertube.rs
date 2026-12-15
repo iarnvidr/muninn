@@ -154,13 +154,28 @@ impl Core {
 
     // Serialize the read/merge/publish sequence for each video without holding
     // the SQLite lock during network I/O. Capture writes are guarded by generation.
-    fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
+    fn comment_fetch_mutex(&self, video_id: &str) -> &std::sync::Mutex<()> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         video_id.hash(&mut hasher);
-        self.comment_fetch_gates[(hasher.finish() as usize) % self.comment_fetch_gates.len()]
+        &self.comment_fetch_gates[(hasher.finish() as usize) % self.comment_fetch_gates.len()]
+    }
+
+    fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        self.comment_fetch_mutex(video_id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn try_comment_fetch_gate(
+        &self,
+        video_id: &str,
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.comment_fetch_mutex(video_id).try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn rebuild_comment_session(&self, video_id: &str) -> Result<usize> {
@@ -250,7 +265,8 @@ impl Core {
                 }
                 let mut recovery = state;
                 recovery["token"] = json!(next);
-                return self.fetch_comment_page_with_budget(video_id, Some(recovery), remaining - 1);
+                let budget = remaining - 1;
+                return self.fetch_comment_page_with_budget(video_id, Some(recovery), budget);
             }
         }
         self.remember_reply_tokens(video_id, &json, &state)?;
@@ -874,6 +890,16 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(core.has_more_comments_at(id, later));
+    }
+
+    #[test]
+    fn detail_does_not_confirm_a_cursor_while_comment_fetch_holds_the_gate() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let gate = core.comment_fetch_gate(id);
+        assert!(core.video_detail(id).unwrap()["has_more_comments"].is_null());
+        drop(gate);
+        assert_eq!(core.video_detail(id).unwrap()["has_more_comments"], false);
     }
 
     #[test]
