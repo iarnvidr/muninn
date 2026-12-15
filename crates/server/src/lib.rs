@@ -415,6 +415,9 @@ async fn client_log(State(core): S, body: Bytes) -> ApiResult {
             | "ui.playback.state"
             | "ui.playback.seek"
             | "ui.player.theatre"
+            | "ui.comments.requested"
+            | "ui.comments.loaded"
+            | "ui.comments.failed"
             | "player.pip"
     ) {
         return Err(Error::bad("Unsupported client log event").into());

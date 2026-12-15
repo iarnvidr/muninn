@@ -1142,10 +1142,10 @@ test('newest detail wins within a source and failures/successes cannot cross a c
 });
 
 test('initial detail transport failure retries with settled playback and replaces fallback position', async () => {
-  let tries = 0;
+  let tries = 0, metadataReady = false;
   const h = watchHarness(undefined, { seed: false, nativeSeeks: true,
     detail: () => ++tries <= 3 ? Promise.reject(new Error('detail unavailable')) : { ...detailAt('recovered'), position_seconds: 18.5 },
-    status: method => ({ playback: finished, meta_state: method === 'POST' ? 'loading' : 'ready' }) });
+    status: () => ({ playback: finished, meta_state: metadataReady ? 'ready' : 'loading' }) });
   await flush();
   metadata(h.video, 60);
   assert.equal(h.state.resumeFromFallback, true);
@@ -1154,6 +1154,8 @@ test('initial detail transport failure retries with settled playback and replace
   h.elapse(250); await flush();
   h.elapse(500); await flush();
   assert.equal(tries, 3);
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  metadataReady = true;
   for (let i = 0; i < 4 && !h.state.detail; i++) { await h.poll(); await flush(); }
   assert.equal(tries, 4);
   assert.equal(h.state.detail.meta.title, 'recovered');

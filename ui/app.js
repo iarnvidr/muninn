@@ -326,8 +326,9 @@
   };
   M.closeTab = async function (id) {
     M.watch?.closeTab(id);
+    const index = M.tabs.list.findIndex(t => t.id === id);
     const list = M.tabs.list.filter((t) => t.id !== id);
-    if (id === M.tabs.active) M.tabs.active = (list[list.length - 1] || {}).id == null ? null : list[list.length - 1].id;
+    if (id === M.tabs.active) M.tabs.active = list[Math.min(index, list.length - 1)]?.id ?? null;
     M.tabs.list = list;
     render();
     await cmd('tab_close', { id });
@@ -410,8 +411,13 @@
     const close = h('button', { type: 'button', class: 'tab-close', onclick: (ev) => {
       ev.stopPropagation();
       const focused = document.activeElement === ev.currentTarget;
-      M.closeTab(id).catch(M.flashError);
-      if (focused) (tabEls.get(M.tabs.active)?.main || $('#tab-new')).focus();
+      const closed = M.closeTab(id);
+      const target = () => tabEls.get(M.tabs.active)?.main || $('#tab-new');
+      const fallback = target();
+      if (focused) fallback.focus();
+      closed.then(() => {
+        if (focused && (document.activeElement === fallback || (!fallback.isConnected && document.activeElement === document.body))) target().focus();
+      }).catch(M.flashError);
     } });
     close.append(icon('close'));
     const el = h('div', { class: 'tab', 'data-id': id, oncontextmenu: (ev) => { ev.preventDefault(); M.hibernateTab(id); } }, main, zzz, close);

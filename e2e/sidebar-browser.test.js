@@ -72,17 +72,20 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
       ipc.invoke = async (command, args) => {
         const result = await invoke(command, args);
         if (command !== 'tabs_state') return result;
-        return { ...result, rev: result.rev + 100, tabs: result.tabs.map(row => ({ ...row,
+        const ids = window.__fixtureTabIds || [];
+        const display = id => ids.includes(id) ? ids.indexOf(id) + 6 : id;
+        return { ...result, active: display(result.active), rev: result.rev + 100, tabs: result.tabs.map(raw => ({ ...raw, id: display(raw.id) })).map(row => ({ ...row,
           state: row.id === 6 ? 'sleeping' : row.id === 7 ? 'restoring' : 'live',
           face: row.id <= 5 ? 'watch' : 'yt',
           title: `Fixture full video title ${row.id} with a long ending`,
           channel: row.id % 2 === 0 ? 'Fixture channel' : '', video_id: row.id <= 5 ? 'aaaaaaaaaaa' : null,
           media_cache: { state: ['cached', 'missing', 'downloading', 'cached', 'failed'][row.id - 1], progress_percent: 36 },
-        })).concat([6,7].map(id => ({ id, face: 'yt', state: id === 6 ? 'sleeping' : 'restoring',
-          title: `Fixture full video title ${id} with a long ending`, channel: id === 6 ? 'Fixture channel' : '',
-        }))) };
+        })) };
       };
-      return M.refreshTabs();
+      return Promise.all([6,7].map(id => ipc.invoke('tab_new', { url: 'https://fixture.invalid/' + id }))).then(ids => {
+        window.__fixtureTabIds = ids;
+        return ipc.invoke('tab_activate', { id: 5 });
+      }).then(() => M.refreshTabs());
     });
     const rows = page.locator('#tabstrip .tab');
     assert.deepEqual(await rows.evaluateAll(els => els.map(el => [el.dataset.id, el.dataset.tabState, el.title])),
@@ -117,6 +120,6 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
     assert.equal(await close.evaluate(el => el === document.activeElement && getComputedStyle(el).opacity === '1'), true);
     await page.keyboard.press('Enter');
     await page.locator('#tabstrip [data-id="5"]').waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => document.activeElement?.closest('.tab')?.dataset.id), '7');
+    await page.waitForFunction(() => document.activeElement?.closest('.tab')?.dataset.id === '6' && document.activeElement.getAttribute('aria-selected') === 'true');
   } finally { await browser.close(); }
 });
