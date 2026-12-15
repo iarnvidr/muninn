@@ -147,7 +147,8 @@ function watchHarness(promote = () => Promise.resolve({}), options = {}) {
         typeof options.status === 'function' ? options.status(method) : options.status);
       if (method === 'GET' && url.startsWith('/api/entries/') && options.entry) return Promise.resolve(
         typeof options.entry === 'function' ? options.entry() : options.entry);
-      if (url.startsWith('/api/video/') && options.detail) return Promise.resolve(typeof options.detail === 'function' ? options.detail() : options.detail);
+      if (url.startsWith('/api/video/') && options.detail) return Promise.resolve(typeof options.detail === 'function' ? options.detail() : options.detail)
+        .then(detail => ({ video_id: tab.video_id, comments: null, ...detail }));
       if (url.includes('/playback/stop?')) return Promise.resolve({});
       // Hold unrelated detail/watch refreshes instead of inventing remote data.
       return new Promise(() => {});
@@ -1221,6 +1222,44 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   assert.equal(h.state.commentsBusy, false);
   assert.equal(more.disabled, false);
   assert.equal(more.hidden, true, 'apply the latest independent status after the busy period');
+});
+
+test('pagination preserves a failed manual refresh and retries malformed detail by GET', async () => {
+  const path = '/api/video/abcdefghijk';
+  let malformed = false, didRefresh = false;
+  const cached = { video_id: 'abcdefghijk', ...detailAt('cached'), comments: { comments: [] } };
+  const h = watchHarness(undefined, { seed: false,
+    status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+    request: (method, url) => {
+      if (method === 'GET' && url === path) return malformed ? {} : cached;
+      if (url === path + '/comments/more?refresh=1') return didRefresh
+        ? { ok: true, stored: 0, has_more: true } : Promise.reject(Object.assign(new Error('Unavailable'), { status: 502 }));
+      if (url === path + '/comments/more') return { ok: true, stored: 1, has_more: true };
+    } });
+  await flush();
+  const more = h.elements.find(el => el.props.text === 'Load more comments');
+  const retry = h.elements.find(el => el.props['aria-label'] === 'Retry comments');
+  h.elements.find(el => el.props.text === 'Refresh comments').emit('click');
+  await flush();
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+  malformed = true;
+  more.emit('click');
+  await flush();
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
+  assert.equal(h.state.detail, cached);
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  malformed = false;
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+  assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 1);
+  didRefresh = true;
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, null);
 });
 
 test('Retry after an ambiguous pagination POST reconciles without replaying it', async () => {

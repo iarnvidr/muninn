@@ -24,7 +24,7 @@ const routes = {
   '/api/feeds': [],
   '/api/library': [{ id: video + '.360', video_id: video, title: 'Fixture video', status: 'complete' }],
   ['/api/watch/' + video]: { playback: { ready: true, url: '/media/fixture.mp4' } },
-  ['/api/video/' + video]: { meta: { title: 'Fixture video' }, comments: { comments } },
+  ['/api/video/' + video]: { video_id: video, meta: { title: 'Fixture video' }, comments: { comments } },
 };
 
 async function serve(req, res, fixture) {

@@ -1942,6 +1942,7 @@
         try {
           d = await M.api('GET', '/api/video/' + c.videoId);
           if (!d || typeof d !== 'object' || Array.isArray(d) ||
+              d.video_id !== c.videoId || !Object.hasOwn(d, 'comments') ||
               (d.comments != null && (!Array.isArray(d.comments.comments) ||
                 d.comments.comments.some(cm => !cm || typeof cm !== 'object')))) {
             throw new Error('Invalid video detail');
@@ -1974,7 +1975,9 @@
         if (c.commentsRetryAction === 'detail' &&
             (c.commentsRetryReason !== 'pagination_unconfirmed' ||
              reconciled)) {
-          if (c.metadataStatus?.comments_failed) {
+          if (c.manualCommentsRefreshFailure) {
+            commentFailure(c, 'refresh', c.manualCommentsRefreshFailure);
+          } else if (c.metadataStatus?.comments_failed) {
             commentFailure(c, 'refresh', { reason: 'background_fetch' });
           } else if (c.commentsStatusUnresolved) {
             commentFailure(c, 'status', { reason: 'status_unavailable' });
@@ -2260,7 +2263,9 @@
     if (!c) return;
     if (c.commentsBusy || commentMutations.has(c.videoId) || unconfirmedPagination.has(c.videoId)) return;
     if (M.settings?.offline_mode || window.navigator?.onLine === false) {
-      commentFailure(c, refresh ? 'refresh' : 'more', { reason: 'offline' });
+      const error = { reason: 'offline' };
+      if (refresh) c.manualCommentsRefreshFailure = error;
+      commentFailure(c, refresh ? 'refresh' : 'more', error);
       return;
     }
     commentMutations.add(c.videoId);
@@ -2287,6 +2292,7 @@
           await commentDelay(attempt);
         }
       }
+      if (refresh) c.manualCommentsRefreshFailure = null;
       c.commentsMutationApplied = true;
       if (c !== cur) return;
       c.commentsRevision++;
@@ -2302,7 +2308,10 @@
       if (!refresh && retryableComments(error)) {
         unconfirmedPagination.add(c.videoId);
         if (cur?.videoId === c.videoId) commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
-      } else if (c === cur) commentFailure(c, action, error);
+      } else if (c === cur) {
+        if (refresh) c.manualCommentsRefreshFailure = error;
+        commentFailure(c, action, error);
+      }
     } finally {
       if (c.commentMutation === mutation) {
         const ownsMutation = !c.commentsMutationReleased;
@@ -2321,7 +2330,8 @@
         }
         if (ownsMutation && c === cur) {
           if (!c.commentsRetryAction) {
-            if (c.metadataStatus?.comments_failed) commentFailure(c, 'refresh', { reason: 'background_fetch' });
+            if (c.manualCommentsRefreshFailure) commentFailure(c, 'refresh', c.manualCommentsRefreshFailure);
+            else if (c.metadataStatus?.comments_failed) commentFailure(c, 'refresh', { reason: 'background_fetch' });
             else if (c.commentsStatusUnresolved) commentFailure(c, 'status', { reason: 'status_unavailable' });
           }
           pollKick(c);

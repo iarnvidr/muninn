@@ -40,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
             if file.suffix == '.m3u8' and state['finished']: data += b'#EXT-X-ENDLIST\n'
             return self.send(data, 'application/vnd.apple.mpegurl' if file.suffix == '.m3u8' else 'video/mp4')
         if path.startswith('/api/video/'):
-            return self.send(dict(meta=dict(title='Recorded startup fixture', duration_seconds=60), position_seconds=state['position'], entries=[], comments=[], related=[]))
+            return self.send(dict(video_id=path.rsplit('/', 1)[-1], meta=dict(title='Recorded startup fixture', duration_seconds=60), position_seconds=state['position'], entries=[], comments=None, related=[]))
         if path == '/api/settings': return self.send(dict(theme='system', pip_mode='manual'))
         if path == '/api/setup': return self.send(dict(setup=dict(phase='ready'), tools={}))
         if path == '/api/organization': return self.send(dict(collections={}, tags={}, tab_groups={}, tab_order=[]))
