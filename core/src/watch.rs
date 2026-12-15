@@ -769,9 +769,10 @@ impl Core {
             value.to_string().hash(&mut hasher);
             format!("{:016x}", hasher.finish())
         });
-        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_failed":comments_failed && !comments_fresh,"comments_cached":comments_fresh,"comments_server_offline":self.is_offline(),"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_failed":comments_failed && !comments_fresh,"comments_cached":comments_fresh,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
         if web {
             status["meta_retryable"] = json!(meta_retryable);
+            status["comments_server_offline"] = json!(self.is_offline());
         }
         status
     }

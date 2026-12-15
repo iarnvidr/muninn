@@ -395,7 +395,7 @@
   M.tabGroup = id => Object.keys(M.organization.tab_groups).find(name=>M.organization.tab_groups[name].tab_ids.includes(String(id))) || '';
   M.orderedTabs = () => {
     const order=M.organization.tab_order || [];
-    return M.tabs.list.slice().sort((a,b)=>{const ga=M.tabGroup(a.id),gb=M.tabGroup(b.id);if(ga!==gb)return ga.localeCompare(gb);const ids=ga?M.organization.tab_groups[ga].tab_ids:order;const rank=id=>{const i=ids.indexOf(String(id));return i<0?10000+M.tabs.list.findIndex(t=>t.id===id):i;};return rank(a.id)-rank(b.id);});
+    return M.tabs.list.slice().sort((a,b)=>{const ga=M.tabGroup(a.id),gb=M.tabGroup(b.id);if(ga!==gb)return ga<gb?-1:1;const ids=ga?M.organization.tab_groups[ga].tab_ids:order;const rank=id=>{const i=ids.indexOf(String(id));return i<0?10000+M.tabs.list.findIndex(t=>t.id===id):i;};return rank(a.id)-rank(b.id);});
   };
   M.dragTab = (el,id) => {
     el.draggable=true;

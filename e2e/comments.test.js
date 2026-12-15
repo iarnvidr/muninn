@@ -187,6 +187,47 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
   } finally { await browser.close(); }
 });
 
+test('PWA keeps stale comments readable after an explicit server-offline denial', { timeout: 25000 }, async t => {
+  const watch = '/api/watch/' + video;
+  let retries = 0, online = false;
+  const server = http.createServer((req, res) => serve(req, res, url => {
+    if (url.pathname === watch) return { body: {
+      ...routes[watch], comments_failed: true, comments_cached: false,
+      ...(online ? { comments_server_offline: false } : {}),
+    } };
+    if (url.pathname === watch + '/comments/retry') {
+      retries++;
+      return { status: 409, body: { reason: 'server_offline' } };
+    }
+    if (url.pathname === '/api/video/' + video) return { body: {
+      ...routes[url.pathname], comments_fresh: false,
+    } };
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    await page.goto(`http://127.0.0.1:${server.address().port}/app/`);
+    await page.getByRole('button', { name: 'Play from server', exact: true }).click();
+    const retry = page.getByRole('button', { name: 'Retry comments', exact: true });
+    const refresh = page.getByRole('button', { name: 'Refresh comments', exact: true });
+    const offline = page.getByText('The server is offline.', { exact: true });
+    await retry.click();
+    await offline.waitFor();
+    await retry.waitFor({ state: 'hidden' });
+    await refresh.click();
+    await offline.waitFor();
+    await retry.waitFor({ state: 'hidden' });
+    await page.locator('article.comment').filter({ hasText: 'Fixture author' }).waitFor();
+    assert.equal(retries, 1);
+    online = true;
+    await refresh.click();
+    await retry.waitFor();
+    assert.equal(retries, 1, 'read-only refresh did not send a retry POST');
+  } finally { await browser.close(); }
+});
+
 test('PWA shows the empty cache for TikTok without offering background Retry', { timeout: 25000 }, async t => {
   const id = 'tt_7668090902816017671';
   let retryPosts = 0;

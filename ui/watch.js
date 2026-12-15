@@ -2320,8 +2320,9 @@
           fetchDetail(cur);
         }
         if (ownsMutation && c === cur) {
-          if (c.metadataStatus?.comments_failed && !c.commentsRetryAction) {
-            commentFailure(c, 'refresh', { reason: 'background_fetch' });
+          if (!c.commentsRetryAction) {
+            if (c.metadataStatus?.comments_failed) commentFailure(c, 'refresh', { reason: 'background_fetch' });
+            else if (c.commentsStatusUnresolved) commentFailure(c, 'status', { reason: 'status_unavailable' });
           }
           pollKick(c);
           syncCommentMutationControls(c);

@@ -4324,7 +4324,6 @@ EOF"#
         let idle = json!({
             "video_id": id, "meta_state": "loading", "meta_error": null,
             "comments_loading": false, "comments_failed": false, "comments_cached": false,
-            "comments_server_offline": false,
             "comments_count": 0, "comments_revision": null,
             "has_more_comments": false,
             "playback": {"state": "none", "ready": false},
