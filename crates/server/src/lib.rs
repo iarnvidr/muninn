@@ -1682,7 +1682,10 @@ mod tests {
         let h = harness();
         for event in ["ui.comments.requested", "ui.comments.loaded", "ui.comments.failed"] {
             let message = json!({"event": event, "message": "fixture"});
-            assert_eq!(h.json("POST", "/api/logs", &message.to_string()).await.0, StatusCode::OK);
+            assert_eq!(
+                h.json("POST", "/api/logs", &message.to_string()).await.0,
+                StatusCode::OK
+            );
             assert!(h.core.logs(1).to_string().contains(event));
         }
     }

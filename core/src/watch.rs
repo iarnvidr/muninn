@@ -442,7 +442,7 @@ impl Core {
         let spawned = std::thread::Builder::new()
             .name(format!("muninn-meta-{id}"))
             .spawn(move || {
-                let result = core.fetch_watch(&id);
+                let result = core.fetch_watch_with_confirmed_comments(&id);
                 let state = match result {
                     Ok(_) => "ok".to_string(),
                     Err(e) => e.to_string(),
@@ -506,6 +506,19 @@ impl Core {
         )
     }
 
+    fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<crate::innertube::WatchFetch> {
+        let fetched = self.fetch_watch(id)?;
+        if fetched.has_comments_token
+            || self
+                .content
+                .is_fresh(crate::content::KIND_COMMENTS, id, self.now())
+        {
+            Ok(fetched)
+        } else {
+            Err(Error::other("Watch comments could not be confirmed"))
+        }
+    }
+
     /// Re-admit metadata work from an explicit PWA retry without opening playback.
     pub fn retry_watch_comments_for_web(self: &Arc<Self>, video_id: &str) -> Result<Value> {
         if !valid_video_id(video_id) {
@@ -513,6 +526,12 @@ impl Core {
         }
         if self.is_offline() {
             return Err(Error::Conflict(crate::offline::OFFLINE_MESSAGE.into()));
+        }
+        if self
+            .content
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now())
+        {
+            return Ok(self.watch_status_for_web(video_id));
         }
         if !self.ensure_meta_for_web(video_id) {
             return Err(Error::Conflict(META_BUSY.into()));
@@ -586,15 +605,7 @@ impl Core {
                 let result = if title_only {
                     core.fetch_watch_metadata(&id)
                 } else {
-                    core.fetch_watch(&id).and_then(|fetched| {
-                        if fetched.has_comments_token
-                            || core.content.is_fresh(crate::content::KIND_COMMENTS, &id, core.now())
-                        {
-                            Ok(fetched)
-                        } else {
-                            Err(Error::other("Watch comments could not be confirmed"))
-                        }
-                    })
+                    core.fetch_watch_with_confirmed_comments(&id)
                 };
                 slot.deferred = title_only
                     && matches!(&result, Err(crate::Error::Conflict(message)) if message == crate::offline::OFFLINE_MESSAGE);
@@ -1049,6 +1060,80 @@ mod tests {
         }
     }
 
+    struct NoCommentsToken;
+
+    impl Fetcher for NoCommentsToken {
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+            unreachable!("watch pages are loaded through request")
+        }
+
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(&str, String)],
+            _: Option<&[u8]>,
+            _: u64,
+        ) -> Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                content_encoding: None,
+                body: br#"<script>var ytInitialData = {};</script>"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261015.01.00""#
+                    .to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn titled_watch_without_a_comment_token_reports_failure_on_both_clients() {
+        let (_dir, core) = test_core(None, Some(Arc::new(NoCommentsToken)));
+        let id = "aaaaaaaaaaa";
+        core.content
+            .put_json(
+                KIND_META,
+                id,
+                &json!({"title": "Fixture"}),
+                Some(60_000),
+                core.now(),
+            )
+            .unwrap();
+        assert_eq!(core.fetch_watch(id).unwrap().title, "Fixture");
+        core.ensure_meta(id);
+        let wait_for_failure = |web: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = if web {
+                    core.watch_status_for_web(id)
+                } else {
+                    core.watch_status(id)
+                };
+                if status["comments_failed"] == true {
+                    assert_eq!(status["meta_state"], "ready");
+                    assert_eq!(status["comments_loading"], false);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker never reported failure");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_failure(false);
+        let _ = core.retry_watch_comments_for_web(id);
+        wait_for_failure(true);
+        assert!(matches!(
+            core.retry_watch_comments_for_web(id),
+            Err(Error::Conflict(_))
+        ));
+        if let Some(MetaFetch::Finished { at, .. }) =
+            core.web_meta_fetches.lock().unwrap().get_mut(id)
+        {
+            *at -= META_RETRY_DELAY;
+        }
+        // Admission succeeds even if the deterministic worker finishes before status is read.
+        assert!(core.ensure_meta_for_web(id));
+        wait_for_failure(true);
+        assert!(core.stream_job(id).is_none());
+    }
+
     #[test]
     fn explicit_web_comments_retry_reports_cooldown_and_prefers_fresh_cache() {
         let (_dir, core) = test_core(None, None);
@@ -1061,13 +1146,25 @@ mod tests {
             },
         );
         assert_eq!(core.watch_status_for_web(id)["comments_failed"], true);
-        assert!(matches!(core.retry_watch_comments_for_web(id), Err(Error::Conflict(_))));
-        for (kind, content) in [
-            (KIND_META, json!({"title": "Fixture"})),
-            (crate::content::KIND_COMMENTS, json!({"comments": []})),
-        ] {
-            core.content.put_json(kind, id, &content, Some(60_000), core.now()).unwrap();
+        assert!(matches!(
+            core.retry_watch_comments_for_web(id),
+            Err(Error::Conflict(_))
+        ));
+        for n in 0..MAX_META_WORKERS {
+            core.web_meta_fetches
+                .lock()
+                .unwrap()
+                .insert(n.to_string(), MetaFetch::Running);
         }
+        core.content
+            .put_json(
+                crate::content::KIND_COMMENTS,
+                id,
+                &json!({"comments": []}),
+                Some(60_000),
+                core.now(),
+            )
+            .unwrap();
         let status = core.retry_watch_comments_for_web(id).unwrap();
         assert_eq!(status["comments_failed"], false);
         assert_eq!(status["comments_loading"], false);

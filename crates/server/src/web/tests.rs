@@ -359,7 +359,10 @@ async fn comments_retry_route_requires_session_and_reuses_fresh_cache_without_pl
     const ID: &str = "abcdefghijk";
     const PATH: &str = "/api/watch/abcdefghijk/comments/retry";
     let h = harness();
-    assert_eq!(h.send(request("POST", PATH, None, "")).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.send(request("POST", PATH, None, "")).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     let cookie = h.login().await;
     let mut bad = request("POST", PATH, Some(&cookie), "");
     bad.headers_mut().remove("x-muninn-client");
@@ -368,9 +371,17 @@ async fn comments_retry_route_requires_session_and_reuses_fresh_cache_without_pl
         (muninn_core::content::KIND_META, json!({"title": "Fixture"})),
         (muninn_core::content::KIND_COMMENTS, json!({"comments": []})),
     ] {
-        h.core.content.put_json(kind, ID, &value, Some(60_000), h.core.now()).unwrap();
+        h.core
+            .content
+            .put_json(kind, ID, &value, Some(60_000), h.core.now())
+            .unwrap();
     }
-    let (headers, body) = private_body(&h, request("POST", PATH, Some(&cookie), ""), StatusCode::OK).await;
+    let (headers, body) = private_body(
+        &h,
+        request("POST", PATH, Some(&cookie), ""),
+        StatusCode::OK,
+    )
+    .await;
     assert!(!headers.contains_key(header::RETRY_AFTER));
     let result: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(result["comments_failed"], false);
@@ -380,10 +391,18 @@ async fn comments_retry_route_requires_session_and_reuses_fresh_cache_without_pl
     let mut settings = h.core.video.settings();
     settings.offline_mode = true;
     h.core.apply_settings(&settings).unwrap();
-    let (headers, body) = private_body(&h, request("POST", PATH, Some(&cookie), ""), StatusCode::CONFLICT).await;
+    let (headers, body) = private_body(
+        &h,
+        request("POST", PATH, Some(&cookie), ""),
+        StatusCode::CONFLICT,
+    )
+    .await;
     assert!(headers.contains_key(header::RETRY_AFTER));
     let result: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(result["error"], "Comments are unavailable; try again shortly");
+    assert_eq!(
+        result["error"],
+        "Comments are unavailable; try again shortly"
+    );
 }
 
 #[tokio::test]
