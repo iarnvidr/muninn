@@ -2239,14 +2239,8 @@
           await commentDelay(attempt);
         }
       }
-      if (c !== cur) {
-        unconfirmedPagination.add(c.videoId);
-        if (cur?.videoId === c.videoId) {
-          commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
-        }
-        return;
-      }
       c.commentsMutationApplied = true;
+      if (c !== cur) return;
       c.commentsRevision++;
       c.metadataStatus = { ...c.metadataStatus, ...(refresh ? { comments_failed: false } : {}), has_more_comments: !!r.has_more };
       setHidden(W.commentsMore, !r.has_more);
@@ -2262,6 +2256,12 @@
         if (cur?.videoId === c.videoId) commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
       } else if (c === cur) commentFailure(c, action, error);
     } finally {
+      if (c !== cur && c.commentsMutationApplied) {
+        unconfirmedPagination.add(c.videoId);
+        if (cur?.videoId === c.videoId) {
+          commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
+        }
+      }
       commentMutations.delete(c.videoId);
       c.commentsBusy = false;
       c.commentsMutationApplied = false;
