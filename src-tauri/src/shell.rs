@@ -616,7 +616,8 @@ impl Shell {
             let pos = inner.tabs.iter().position(|t| t.id == id);
             let removed = pos.map(|p| inner.tabs.remove(p));
             let next = if inner.active == Some(id) {
-                let n = successor.or(visible_successor)
+                let preferred = successor.or(visible_successor);
+                let n = preferred
                     .filter(|next| inner.tabs.iter().any(|t| t.id == *next))
                     .or_else(|| {
                         pos.and_then(|p| {
