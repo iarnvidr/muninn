@@ -136,6 +136,7 @@
     comments: h('div', { class: 'comments' }),
     commentsMore: h('button', { type: 'button', class: 'comments-more', text: 'Load more comments' }),
     commentsRefresh: h('button', { type: 'button', text: 'Refresh comments' }),
+    commentsRetry: h('button', { type: 'button', text: 'Retry', 'aria-label': 'Retry comments', hidden: true }),
     commentsMsg: h('span', { class: 'slot comments-msg', role: 'status', 'aria-live': 'polite' }),
     related: h('div', { class: 'related' }),
   };
@@ -168,7 +169,7 @@
           W.cacheRows, cacheBar, h('p', { class: 'muted', text: 'Temporary copies stay until mostly played, then follow your cleanup policy. Keep protects a copy.' })),
         h('section', { class: 'comments-sec', 'aria-label': 'Comments' },
           W.commentsHead, W.comments,
-          h('div', { class: 'comments-foot' }, W.commentsMore, W.commentsRefresh, W.commentsMsg))),
+          h('div', { class: 'comments-foot' }, W.commentsMore, W.commentsRefresh, W.commentsMsg, W.commentsRetry))),
       h('aside', { class: 'watch-side', 'aria-label': 'Related videos' }, h('h2', { class: 'h3', text: 'Related' }), W.related)));
 
   /* ------------------------------------------------------------------ state */
@@ -261,6 +262,7 @@
   /* ------------------------------------------------------------------ overlay */
 
   function updateOverlay() {
+    syncTabPlaybackState();
     const c = cur;
     let mode = null, text = '', detail = '', failure = null;
     if (!c) mode = null;
@@ -291,7 +293,18 @@
   }
 
   let dragging = false;
+  const playingTab = () => cur?.sourceSet && !video.paused && !video.ended && video.readyState >= 2 ? cur.tabId : null;
+  const errorTab = () => cur && (cur.error || cur.mediaError || cur.recoveryError) ? cur.tabId : null;
+  let lastPlayingTab = null, lastErrorTab = null;
+  function syncTabPlaybackState() {
+    const playing = playingTab(), error = errorTab();
+    if (lastPlayingTab !== playing || lastErrorTab !== error) {
+      lastPlayingTab = playing; lastErrorTab = error;
+      M.refreshTabAppearance();
+    }
+  }
   function updateControls() {
+    syncTabPlaybackState();
     updateNowPlaying();
     const c = cur;
     if(c?.manualSeek) advanceSeek(c);
@@ -1712,13 +1725,16 @@
   function applyMetadataStatus(c, st, commentsRevision) {
     if (c !== cur || !st || (st.video_id != null && st.video_id !== c.videoId)) return;
     const prev = c.metadataStatus;
-    const { meta_state, meta_error, comments_count, comments_revision, comments_loading } = st;
+    const { meta_state, meta_error, comments_count, comments_revision, comments_loading, comments_failed } = st;
     // A pre-mutation Watch response can still update unrelated metadata, but
     // it must not replace the cursor flag returned by successful pagination.
     const has_more_comments = (commentsRevision === c.commentsRevision ? st.has_more_comments : null) ?? prev?.has_more_comments;
-    c.metadataStatus = { meta_state, meta_error, comments_count, comments_revision, comments_loading, has_more_comments };
+    c.metadataStatus = { meta_state, meta_error, comments_count, comments_revision, comments_loading, comments_failed, has_more_comments };
     if (!c.commentsBusy && has_more_comments != null) setHidden(W.commentsMore, !has_more_comments);
     renderMetaState(c);
+    if (comments_failed && !prev?.comments_failed && !c.commentsBusy && !c.commentsRetryAction) {
+      commentFailure(c, 'refresh', { reason: 'background_fetch' });
+    }
     if (meta_state === 'ready' && (prev?.meta_state !== 'ready' || prev.comments_count !== comments_count
         || prev.comments_loading && !comments_loading)) fetchDetail(c);
     else if (pendingCommentsDetail(c) && !c.detailRequest && Date.now() - c.detailAt >= DETAIL_RETRY_MS) fetchDetail(c);
@@ -1865,34 +1881,67 @@
     }
   }
 
-  async function fetchDetail(c) {
+  function commentDiagnostic(event, fields = {}) {
+    M.api('POST', '/api/logs', { event: 'ui.comments.' + event, message: JSON.stringify(fields) }).catch(() => {});
+  }
+  function commentFailure(c, action, error) {
+    c.commentsRetryAction = action;
+    setText(W.commentsMsg, 'Comments could not load.');
+    setHidden(W.commentsRetry, false);
+    commentDiagnostic('failed', { action, reason: error?.reason || (error?.status === 0 ? 'transport' : error?.status >= 400 ? 'http_error' : 'invalid_response') });
+  }
+  const commentDelay = attempt => new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+  const retryableComments = error => !error?.status || error.status === 429 || error.status >= 500;
+
+  async function fetchDetail(c, explicit = false) {
+    const selection = c.sourceGeneration || 0;
+    if (!explicit && c.detailRequest?.selection === selection) return false;
+    if (!explicit && (c.commentsRetryAction === 'detail' || c.commentsBusy)) return false;
     const request = c.detailRequest = {
-      selection: c.sourceGeneration || 0,
-      commentsRevision: c.metadataStatus?.comments_revision,
+      selection, commentsRevision: c.metadataStatus?.comments_revision,
       commentsMutation: c.commentsRevision || 0,
     };
-    const current = () => c === cur && c.detailRequest === request && (c.sourceGeneration || 0) === request.selection;
+    const current = () => c === cur && c.detailRequest === request && (c.sourceGeneration || 0) === selection;
     try {
-      const d = await M.api('GET', '/api/video/' + c.videoId);
-      if (!current()) return;
-      if (!d) throw new Error('Empty video detail');
-      c.detail = d;
-      c.appliedCommentsRevision = request.commentsRevision;
-      c.appliedCommentsMutation = request.commentsMutation;
-      c.detailFailed = false;
-      c.detailAt = Date.now();
-      renderDetail(c);
-      maybeResume();
-    } catch (e) {
-      if (!current()) return;
-      c.detailAt = Date.now();
-      if (!c.detail) { c.detailFailed = true; maybeResume(); }
+      for (let attempt = 0; attempt < 3 && current(); attempt++) {
+        commentDiagnostic('requested', { action: 'detail', attempt: attempt + 1 });
+        let d;
+        try {
+          d = await M.api('GET', '/api/video/' + c.videoId);
+          if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('Empty video detail');
+        } catch (error) {
+          if (!current()) return false;
+          if (attempt < 2 && retryableComments(error)) { await commentDelay(attempt); continue; }
+          c.detailAt = Date.now();
+          c.detailFailed = !c.detail;
+          commentFailure(c, 'detail', error);
+          maybeResume();
+          return false;
+        }
+        if (!current()) return false;
+        if (c.detail?.comments && d.comments == null) d.comments = c.detail.comments;
+        c.detail = d;
+        c.appliedCommentsRevision = request.commentsRevision;
+        c.appliedCommentsMutation = request.commentsMutation;
+        c.detailFailed = false;
+        c.detailAt = Date.now();
+        renderDetail(c);
+        if (c.commentsRetryAction === 'detail') {
+          c.commentsRetryAction = null;
+          setText(W.commentsMsg, '');
+          setHidden(W.commentsRetry, true);
+        }
+        commentDiagnostic('loaded', { action: 'detail', count: d.comments?.comments?.filter(cm => !cm.is_reply).length || 0 });
+        maybeResume();
+        return true;
+      }
     } finally {
-      if (current()) {
+      if (c.detailRequest === request) {
         c.detailRequest = null;
-        pollKick(c);
+        if (c === cur) pollKick(c);
       }
     }
+    return false;
   }
 
   /* ------------------------------------------------------------------ detail rendering */
@@ -1916,6 +1965,7 @@
     const e0 = entries[0] || {};
     setText(W.title, meta.title || e0.title || (c.metadataStatus?.meta_state === 'error' ? c.videoId : 'Loading...'));
     const chName = meta.channel || e0.channel || '';
+    M.rememberTabChannel(c.videoId, chName);
     setText(W.channel, chName);
     setHidden(W.channel, !chName);
     W.channel.disabled = !meta.channel_id;
@@ -2049,7 +2099,7 @@
   }
   function needsWatchPoll(c) {
     const active = !!c.detail?.entries?.some(L.isActiveEntry);
-    const needsDetail = active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c);
+    const needsDetail = c.commentsRetryAction !== 'detail' && (active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c));
     if (c.windowOwnershipLost) return needsDetail || needsMetadataPoll(c);
     const playback = c.status?.playback;
     return needsDetail || c.loadingEngine || c.windowMismatchSince != null || !!c.status && (!L.watchSettled({ ...c.metadataStatus, playback }) ||
@@ -2127,20 +2177,40 @@
     const c = cur;
     if (!c) return;
     if (c.commentsBusy) return;
+    if (M.settings?.offline_mode || !navigator.onLine) {
+      commentFailure(c, refresh ? 'refresh' : 'more', { reason: 'offline' });
+      return;
+    }
     c.commentsBusy = true;
+    c.detailRequest = null; // An older read must not publish during a refresh.
     W.commentsMore.disabled = W.commentsRefresh.disabled = true;
     setText(W.commentsMsg, 'Loading...');
+    setHidden(W.commentsRetry, true);
+    c.commentsRetryAction = null;
+    const action = refresh ? 'refresh' : 'more';
     try {
       const before = c.detail?.comments?.comments?.length || 0;
-      const r = await M.api('POST', '/api/video/' + c.videoId + '/comments/more' + (refresh ? '?refresh=1' : ''));
+      let r;
+      for (let attempt = 0; attempt < 3 && c === cur; attempt++) {
+        commentDiagnostic('requested', { action, attempt: attempt + 1 });
+        try {
+          r = await M.api('POST', '/api/video/' + c.videoId + '/comments/more' + (refresh ? '?refresh=1' : ''));
+          if (r?.ok !== true) throw new Error('Invalid comments response');
+          break;
+        } catch (error) {
+          if (!refresh || attempt === 2 || !retryableComments(error)) throw error;
+          await commentDelay(attempt);
+        }
+      }
       if (c !== cur) return;
-      setText(W.commentsMsg, r && r.stored > before ? `${r.stored - before} more loaded` : (r?.has_more ? 'Page refreshed. Load more for the next page.' : 'No more comments'));
       c.commentsRevision++;
-      c.metadataStatus = { ...c.metadataStatus, has_more_comments: !!r?.has_more };
-      setHidden(W.commentsMore, !(r && r.has_more));
-      await fetchDetail(c);
-    } catch (e) {
-      if (c === cur) setText(W.commentsMsg, M.errText(e));
+      c.metadataStatus = { ...c.metadataStatus, has_more_comments: !!r.has_more };
+      setHidden(W.commentsMore, !r.has_more);
+      if (await fetchDetail(c, true) && c === cur) {
+        setText(W.commentsMsg, r.stored > before ? `${r.stored - before} more loaded` : refresh ? 'Comments refreshed.' : 'No more comments');
+      }
+    } catch (error) {
+      if (c === cur) commentFailure(c, action, error);
     } finally {
       c.commentsBusy = false;
       if (c === cur) {
@@ -2152,6 +2222,11 @@
   }
   W.commentsMore.addEventListener('click', () => loadComments(false));
   W.commentsRefresh.addEventListener('click', () => loadComments(true));
+  W.commentsRetry.addEventListener('click', () => {
+    if (cur?.commentsRetryAction === 'detail') {
+      if (!cur.detailRequest) fetchDetail(cur, true);
+    } else if (cur?.commentsRetryAction) loadComments(cur.commentsRetryAction === 'refresh');
+  });
 
   let relatedSig = '';
   function renderRelated(c) {
@@ -2187,6 +2262,7 @@
     W.related.replaceChildren();
     setHidden(W.commentsMore, true);
     W.commentsMore.disabled = W.commentsRefresh.disabled = false;
+    setHidden(W.commentsRetry, true);
     setText(W.commentsMsg, ''); setText(W.cacheMsg, '');
     notice('');
     ctl.seek.value = '0';
@@ -2303,6 +2379,7 @@
     clearEndSignal(c);
     clearExactResume(c);
     cur = null;
+    syncTabPlaybackState();
     exitPip(); updateNowPlaying(); root.classList.remove('in-background');
     if(M.page || M.tabs.list.find(tab=>tab.id===M.tabs.active)?.face!=='watch')root.hidden=true;
     clearTimeout(c.pollTimer);
@@ -2345,6 +2422,7 @@
 
   let appliedPipMode=null;
   M.watch = {
+    playingTab, errorTab,
     sync(tab) {
       if (cur && !M.tabs.list.some((t) => t.id === cur.tabId)) leave();
       if (!tab) {

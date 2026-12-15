@@ -85,6 +85,7 @@
 
   // One queue per sidebar, shared by startup and all subsequent renders.
   function tabTitleBackfill({local, remote, online, changed, delay = ms => new Promise(resolve => setTimeout(resolve, ms))}, limit = 3) {
+    const channels = new Map();
     const titles = new Map(), pending = new Set(), localMisses = new Set(), terminal = new Set();
     const queue = [], cooldowns = new Set(), retries = new Map(), busyRetries = new Map();
     let wanted = new Set();
@@ -101,7 +102,7 @@
         running++;
         (async () => {
           let title = '';
-          try { title = titleOf(await local(id)); } catch (_) { /* local service unavailable */ }
+          try { const data = await local(id); title = titleOf(data); rememberChannel(id, data?.meta?.channel); } catch (_) { /* local service unavailable */ }
           if (!title) {
             localMisses.add(id);
             if (online()) {
@@ -109,6 +110,7 @@
               try { result = await remote(id); }
               catch (e) { result = {retryable: e?.status === 0 || e?.status >= 500}; }
               title = titleOf(result);
+              rememberChannel(id, result?.meta?.channel);
               if (!title && result?.retryable) {
                 const attempts = retries.get(id) || 0;
                 if (!result.busy && !result.deferred) retries.set(id, attempts + 1);
@@ -130,8 +132,15 @@
         })().finally(() => { pending.delete(id); running--; pump(); });
       }
     }
+    function rememberChannel(id, channel) {
+      if (!id || typeof channel !== 'string' || !channel.trim() || channels.get(id) === channel.trim()) return;
+      channels.set(id, channel.trim());
+      changed();
+    }
     return {
       title: id => titles.get(id),
+      channel: id => channels.get(id),
+      rememberChannel,
       reconnect(resetBudget = false) {
         if (resetBudget) retries.clear();
         for (const id of wanted) {
@@ -203,16 +212,9 @@
     }
   }
 
-  function tabTooltip(title, tab, media, sleeping) {
-    const attention = [];
-    if (sleeping) attention.push('Browser view unloaded; page state cached');
-    else if (tab && tab.state === 'restoring') attention.push('Waking');
-    if (media && ['downloading', 'queued', 'failed', 'missing', 'audio'].includes(media.state)) {
-      attention.push(media.state === 'downloading'
-        ? 'Downloading video' + (/\d+%$/.test(media.label) ? ' ' + media.label : '')
-        : media.description);
-    }
-    return title + (attention.length ? '\n' + attention.join('\n') : '');
+  function tabTooltip(title, channel) {
+    const name = typeof channel === 'string' ? channel.trim() : '';
+    return name ? title + ' — ' + name : title;
   }
 
   /** A cache-state change can happen without any tab change or native revision. */

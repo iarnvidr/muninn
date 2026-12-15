@@ -17,13 +17,22 @@
     organization: { tab_groups: {}, collections: {}, tags: {} },
     settings: {},
   };
+  M.tabIndicator = 'icons';
+  try { if (localStorage.getItem('muninn.tab-indicator') === 'color') M.tabIndicator = 'color'; } catch (_) {}
+  M.setTabIndicator = mode => {
+    M.tabIndicator = mode === 'color' ? 'color' : 'icons';
+    try { localStorage.setItem('muninn.tab-indicator', M.tabIndicator); } catch (_) {}
+    M.applyAppearance();
+    renderTabs();
+  };
   M.applyAppearance = () => {
     const theme=M.settings.theme || 'system', accent=M.settings.accent || 'blue';
     document.documentElement.dataset.theme=theme;
     document.documentElement.dataset.accent=accent;
     const tab_layout=M.settings.tab_layout === 'vertical' ? 'vertical' : 'horizontal';
     const app=document.getElementById('app'), strip=document.getElementById('tabstrip'), toggle=document.getElementById('tab-layout');
-    if(app) app.dataset.tabsLayout=tab_layout;
+    if(app) { app.dataset.tabsLayout=tab_layout; app.dataset.tabIndicator=M.tabIndicator; }
+    M.syncTabsResizer?.();
     strip?.setAttribute('aria-orientation',tab_layout==='vertical'?'vertical':'horizontal');
     if(toggle) {
       const label=tab_layout==='vertical'?'Use horizontal tabs':'Use vertical tabs';
@@ -273,7 +282,7 @@
     try {
       const s = await invoke('tabs_state');
       const mediaFingerprint = s ? L.tabMediaFingerprint(s.tabs) : '';
-      const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title, t.saved_title]));
+      const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title, t.saved_title, t.channel, t.channel_title]));
       if (s && s.rev !== M.tabs.rev) {
         if ((s.handoff_rev || 0) > lastHandoffRev) {
           lastHandoffRev = s.handoff_rev;
@@ -398,7 +407,12 @@
     const main = h('button', { type: 'button', class: 'tab-main', role: 'tab', onclick: () => M.activateTab(id), onauxclick: (ev) => { if (ev.button === 1) { ev.preventDefault(); M.closeTab(id); } } }, lead, title, media, state);
     const zzz = h('button', { type: 'button', class: 'tab-zzz', tabindex: '-1', onclick: (ev) => { ev.stopPropagation(); M.hibernateTab(id); } });
     zzz.append(icon('moon'));
-    const close = h('button', { type: 'button', class: 'tab-close', tabindex: '-1', onclick: (ev) => { ev.stopPropagation(); M.closeTab(id); } });
+    const close = h('button', { type: 'button', class: 'tab-close', onclick: (ev) => {
+      ev.stopPropagation();
+      const focused = document.activeElement === ev.currentTarget;
+      M.closeTab(id).catch(M.flashError);
+      if (focused) (tabEls.get(M.tabs.active)?.main || $('#tab-new')).focus();
+    } });
     close.append(icon('close'));
     const el = h('div', { class: 'tab', 'data-id': id, oncontextmenu: (ev) => { ev.preventDefault(); M.hibernateTab(id); } }, main, zzz, close);
     M.dragTab(el,id); M.dropTabs(el,()=>M.tabGroup(id),()=>String(id));
@@ -443,7 +457,7 @@
       const sleeping = tab.face === 'yt' && tab.state === 'sleeping';
       const cls = 'tab' + (active ? ' active' : '') + (sleeping ? ' sleeping' : '') + (tab.face === 'watch' ? ' watch' : '') + ((tab.state === 'loading' || tab.state === 'restoring') ? ' busy' : '');
       setCls(t.el, cls);
-      setHidden(t.state, !sleeping);
+      setHidden(t.state, !sleeping || M.tabIndicator === 'color');
       const media = L.tabMediaIndicator(tab);
       const showProgress = media?.state === 'downloading' && /%$/.test(media.label);
       setHidden(t.media, !showProgress);
@@ -451,24 +465,26 @@
       if (media) {
         setCls(t.media, 'tab-media ' + media.state);
         setText(t.media, media.label);
-        setAttr(t.media, 'title', media.description);
       }
       const stateWord = sleeping ? 'Browser view unloaded; page state cached' : (tab.state === 'restoring' ? 'Waking' : '');
       const mediaWord = media ? media.description : '';
-      setAttr(t.el, 'title', L.tabTooltip(title, tab, media, sleeping));
+      setAttr(t.el, 'title', L.tabTooltip(title, tab.channel || tab.channel_title || tabTitles.channel(tab.video_id)));
       setAttr(t.main, 'aria-selected', active ? 'true' : 'false');
       setAttr(t.main, 'tabindex', active ? '0' : '-1');
       setAttr(t.main, 'aria-label', [title, stateWord, mediaWord].filter(Boolean).join(', '));
-      const lk = L.tabLeadKind(tab);
+      setAttr(t.el, 'data-tab-state', media?.state === 'failed' || tab.state === 'error' || M.watch?.errorTab?.() === tab.id ? 'failed'
+        : M.watch?.playingTab?.() === tab.id ? 'playing'
+        : media?.state === 'downloading' ? 'downloading'
+        : ['missing', 'queued', 'audio'].includes(media?.state) ? 'missing' : 'ready');
+      const lk = M.tabIndicator === 'color' ? 'none' : L.tabLeadKind(tab);
       if (lk !== t.leadKind) {
         t.leadKind = lk;
-        t.lead.replaceChildren(lk === 'spin' ? h('span', { class: 'spinner' }) : icon(lk));
+        if (lk === 'none') t.lead.replaceChildren();
+        else t.lead.replaceChildren(lk === 'spin' ? h('span', { class: 'spinner' }) : icon(lk));
       }
       setHidden(t.zzz, !L.canHibernate(tab));
       setAttr(t.zzz, 'aria-label', 'Put "' + title + '" to sleep');
-      setAttr(t.zzz, 'title', 'Put to sleep');
       setAttr(t.close, 'aria-label', 'Close "' + title + '"');
-      setAttr(t.close, 'title', 'Close tab');
       setHidden(t.el, !!(group?.collapsed && !active));
       nodes.push(t.el);
     });
@@ -482,6 +498,9 @@
     requestAnimationFrame(updateActiveJump);
     tabTitles.hydrate(list);
   }
+
+  M.refreshTabAppearance = renderTabs;
+  M.rememberTabChannel = (id, name) => tabTitles.rememberChannel(id, name);
 
   // Show where the active tab is if a long scrolling list no longer contains it.
   // The jump control is pinned, so scrolling never hides the only way back.
@@ -717,6 +736,55 @@
     layoutRaf = requestAnimationFrame(() => { layoutRaf = 0; sendLayout(false); });
   }
   M.scheduleLayout = scheduleLayout;
+
+  // The tabs track is independent of the navigation sidebar.
+  const tabsWidthKey = 'muninn.tabs.width';
+  const tabsResizer = $('#tabs-resizer');
+  const tabRow = $('.tabrow');
+  const app = $('#app');
+  const minTabsWidth = 144;
+  const maxTabsWidth = () => Math.max(minTabsWidth, Math.min(480, app.clientWidth - $('#sidebar').offsetWidth - 200));
+  const clampTabsWidth = value => Math.round(Math.max(minTabsWidth, Math.min(maxTabsWidth(), value)));
+  let preferredTabsWidth = null, tabsDrag = null;
+  try { const width = Number(localStorage.getItem(tabsWidthKey)); if (Number.isFinite(width) && width > 0) preferredTabsWidth = width; } catch (_) {}
+  M.syncTabsResizer = () => {
+    tabsResizer.hidden = app.dataset.tabsLayout !== 'vertical';
+    if (tabsResizer.hidden) { tabsDrag = null; return; }
+    if (preferredTabsWidth == null) app.style.removeProperty('--tabs-w');
+    else app.style.setProperty('--tabs-w', clampTabsWidth(preferredTabsWidth) + 'px');
+    tabsResizer.setAttribute('aria-valuemin', String(minTabsWidth));
+    tabsResizer.setAttribute('aria-valuemax', String(maxTabsWidth()));
+    tabsResizer.setAttribute('aria-valuenow', String(tabRow.offsetWidth));
+    scheduleLayout();
+  };
+  function changeTabsWidth(value) {
+    preferredTabsWidth = value == null ? null : clampTabsWidth(value);
+    try {
+      if (preferredTabsWidth == null) localStorage.removeItem(tabsWidthKey);
+      else localStorage.setItem(tabsWidthKey, String(preferredTabsWidth));
+    } catch (_) {}
+    M.syncTabsResizer();
+  }
+  tabsResizer.addEventListener('pointerdown', ev => {
+    if (tabsDrag || ev.button !== 0) return;
+    tabsDrag = { id: ev.pointerId, x: ev.clientX, width: tabRow.offsetWidth };
+    tabsResizer.setPointerCapture(ev.pointerId);
+  });
+  tabsResizer.addEventListener('pointermove', ev => {
+    if (tabsDrag?.id === ev.pointerId) changeTabsWidth(tabsDrag.width + ev.clientX - tabsDrag.x);
+  });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    tabsResizer.addEventListener(event, ev => { if (tabsDrag?.id === ev.pointerId) tabsDrag = null; });
+  }
+  tabsResizer.addEventListener('dblclick', () => changeTabsWidth(null));
+  tabsResizer.addEventListener('keydown', ev => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(ev.key)) return;
+    ev.preventDefault();
+    changeTabsWidth(ev.key === 'Home' ? null : tabRow.offsetWidth + (ev.key === 'ArrowRight' ? 16 : -16));
+  });
+  window.addEventListener('resize', M.syncTabsResizer);
+  if (window.ResizeObserver) new ResizeObserver(M.syncTabsResizer).observe($('#sidebar'));
+  M.syncTabsResizer();
 
   // The native view paints above every HTML layer, so it is shown only while the chrome wants it
   // AND no modal dialog covers the pane. The current rect is always sent before it appears.

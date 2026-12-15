@@ -32,6 +32,7 @@ const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
 
 pub(super) enum Route<'a> {
     Status(&'a str),
+    CommentsRetry(&'a str),
     Media(&'a str, &'a str),
 }
 
@@ -44,6 +45,7 @@ pub(super) fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
     let read = matches!(*method, Method::GET | Method::HEAD);
     match tail {
         "" if !path.ends_with('/') && (read || *method == Method::POST) => Some(Route::Status(id)),
+        "comments/retry" if *method == Method::POST => Some(Route::CommentsRetry(id)),
         "playlist.m3u8" if read => Some(Route::Media(id, PLAYLIST)),
         _ if read => {
             let name = tail.strip_prefix("seg/")?;
@@ -170,6 +172,7 @@ fn project_status(core: &Core, id: &str, status: &Value) -> Value {
         &mut out,
         &[
             "comments_loading",
+            "comments_failed",
             "comments_count",
             "has_more_comments",
             "meta_retryable",
@@ -415,6 +418,13 @@ pub(super) async fn serve(state: &WebState, req: Request) -> Response {
                 projected
             }
         }
+        Route::CommentsRetry(id) => match state.core.retry_watch_comments_for_web(id) {
+            Ok(status) => Json(project_status(&state.core, id, &status)).into_response(),
+            Err(_) => retry_after(error(
+                StatusCode::CONFLICT,
+                "Comments are unavailable; try again shortly",
+            )),
+        },
         Route::Media(id, name) => {
             let job = MediaJob::parse(req.uri().query());
             serve_media(&state.core, id, job, name, req.method(), req.headers()).await

@@ -506,6 +506,20 @@ impl Core {
         )
     }
 
+    /// Re-admit metadata work from an explicit PWA retry without opening playback.
+    pub fn retry_watch_comments_for_web(self: &Arc<Self>, video_id: &str) -> Result<Value> {
+        if !valid_video_id(video_id) {
+            return Err(Error::bad("invalid video id"));
+        }
+        if self.is_offline() {
+            return Err(Error::Conflict(crate::offline::OFFLINE_MESSAGE.into()));
+        }
+        if !self.ensure_meta_for_web(video_id) {
+            return Err(Error::Conflict(META_BUSY.into()));
+        }
+        Ok(self.watch_status_for_web(video_id))
+    }
+
     /// Bounded metadata admission for web Watch preparation.
     /// False means no metadata worker is available; the caller can retry.
     fn ensure_meta_for_web(self: &Arc<Self>, video_id: &str) -> bool {
@@ -620,7 +634,7 @@ impl Core {
     fn watch_status_inner(&self, video_id: &str, web: bool, playback: Option<Value>) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let (meta_state, meta_error, comments_loading, meta_retryable) = if web {
+        let (meta_state, meta_error, comments_loading, meta_retryable, comments_failed) = if web {
             let fetch = self
                 .web_meta_fetches
                 .lock()
@@ -630,6 +644,10 @@ impl Core {
             let loading = matches!(fetch, Some(MetaFetch::Running));
             let retryable = matches!(
                 fetch,
+                Some(MetaFetch::Busy { .. } | MetaFetch::Finished { error: Some(_), .. })
+            );
+            let failed = matches!(
+                &fetch,
                 Some(MetaFetch::Busy { .. } | MetaFetch::Finished { error: Some(_), .. })
             );
             let (state, error) = match (have_meta, fetch) {
@@ -644,7 +662,7 @@ impl Core {
                 ) => ("error", Some(error)),
                 (false, _) => ("idle", None),
             };
-            (state, error, loading, retryable)
+            (state, error, loading, retryable, failed)
         } else {
             let fetch = self
                 .meta_fetches
@@ -657,7 +675,10 @@ impl Core {
                 (false, Some("" | "ok") | None) => ("loading", None),
                 (false, Some(err)) => ("error", Some(err.to_string())),
             };
-            (state, error, fetch.as_deref() == Some(""), false)
+            let failed = fetch
+                .as_deref()
+                .is_some_and(|state| !state.is_empty() && state != "ok");
+            (state, error, fetch.as_deref() == Some(""), false, failed)
         };
         let playback = if let Some(playback) = playback {
             playback
@@ -718,7 +739,7 @@ impl Core {
             value.to_string().hash(&mut hasher);
             format!("{:016x}", hasher.finish())
         });
-        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_failed":comments_failed,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
         if web {
             status["meta_retryable"] = json!(meta_retryable);
         }
@@ -864,6 +885,7 @@ mod tests {
         assert_eq!(status["meta_retryable"], true);
         assert_eq!(status["comments_loading"], false);
         assert_eq!(core.watch_status(id)["meta_state"], "ready");
+        assert_eq!(core.watch_status(id)["comments_failed"], true);
         assert!(core.watch_status(id).get("meta_retryable").is_none());
     }
 

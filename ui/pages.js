@@ -884,7 +884,15 @@
     } });
     return {
       mount(el) {
-        el.append(pageHead('Settings', 'Limits, freshness and browsing behaviour.'), form,
+        const indicator = h('select', { id: 'tab-indicator', onchange: ev => M.setTabIndicator(ev.target.value) },
+          h('option', { value: 'icons', text: 'Icons' }), h('option', { value: 'color', text: 'Color only' }));
+        indicator.value = M.tabIndicator;
+        const legend = [['ready', 'Ready / downloaded'], ['missing', 'Not downloaded'],
+          ['downloading', 'Downloading'], ['playing', 'Playing'], ['failed', 'Error']];
+        el.append(pageHead('Settings', 'Limits, freshness and browsing behaviour.'),
+          h('section', { class: 'card' }, h('label', { for: 'tab-indicator', text: 'Tab state indicator' }), indicator,
+            h('ul', { class: 'tab-indicator-legend', 'aria-label': 'Color legend' },
+              legend.map(([state, text]) => h('li', { class: 'tab-indicator-' + state, text })))), form,
 
           h('section', { class: 'card update-card', 'aria-labelledby': 'updates-h' },
             h('h2', { class: 'h2', id: 'updates-h', text: 'Muninn updates' }),

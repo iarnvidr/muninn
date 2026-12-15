@@ -27,11 +27,12 @@ const routes = {
   ['/api/video/' + video]: { meta: { title: 'Fixture video' }, comments: { comments } },
 };
 
-async function serve(req, res) {
+async function serve(req, res, fixture) {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname.startsWith('/api/')) {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify(routes[url.pathname] || {}));
+    const result = fixture?.(url, req);
+    res.writeHead(result?.status || 200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify(result?.body || routes[url.pathname] || {}));
   }
   const shared = { 'desktop.css': 'style.css', 'comments.js': 'comments.js', 'lib.js': 'lib.js', 'hls.min.js': 'hls.min.js' };
   const file = url.pathname.startsWith('/app/')
@@ -88,6 +89,54 @@ for (const client of ['desktop', 'PWA']) {
       await collapse.click();
       await singleBody(preview);
       assert.equal(await button.getAttribute('aria-expanded'), 'false');
+    } finally { await browser.close(); }
+  });
+}
+
+for (const client of ['desktop', 'PWA']) {
+  test(`${client} retries the initial comment read and retains comments after terminal refresh failure`, { timeout: 25000 }, async t => {
+    const detailPath = '/api/video/' + video;
+    let detailReads = 0, refreshes = 0, terminal = false;
+    const server = http.createServer((req, res) => serve(req, res, (url, request) => {
+      if (url.pathname === detailPath && request.method === 'GET') {
+        if (++detailReads === 1 || terminal && client === 'PWA') {
+          return { status: 503, body: { error: 'private upstream error' } };
+        }
+      }
+      if (url.pathname === detailPath + '/comments/more' && request.method === 'POST' && url.searchParams.get('refresh') === '1') {
+        refreshes++;
+        if (terminal || refreshes === 1) return { status: 503, body: { error: 'private upstream error' } };
+        return { body: { ok: true, stored: comments.length, has_more: false } };
+      }
+    }));
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage({ serviceWorkers: 'block' });
+      await page.goto(`http://127.0.0.1:${server.address().port}` + (client === 'desktop' ? '/ui/index.html?mock=1&active=5&watch=file' : '/app/'));
+      if (client === 'PWA') await page.getByRole('button', { name: 'Play from server', exact: true }).click();
+      const article = page.locator('article.comment').filter({ hasText: 'Fixture author' });
+      await article.waitFor({ timeout: 8000 });
+      assert.ok(detailReads >= 2);
+      if (client === 'desktop') {
+        // Unlike the read-only PWA, desktop can ask the backend to fetch a fresh page upstream.
+        await page.getByRole('button', { name: 'Refresh comments', exact: true }).click();
+        await page.getByText('Comments refreshed.', { exact: true }).waitFor();
+        assert.equal(refreshes, 2);
+      }
+      terminal = true;
+      const before = client === 'desktop' ? refreshes : detailReads;
+      await page.getByRole('button', { name: 'Refresh comments', exact: true }).click();
+      await page.getByRole('button', { name: 'Retry comments', exact: true }).waitFor();
+      assert.equal((client === 'desktop' ? refreshes : detailReads) - before, 3);
+      assert.equal(await article.locator('.comment-text').textContent(), preview);
+      assert.equal(await page.getByText('Comments could not load.', { exact: true }).isVisible(), true);
+      assert.equal(await page.getByText('private upstream error', { exact: true }).count(), 0);
+      terminal = false;
+      await page.getByRole('button', { name: 'Retry comments', exact: true }).press('Enter');
+      await page.getByRole('button', { name: 'Retry comments', exact: true }).waitFor({ state: 'hidden' });
+      assert.equal(await article.count(), 1);
     } finally { await browser.close(); }
   });
 }
