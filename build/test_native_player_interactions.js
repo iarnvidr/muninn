@@ -3,6 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
+const L = require('../ui/lib.js');
 
 const fixture = fs.readFileSync(path.join(__dirname, 'native-player-interactions.js'), 'utf8');
 test('native player fixture uses real API schemas, valid ids, blob media, and observes routing', () => {
@@ -30,10 +32,7 @@ test('native player fixture uses real API schemas, valid ids, blob media, and ob
   assert.match(fixture, /third-video queue request returns zero-based index 2/);
   assert.match(fixture, /\/api\/video\/\' \+ activeId/);
   assert.match(fixture, /playback:\{ready:true,state:'ready',kind:'file'/);
-  assert.match(fixture, /url_path:'\/media\/native-smoke-'\+activeId/);
-  assert.match(fixture, /sourceProperty\.set\.call\(this,/);
-  assert.match(fixture, /Object\.defineProperty\(HTMLMediaElement\.prototype, 'src', sourceProperty\)/);
-  assert.doesNotMatch(fixture, /video\.src\s*=/, 'production source attachment must initialize player state');
+  assert.doesNotMatch(fixture, /HTMLMediaElement\.prototype|\.src\s*=/, 'production source attachment must initialize player state');
   for (const key of ['J','L','k','T']) assert.ok(fixture.includes("key('"+key+"')"), `missing ${key} event`);
   assert.match(fixture, /activeVideo\.dispatchEvent\(new Event\('ended'\)\)/);
   assert.match(fixture, /currentPlayer = async expectedId/);
@@ -49,4 +48,45 @@ test('native player fixture uses real API schemas, valid ids, blob media, and ob
   assert.match(fixture, /queueButton\.click\(\)/);
   assert.match(fixture, /M\.api = originalApi/);
   assert.doesNotMatch(fixture, /M\.watch\.[A-Za-z_$]+\s*=/, 'must not monkeypatch player actions');
+});
+
+test('native fixture substitutes validated synthetic media before attachment and restores hooks', async () => {
+  const origin = 'http://127.0.0.1:47871';
+  const blobUrl = `blob:${origin}/native-test`;
+  const revoked = [];
+  class FixtureURL extends URL {
+    static createObjectURL(blob) {
+      assert.equal(blob.type, 'video/mp4');
+      assert.equal(blob.size, 1);
+      return blobUrl;
+    }
+    static revokeObjectURL(url) { revoked.push(url); }
+  }
+  const stop = new Error('stop after checking fixture transport');
+  const api = async () => assert.fail('synthetic request escaped fixture');
+  const invoke = async () => {};
+  const M = {
+    L: { ...L }, origin, settings: {}, api, invoke, watch: {},
+    async newTab() {
+      for (const [index, id] of ['Sm0keVid001', 'Sm0keVid002', 'Sm0keVid003'].entries()) {
+        if (index) await this.invoke('tab_open_video', {video_id: id});
+        const { playback } = await this.api('POST', `/api/watch/${id}?client=test-client&seq=${index + 1}`);
+        assert.equal(playback.url_path, `/media/native-smoke-${id}`);
+        assert.equal(this.L.mediaUrl(playback, origin, 'test-token'), blobUrl);
+        assert.equal(this.L.mediaUrl({ ...playback, ready: false }, origin, 'test-token'), null);
+        const other = { ...playback, url_path: `${playback.url_path}-other` };
+        assert.equal(this.L.mediaUrl(other, origin, 'test-token'), L.mediaUrl(other, origin, 'test-token'));
+        const otherOrigin = 'http://localhost:47871';
+        assert.equal(this.L.mediaUrl(playback, otherOrigin, 'test-token'), L.mediaUrl(playback, otherOrigin, 'test-token'));
+      }
+      throw stop;
+    },
+  };
+  const window = {Muninn: M};
+  vm.runInNewContext(fixture, {window, URL: FixtureURL, Blob, atob});
+  await assert.rejects(window.__muninnNativePlayerInteractions({playlistId:'native-fixture-list',mediaBase64:'AA=='}), error => error === stop);
+  assert.equal(M.L.mediaUrl, L.mediaUrl);
+  assert.equal(M.api, api);
+  assert.equal(M.invoke, invoke);
+  assert.deepEqual(revoked, [blobUrl]);
 });

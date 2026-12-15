@@ -17,42 +17,25 @@
     const videoId = options.videoId || ids[0];
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) throw new Error('videoId must be an 11-character video id');
     const mediaBytes = Uint8Array.from(atob(options.mediaBase64), ch => ch.charCodeAt(0));
-    const mediaUrl = URL.createObjectURL(new Blob([mediaBytes], {type:'video/mp4'}));
-    const sourceProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
-    const fixtureMediaPrefix = M.origin + '/media/native-smoke-';
-    // The fixture serves the media from a blob URL, but the production player (since #188) only treats an
-    // attachment as ready when its nativeSrc equals video.currentSrc. Report the requested fixture URL as
-    // currentSrc for elements whose src the fixture substituted, so that check keeps running unmodified.
-    const requestedFixtureSrc = new WeakMap();
-    const currentSrcProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentSrc');
-    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
-      ...sourceProperty,
-      set(value) {
-        const requested = String(value), substituted = requested.startsWith(fixtureMediaPrefix);
-        if (substituted) requestedFixtureSrc.set(this, requested); else requestedFixtureSrc.delete(this);
-        sourceProperty.set.call(this, substituted ? mediaUrl : value);
-      },
-    });
-    Object.defineProperty(HTMLMediaElement.prototype, 'currentSrc', {
-      ...currentSrcProperty,
-      get() {
-        const real = currentSrcProperty.get.call(this);
-        return real && real === mediaUrl && requestedFixtureSrc.has(this) ? requestedFixtureSrc.get(this) : real;
-      },
-    });
+    const L = M.L;
+    const originalMediaUrl = L.mediaUrl;
     const originalApi = M.api;
+    const originalFetch = root.fetch;
     const originalTabLayout=M.settings.tab_layout||'horizontal';
     const calls = [], routing = [], seekLogs = [];
     const originalInvoke = M.invoke;
     const queueIds = [videoId, 'Sm0keVid002', 'Sm0keVid003'];
     if (queueIds.some(id => !/^[A-Za-z0-9_-]{11}$/.test(id))) throw new Error('fixture queue IDs must each be 11 characters');
     const items = queueIds.map((id, i) => ({ id, title: 'Synthetic fixture ' + (i + 1), available: true }));
+    const fixtureMediaPath = id => '/media/native-smoke-' + id;
+    const fixtureMediaPaths = new Set(queueIds.map(fixtureMediaPath));
+    const mediaUrl = URL.createObjectURL(new Blob([mediaBytes], {type:'video/mp4'}));
     M.api = async function fixtureApi(method, path, body, extra) {
       const activeId = routing.length ? routing[routing.length - 1].video_id : videoId;
       const watchUrl = new URL(path, M.origin);
       if (watchUrl.pathname === '/api/watch/' + activeId && (method === 'GET' || method === 'POST')) {
         calls.push({method, path: watchUrl.pathname, client: watchUrl.searchParams.get('client'), seq: watchUrl.searchParams.get('seq')});
-        return {video_id:activeId,playback:{ready:true,state:'ready',kind:'file',ext:'mp4',url_path:'/media/native-smoke-'+activeId,duration_seconds:30},meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30}};
+        return {video_id:activeId,playback:{ready:true,state:'ready',kind:'file',ext:'mp4',url_path:fixtureMediaPath(activeId),duration_seconds:30},meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30}};
       }
       if (path === '/api/video/' + activeId && method === 'GET') {
         calls.push({method,path});
@@ -99,10 +82,33 @@
         seekableRanges:media?.seekable?.length,
         activeTab:M.tabs.active?.id||M.tabs.active, page:M.page,
         openDialogs:[...document.querySelectorAll('dialog[open]')].map(dialog=>dialog.id),
-        seekLog:seekLogs.map(e => ({outcome:e.seek_outcome, reason:e.reason, target:e.seek_target, mediaTarget:e.seek_media_target, kind:e.kind, readyState:e.readyState, paused:e.paused})),
+        seekLog:seekLogs.map(e => e.unparsed !== undefined ? {unparsed:e.unparsed} : ({outcome:e.seek_outcome, reason:e.reason, target:e.seek_target, mediaTarget:e.seek_media_target, kind:e.kind, readyState:e.ready_state, paused:e.paused})),
       }));
     };
     try {
+      // Title backfill calls the lexical API, not M.api. Serve titles before
+      // opening any synthetic tabs, without sending their IDs to the service.
+      const fixtureTitles = new Map(items.map(item => ['/api/video/' + item.id, item.title]));
+      root.fetch = function fixtureTitleFetch(input, init) {
+        if (typeof input === 'string') {
+          const url = new URL(input, root.location.href);
+          const method = init?.method || 'GET';
+          const key = method === 'POST' && url.pathname.endsWith('/metadata')
+            ? url.pathname.slice(0, -'/metadata'.length) : url.pathname;
+          if (url.origin === root.location.origin && ((method === 'GET') || key !== url.pathname) && fixtureTitles.has(key)) {
+            return Promise.resolve(new Response(JSON.stringify({meta:{title:fixtureTitles.get(key)}}), {
+              headers:{'Content-Type':'application/json'},
+            }));
+          }
+        }
+        return originalFetch.call(this, input, init);
+      };
+      // Substitute after production validation but before Watch records nativeSrc.
+      // Rewriting the DOM setter alone leaves nativeSrc unequal to currentSrc.
+      L.mediaUrl = function fixtureMediaUrl(playback, origin, token) {
+        const url = originalMediaUrl(playback, origin, token);
+        return url && origin === M.origin && fixtureMediaPaths.has(playback.url_path) ? mediaUrl : url;
+      };
       // Open real app tab via its native command; then activate the tab to mount watch.
       const tabId = await M.newTab('https://www.youtube.com/watch?v='+videoId+'&list='+encodeURIComponent(options.playlistId));
       if (!tabId) throw new Error('could not create fixture player tab');
@@ -238,9 +244,9 @@
       await M.activateTab(tabId);await settle();
       return {passed:results.every(x=>x.passed), results, calls, routing, tabId};
     } finally {
+      root.fetch = originalFetch;
       M.api = originalApi; M.invoke=originalInvoke;
-      Object.defineProperty(HTMLMediaElement.prototype, 'src', sourceProperty);
-      Object.defineProperty(HTMLMediaElement.prototype, 'currentSrc', currentSrcProperty);
+      L.mediaUrl = originalMediaUrl;
       URL.revokeObjectURL(mediaUrl);
     }
   };

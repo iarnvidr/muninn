@@ -10,10 +10,48 @@ out="${1:-$PWD/dist}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 export MACOSX_DEPLOYMENT_TARGET=14.0
-cargo test --locked --workspace
-node --test src-tauri/test/*.test.js ui/test/*.test.js
-python3 -m unittest discover -s build -p 'test_*.py'
-cargo build --release --locked -p muninn --features custom-protocol --target aarch64-apple-darwin
+# Surface the failed phase without including command output in GitHub annotations.
+report_phase_failure() {
+  local status="$1" phase="$2"
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    printf '::error::Native packaging phase failed: %s (exit %s)%s\n' \
+      "$phase" "$status" "${3:+; Cargo-test subphase: $3}" || true
+  fi
+  exit "$status"
+}
+run_workspace_tests() (
+  local log compile_marker=0 run_marker=0 subphase=unknown
+  local -a result=(0 0)
+  # Leave local/interactive output alone. Diagnostics are best effort in CI.
+  if [[ "${GITHUB_ACTIONS:-}" != true || -t 2 ]] ||
+    ! log="$(mktemp "${TMPDIR:-/tmp}/muninn-cargo-test.XXXXXXXX" 2>/dev/null)"; then
+    cargo test --locked --workspace || report_phase_failure "$?" cargo_workspace_tests unknown
+    return
+  fi
+  trap 'rm -f -- "$log" 2>/dev/null || true' EXIT
+  # Mirror stderr to private scratch without filtering it or moving stdout.
+  # If tee fails, keep draining Cargo's stderr and preserve Cargo's status.
+  {
+    cargo test --locked --workspace 2>&1 1>&3 3>&- |
+      { tee "$log" || { cat; false; }; } >&2 2>/dev/null || result=("${PIPESTATUS[@]}")
+  } 3>&1
+  [[ "${result[0]}" != 0 ]] || return 0
+
+  if [[ "${result[1]}" == 0 ]]; then
+    # Recognize plain Cargo markers only. Test-run includes runner and rustdoc errors.
+    LC_ALL=C grep -aEq '^error: (could not compile |failed to run custom build command for )`[^`]+`([[:space:]]|$)' "$log" 2>/dev/null || compile_marker=$?
+    LC_ALL=C grep -aEq '^error: (test|doctest) failed(, to rerun pass `[^`]+`)?$' "$log" 2>/dev/null || run_marker=$?
+    case "$compile_marker:$run_marker" in
+      0:1) subphase=compile-or-build ;;
+      1:0) subphase=test-run ;;
+    esac
+  fi
+  report_phase_failure "${result[0]}" cargo_workspace_tests "$subphase"
+)
+run_workspace_tests
+node --test src-tauri/test/*.test.js ui/test/*.test.js || report_phase_failure "$?" node_tests
+python3 -m unittest discover -s build -p 'test_*.py' || report_phase_failure "$?" python_tests
+cargo build --release --locked -p muninn --features custom-protocol --target aarch64-apple-darwin || report_phase_failure "$?" cargo_release_build
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 # Fetch only the requested architecture; no Intel downloads or lipo required.
