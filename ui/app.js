@@ -409,6 +409,16 @@
   };
   M.dropTabs($('#tab-ungroup'),'');
 
+  function closeSidebarTab(id, focus) {
+    const closed = M.closeTab(id);
+    const target = () => tabEls.get(M.tabs.active)?.main || $('#tab-new');
+    const fallback = target();
+    if (focus) fallback?.focus();
+    closed.then(() => {
+      if (focus && (document.activeElement === fallback || (!fallback?.isConnected && document.activeElement === document.body))) target()?.focus();
+    }).catch(M.flashError);
+  }
+
   function buildTab(id) {
     const lead = h('span', { class: 'tab-lead' });
     const title = h('span', { class: 'tab-title' });
@@ -419,14 +429,7 @@
     zzz.append(icon('moon'));
     const close = h('button', { type: 'button', class: 'tab-close', onclick: (ev) => {
       ev.stopPropagation();
-      const focused = document.activeElement === ev.currentTarget;
-      const closed = M.closeTab(id);
-      const target = () => tabEls.get(M.tabs.active)?.main || $('#tab-new');
-      const fallback = target();
-      if (focused) fallback.focus();
-      closed.then(() => {
-        if (focused && (document.activeElement === fallback || (!fallback.isConnected && document.activeElement === document.body))) target().focus();
-      }).catch(M.flashError);
+      closeSidebarTab(id, document.activeElement === ev.currentTarget);
     } });
     close.append(icon('close'));
     const el = h('div', { class: 'tab', 'data-id': id, oncontextmenu: (ev) => { ev.preventDefault(); M.hibernateTab(id); } }, main, zzz, close);
@@ -1013,6 +1016,9 @@
     M.pages.search?.focus(query);
   };
   window.muninnOpenSearch = () => M.openSearch();
+  window.muninnCloseActiveTab = id => {
+    if (M.tabs.active === id) closeSidebarTab(id, true);
+  };
   window.addEventListener('keydown', (ev) => {
     const act = L.shortcutAction(ev);
     if (!act) return;

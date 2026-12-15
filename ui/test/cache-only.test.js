@@ -1301,12 +1301,12 @@ for (const resetBeforeAck of [true, false]) {
   });
 }
 
-test('a Watch poll issued before pagination cannot overwrite the successful cursor mutation', async () => {
+for (const rejectRecheck of [false, true]) test(`a stale Watch poll requires a fresh cursor read (initial recheck rejected: ${rejectRecheck})`, async () => {
   const oldPoll = deferred(), mutation = deferred(), refreshed = deferred();
   let reads = 0, detailReads = 0;
   const h = watchHarness(undefined, { seed: false, nativeHls: true,
     status: method => method === 'POST' ? { playback: growing, meta_state: 'loading', has_more_comments: true }
-      : ++reads === 1 ? oldPoll.promise : { playback: growing, meta_state: 'ready', comments_count: 7, has_more_comments: false },
+      : ++reads === 1 ? oldPoll.promise : rejectRecheck && reads <= 4 ? Promise.reject(new Error('Unavailable')) : { playback: growing, meta_state: 'ready', comments_count: 7, has_more_comments: false },
     detail: () => ++detailReads === 1 ? detailAt('initial') : refreshed.promise,
     request: (_method, url) => url.endsWith('/comments/more') ? mutation.promise : undefined });
   await flush();
@@ -1326,7 +1326,16 @@ test('a Watch poll issued before pagination cannot overwrite the successful curs
   assert.equal(h.state.commentsBusy, false);
   assert.equal(h.state.metadataStatus.has_more_comments, true);
   assert.equal(more.hidden, false);
+  if (rejectRecheck) {
+    await h.poll();
+    assert.equal(h.state.commentsStatusRecheck, true);
+    await h.poll();
+    await h.poll();
+    assert.equal(h.state.commentsRetryAction, 'status');
+    h.elements.find(el => el.props['aria-label'] === 'Retry comments').emit('click');
+  }
   await h.poll();
+  assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
   assert.equal(more.hidden, true, 'status requested after the mutation remains authoritative');
   assert.equal(h.state.commentsStatusRecheck, false);
 });

@@ -393,12 +393,9 @@ async fn comments_retry_route_requires_session_and_reuses_fresh_cache_without_pl
         StatusCode::CONFLICT,
     )
     .await;
-    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert!(!headers.contains_key(header::RETRY_AFTER));
     let result: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        result["error"],
-        "Comments are unavailable; try again shortly"
-    );
+    assert_eq!(result["reason"], "server_offline");
 }
 
 #[tokio::test]

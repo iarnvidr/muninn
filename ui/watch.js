@@ -1786,9 +1786,19 @@
         if (metadataOnly) c.metadataPollAttempts = (c.metadataPollAttempts || 0) + 1; // count attempts, not successes
         try {
           const commentsRevision = c.commentsRevision;
-          c.commentsStatusRecheck = false;
           const st = await M.api('GET', '/api/watch/' + c.videoId);
           if (!current()) return;
+          if (c.commentsStatusRecheck && (!st || (st.comments_failed != null && typeof st.comments_failed !== 'boolean') ||
+              (st.video_id != null && st.video_id !== c.videoId))) throw new Error('Invalid comments status');
+          if (commentsRevision === c.commentsRevision) {
+            c.commentsStatusRecheck = false;
+            c.commentsStatusFailures = 0;
+            if (c.commentsRetryAction === 'status') {
+              c.commentsRetryAction = c.commentsRetryReason = null;
+              setText(W.commentsMsg, '');
+              setHidden(W.commentsRetry, true);
+            }
+          }
           applyMetadataStatus(c, st, commentsRevision);
           if (!metadataOnly) {
             let playback = st?.playback;
@@ -1819,6 +1829,13 @@
           } else c.pollDelayMs = 2000;
         } catch (e) {
           if (!current()) return;
+          if (c.commentsStatusRecheck) {
+            c.commentsStatusFailures = (c.commentsStatusFailures || 0) + 1;
+            if (c.commentsStatusFailures >= 3) {
+              c.commentsStatusRecheck = false;
+              if (!c.commentsRetryAction) commentFailure(c, 'status', { reason: 'status_unavailable' });
+            }
+          }
           c.pollDelayMs = 2000;
         }
       }
@@ -2317,6 +2334,10 @@
   W.commentsRetry.addEventListener('click', () => {
     if (cur?.commentsRetryAction === 'detail') {
       if (cur.detailRequest?.selection !== (cur.sourceGeneration || 0)) fetchDetail(cur, true);
+    } else if (cur?.commentsRetryAction === 'status') {
+      cur.commentsStatusFailures = 0;
+      cur.commentsStatusRecheck = true;
+      pollKick(cur);
     } else if (cur?.commentsRetryAction) loadComments(cur.commentsRetryAction === 'refresh');
   });
 

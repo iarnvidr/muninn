@@ -419,6 +419,11 @@ pub(super) async fn serve(state: &WebState, req: Request) -> Response {
                 projected
             }
         }
+        Route::CommentsRetry(_) if state.core.is_offline() => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "Comments are unavailable while the server is offline", "reason": "server_offline"})),
+        )
+            .into_response(),
         Route::CommentsRetry(id) => match state.core.retry_watch_comments_for_web(id) {
             Ok(status) => Json(project_status(&state.core, id, &status)).into_response(),
             Err(_) => retry_after(error(

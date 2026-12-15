@@ -106,7 +106,18 @@ fn install_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
             ("new_tab", _) => {
                 shell.new_tab(None);
             }
-            ("close_tab", Some(id)) => shell.close_tab(id),
+            ("close_tab", Some(id)) => {
+                if let Some(view) = app.get_webview(shell::CHROME) {
+                    let script = format!("window.muninnCloseActiveTab?.({id})");
+                    if view.eval(&script).is_ok() {
+                        let _ = view.set_focus();
+                    } else {
+                        shell.close_tab(id);
+                    }
+                } else {
+                    shell.close_tab(id);
+                }
+            }
             ("reload", Some(id)) => shell.reload(id),
             ("back", Some(id)) => shell.back(id),
             ("forward", Some(id)) => shell.forward(id),

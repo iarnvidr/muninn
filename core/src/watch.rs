@@ -2,7 +2,7 @@
 //! comments and a playable source exist for a video, and report how far along
 //! each is. Cache-only: a finished cache entry wins over growing disk-backed HLS.
 
-use crate::content::KIND_META;
+use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::error::{Error, Result};
 use crate::innertube::WatchFetch;
@@ -433,12 +433,8 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let retained_comments = self
-            .content
-            .has(crate::content::KIND_COMMENTS, video_id, now);
-        let have_comments = self
-            .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now());
+        let retained_comments = self.content.has(KIND_COMMENTS, video_id, now);
+        let have_comments = self.content.is_fresh(KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return;
         }
@@ -522,7 +518,6 @@ impl Core {
     fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<WatchFetch> {
         let fetched = self.fetch_watch(id)?;
         let now = self.now();
-        use crate::content::KIND_COMMENTS;
         let confirmed = self.content.is_fresh(KIND_COMMENTS, id, now);
         if confirmed {
             Ok(fetched)
@@ -562,9 +557,7 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let have_comments = self
-            .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now());
+        let have_comments = self.content.is_fresh(KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return true;
         }
@@ -669,9 +662,8 @@ impl Core {
     fn watch_status_inner(&self, video_id: &str, web: bool, playback: Option<Value>) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let comments_fresh = self
-            .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now());
+        let comments_now = self.now();
+        let comments_fresh = self.content.is_fresh(KIND_COMMENTS, video_id, comments_now);
         let (meta_state, meta_error, comments_loading, meta_retryable, comments_failed) = if web {
             let fetch = self
                 .web_meta_fetches

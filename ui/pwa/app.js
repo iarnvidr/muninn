@@ -72,7 +72,7 @@
       headers:{'X-Muninn-Client':'pwa',...(body?{'Content-Type':'application/json'}:{})},
       body:body?JSON.stringify(body):undefined});
     const value=await response.json();
-    if(!response.ok){if(response.status===401&&path==='/api/session'&&epoch===state.epoch&&isCurrent())setConnection(false);throw Object.assign(new Error(value.error||'Server request failed.'),{status:response.status});}
+    if(!response.ok){if(response.status===401&&path==='/api/session'&&epoch===state.epoch&&isCurrent())setConnection(false);throw Object.assign(new Error(value.error||'Server request failed.'),{status:response.status,reason:value.reason==='server_offline'?value.reason:undefined});}
     return value;
   }
   function setConnection(signedIn) {
@@ -269,14 +269,14 @@
       const list=panel.querySelector('.comments');
       if((!loading&&!backgroundFailed&&!commentsNeedBackgroundRetry)||comments.length&&!list.childElementCount)list.replaceChildren(...comments.map(comment=>
         window.MuninnComments.render(window.MuninnLib.commentView(comment))));
-      if(statusError&&detail.comments_fresh!==true)throw statusError;
+      if(statusError&&(detail.comments_fresh!==true||statusError.reason==='server_offline'))throw statusError;
       if(backgroundFailed||loading||commentsNeedBackgroundRetry)throw Object.assign(new Error('Background comments unavailable'),{reason:loading?'pending_timeout':'background_fetch'});
       status.textContent=list.childElementCount?'':'No comments cached for this video.';
       console.info('ui.comments.loaded',{count:list.childElementCount});
     }catch(error){
       if(!current())return;
-      status.textContent='Comments could not load.';retry.hidden=false;
-      if(commentsNeedBackgroundRetry||backgroundFailed||restartPending)retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
+      status.textContent=error?.reason==='server_offline'?'The server is offline.':'Comments could not load.';retry.hidden=error?.reason==='server_offline';
+      if(error?.reason!=='server_offline'&&(commentsNeedBackgroundRetry||backgroundFailed||restartPending))retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
       console.info('ui.comments.failed',{reason:error?.reason||(loading?'pending_or_status':error?.status?'http_error':'transport_or_response')});
     }finally{
       if(current()){commentsRequest=null;refresh.disabled=false;}
