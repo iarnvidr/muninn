@@ -130,6 +130,7 @@ struct TabView {
     id: u64,
     title: String,
     saved_title: Option<String>,
+    channel: Option<String>,
     url: String,
     face: Face,
     video_id: Option<String>,
@@ -299,26 +300,34 @@ impl Shell {
                 } else {
                     "live"
                 };
+                let meta = if t.face() == Face::Watch {
+                    t.video_id.as_deref().and_then(|v| {
+                        self.core
+                            .content
+                            .get_json(muninn_core::content::KIND_META, v, self.core.now())
+                            .ok()
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
                 let title = match t.face() {
-                    Face::Watch => t
-                        .video_id
-                        .as_deref()
-                        .and_then(|v| {
-                            self.core
-                                .content
-                                .get_json(muninn_core::content::KIND_META, v, self.core.now())
-                                .ok()
-                                .flatten()
-                        })
-                        .and_then(|m| m["title"].as_str().map(|title| title.trim().to_owned()))
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or_default(),
+                    Face::Watch => meta
+                        .as_ref()
+                        .and_then(|m| m["title"].as_str())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned(),
                     Face::Yt if t.title.is_empty() => youtube_tab_label(&t.url()),
                     Face::Yt => t.title.clone(),
                 };
                 TabView {
                     id: t.id,
                     title,
+                    channel: meta
+                        .as_ref()
+                        .and_then(|m| m["channel"].as_str())
+                        .map(str::to_owned),
                     saved_title: (t.face() == Face::Watch && !t.title.trim().is_empty())
                         .then(|| t.title.trim().to_owned()),
                     url: t.shown_url(),

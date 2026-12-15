@@ -1082,6 +1082,7 @@ dialog.modal::backdrop { background: rgba(0,0,0,.45); }
 }
 
 /* Fade with alpha so hover and selected row background remain visible. */
+.tab[data-tab-state="unknown"] { --tab-state-color: var(--muted); }
 .tab[data-tab-state="ready"], .tab-indicator-ready { --tab-state-color: #22a06b; }
 .tab[data-tab-state="missing"], .tab-indicator-missing { --tab-state-color: #db8d14; }
 .tab[data-tab-state="downloading"], .tab-indicator-downloading { --tab-state-color: #1b92cd; }

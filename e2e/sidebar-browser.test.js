@@ -48,6 +48,10 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
     assert.equal(await width('.tabrow'), original + 83);
     await drag(600);
     assert.equal(await width('.tabrow'), 480);
+    await page.setViewportSize({ width: 720, height: 600 });
+    await page.waitForFunction(() => document.querySelector('.tabrow').offsetWidth <= 720 - document.querySelector('#sidebar').offsetWidth - 200);
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.waitForFunction(() => document.querySelector('.tabrow').offsetWidth === 480);
     await drag(-550);
     assert.equal(await width('.tabrow'), 144);
     await handle.dblclick();
@@ -82,7 +86,7 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
     });
     const rows = page.locator('#tabstrip .tab');
     assert.deepEqual(await rows.evaluateAll(els => els.map(el => [el.dataset.id, el.dataset.tabState, el.title])),
-      ['ready', 'missing', 'downloading', 'playing', 'failed', 'ready', 'ready'].map((state, i) => [String(i + 1), state,
+      ['ready', 'missing', 'downloading', 'playing', 'failed', 'unknown', 'unknown'].map((state, i) => [String(i + 1), state,
         `Fixture full video title ${i + 1} with a long ending` + (i % 2 ? ' — Fixture channel' : '')]));
     assert.equal(await indicator.inputValue(), 'icons');
     assert.equal(await rows.locator('.tab-lead svg,.tab-lead .spinner').count(), 7);
@@ -92,7 +96,7 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
       const css = getComputedStyle(el);
       return [css.backgroundImage, css.backgroundColor, css.boxShadow];
     }));
-    assert.equal(new Set(styles.map(row => row[0])).size, 5);
+    assert.equal(new Set(styles.map(row => row[0])).size, 6);
     assert.ok(styles.every(row => /linear-gradient\(/.test(row[0]) && row[0].includes('55%')));
     assert.notEqual(styles[4][1], styles[0][1]);
     assert.notEqual(styles[4][2], 'none');
@@ -113,5 +117,6 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
     assert.equal(await close.evaluate(el => el === document.activeElement && getComputedStyle(el).opacity === '1'), true);
     await page.keyboard.press('Enter');
     await page.locator('#tabstrip [data-id="5"]').waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => document.activeElement?.closest('.tab')?.dataset.id), '7');
   } finally { await browser.close(); }
 });

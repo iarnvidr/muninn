@@ -471,11 +471,14 @@
       setAttr(t.el, 'title', L.tabTooltip(title, tab.channel || tab.channel_title || tabTitles.channel(tab.video_id)));
       setAttr(t.main, 'aria-selected', active ? 'true' : 'false');
       setAttr(t.main, 'tabindex', active ? '0' : '-1');
-      setAttr(t.main, 'aria-label', [title, stateWord, mediaWord].filter(Boolean).join(', '));
-      setAttr(t.el, 'data-tab-state', media?.state === 'failed' || tab.state === 'error' || M.watch?.errorTab?.() === tab.id ? 'failed'
-        : M.watch?.playingTab?.() === tab.id ? 'playing'
+      const runtimeError = M.watch?.errorTab?.() === tab.id;
+      const runtimePlaying = M.watch?.playingTab?.() === tab.id;
+      setAttr(t.main, 'aria-label', [title, stateWord, mediaWord, runtimeError ? 'Playback error' : runtimePlaying ? 'Playing' : ''].filter(Boolean).join(', '));
+      setAttr(t.el, 'data-tab-state', media?.state === 'failed' || tab.state === 'error' || runtimeError ? 'failed'
+        : runtimePlaying ? 'playing'
         : media?.state === 'downloading' ? 'downloading'
-        : ['missing', 'queued', 'audio'].includes(media?.state) ? 'missing' : 'ready');
+        : ['missing', 'queued', 'audio'].includes(media?.state) ? 'missing'
+        : ['sleeping', 'loading', 'restoring'].includes(tab.state) || media?.state === 'unknown' ? 'unknown' : 'ready');
       const lk = M.tabIndicator === 'color' ? 'none' : L.tabLeadKind(tab);
       if (lk !== t.leadKind) {
         t.leadKind = lk;

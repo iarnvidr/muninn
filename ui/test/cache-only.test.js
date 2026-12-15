@@ -1144,15 +1144,18 @@ test('newest detail wins within a source and failures/successes cannot cross a c
 test('initial detail transport failure retries with settled playback and replaces fallback position', async () => {
   let tries = 0;
   const h = watchHarness(undefined, { seed: false, nativeSeeks: true,
-    detail: () => ++tries <= 2 ? Promise.reject(new Error('detail unavailable')) : { ...detailAt('recovered'), position_seconds: 18.5 },
-    status: { playback: finished, meta_state: 'ready' } });
+    detail: () => ++tries <= 3 ? Promise.reject(new Error('detail unavailable')) : { ...detailAt('recovered'), position_seconds: 18.5 },
+    status: method => ({ playback: finished, meta_state: method === 'POST' ? 'loading' : 'ready' }) });
   await flush();
   metadata(h.video, 60);
   assert.equal(h.state.resumeFromFallback, true);
   h.pagehide();
   assert.deepEqual(h.reports(), []);
-  for (let i = 0; i < 4 && !h.state.detail; i++) { await h.poll(); await flush(); }
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
   assert.equal(tries, 3);
+  for (let i = 0; i < 4 && !h.state.detail; i++) { await h.poll(); await flush(); }
+  assert.equal(tries, 4);
   assert.equal(h.state.detail.meta.title, 'recovered');
   assert.equal(h.state.detailFailed, false);
   assert.deepEqual(h.video.assignments, [18.5]);
@@ -1189,7 +1192,7 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
   localStatus = foreign;
   holdDetail = true;
-  comments.resolve({ stored: 7, has_more: true });
+  comments.resolve({ ok: true, stored: 7, has_more: true });
   await flush();
   assert.equal(more.hidden, false);
   await h.poll();
@@ -1215,7 +1218,7 @@ test('a Watch poll issued before pagination cannot overwrite the successful curs
   const more = h.elements.find(el => el.props.text === 'Load more comments');
   const pending = h.poll();
   more.emit('click');
-  mutation.resolve({ stored: 7, has_more: true });
+  mutation.resolve({ ok: true, stored: 7, has_more: true });
   await flush();
   oldPoll.resolve({ playback: growing, meta_state: 'ready', comments_count: 7, has_more_comments: false });
   await pending;

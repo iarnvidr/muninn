@@ -212,6 +212,7 @@
     const options={signal:controller.signal};
     let loading=watchStatus?.comments_loading===true;
     let backgroundFailed=watchStatus?.comments_failed===true;
+    let admissionFailed=false;
     const panel=$('#player-comments'), status=$('#player-comments-status');
     const refresh=$('#player-comments-refresh'), retry=$('#player-comments-retry');
     panel.hidden=false;refresh.hidden=false;refresh.disabled=true;retry.hidden=true;
@@ -223,9 +224,12 @@
       if(!watchStatus){
         // Only a user retry of a known background failure re-admits the worker.
         if(retryBackground)console.info('ui.comments.requested',{action:'retry_background',attempt:1});
-        const result=retryBackground
-          ? await api('/api/watch/'+id+'/comments/retry',{...options,method:'POST'})
-          : await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
+        let result;
+        try {
+          result=retryBackground
+            ? await api('/api/watch/'+id+'/comments/retry',{...options,method:'POST'})
+            : await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
+        }catch(error){admissionFailed=retryBackground&&error?.status===409;throw error;}
         if(!current())return;
         loading=result.comments_loading===true;backgroundFailed=result.comments_failed===true;
       }
@@ -252,7 +256,7 @@
     }catch(error){
       if(!current())return;
       status.textContent='Comments could not load.';retry.hidden=false;
-      if(backgroundFailed||retryBackground)retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
+      if(backgroundFailed||admissionFailed)retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
       console.info('ui.comments.failed',{reason:error?.reason||(loading?'pending_or_status':error?.status?'http_error':'transport_or_response')});
     }finally{
       if(current()){commentsRequest=null;refresh.disabled=false;}

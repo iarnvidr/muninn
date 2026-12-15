@@ -134,9 +134,39 @@ for (const client of ['desktop', 'PWA']) {
       assert.equal(await page.getByText('Comments could not load.', { exact: true }).isVisible(), true);
       assert.equal(await page.getByText('private upstream error', { exact: true }).count(), 0);
       terminal = false;
+      await page.route('**/api/video/' + video, route => route.fulfill({ json: { ...routes[detailPath], comments: { comments: [{ ...comments[0], text: 'Recovered comment after retry.' }] } } }));
       await page.getByRole('button', { name: 'Retry comments', exact: true }).press('Enter');
       await page.getByRole('button', { name: 'Retry comments', exact: true }).waitFor({ state: 'hidden' });
-      assert.equal(await article.count(), 1);
+      await article.getByText('Recovered comment after retry.', { exact: true }).waitFor();
     } finally { await browser.close(); }
   });
 }
+
+
+test('PWA retries a failed background fetch without reopening playback', { timeout: 25000 }, async t => {
+  let retries = 0, opens = 0;
+  const watch = '/api/watch/' + video;
+  const server = http.createServer((req, res) => serve(req, res, (url, request) => {
+    if (url.pathname === watch) {
+      if (request.method === 'POST') opens++;
+      return { body: { ...routes[watch], comments_failed: !retries } };
+    }
+    if (url.pathname === watch + '/comments/retry' && request.method === 'POST') {
+      retries++;
+      return { body: { comments_loading: true } };
+    }
+    if (url.pathname === '/api/video/' + video && !retries) return { body: { comments: { comments: [] } } };
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    await page.goto(`http://127.0.0.1:${server.address().port}/app/`);
+    await page.getByRole('button', { name: 'Play from server', exact: true }).click();
+    await page.getByRole('button', { name: 'Retry comments', exact: true }).press('Enter');
+    await page.locator('article.comment').filter({ hasText: 'Fixture author' }).waitFor();
+    assert.equal(retries, 1);
+    assert.equal(opens, 1);
+  } finally { await browser.close(); }
+});

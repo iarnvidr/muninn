@@ -300,7 +300,7 @@
     const playing = playingTab(), error = errorTab();
     if (lastPlayingTab !== playing || lastErrorTab !== error) {
       lastPlayingTab = playing; lastErrorTab = error;
-      M.refreshTabAppearance();
+      M.refreshTabAppearance?.();
     }
   }
   function updateControls() {
@@ -1895,8 +1895,7 @@
 
   async function fetchDetail(c, explicit = false) {
     const selection = c.sourceGeneration || 0;
-    if (!explicit && c.detailRequest?.selection === selection) return false;
-    if (!explicit && (c.commentsRetryAction === 'detail' || c.commentsBusy)) return false;
+    if (!explicit && c.commentsBusy && c.commentsMutationApplied) return false;
     const request = c.detailRequest = {
       selection, commentsRevision: c.metadataStatus?.comments_revision,
       commentsMutation: c.commentsRevision || 0,
@@ -1908,12 +1907,17 @@
         let d;
         try {
           d = await M.api('GET', '/api/video/' + c.videoId);
-          if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('Empty video detail');
+          if (!d || typeof d !== 'object' || Array.isArray(d) ||
+              (d.comments != null && (!Array.isArray(d.comments.comments) ||
+                d.comments.comments.some(cm => !cm || typeof cm !== 'object')))) {
+            throw new Error('Invalid video detail');
+          }
         } catch (error) {
           if (!current()) return false;
-          if (attempt < 2 && retryableComments(error)) { await commentDelay(attempt); continue; }
           c.detailAt = Date.now();
           c.detailFailed = !c.detail;
+          if (c.detailFailed) maybeResume();
+          if (attempt < 2 && retryableComments(error)) { await commentDelay(attempt); continue; }
           commentFailure(c, 'detail', error);
           maybeResume();
           return false;
@@ -1965,7 +1969,7 @@
     const e0 = entries[0] || {};
     setText(W.title, meta.title || e0.title || (c.metadataStatus?.meta_state === 'error' ? c.videoId : 'Loading...'));
     const chName = meta.channel || e0.channel || '';
-    M.rememberTabChannel(c.videoId, chName);
+    M.rememberTabChannel?.(c.videoId, chName);
     setText(W.channel, chName);
     setHidden(W.channel, !chName);
     W.channel.disabled = !meta.channel_id;
@@ -2099,7 +2103,7 @@
   }
   function needsWatchPoll(c) {
     const active = !!c.detail?.entries?.some(L.isActiveEntry);
-    const needsDetail = c.commentsRetryAction !== 'detail' && (active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c));
+    const needsDetail = active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c);
     if (c.windowOwnershipLost) return needsDetail || needsMetadataPoll(c);
     const playback = c.status?.playback;
     return needsDetail || c.loadingEngine || c.windowMismatchSince != null || !!c.status && (!L.watchSettled({ ...c.metadataStatus, playback }) ||
@@ -2177,12 +2181,12 @@
     const c = cur;
     if (!c) return;
     if (c.commentsBusy) return;
-    if (M.settings?.offline_mode || !navigator.onLine) {
+    if (M.settings?.offline_mode || window.navigator?.onLine === false) {
       commentFailure(c, refresh ? 'refresh' : 'more', { reason: 'offline' });
       return;
     }
     c.commentsBusy = true;
-    c.detailRequest = null; // An older read must not publish during a refresh.
+    c.commentsMutationApplied = false;
     W.commentsMore.disabled = W.commentsRefresh.disabled = true;
     setText(W.commentsMsg, 'Loading...');
     setHidden(W.commentsRetry, true);
@@ -2203,17 +2207,23 @@
         }
       }
       if (c !== cur) return;
+      c.commentsMutationApplied = true;
       c.commentsRevision++;
       c.metadataStatus = { ...c.metadataStatus, has_more_comments: !!r.has_more };
       setHidden(W.commentsMore, !r.has_more);
+      const selection = c.sourceGeneration || 0;
       if (await fetchDetail(c, true) && c === cur) {
         setText(W.commentsMsg, r.stored > before ? `${r.stored - before} more loaded` : refresh ? 'Comments refreshed.' : 'No more comments');
+      } else if (c === cur && (c.sourceGeneration || 0) !== selection) {
+        commentFailure(c, 'detail', { reason: 'source_changed' });
       }
     } catch (error) {
       if (c === cur) commentFailure(c, action, error);
     } finally {
       c.commentsBusy = false;
+      c.commentsMutationApplied = false;
       if (c === cur) {
+        pollKick(c);
         W.commentsMore.disabled = W.commentsRefresh.disabled = false;
         const hasMore = c.metadataStatus?.has_more_comments ?? c.detail?.has_more_comments;
         if (hasMore != null) setHidden(W.commentsMore, !hasMore);

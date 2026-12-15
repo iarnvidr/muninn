@@ -517,7 +517,11 @@ impl Core {
         if !self.ensure_meta_for_web(video_id) {
             return Err(Error::Conflict(META_BUSY.into()));
         }
-        Ok(self.watch_status_for_web(video_id))
+        let status = self.watch_status_for_web(video_id);
+        if status["comments_failed"] == true {
+            return Err(Error::Conflict(META_BUSY.into()));
+        }
+        Ok(status)
     }
 
     /// Bounded metadata admission for web Watch preparation.
@@ -634,6 +638,7 @@ impl Core {
     fn watch_status_inner(&self, video_id: &str, web: bool, playback: Option<Value>) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
+        let comments_fresh = self.content.is_fresh(crate::content::KIND_COMMENTS, video_id, now);
         let (meta_state, meta_error, comments_loading, meta_retryable, comments_failed) = if web {
             let fetch = self
                 .web_meta_fetches
@@ -739,7 +744,7 @@ impl Core {
             value.to_string().hash(&mut hasher);
             format!("{:016x}", hasher.finish())
         });
-        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_failed":comments_failed,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_failed":comments_failed && !comments_fresh,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
         if web {
             status["meta_retryable"] = json!(meta_retryable);
         }
