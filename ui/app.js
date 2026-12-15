@@ -767,13 +767,19 @@
   }
   tabsResizer.addEventListener('pointerdown', ev => {
     if (tabsDrag || ev.button !== 0) return;
+    ev.preventDefault(); // Do not start selection or HTML drag across draggable tab rows.
+    tabsResizer.focus({ preventScroll: true });
     tabsDrag = { id: ev.pointerId, x: ev.clientX, width: tabRow.offsetWidth };
     tabsResizer.setPointerCapture(ev.pointerId);
   });
   window.addEventListener('pointermove', ev => {
     if (tabsDrag?.id === ev.pointerId) changeTabsWidth(tabsDrag.width + ev.clientX - tabsDrag.x);
   });
-  function finishTabsDrag(ev) { if (tabsDrag?.id === ev.pointerId) tabsDrag = null; }
+  function finishTabsDrag(ev) {
+    if (tabsDrag?.id !== ev.pointerId) return;
+    if (ev.type === 'pointerup' && ev.clientX !== tabsDrag.x) changeTabsWidth(tabsDrag.width + ev.clientX - tabsDrag.x);
+    tabsDrag = null;
+  }
   window.addEventListener('pointerup', finishTabsDrag);
   window.addEventListener('pointercancel', finishTabsDrag);
   window.addEventListener('blur', () => { tabsDrag = null; });

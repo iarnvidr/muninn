@@ -250,7 +250,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .tab-active-jump:hover:not(:disabled) { background:var(--active); }
 .app[data-tabs-layout="vertical"] .tab-active-jump { flex:1 1 auto; max-width:none; font-size:10px; }
 .app[data-tabs-layout="vertical"] { --tabs-w:clamp(144px,18vw,210px); grid-template-columns:var(--side-w) var(--tabs-w) 6px minmax(0,1fr); grid-template-rows:38px minmax(0,1fr); grid-template-areas:"side tabs tabhandle toolbar" "side tabs tabhandle content"; }
-#tabs-resizer { grid-area:tabhandle; cursor:col-resize; touch-action:none; }
+#tabs-resizer { grid-area:tabhandle; cursor:col-resize; touch-action:none; user-select:none; }
 #tabs-resizer:hover, #tabs-resizer:focus-visible { background:var(--accent); }
 .app[data-tabs-layout="vertical"] .tabrow { height:auto; min-height:0; flex-direction:column; align-items:stretch; padding:4px; border-right:1px solid var(--border); }
 .app[data-tabs-layout="vertical"] .tabstrip { flex-direction:column; align-items:stretch; overflow-y:auto; overflow-x:hidden; height:auto; min-height:0; scrollbar-width:thin; }
