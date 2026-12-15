@@ -824,6 +824,9 @@
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.openingWatch=false;
     c.windowMismatchSince = null; c.windowOwnershipLost = false; c.metadataPollAttempts = 0;
     c.sourceGeneration=(c.sourceGeneration||0)+1;
+    if (retireAcknowledgedCommentMutation(c)) {
+      commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
+    }
     clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
     if (replay && c.recoveryPosition == null) c.playIntent = true;
     else if (attached && !c.recoveryError && !c.exactResume) c.playIntent = video.ended ? c.playIntent !== false : !video.paused;
@@ -1311,6 +1314,10 @@
     }
     const seq=++prepareSeq;
     const selection=c.sourceGeneration=(c.sourceGeneration||0)+1;
+    if (retireAcknowledgedCommentMutation(c)) {
+      commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
+      fetchDetail(c);
+    }
     c.localAttempted=true;c.localEntry=entryId;
     c.localPreparing = true;
     c.acceptedWindow = null;
@@ -2154,6 +2161,13 @@
     W.commentsMore.disabled = W.commentsRefresh.disabled =
       commentMutations.has(c.videoId) || unconfirmedPagination.has(c.videoId);
   }
+  function retireAcknowledgedCommentMutation(c) {
+    if (!c.commentsMutationApplied || c.commentsMutationReleased) return false;
+    unconfirmedPagination.add(c.videoId);
+    releaseCommentMutation(c);
+    c.commentsMutationApplied = c.commentsBusy = false;
+    return true;
+  }
   function releaseCommentMutation(c) {
     if (c.commentsMutationReleased) return;
     c.commentsMutationReleased = true;
@@ -2235,6 +2249,7 @@
     setText(W.commentsMsg, 'Loading...');
     setHidden(W.commentsRetry, true);
     c.commentsRetryAction = c.commentsRetryReason = null;
+    const mutation = c.commentMutation = {};
     const action = refresh ? 'refresh' : 'more';
     try {
       const before = c.detail?.comments?.comments?.length || 0;
@@ -2258,7 +2273,7 @@
       const selection = c.sourceGeneration || 0;
       if (await fetchDetail(c, true) && c === cur) {
         setText(W.commentsMsg, r.stored > before ? `${r.stored - before} more loaded` : refresh ? 'Comments refreshed.' : 'No more comments');
-      } else if (c === cur && (c.sourceGeneration || 0) !== selection) {
+      } else if (!c.commentsMutationReleased && c === cur && (c.sourceGeneration || 0) !== selection) {
         commentFailure(c, 'detail', { reason: 'source_changed' });
       }
     } catch (error) {
@@ -2267,29 +2282,31 @@
         if (cur?.videoId === c.videoId) commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
       } else if (c === cur) commentFailure(c, action, error);
     } finally {
-      const ownsMutation = !c.commentsMutationReleased;
-      if (ownsMutation && c !== cur && c.commentsMutationApplied) {
-        unconfirmedPagination.add(c.videoId);
-        if (cur?.videoId === c.videoId) {
-          commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
+      if (c.commentMutation === mutation) {
+        const ownsMutation = !c.commentsMutationReleased;
+        if (ownsMutation && c !== cur && c.commentsMutationApplied) {
+          unconfirmedPagination.add(c.videoId);
+          if (cur?.videoId === c.videoId) {
+            commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
+          }
         }
-      }
-      releaseCommentMutation(c);
-      c.commentsBusy = false;
-      c.commentsMutationApplied = false;
-      if (ownsMutation && cur?.videoId === c.videoId && cur !== c) {
-        syncCommentMutationControls(cur);
-        fetchDetail(cur);
-      }
-      if (c === cur) {
-        if (c.metadataStatus?.comments_failed && !c.commentsRetryAction) {
-          commentFailure(c, 'refresh', { reason: 'background_fetch' });
+        releaseCommentMutation(c);
+        c.commentsBusy = false;
+        c.commentsMutationApplied = false;
+        if (ownsMutation && cur?.videoId === c.videoId && cur !== c) {
+          syncCommentMutationControls(cur);
+          fetchDetail(cur);
         }
-        pollKick(c);
-        syncCommentMutationControls(c);
-        const hasMore = c.metadataStatus?.has_more_comments ?? c.detail?.has_more_comments;
-        if (hasMore != null || c.commentsRetryReason === 'pagination_unconfirmed') {
-          setHidden(W.commentsMore, !hasMore || c.commentsRetryReason === 'pagination_unconfirmed');
+        if (ownsMutation && c === cur) {
+          if (c.metadataStatus?.comments_failed && !c.commentsRetryAction) {
+            commentFailure(c, 'refresh', { reason: 'background_fetch' });
+          }
+          pollKick(c);
+          syncCommentMutationControls(c);
+          const hasMore = c.metadataStatus?.has_more_comments ?? c.detail?.has_more_comments;
+          if (hasMore != null || c.commentsRetryReason === 'pagination_unconfirmed') {
+            setHidden(W.commentsMore, !hasMore || c.commentsRetryReason === 'pagination_unconfirmed');
+          }
         }
       }
     }
@@ -2447,10 +2464,7 @@
   function leave() {
     const c = cur;
     if (!c) return;
-    if (c.commentsMutationApplied && !c.commentsMutationReleased) {
-      unconfirmedPagination.add(c.videoId);
-      releaseCommentMutation(c);
-    }
+    retireAcknowledgedCommentMutation(c);
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     if (c.sourceSet) report();
     finishSeek(c, 'ignored', 'watch_closed');

@@ -510,13 +510,12 @@ impl Core {
     }
 
     pub fn title_backfill_deferred(&self, video_id: &str) -> bool {
-        matches!(
-            self.web_meta_fetches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&format!("title:{video_id}")),
-            Some(MetaFetch::Deferred { .. })
-        )
+        let fetches = self
+            .web_meta_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fetch = fetches.get(&format!("title:{video_id}"));
+        matches!(fetch, Some(MetaFetch::Deferred { .. }))
     }
 
     fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<crate::innertube::WatchFetch> {
