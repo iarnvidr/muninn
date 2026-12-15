@@ -1725,7 +1725,8 @@
   function applyMetadataStatus(c, st, commentsRevision) {
     if (c !== cur || !st || (st.video_id != null && st.video_id !== c.videoId)) return;
     const prev = c.metadataStatus;
-    const { meta_state, meta_error, comments_count, comments_revision, comments_loading, comments_failed } = st;
+    const { meta_state, meta_error, comments_count, comments_revision, comments_loading } = st;
+    const comments_failed = commentsRevision === c.commentsRevision ? st.comments_failed : prev?.comments_failed;
     // A pre-mutation Watch response can still update unrelated metadata, but
     // it must not replace the cursor flag returned by successful pagination.
     const has_more_comments = (commentsRevision === c.commentsRevision ? st.has_more_comments : null) ?? prev?.has_more_comments;
@@ -1885,7 +1886,10 @@
     M.api('POST', '/api/logs', { event: 'ui.comments.' + event, message: JSON.stringify(fields) }).catch(() => {});
   }
   function commentFailure(c, action, error) {
-    c.commentsRetryAction = action;
+    if (action !== 'detail' || !c.commentsRetryAction || c.commentsRetryReason === 'background_fetch') {
+      c.commentsRetryAction = action;
+      c.commentsRetryReason = error?.reason;
+    }
     setText(W.commentsMsg, 'Comments could not load.');
     setHidden(W.commentsRetry, false);
     commentDiagnostic('failed', { action, reason: error?.reason || (error?.status === 0 ? 'transport' : error?.status >= 400 ? 'http_error' : 'invalid_response') });
@@ -2213,7 +2217,7 @@
       if (c !== cur) return;
       c.commentsMutationApplied = true;
       c.commentsRevision++;
-      c.metadataStatus = { ...c.metadataStatus, has_more_comments: !!r.has_more };
+      c.metadataStatus = { ...c.metadataStatus, comments_failed: false, has_more_comments: !!r.has_more };
       setHidden(W.commentsMore, !r.has_more);
       const selection = c.sourceGeneration || 0;
       if (await fetchDetail(c, true) && c === cur) {
