@@ -23,7 +23,7 @@ const routes = {
   '/api/organization': { tab_groups: {} },
   '/api/feeds': [],
   '/api/library': [{ id: video + '.360', video_id: video, title: 'Fixture video', status: 'complete' }],
-  ['/api/watch/' + video]: { playback: { ready: true, url: '/media/fixture.mp4' } },
+  ['/api/watch/' + video]: { video_id: video, comments_loading: false, comments_failed: false, playback: { ready: true, url: '/media/fixture.mp4' } },
   ['/api/video/' + video]: { video_id: video, meta: { title: 'Fixture video' }, comments: { comments } },
 };
 
@@ -31,8 +31,12 @@ async function serve(req, res, fixture) {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname.startsWith('/api/')) {
     const result = fixture?.(url, req);
+    const body = result?.body || routes[url.pathname] || {};
+    const projected = req.headers['x-muninn-client'] === 'pwa' && body.comments?.comments
+      ? { ...body, comments: { comments: body.comments.comments.map(({ id, ...row }) => row) } }
+      : body;
     res.writeHead(result?.status || 200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify(result?.body || routes[url.pathname] || {}));
+    return res.end(JSON.stringify(projected));
   }
   const shared = { 'desktop.css': 'style.css', 'comments.js': 'comments.js', 'lib.js': 'lib.js', 'hls.min.js': 'hls.min.js' };
   const file = url.pathname.startsWith('/app/')
@@ -144,14 +148,16 @@ for (const client of ['desktop', 'PWA']) {
 
 
 test('PWA retries a failed background fetch without reopening playback', { timeout: 25000 }, async t => {
-  let retries = 0, opens = 0, recovered = false;
+  let retries = 0, opens = 0, recovered = false, malformed = false;
   const watch = '/api/watch/' + video;
   const server = http.createServer((req, res) => serve(req, res, (url, request) => {
     if (url.pathname === watch) {
       if (request.method === 'POST') opens++;
       return { body: { ...routes[watch], comments_failed: request.method === 'POST', comments_cached: recovered } };
     }
-    if (url.pathname === '/api/video/' + video && !recovered) return { body: { comments: { comments: [] } } };
+    if (url.pathname === '/api/video/' + video) return { body: {
+      ...routes[url.pathname], comments_fresh: recovered, comments: { comments: malformed ? [{}] : recovered ? comments : [comments[0]] },
+    } };
   }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -175,13 +181,21 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
     await retry.waitFor();
     assert.equal(retries, 0);
     await page.context().setOffline(false);
-    for (let expected = 1; expected <= 2; expected++) {
-      await retry.press('Enter');
-      await retry.waitFor();
-      assert.equal(retries, expected);
-    }
+    malformed = true;
+    await page.getByRole('button', { name: 'Refresh comments', exact: true }).click();
+    await retry.waitFor();
+    const article = page.locator('article.comment').filter({ hasText: 'Fixture author' });
+    await article.waitFor();
+    malformed = false;
+    await retry.click();
+    await retry.waitFor();
+    assert.equal(retries, 0, 'malformed detail makes Retry read-only');
     await retry.press('Enter');
-    await page.locator('article.comment').filter({ hasText: 'Fixture author' }).waitFor();
+    await retry.waitFor();
+    assert.equal(retries, 1);
+    await retry.press('Enter');
+    await page.getByRole('button', { name: 'Retry comments', exact: true }).waitFor({ state: 'hidden' });
+    await page.getByText('Short comment with no likes.', { exact: true }).waitFor();
     assert.equal(retries, 2);
     assert.equal(opens, 1);
   } finally { await browser.close(); }
@@ -233,8 +247,8 @@ test('PWA shows the empty cache for TikTok without offering background Retry', {
   let retryPosts = 0;
   const server = http.createServer((req, res) => serve(req, res, (url, request) => {
     if (url.pathname === '/api/library') return { body: [{ ...routes['/api/library'][0], id: id + '.360', video_id: id }] };
-    if (url.pathname === '/api/watch/' + id) return { body: { ...routes['/api/watch/' + video], comments_cached: false } };
-    if (url.pathname === '/api/video/' + id) return { body: { comments: { comments: [] } } };
+    if (url.pathname === '/api/watch/' + id) return { body: { ...routes['/api/watch/' + video], video_id: id, comments_cached: false } };
+    if (url.pathname === '/api/video/' + id) return { body: { video_id: id, comments_fresh: false, comments: { comments: [] } } };
     if (url.pathname.endsWith('/comments/retry') && request.method === 'POST') retryPosts++;
   }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

@@ -157,7 +157,7 @@ function watchHarness(promote = () => Promise.resolve({}), options = {}) {
     errText: error => error?.message || String(error),
   };
   const document = { querySelector: selector => selector === 'dialog[open]' ? null : select(selector), body: new Element('body'), head: new Element('head'), createElement: tag => new Element(tag), addEventListener() {} };
-  const window = { Muninn: M, MuninnQueue: Q, Hls: options.Hls, addEventListener(type, fn) { handlers.set(type, fn); } };
+  const window = { Muninn: M, MuninnQueue: Q, MuninnComments: { render: row => M.h('article', { text: row.text }) }, Hls: options.Hls, addEventListener(type, fn) { handlers.set(type, fn); } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../watch.js'), 'utf8'), {
     window, document, URL, URLSearchParams, console, Date: { now: () => now },
     localStorage: { getItem: () => null, setItem() {} },
@@ -1226,15 +1226,16 @@ test('foreign Watch metadata is independent of playback and policy, including wh
 
 test('pagination preserves a failed manual refresh and retries malformed detail by GET', async () => {
   const path = '/api/video/abcdefghijk';
-  let malformed = false, didRefresh = false;
-  const cached = { video_id: 'abcdefghijk', ...detailAt('cached'), comments: { comments: [] } };
+  let malformed = false, didRefresh = false, rejectMore = true;
+  const cached = { video_id: 'abcdefghijk', ...detailAt('cached'), comments: { comments: [{ id: 'cached', text: 'Readable cached comment' }] } };
   const h = watchHarness(undefined, { seed: false,
     status: { playback: growing, meta_state: 'loading', has_more_comments: true },
     request: (method, url) => {
-      if (method === 'GET' && url === path) return malformed ? {} : cached;
+      if (method === 'GET' && url === path) return malformed ? { ...cached, comments: { comments: [{}] } } : cached;
       if (url === path + '/comments/more?refresh=1') return didRefresh
         ? { ok: true, stored: 0, has_more: true } : Promise.reject(Object.assign(new Error('Unavailable'), { status: 502 }));
-      if (url === path + '/comments/more') return { ok: true, stored: 1, has_more: true };
+      if (url === path + '/comments/more') return rejectMore
+        ? Promise.reject(Object.assign(new Error('Conflict'), { status: 409 })) : { ok: true, stored: 2, has_more: true };
     } });
   await flush();
   const more = h.elements.find(el => el.props.text === 'Load more comments');
@@ -1244,18 +1245,24 @@ test('pagination preserves a failed manual refresh and retries malformed detail 
   h.elapse(250); await flush();
   h.elapse(500); await flush();
   assert.equal(h.state.commentsRetryAction, 'refresh');
+  more.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh', 'a definitive pagination rejection preserves manual refresh');
+  rejectMore = false;
   malformed = true;
   more.emit('click');
   await flush();
   h.elapse(250); await flush();
   h.elapse(500); await flush();
   assert.equal(h.state.detail, cached);
+  const list = h.elements.find(el => el.props.class === 'comments');
+  assert.deepEqual(list.children.map(row => row.textContent), ['Readable cached comment']);
   assert.equal(h.state.commentsRetryAction, 'detail');
   malformed = false;
   retry.emit('click');
   await flush();
   assert.equal(h.state.commentsRetryAction, 'refresh');
-  assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 1);
+  assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 2);
   didRefresh = true;
   retry.emit('click');
   await flush();

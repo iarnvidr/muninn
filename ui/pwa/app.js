@@ -214,7 +214,7 @@
     const options={signal:controller.signal};
     const supported=!id.startsWith('tt_');
     let loading=false, backgroundFailed=false;
-    let restartPending=supported&&retryBackground;
+    let restartPending=supported&&retryBackground, detailPending=false;
     function observe(result){
       if(!supported)return;
       if(typeof result.comments_server_offline==='boolean')commentsServerOffline=result.comments_server_offline;
@@ -259,12 +259,15 @@
         statusError=error;
         if(error?.reason==='server_offline')commentsServerOffline=true;
       }
+      detailPending=true;
       const detail=await readCommentsWithRetry(async()=>{
         const result=await api('/api/video/'+id,options);
-        if(!Array.isArray(result?.comments?.comments)||result.comments.comments.some(comment=>!comment||typeof comment!=='object'))throw new Error('Invalid comments response');
+        if(result?.video_id!==id||!Array.isArray(result.comments?.comments)||
+          result.comments.comments.some(comment=>!comment||typeof comment!=='object'||Array.isArray(comment)||typeof comment.text!=='string'))throw new Error('Invalid comments response');
         return result;
       },controller,'detail',current);
       if(!current())return;
+      detailPending=false;
       if(supported&&detail.comments_fresh===true){
         commentsNeedBackgroundRetry=false;loading=false;backgroundFailed=false;
       }
@@ -280,7 +283,7 @@
     }catch(error){
       if(!current())return;
       status.textContent=commentsServerOffline?'The server is offline.':'Comments could not load.';retry.hidden=commentsServerOffline;
-      if(!commentsServerOffline&&(commentsNeedBackgroundRetry||backgroundFailed||restartPending))retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
+      if(!detailPending&&!commentsServerOffline&&(commentsNeedBackgroundRetry||backgroundFailed||restartPending))retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
       console.info('ui.comments.failed',{reason:error?.reason||(loading?'pending_or_status':error?.status?'http_error':'transport_or_response')});
     }finally{
       if(current()){commentsRequest=null;refresh.disabled=false;}

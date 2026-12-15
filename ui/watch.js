@@ -1915,9 +1915,13 @@
     M.api('POST', '/api/logs', { event: 'ui.comments.' + event, message: JSON.stringify(fields) }).catch(() => {});
   }
   function commentFailure(c, action, error) {
-    if (action !== 'detail' || error?.reason === 'pagination_unconfirmed' || !c.commentsRetryAction || c.commentsRetryReason === 'background_fetch') {
+    if (c.commentsRetryReason !== 'pagination_unconfirmed' || error?.reason === 'pagination_unconfirmed') {
+      if (action === 'more' && c.manualCommentsRefreshFailure) {
+        action = 'refresh';
+        error = c.manualCommentsRefreshFailure;
+      }
       c.commentsRetryAction = action;
-      c.commentsRetryReason = error?.reason || (action === 'detail' ? c.commentsRetryReason : null);
+      c.commentsRetryReason = error?.reason || null;
     }
     setText(W.commentsMsg, 'Comments could not load.');
     setHidden(W.commentsRetry, false);
@@ -1944,7 +1948,7 @@
           if (!d || typeof d !== 'object' || Array.isArray(d) ||
               d.video_id !== c.videoId || !Object.hasOwn(d, 'comments') ||
               (d.comments != null && (!Array.isArray(d.comments.comments) ||
-                d.comments.comments.some(cm => !cm || typeof cm !== 'object')))) {
+                d.comments.comments.some(cm => !cm || typeof cm !== 'object' || Array.isArray(cm) || typeof cm.text !== 'string')))) {
             throw new Error('Invalid video detail');
           }
         } catch (error) {
