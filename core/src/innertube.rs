@@ -42,6 +42,19 @@ pub struct WatchFetch {
     pub comments: usize,
 }
 
+/// Retains the reservation even if the request handler stops awaiting the worker.
+pub struct PendingCommentMutation {
+    core: std::sync::Arc<Core>,
+    slot: usize,
+}
+
+impl Drop for PendingCommentMutation {
+    fn drop(&mut self) {
+        self.core.pending_comment_mutations[self.slot]
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Core {
     pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
         self.fetch_watch_inner(video_id, false, true)
@@ -154,15 +167,15 @@ impl Core {
 
     // Serialize the read/merge/publish sequence for each video without holding
     // the SQLite lock during network I/O. Capture writes are guarded by generation.
-    fn comment_fetch_mutex(&self, video_id: &str) -> &std::sync::Mutex<()> {
+    fn comment_fetch_slot(&self, video_id: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         video_id.hash(&mut hasher);
-        &self.comment_fetch_gates[(hasher.finish() as usize) % self.comment_fetch_gates.len()]
+        (hasher.finish() as usize) % self.comment_fetch_gates.len()
     }
 
     fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
-        self.comment_fetch_mutex(video_id)
+        self.comment_fetch_gates[self.comment_fetch_slot(video_id)]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
@@ -171,10 +184,25 @@ impl Core {
         &self,
         video_id: &str,
     ) -> Option<std::sync::MutexGuard<'_, ()>> {
-        match self.comment_fetch_mutex(video_id).try_lock() {
+        let slot = self.comment_fetch_slot(video_id);
+        let guard = match self.comment_fetch_gates[slot].try_lock() {
             Ok(guard) => Some(guard),
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
+        }?;
+        (self.pending_comment_mutations[slot].load(std::sync::atomic::Ordering::SeqCst) == 0)
+            .then_some(guard)
+    }
+
+    pub fn reserve_comment_mutation(
+        self: &std::sync::Arc<Self>,
+        video_id: &str,
+    ) -> PendingCommentMutation {
+        let slot = self.comment_fetch_slot(video_id);
+        self.pending_comment_mutations[slot].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PendingCommentMutation {
+            core: self.clone(),
+            slot,
         }
     }
 
@@ -899,6 +927,9 @@ mod tests {
         let gate = core.comment_fetch_gate(id);
         assert!(core.video_detail(id).unwrap()["has_more_comments"].is_null());
         drop(gate);
+        let queued = core.reserve_comment_mutation(id);
+        assert!(core.video_detail(id).unwrap()["has_more_comments"].is_null());
+        drop(queued);
         assert_eq!(core.video_detail(id).unwrap()["has_more_comments"], false);
     }
 

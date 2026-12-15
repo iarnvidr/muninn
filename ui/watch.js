@@ -1910,7 +1910,7 @@
   async function fetchDetail(c, explicit = false) {
     const selection = c.sourceGeneration || 0;
     if (!explicit && c.commentsBusy && c.commentsMutationApplied) return false;
-    const reconcileCursor = c.commentsRetryReason === 'pagination_unconfirmed';
+    const reconcileCursor = c.commentsRetryReason === 'pagination_unconfirmed' && !commentMutations.has(c.videoId);
     const request = c.detailRequest = {
       selection, commentsRevision: c.metadataStatus?.comments_revision,
       commentsMutation: c.commentsRevision || 0,
@@ -1942,6 +1942,7 @@
         c.detail = d;
         const reconciled = reconcileCursor && typeof d.has_more_comments === 'boolean';
         if (reconciled) {
+          unconfirmedPagination.delete(c.videoId);
           c.commentsRevision++;
           request.commentsMutation = c.commentsRevision;
           c.metadataStatus = { ...c.metadataStatus, has_more_comments: d.has_more_comments };
@@ -2147,6 +2148,7 @@
   }
 
   let commentsSig = '';
+  const commentMutations = new Set(), unconfirmedPagination = new Set();
   function commentNode(cm, c, withReplies) {
     const article = window.MuninnComments.render(cm);
     if (!withReplies) article.classList.add('reply');
@@ -2210,11 +2212,12 @@
   async function loadComments(refresh) {
     const c = cur;
     if (!c) return;
-    if (c.commentsBusy || c.commentsRetryReason === 'pagination_unconfirmed') return;
+    if (c.commentsBusy || commentMutations.has(c.videoId) || unconfirmedPagination.has(c.videoId)) return;
     if (M.settings?.offline_mode || window.navigator?.onLine === false) {
       commentFailure(c, refresh ? 'refresh' : 'more', { reason: 'offline' });
       return;
     }
+    commentMutations.add(c.videoId);
     c.commentsBusy = true;
     c.commentsMutationApplied = false;
     W.commentsMore.disabled = W.commentsRefresh.disabled = true;
@@ -2229,7 +2232,7 @@
         commentDiagnostic('requested', { action, attempt: attempt + 1 });
         try {
           r = await M.api('POST', '/api/video/' + c.videoId + '/comments/more' + (refresh ? '?refresh=1' : ''));
-          if (r?.ok !== true) throw new Error('Invalid comments response');
+          if (r?.ok !== true || (!refresh && typeof r.has_more !== 'boolean')) throw new Error('Invalid comments response');
           break;
         } catch (error) {
           if (!refresh || attempt === 2 || !retryableComments(error)) throw error;
@@ -2248,14 +2251,18 @@
         commentFailure(c, 'detail', { reason: 'source_changed' });
       }
     } catch (error) {
-      if (c === cur) {
-        if (!refresh && retryableComments(error)) {
-          commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
-        } else commentFailure(c, action, error);
-      }
+      if (!refresh && retryableComments(error)) {
+        unconfirmedPagination.add(c.videoId);
+        if (cur?.videoId === c.videoId) commentFailure(cur, 'detail', { reason: 'pagination_unconfirmed' });
+      } else if (c === cur) commentFailure(c, action, error);
     } finally {
+      commentMutations.delete(c.videoId);
       c.commentsBusy = false;
       c.commentsMutationApplied = false;
+      if (cur?.videoId === c.videoId && cur !== c) {
+        W.commentsMore.disabled = W.commentsRefresh.disabled = false;
+        fetchDetail(cur);
+      }
       if (c === cur) {
         if (c.metadataStatus?.comments_failed && !c.commentsRetryAction) {
           commentFailure(c, 'refresh', { reason: 'background_fetch' });
@@ -2408,6 +2415,8 @@
     };
     cur = c;
     resetUi();
+    W.commentsMore.disabled = W.commentsRefresh.disabled = commentMutations.has(c.videoId);
+    if (unconfirmedPagination.has(c.videoId)) commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
     updateOverlay();
     updateControls();
     clearInterval(uiTimer);

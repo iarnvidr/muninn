@@ -522,7 +522,8 @@ impl Core {
     fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<crate::innertube::WatchFetch> {
         let fetched = self.fetch_watch(id)?;
         let now = self.now();
-        let confirmed = self.content.is_fresh(crate::content::KIND_COMMENTS, id, now);
+        use crate::content::KIND_COMMENTS;
+        let confirmed = self.content.is_fresh(KIND_COMMENTS, id, now);
         if confirmed {
             Ok(fetched)
         } else {

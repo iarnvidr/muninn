@@ -1063,7 +1063,9 @@ async fn comments_more(
     let c = core.clone();
     let id2 = id.clone();
     let refresh = q.get("refresh").is_some_and(|v| v == "1");
+    let reservation = core.reserve_comment_mutation(&id);
     let stored = tokio::task::spawn_blocking(move || {
+        let _reservation = reservation;
         if refresh {
             c.refresh_comments(&id2)
         } else {

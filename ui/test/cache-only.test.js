@@ -1246,6 +1246,27 @@ test('Retry after an ambiguous pagination POST reconciles without replaying it',
   assert.equal(h.elements.find(el => el.props.text === 'Load more comments').hidden, true);
 });
 
+test('a pagination response without a cursor keeps mutations blocked until reconciliation', async () => {
+  let details = 0;
+  const h = watchHarness(undefined, { seed: false,
+    detail: () => ({ ...detailAt('fixture'), has_more_comments: [true, null, false][Math.min(details++, 2)] }),
+    status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+    request: (_method, url) => url.includes('/comments/more') ? Promise.resolve({ ok: true }) : undefined });
+  await flush();
+  const retry = h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments');
+  h.elements.find(el => el.props.text === 'Load more comments').emit('click');
+  await flush();
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryReason, 'pagination_unconfirmed');
+  h.elements.find(el => el.props.text === 'Load more comments').emit('click');
+  assert.equal(h.calls.filter(c => c.url.includes('/comments/more')).length, 1);
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, null);
+  assert.equal(h.state.metadataStatus.has_more_comments, false);
+});
+
 test('a Watch poll issued before pagination cannot overwrite the successful cursor mutation', async () => {
   const oldPoll = deferred(), mutation = deferred(), refreshed = deferred();
   let reads = 0, detailReads = 0;
