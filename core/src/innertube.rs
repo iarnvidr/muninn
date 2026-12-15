@@ -232,6 +232,9 @@ impl Core {
         let json: Value = serde_json::from_slice(&raw)?;
         let page = top_level_comment_page(&json, Some(&token))
             .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
+        if first_page && page.next.is_some() && page.comments.comments.is_empty() {
+            return Err(Error::other("YouTube did not confirm the first comments page"));
+        }
         self.remember_reply_tokens(video_id, &json, &state)?;
         let verified_empty = page.next.is_none() && page.comments.comments.is_empty();
         let next = page.next;

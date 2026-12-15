@@ -1736,6 +1736,12 @@
     if (comments_failed && !prev?.comments_failed && !c.commentsBusy && !c.commentsRetryAction) {
       commentFailure(c, 'refresh', { reason: 'background_fetch' });
     }
+    if (!comments_failed && prev?.comments_failed && c.commentsRetryReason === 'background_fetch') {
+      c.commentsRetryAction = c.commentsRetryReason = null;
+      setText(W.commentsMsg, '');
+      setHidden(W.commentsRetry, true);
+    }
+    if (prev?.comments_loading !== comments_loading || prev?.meta_state !== meta_state) renderComments(c);
     if (meta_state === 'ready' && (prev?.meta_state !== 'ready' || prev.comments_count !== comments_count
         || prev.comments_loading && !comments_loading)) fetchDetail(c);
     else if (pendingCommentsDetail(c) && !c.detailRequest && Date.now() - c.detailAt >= DETAIL_RETRY_MS) fetchDetail(c);
@@ -2166,7 +2172,9 @@
     const list = (cd.comments || []).filter((cm) => !cm.is_reply).map(L.commentView);
     const total = cd.total;
     setText(W.commentsHead, 'Comments' + (total ? ' (' + total.toLocaleString('en-US') + ')' : (list.length ? ' (' + list.length + ' loaded)' : '')));
-    const sig = JSON.stringify(list);
+    const placeholder = !c.detail?.comments && (c.metadataStatus?.comments_loading || c.metadataStatus?.meta_state === 'loading')
+      ? 'Loading comments...' : 'No comments cached for this video.';
+    const sig = JSON.stringify(list.length ? list : placeholder);
     if (sig !== commentsSig) {
       commentsSig = sig;
       c.commentNodes = c.commentNodes || new Map();
@@ -2180,7 +2188,7 @@
         }
         return cached.node;
       })
-        : [h('p', { class: 'muted comment-empty', text: c.metadataStatus?.meta_state === 'loading' ? 'Loading comments...' : 'No comments cached for this video.' })]));
+        : [h('p', { class: 'muted comment-empty', text: placeholder })]));
     }
     if (c.detail && !c.commentsBusy) setHidden(W.commentsMore, !(c.metadataStatus?.has_more_comments ?? c.detail.has_more_comments));
   }
