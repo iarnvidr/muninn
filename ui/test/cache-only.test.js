@@ -1227,7 +1227,7 @@ test('Retry after an ambiguous pagination POST reconciles without replaying it',
   const mutation = deferred();
   let details = 0;
   const h = watchHarness(undefined, { seed: false,
-    detail: () => { details++; return detailAt('reconciled'); },
+    detail: () => { details++; return { ...detailAt('reconciled'), has_more_comments: details === 1 }; },
     status: { playback: growing, meta_state: 'loading', has_more_comments: true },
     request: (_method, url) => url.endsWith('/comments/more') ? mutation.promise : undefined });
   await flush();
@@ -1239,6 +1239,7 @@ test('Retry after an ambiguous pagination POST reconciles without replaying it',
   await flush();
   assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
   assert.ok(details >= 2);
+  assert.equal(h.elements.find(el => el.props.text === 'Load more comments').hidden, true);
 });
 
 test('a Watch poll issued before pagination cannot overwrite the successful cursor mutation', async () => {

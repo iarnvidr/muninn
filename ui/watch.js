@@ -1898,7 +1898,7 @@
   function commentFailure(c, action, error) {
     if (action !== 'detail' || !c.commentsRetryAction || c.commentsRetryReason === 'background_fetch') {
       c.commentsRetryAction = action;
-      c.commentsRetryReason = error?.reason;
+      c.commentsRetryReason = error?.reason || (action === 'detail' ? c.commentsRetryReason : null);
     }
     setText(W.commentsMsg, 'Comments could not load.');
     setHidden(W.commentsRetry, false);
@@ -1910,6 +1910,7 @@
   async function fetchDetail(c, explicit = false) {
     const selection = c.sourceGeneration || 0;
     if (!explicit && c.commentsBusy && c.commentsMutationApplied) return false;
+    const reconcileCursor = explicit && c.commentsRetryReason === 'pagination_unconfirmed';
     const request = c.detailRequest = {
       selection, commentsRevision: c.metadataStatus?.comments_revision,
       commentsMutation: c.commentsRevision || 0,
@@ -1939,6 +1940,11 @@
         if (!current()) return false;
         if (c.detail?.comments && d.comments == null) d.comments = c.detail.comments;
         c.detail = d;
+        if (reconcileCursor && typeof d.has_more_comments === 'boolean') {
+          c.commentsRevision++;
+          request.commentsMutation = c.commentsRevision;
+          c.metadataStatus = { ...c.metadataStatus, has_more_comments: d.has_more_comments };
+        }
         c.appliedCommentsRevision = request.commentsRevision;
         c.appliedCommentsMutation = request.commentsMutation;
         c.detailFailed = false;
@@ -1948,7 +1954,7 @@
           if (c.metadataStatus?.comments_failed) {
             commentFailure(c, 'refresh', { reason: 'background_fetch' });
           } else {
-            c.commentsRetryAction = null;
+            c.commentsRetryAction = c.commentsRetryReason = null;
             setText(W.commentsMsg, '');
             setHidden(W.commentsRetry, true);
           }
@@ -2239,7 +2245,11 @@
         commentFailure(c, 'detail', { reason: 'source_changed' });
       }
     } catch (error) {
-      if (c === cur) commentFailure(c, !refresh && retryableComments(error) ? 'detail' : action, error);
+      if (c === cur) {
+        if (!refresh && retryableComments(error)) {
+          commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
+        } else commentFailure(c, action, error);
+      }
     } finally {
       c.commentsBusy = false;
       c.commentsMutationApplied = false;
