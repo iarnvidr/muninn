@@ -2206,7 +2206,7 @@
     W.commentsMore.disabled = W.commentsRefresh.disabled = true;
     setText(W.commentsMsg, 'Loading...');
     setHidden(W.commentsRetry, true);
-    c.commentsRetryAction = null;
+    c.commentsRetryAction = c.commentsRetryReason = null;
     const action = refresh ? 'refresh' : 'more';
     try {
       const before = c.detail?.comments?.comments?.length || 0;
@@ -2225,7 +2225,7 @@
       if (c !== cur) return;
       c.commentsMutationApplied = true;
       c.commentsRevision++;
-      c.metadataStatus = { ...c.metadataStatus, comments_failed: false, has_more_comments: !!r.has_more };
+      c.metadataStatus = { ...c.metadataStatus, ...(refresh ? { comments_failed: false } : {}), has_more_comments: !!r.has_more };
       setHidden(W.commentsMore, !r.has_more);
       const selection = c.sourceGeneration || 0;
       if (await fetchDetail(c, true) && c === cur) {
@@ -2239,6 +2239,9 @@
       c.commentsBusy = false;
       c.commentsMutationApplied = false;
       if (c === cur) {
+        if (c.metadataStatus?.comments_failed && !c.commentsRetryAction) {
+          commentFailure(c, 'refresh', { reason: 'background_fetch' });
+        }
         pollKick(c);
         W.commentsMore.disabled = W.commentsRefresh.disabled = false;
         const hasMore = c.metadataStatus?.has_more_comments ?? c.detail?.has_more_comments;

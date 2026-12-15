@@ -86,6 +86,7 @@
     state.playingDeviceId=null;watchVideoId=null;
     $('#player-comments').hidden=true;
     commentsRequest=null;
+    commentsNeedBackgroundRetry=false;
     $('#player-comments .comments').replaceChildren();
     const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
@@ -194,7 +195,7 @@
       signal.addEventListener('abort',finish,{once:true});
     });
   }
-  let commentsRequest=null;
+  let commentsRequest=null, commentsNeedBackgroundRetry=false;
   async function readCommentsWithRetry(read, controller, action, current) {
     for(let attempt=0;attempt<3&&current();attempt++) {
       console.info('ui.comments.requested',{action,attempt:attempt+1});
@@ -213,6 +214,13 @@
     let loading=watchStatus?.comments_loading===true;
     let backgroundFailed=watchStatus?.comments_failed===true;
     let restartPending=retryBackground;
+    function observe(result){
+      loading=result.comments_loading===true;
+      backgroundFailed=result.comments_failed===true;
+      if(result.comments_cached===true)commentsNeedBackgroundRetry=false;
+      else if(backgroundFailed||result.comments_cached===false)commentsNeedBackgroundRetry=true;
+    }
+    if(watchStatus)observe(watchStatus);
     const panel=$('#player-comments'), status=$('#player-comments-status');
     const refresh=$('#player-comments-refresh'), retry=$('#player-comments-retry');
     panel.hidden=false;refresh.hidden=false;refresh.disabled=true;retry.hidden=true;
@@ -231,14 +239,14 @@
           if(!current())return;
         }
         restartPending=false;
-        loading=result.comments_loading===true;backgroundFailed=result.comments_failed===true;
+        observe(result);
       }
       for(let attempts=0;loading&&attempts<30;attempts++){
         await watchDelay(controller.signal,1000);
         if(!current())return;
         const result=await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
         if(!current())return;
-        loading=result.comments_loading===true;backgroundFailed=result.comments_failed===true;
+        observe(result);
       }
       const detail=await readCommentsWithRetry(async()=>{
         const result=await api('/api/video/'+id,options);
@@ -248,15 +256,15 @@
       if(!current())return;
       const comments=(detail.comments?.comments||[]).filter(comment=>!comment.is_reply);
       const list=panel.querySelector('.comments');
-      if((!loading&&!backgroundFailed)||comments.length&&!list.childElementCount)list.replaceChildren(...comments.map(comment=>
+      if((!loading&&!backgroundFailed&&!commentsNeedBackgroundRetry)||comments.length&&!list.childElementCount)list.replaceChildren(...comments.map(comment=>
         window.MuninnComments.render(window.MuninnLib.commentView(comment))));
-      if(backgroundFailed||loading)throw Object.assign(new Error('Background comments unavailable'),{reason:backgroundFailed?'background_fetch':'pending_timeout'});
+      if(backgroundFailed||loading||commentsNeedBackgroundRetry)throw Object.assign(new Error('Background comments unavailable'),{reason:loading?'pending_timeout':'background_fetch'});
       status.textContent=list.childElementCount?'':'No comments cached for this video.';
       console.info('ui.comments.loaded',{count:list.childElementCount});
     }catch(error){
       if(!current())return;
       status.textContent='Comments could not load.';retry.hidden=false;
-      if(backgroundFailed||restartPending)retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
+      if(commentsNeedBackgroundRetry||backgroundFailed||restartPending)retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
       console.info('ui.comments.failed',{reason:error?.reason||(loading?'pending_or_status':error?.status?'http_error':'transport_or_response')});
     }finally{
       if(current()){commentsRequest=null;refresh.disabled=false;}

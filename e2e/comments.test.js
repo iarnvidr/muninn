@@ -171,7 +171,7 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
     const retry = page.getByRole('button', { name: 'Retry comments', exact: true });
     await retry.waitFor();
     await page.context().setOffline(true);
-    await retry.press('Enter');
+    await page.getByRole('button', { name: 'Refresh comments', exact: true }).press('Enter');
     await retry.waitFor();
     assert.equal(retries, 0);
     await page.context().setOffline(false);

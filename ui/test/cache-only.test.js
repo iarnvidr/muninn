@@ -1240,7 +1240,7 @@ test('a Watch poll issued before pagination cannot overwrite the successful curs
   oldPoll.resolve({ playback: growing, meta_state: 'ready', comments_count: 7, comments_failed: true, has_more_comments: false });
   await pending;
   assert.equal(h.state.metadataStatus.comments_count, 7, 'unrelated metadata is still applied');
-  assert.equal(h.state.metadataStatus.comments_failed, false, 'pre-mutation failure is stale');
+  assert.notEqual(h.state.metadataStatus.comments_failed, true, 'pre-mutation failure is stale');
   assert.equal(h.state.commentsRetryAction, null);
   refreshed.resolve({ ...detailAt('refreshed'), has_more_comments: false });
   await flush();
