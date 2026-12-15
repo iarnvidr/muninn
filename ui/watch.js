@@ -563,7 +563,7 @@
       // A linear response already opened by the media engine cannot gain range support
       // retroactively. Open the finished copy once, preserving pause and the pending seek.
       if (!c.exactResume) preservePlayIntent(c, pending);
-      c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+      advanceSourceGeneration(c);
       const rollback = confirmedPosition(c);
       resetSeekAssignment(pending);
       const provisional = c.resumeFromFallback;
@@ -823,10 +823,7 @@
     if(c.localEntry)stopLocalPlayback(c.localEntry,c.localGeneration);
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.openingWatch=false;
     c.windowMismatchSince = null; c.windowOwnershipLost = false; c.metadataPollAttempts = 0;
-    c.sourceGeneration=(c.sourceGeneration||0)+1;
-    if (retireAcknowledgedCommentMutation(c)) {
-      commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
-    }
+    advanceSourceGeneration(c);
     clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
     if (replay && c.recoveryPosition == null) c.playIntent = true;
     else if (attached && !c.recoveryError && !c.exactResume) c.playIntent = video.ended ? c.playIntent !== false : !video.paused;
@@ -1101,7 +1098,7 @@
   }
 
   function reopenAt(c, playback, target) {
-    c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+    advanceSourceGeneration(c);
     detachSource(c);
     c.resumeDone = false;
     c.resumeTarget = target;
@@ -1313,11 +1310,7 @@
       keepSeek.ownsWindow = true;
     }
     const seq=++prepareSeq;
-    const selection=c.sourceGeneration=(c.sourceGeneration||0)+1;
-    if (retireAcknowledgedCommentMutation(c)) {
-      commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
-      fetchDetail(c);
-    }
+    const selection=advanceSourceGeneration(c);
     c.localAttempted=true;c.localEntry=entryId;
     c.localPreparing = true;
     c.acceptedWindow = null;
@@ -2168,6 +2161,14 @@
     c.commentsMutationApplied = c.commentsBusy = false;
     return true;
   }
+  function advanceSourceGeneration(c) {
+    c.sourceGeneration = (c.sourceGeneration || 0) + 1;
+    if (retireAcknowledgedCommentMutation(c)) {
+      commentFailure(c, 'detail', { reason: 'pagination_unconfirmed' });
+      fetchDetail(c);
+    }
+    return c.sourceGeneration;
+  }
   function releaseCommentMutation(c) {
     if (c.commentsMutationReleased) return;
     c.commentsMutationReleased = true;
@@ -2315,7 +2316,7 @@
   W.commentsRefresh.addEventListener('click', () => loadComments(true));
   W.commentsRetry.addEventListener('click', () => {
     if (cur?.commentsRetryAction === 'detail') {
-      if (!cur.detailRequest) fetchDetail(cur, true);
+      if (cur.detailRequest?.selection !== (cur.sourceGeneration || 0)) fetchDetail(cur, true);
     } else if (cur?.commentsRetryAction) loadComments(cur.commentsRetryAction === 'refresh');
   });
 

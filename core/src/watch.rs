@@ -5,6 +5,7 @@
 use crate::content::KIND_META;
 use crate::engine::Core;
 use crate::error::{Error, Result};
+use crate::innertube::WatchFetch;
 use crate::stream::{playlist_progress, playlist_progress_for_web};
 use crate::util::valid_video_id;
 use crate::videodb::EntryRow;
@@ -437,7 +438,7 @@ impl Core {
             .has(crate::content::KIND_COMMENTS, video_id, now);
         let have_comments = self
             .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now());
         if have_meta && have_comments {
             return;
         }
@@ -518,7 +519,7 @@ impl Core {
         matches!(fetch, Some(MetaFetch::Deferred { .. }))
     }
 
-    fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<crate::innertube::WatchFetch> {
+    fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<WatchFetch> {
         let fetched = self.fetch_watch(id)?;
         let now = self.now();
         use crate::content::KIND_COMMENTS;
@@ -563,7 +564,7 @@ impl Core {
         let have_meta = self.content.has(KIND_META, video_id, now);
         let have_comments = self
             .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now());
         if have_meta && have_comments {
             return true;
         }
@@ -670,7 +671,7 @@ impl Core {
         let have_meta = self.content.has(KIND_META, video_id, now);
         let comments_fresh = self
             .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now());
         let (meta_state, meta_error, comments_loading, meta_retryable, comments_failed) = if web {
             let fetch = self
                 .web_meta_fetches

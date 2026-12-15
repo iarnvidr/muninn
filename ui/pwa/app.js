@@ -264,11 +264,12 @@
       if(supported&&detail.comments_fresh===true){
         commentsNeedBackgroundRetry=false;loading=false;backgroundFailed=false;
       }
-      else if(statusError)throw statusError;
+      else if(supported&&detail.comments_fresh===false)commentsNeedBackgroundRetry=true;
       const comments=(detail.comments?.comments||[]).filter(comment=>!comment.is_reply);
       const list=panel.querySelector('.comments');
       if((!loading&&!backgroundFailed&&!commentsNeedBackgroundRetry)||comments.length&&!list.childElementCount)list.replaceChildren(...comments.map(comment=>
         window.MuninnComments.render(window.MuninnLib.commentView(comment))));
+      if(statusError&&detail.comments_fresh!==true)throw statusError;
       if(backgroundFailed||loading||commentsNeedBackgroundRetry)throw Object.assign(new Error('Background comments unavailable'),{reason:loading?'pending_timeout':'background_fetch'});
       status.textContent=list.childElementCount?'':'No comments cached for this video.';
       console.info('ui.comments.loaded',{count:list.childElementCount});

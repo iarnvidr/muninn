@@ -336,8 +336,7 @@ impl Core {
             let cursor = gate.as_ref().map(|_| self.has_more_comments(video_id));
             let fresh = gate.is_some()
                 && comments.is_some()
-                && now != 0
-                && self.content.is_fresh(KIND_COMMENTS, video_id, now);
+                && self.content.is_fresh(KIND_COMMENTS, video_id, self.now());
             (comments, cursor, fresh)
         };
         let related: Vec<Item> = meta
