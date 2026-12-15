@@ -586,7 +586,15 @@ impl Core {
                 let result = if title_only {
                     core.fetch_watch_metadata(&id)
                 } else {
-                    core.fetch_watch(&id)
+                    core.fetch_watch(&id).and_then(|fetched| {
+                        if fetched.has_comments_token
+                            || core.content.is_fresh(crate::content::KIND_COMMENTS, &id, core.now())
+                        {
+                            Ok(fetched)
+                        } else {
+                            Err(Error::other("Watch comments could not be confirmed"))
+                        }
+                    })
                 };
                 slot.deferred = title_only
                     && matches!(&result, Err(crate::Error::Conflict(message)) if message == crate::offline::OFFLINE_MESSAGE);
@@ -1039,6 +1047,31 @@ mod tests {
                     "refused {operation} changed the entry on attempt {attempt} (incumbent: {with_incumbent})");
             }
         }
+    }
+
+    #[test]
+    fn explicit_web_comments_retry_reports_cooldown_and_prefers_fresh_cache() {
+        let (_dir, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        core.web_meta_fetches.lock().unwrap().insert(
+            id.into(),
+            MetaFetch::Finished {
+                error: Some("fixture upstream failure".into()),
+                at: Instant::now(),
+            },
+        );
+        assert_eq!(core.watch_status_for_web(id)["comments_failed"], true);
+        assert!(matches!(core.retry_watch_comments_for_web(id), Err(Error::Conflict(_))));
+        for (kind, content) in [
+            (KIND_META, json!({"title": "Fixture"})),
+            (crate::content::KIND_COMMENTS, json!({"comments": []})),
+        ] {
+            core.content.put_json(kind, id, &content, Some(60_000), core.now()).unwrap();
+        }
+        let status = core.retry_watch_comments_for_web(id).unwrap();
+        assert_eq!(status["comments_failed"], false);
+        assert_eq!(status["comments_loading"], false);
+        assert!(core.stream_job(id).is_none());
     }
 
     #[test]

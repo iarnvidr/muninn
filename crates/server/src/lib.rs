@@ -1678,6 +1678,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_comment_diagnostics_are_accepted() {
+        let h = harness();
+        for event in ["ui.comments.requested", "ui.comments.loaded", "ui.comments.failed"] {
+            let message = json!({"event": event, "message": "fixture"});
+            assert_eq!(h.json("POST", "/api/logs", &message.to_string()).await.0, StatusCode::OK);
+            assert!(h.core.logs(1).to_string().contains(event));
+        }
+    }
+
+    #[tokio::test]
     async fn sidebar_metadata_is_local_and_offline_safe() {
         let h = harness();
         let mut settings = h.core.video.settings();

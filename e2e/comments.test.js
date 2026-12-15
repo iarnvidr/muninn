@@ -144,18 +144,21 @@ for (const client of ['desktop', 'PWA']) {
 
 
 test('PWA retries a failed background fetch without reopening playback', { timeout: 25000 }, async t => {
-  let retries = 0, opens = 0;
+  let retries = 0, opens = 0, recovered = false;
   const watch = '/api/watch/' + video;
   const server = http.createServer((req, res) => serve(req, res, (url, request) => {
     if (url.pathname === watch) {
       if (request.method === 'POST') opens++;
-      return { body: { ...routes[watch], comments_failed: !retries } };
+      return { body: { ...routes[watch], comments_failed: !recovered } };
     }
     if (url.pathname === watch + '/comments/retry' && request.method === 'POST') {
       retries++;
-      return { body: { comments_loading: true } };
+      if (retries === 1) return { status: 409, body: { error: 'Cooldown' } };
+      recovered = true;
+      request.socket.destroy(); // Server accepted the work, but the client never got the response.
+      return { body: {} };
     }
-    if (url.pathname === '/api/video/' + video && !retries) return { body: { comments: { comments: [] } } };
+    if (url.pathname === '/api/video/' + video && !recovered) return { body: { comments: { comments: [] } } };
   }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -164,9 +167,21 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
     const page = await browser.newPage({ serviceWorkers: 'block' });
     await page.goto(`http://127.0.0.1:${server.address().port}/app/`);
     await page.getByRole('button', { name: 'Play from server', exact: true }).click();
-    await page.getByRole('button', { name: 'Retry comments', exact: true }).press('Enter');
+    const retry = page.getByRole('button', { name: 'Retry comments', exact: true });
+    await retry.waitFor();
+    await page.context().setOffline(true);
+    await retry.press('Enter');
+    await retry.waitFor();
+    assert.equal(retries, 0);
+    await page.context().setOffline(false);
+    for (let expected = 1; expected <= 2; expected++) {
+      await retry.press('Enter');
+      await retry.waitFor();
+      assert.equal(retries, expected);
+    }
+    await retry.press('Enter');
     await page.locator('article.comment').filter({ hasText: 'Fixture author' }).waitFor();
-    assert.equal(retries, 1);
+    assert.equal(retries, 2);
     assert.equal(opens, 1);
   } finally { await browser.close(); }
 });
