@@ -1016,8 +1016,9 @@
     M.pages.search?.focus(query);
   };
   window.muninnOpenSearch = () => M.openSearch();
-  window.muninnCloseActiveTab = id => {
-    if (M.tabs.active === id) closeSidebarTab(id, true);
+  window.muninnFocusSelectedTab = async () => {
+    await refreshTabs();
+    (tabEls.get(M.tabs.active)?.main || $('#tab-new'))?.focus();
   };
   window.addEventListener('keydown', (ev) => {
     const act = L.shortcutAction(ev);
@@ -1032,7 +1033,7 @@
       case 'settings': window.muninnOpenSettings(); break;
       case 'search': M.openSearch(); break;
       case 'new-tab': M.newTab(); break;
-      case 'close-tab': if (tab) M.closeTab(tab.id); break;
+      case 'close-tab': if (tab) closeSidebarTab(tab.id, true); break;
       case 'focus-address': window.muninnFocusAddress(); break;
       case 'reload': navAction('tab_reload'); break;
       case 'back': if (tab && (M.page||tab.face==='watch'||tab.can_back)) navAction('tab_back'); break;

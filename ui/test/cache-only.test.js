@@ -1195,7 +1195,7 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   more.emit('click');
   more.emit('click');
   const foreign = { ...compatibility, job_id: 7, generation: 3, state: 'error', prepared_until: 1000 };
-  pollStatus = { playback: foreign, comments_loading: true, completion_policy: { action: 'keep' }, meta_state: 'ready', comments_count: 7, has_more_comments: false };
+  pollStatus = { playback: foreign, comments_loading: true, completion_policy: { action: 'keep' }, meta_state: 'ready', comments_count: 7, comments_failed: false, has_more_comments: false };
   await h.poll();
   await flush();
   assert.equal(h.state.status.playback, compatibility, 'matching per-entry playback still wins');
@@ -1306,7 +1306,7 @@ for (const rejectRecheck of [false, true]) test(`a stale Watch poll requires a f
   let reads = 0, detailReads = 0;
   const h = watchHarness(undefined, { seed: false, nativeHls: true,
     status: method => method === 'POST' ? { playback: growing, meta_state: 'loading', has_more_comments: true }
-      : ++reads === 1 ? oldPoll.promise : rejectRecheck && reads <= 4 ? Promise.reject(new Error('Unavailable')) : { playback: growing, meta_state: 'ready', comments_count: 7, has_more_comments: false },
+      : ++reads === 1 ? oldPoll.promise : rejectRecheck && reads <= 4 ? Promise.reject(new Error('Unavailable')) : { playback: growing, meta_state: 'ready', comments_count: 7, comments_failed: false, has_more_comments: false },
     detail: () => ++detailReads === 1 ? detailAt('initial') : refreshed.promise,
     request: (_method, url) => url.endsWith('/comments/more') ? mutation.promise : undefined });
   await flush();

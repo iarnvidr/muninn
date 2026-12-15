@@ -87,6 +87,7 @@
     $('#player-comments').hidden=true;
     commentsRequest=null;
     commentsNeedBackgroundRetry=false;
+    commentsServerOffline=false;
     $('#player-comments .comments').replaceChildren();
     const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
@@ -195,7 +196,7 @@
       signal.addEventListener('abort',finish,{once:true});
     });
   }
-  let commentsRequest=null, commentsNeedBackgroundRetry=false;
+  let commentsRequest=null, commentsNeedBackgroundRetry=false, commentsServerOffline=false;
   async function readCommentsWithRetry(read, controller, action, current) {
     for(let attempt=0;attempt<3&&current();attempt++) {
       console.info('ui.comments.requested',{action,attempt:attempt+1});
@@ -216,6 +217,7 @@
     let restartPending=supported&&retryBackground;
     function observe(result){
       if(!supported)return;
+      if(typeof result.comments_server_offline==='boolean')commentsServerOffline=result.comments_server_offline;
       loading=result.comments_loading===true;
       backgroundFailed=result.comments_failed===true;
       if(result.comments_cached===true)commentsNeedBackgroundRetry=false;
@@ -235,8 +237,9 @@
         if(!watchStatus){
           let result=await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
           if(!current())return;
+          observe(result);
           // Observe first: a previous POST may have succeeded despite a lost response.
-          if(restartPending && result.comments_cached!==true && result.comments_loading!==true){
+          if(restartPending && !commentsServerOffline && result.comments_cached!==true && result.comments_loading!==true){
             console.info('ui.comments.requested',{action:'retry_background',attempt:1});
             result=await api('/api/watch/'+id+'/comments/retry',{...options,method:'POST'});
             if(!current())return;
@@ -254,6 +257,7 @@
       } catch(error) {
         if(!current())return;
         statusError=error;
+        if(error?.reason==='server_offline')commentsServerOffline=true;
       }
       const detail=await readCommentsWithRetry(async()=>{
         const result=await api('/api/video/'+id,options);
@@ -275,8 +279,8 @@
       console.info('ui.comments.loaded',{count:list.childElementCount});
     }catch(error){
       if(!current())return;
-      status.textContent=error?.reason==='server_offline'?'The server is offline.':'Comments could not load.';retry.hidden=error?.reason==='server_offline';
-      if(error?.reason!=='server_offline'&&(commentsNeedBackgroundRetry||backgroundFailed||restartPending))retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
+      status.textContent=commentsServerOffline?'The server is offline.':'Comments could not load.';retry.hidden=commentsServerOffline;
+      if(!commentsServerOffline&&(commentsNeedBackgroundRetry||backgroundFailed||restartPending))retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
       console.info('ui.comments.failed',{reason:error?.reason||(loading?'pending_or_status':error?.status?'http_error':'transport_or_response')});
     }finally{
       if(current()){commentsRequest=null;refresh.disabled=false;}

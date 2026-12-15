@@ -130,9 +130,8 @@ test('vertical watch tabs: plain titles, keyboard close, persisted width and col
     await page.keyboard.press('Enter');
     await page.locator('#tabstrip [data-id="5"]').waitFor({ state: 'detached' });
     await page.waitForFunction(() => document.activeElement?.closest('.tab')?.dataset.id === '7' && document.activeElement.getAttribute('aria-selected') === 'true');
-    // Invoke the chrome entry point used by File → Close Tab (not a native key event).
-    await page.evaluate(() => window.muninnCloseActiveTab(window.Muninn.tabs.active));
-    await page.locator('#tabstrip [data-id="7"]').waitFor({ state: 'detached' });
-    await page.waitForFunction(() => document.activeElement?.closest('.tab')?.dataset.id === '6' && document.activeElement.getAttribute('aria-selected') === 'true');
+    const backing = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('tabs_state'));
+    assert.equal(backing.active, 7);
+    assert.ok(!backing.tabs.some(tab => tab.id === 5));
   } finally { await browser.close(); }
 });

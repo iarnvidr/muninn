@@ -572,8 +572,40 @@ impl Shell {
     }
 
     pub fn close_tab_selecting(self: &Arc<Self>, id: u64, successor: Option<u64>) {
+        let organization = self.core.organization();
         let (removed, next, instance) = {
             let mut inner = self.lock();
+            let visible_successor = if inner.active == Some(id) && successor.is_none() {
+                let mut ordered: Vec<_> = inner
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, tab)| {
+                        let key = tab.id.to_string();
+                        let group = organization
+                            .tab_groups
+                            .iter()
+                            .find(|(_, group)| group.tab_ids.contains(&key));
+                        if tab.id != id && group.is_some_and(|(_, group)| group.collapsed) {
+                            return None;
+                        }
+                        let (name, ids) = match group {
+                            Some((name, group)) => (name.as_str(), &group.tab_ids),
+                            None => ("", &organization.tab_order),
+                        };
+                        let rank = ids.iter().position(|candidate| candidate == &key);
+                        Some(((name, rank.is_none(), rank.unwrap_or(index)), tab.id))
+                    })
+                    .collect();
+                ordered.sort_by_key(|row| row.0);
+                let pos = ordered.iter().position(|row| row.1 == id);
+                pos.and_then(|pos| {
+                    let previous = pos.checked_sub(1).and_then(|prev| ordered.get(prev));
+                    ordered.get(pos + 1).or(previous).map(|row| row.1)
+                })
+            } else {
+                None
+            };
             let instance = inner.view_instances.remove(&id);
             inner.early_loads.remove(&id);
             inner.load_attempts.remove(&id);
@@ -584,7 +616,7 @@ impl Shell {
             let pos = inner.tabs.iter().position(|t| t.id == id);
             let removed = pos.map(|p| inner.tabs.remove(p));
             let next = if inner.active == Some(id) {
-                let n = successor
+                let n = successor.or(visible_successor)
                     .filter(|next| inner.tabs.iter().any(|t| t.id == *next))
                     .or_else(|| {
                         pos.and_then(|p| {

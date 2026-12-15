@@ -1788,11 +1788,12 @@
           const commentsRevision = c.commentsRevision;
           const st = await M.api('GET', '/api/watch/' + c.videoId);
           if (!current()) return;
-          if (c.commentsStatusRecheck && (!st || (st.comments_failed != null && typeof st.comments_failed !== 'boolean') ||
+          if ((c.commentsStatusRecheck || c.commentsStatusUnresolved) && (!st || typeof st.comments_failed !== 'boolean' ||
               (st.video_id != null && st.video_id !== c.videoId))) throw new Error('Invalid comments status');
           if (commentsRevision === c.commentsRevision) {
             c.commentsStatusRecheck = false;
             c.commentsStatusFailures = 0;
+            c.commentsStatusUnresolved = false;
             if (c.commentsRetryAction === 'status') {
               c.commentsRetryAction = c.commentsRetryReason = null;
               setText(W.commentsMsg, '');
@@ -1833,6 +1834,7 @@
             c.commentsStatusFailures = (c.commentsStatusFailures || 0) + 1;
             if (c.commentsStatusFailures >= 3) {
               c.commentsStatusRecheck = false;
+              c.commentsStatusUnresolved = true;
               if (!c.commentsRetryAction) commentFailure(c, 'status', { reason: 'status_unavailable' });
             }
           }
@@ -1974,6 +1976,8 @@
              reconciled)) {
           if (c.metadataStatus?.comments_failed) {
             commentFailure(c, 'refresh', { reason: 'background_fetch' });
+          } else if (c.commentsStatusUnresolved) {
+            commentFailure(c, 'status', { reason: 'status_unavailable' });
           } else {
             c.commentsRetryAction = c.commentsRetryReason = null;
             setText(W.commentsMsg, '');
