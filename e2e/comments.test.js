@@ -186,3 +186,25 @@ test('PWA retries a failed background fetch without reopening playback', { timeo
     assert.equal(opens, 1);
   } finally { await browser.close(); }
 });
+
+test('PWA shows the empty cache for TikTok without offering background Retry', { timeout: 25000 }, async t => {
+  const id = 'tt_7668090902816017671';
+  let retryPosts = 0;
+  const server = http.createServer((req, res) => serve(req, res, (url, request) => {
+    if (url.pathname === '/api/library') return { body: [{ ...routes['/api/library'][0], id: id + '.360', video_id: id }] };
+    if (url.pathname === '/api/watch/' + id) return { body: { ...routes['/api/watch/' + video], comments_cached: false } };
+    if (url.pathname === '/api/video/' + id) return { body: { comments: { comments: [] } } };
+    if (url.pathname.endsWith('/comments/retry') && request.method === 'POST') retryPosts++;
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    await page.goto(`http://127.0.0.1:${server.address().port}/app/`);
+    await page.getByRole('button', { name: 'Play from server', exact: true }).click();
+    await page.getByText('No comments cached for this video.', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Retry comments', exact: true }).count(), 0);
+    assert.equal(retryPosts, 0);
+  } finally { await browser.close(); }
+});

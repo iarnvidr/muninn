@@ -1680,7 +1680,11 @@ mod tests {
     #[tokio::test]
     async fn desktop_comment_diagnostics_are_accepted() {
         let h = harness();
-        for event in ["ui.comments.requested", "ui.comments.loaded", "ui.comments.failed"] {
+        for event in [
+            "ui.comments.requested",
+            "ui.comments.loaded",
+            "ui.comments.failed",
+        ] {
             let message = json!({"event": event, "message": "fixture"});
             assert_eq!(
                 h.json("POST", "/api/logs", &message.to_string()).await.0,

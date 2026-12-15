@@ -376,12 +376,8 @@ async fn comments_retry_route_requires_session_and_reuses_fresh_cache_without_pl
             .put_json(kind, ID, &value, Some(60_000), h.core.now())
             .unwrap();
     }
-    let (headers, body) = private_body(
-        &h,
-        request("POST", PATH, Some(&cookie), ""),
-        StatusCode::OK,
-    )
-    .await;
+    let req = request("POST", PATH, Some(&cookie), "");
+    let (headers, body) = private_body(&h, req, StatusCode::OK).await;
     assert!(!headers.contains_key(header::RETRY_AFTER));
     let result: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(result["comments_failed"], false);

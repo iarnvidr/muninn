@@ -211,10 +211,11 @@
     const request=commentsRequest={};
     const current=()=>commentsRequest===request&&isCurrentWatch(controller);
     const options={signal:controller.signal};
-    let loading=watchStatus?.comments_loading===true;
-    let backgroundFailed=watchStatus?.comments_failed===true;
-    let restartPending=retryBackground;
+    const supported=!id.startsWith('tt_');
+    let loading=false, backgroundFailed=false;
+    let restartPending=supported&&retryBackground;
     function observe(result){
+      if(!supported)return;
       loading=result.comments_loading===true;
       backgroundFailed=result.comments_failed===true;
       if(result.comments_cached===true)commentsNeedBackgroundRetry=false;

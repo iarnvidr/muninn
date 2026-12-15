@@ -1726,6 +1726,9 @@
     if (c !== cur || !st || (st.video_id != null && st.video_id !== c.videoId)) return;
     const prev = c.metadataStatus;
     const { meta_state, meta_error, comments_count, comments_revision, comments_loading } = st;
+    if (commentsRevision !== c.commentsRevision && st.comments_failed && !comments_loading) {
+      c.commentsStatusRecheck = true;
+    }
     const comments_failed = commentsRevision === c.commentsRevision ? st.comments_failed : prev?.comments_failed;
     // A pre-mutation Watch response can still update unrelated metadata, but
     // it must not replace the cursor flag returned by successful pagination.
@@ -1779,10 +1782,11 @@
       if ((active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c)) && Date.now() - c.detailAt >= DETAIL_RETRY_MS
           && c.detailRequest?.selection !== selection) fetchDetail(c);
       const metadataOnly = c.windowOwnershipLost;
-      if (!metadataOnly || needsMetadataPoll(c)) {
+      if (c.commentsStatusRecheck || !metadataOnly || needsMetadataPoll(c)) {
         if (metadataOnly) c.metadataPollAttempts = (c.metadataPollAttempts || 0) + 1; // count attempts, not successes
         try {
           const commentsRevision = c.commentsRevision;
+          c.commentsStatusRecheck = false;
           const st = await M.api('GET', '/api/watch/' + c.videoId);
           if (!current()) return;
           applyMetadataStatus(c, st, commentsRevision);
@@ -2116,6 +2120,7 @@
     return cacheRequest('Saving to library (480p)', null, (_b, meta) => M.api('POST', '/api/cache', cacheBody(meta, { quality: '480', protect: true })));
   }
   function needsWatchPoll(c) {
+    if (c.commentsStatusRecheck) return true;
     const active = !!c.detail?.entries?.some(L.isActiveEntry);
     const needsDetail = active || !c.detail || c.resumeFromFallback || pendingCommentsDetail(c);
     if (c.windowOwnershipLost) return needsDetail || needsMetadataPoll(c);
@@ -2234,7 +2239,7 @@
         commentFailure(c, 'detail', { reason: 'source_changed' });
       }
     } catch (error) {
-      if (c === cur) commentFailure(c, action, error);
+      if (c === cur) commentFailure(c, !refresh && retryableComments(error) ? 'detail' : action, error);
     } finally {
       c.commentsBusy = false;
       c.commentsMutationApplied = false;

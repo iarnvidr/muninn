@@ -38,7 +38,11 @@ enum MetaAdmission {
 }
 
 /// Must be called under the metadata map lock, so the slot is reserved before spawning.
-fn reserve_meta(fetches: &mut HashMap<String, MetaFetch>, id: &str, have_meta: bool) -> MetaAdmission {
+fn reserve_meta(
+    fetches: &mut HashMap<String, MetaFetch>,
+    id: &str,
+    have_meta: bool,
+) -> MetaAdmission {
     match fetches.get(id) {
         Some(MetaFetch::Running) => return MetaAdmission::Join,
         Some(MetaFetch::Finished { error: None, .. }) if have_meta => {
@@ -517,10 +521,10 @@ impl Core {
 
     fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<crate::innertube::WatchFetch> {
         let fetched = self.fetch_watch(id)?;
-        if self
+        let confirmed = self
             .content
-            .is_fresh(crate::content::KIND_COMMENTS, id, self.now())
-        {
+            .is_fresh(crate::content::KIND_COMMENTS, id, self.now());
+        if confirmed {
             Ok(fetched)
         } else {
             Err(Error::other("Watch comments could not be confirmed"))
@@ -541,7 +545,9 @@ impl Core {
         {
             return Ok(self.watch_status_for_web(video_id));
         }
-        if !video_id.starts_with("tt_") && !self.start_bounded_metadata(video_id, false, false, true) {
+        if !video_id.starts_with("tt_")
+            && !self.start_bounded_metadata(video_id, false, false, true)
+        {
             return Err(Error::Conflict(META_BUSY.into()));
         }
         Ok(self.watch_status_for_web(video_id))
@@ -663,7 +669,9 @@ impl Core {
     fn watch_status_inner(&self, video_id: &str, web: bool, playback: Option<Value>) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let comments_fresh = self.content.is_fresh(crate::content::KIND_COMMENTS, video_id, now);
+        let comments_fresh = self
+            .content
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
         let (meta_state, meta_error, comments_loading, meta_retryable, comments_failed) = if web {
             let fetch = self
                 .web_meta_fetches
@@ -1200,10 +1208,7 @@ mod tests {
         );
         for n in MAX_META_WORKERS..MAX_META_RECORDS * 2 {
             let id = n.to_string();
-            assert_eq!(
-                reserve_meta(&mut fetches, &id, false),
-                MetaAdmission::Start
-            );
+            assert_eq!(reserve_meta(&mut fetches, &id, false), MetaAdmission::Start);
             let result = MetaFetch::Finished {
                 error: Some("fixture".into()),
                 at: Instant::now(),

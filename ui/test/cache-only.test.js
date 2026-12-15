@@ -1223,6 +1223,24 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   assert.equal(more.hidden, true, 'apply the latest independent status after the busy period');
 });
 
+test('Retry after an ambiguous pagination POST reconciles without replaying it', async () => {
+  const mutation = deferred();
+  let details = 0;
+  const h = watchHarness(undefined, { seed: false,
+    detail: () => { details++; return detailAt('reconciled'); },
+    status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+    request: (_method, url) => url.endsWith('/comments/more') ? mutation.promise : undefined });
+  await flush();
+  h.elements.find(el => el.props.text === 'Load more comments').emit('click');
+  mutation.reject(new Error('response lost after commit'));
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments').emit('click');
+  await flush();
+  assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
+  assert.ok(details >= 2);
+});
+
 test('a Watch poll issued before pagination cannot overwrite the successful cursor mutation', async () => {
   const oldPoll = deferred(), mutation = deferred(), refreshed = deferred();
   let reads = 0, detailReads = 0;
@@ -1241,6 +1259,7 @@ test('a Watch poll issued before pagination cannot overwrite the successful curs
   await pending;
   assert.equal(h.state.metadataStatus.comments_count, 7, 'unrelated metadata is still applied');
   assert.notEqual(h.state.metadataStatus.comments_failed, true, 'pre-mutation failure is stale');
+  assert.equal(h.state.commentsStatusRecheck, true, 'discarded failure requires a fresh poll');
   assert.equal(h.state.commentsRetryAction, null);
   refreshed.resolve({ ...detailAt('refreshed'), has_more_comments: false });
   await flush();
@@ -1249,6 +1268,7 @@ test('a Watch poll issued before pagination cannot overwrite the successful curs
   assert.equal(more.hidden, false);
   await h.poll();
   assert.equal(more.hidden, true, 'status requested after the mutation remains authoritative');
+  assert.equal(h.state.commentsStatusRecheck, false);
 });
 
 test('an attached completed window keeps polling while matching status is unready', async () => {

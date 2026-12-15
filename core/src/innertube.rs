@@ -174,6 +174,15 @@ impl Core {
     }
 
     fn fetch_comment_page(&self, video_id: &str, initial: Option<Value>) -> Result<usize> {
+        self.fetch_comment_page_with_budget(video_id, initial, 2)
+    }
+
+    fn fetch_comment_page_with_budget(
+        &self,
+        video_id: &str,
+        initial: Option<Value>,
+        remaining: usize,
+    ) -> Result<usize> {
         let now = self.now();
         let first_page = initial.is_some();
         let state = match initial {
@@ -232,8 +241,17 @@ impl Core {
         let json: Value = serde_json::from_slice(&raw)?;
         let page = top_level_comment_page(&json, Some(&token))
             .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
-        if first_page && page.next.is_some() && page.comments.comments.is_empty() {
-            return Err(Error::other("YouTube did not confirm the first comments page"));
+        if first_page && page.comments.comments.is_empty() {
+            if let Some(next) = &page.next {
+                if remaining == 0 || next == &token {
+                    return Err(Error::other(
+                        "YouTube did not confirm the first comments page",
+                    ));
+                }
+                let mut recovery = state;
+                recovery["token"] = json!(next);
+                return self.fetch_comment_page_with_budget(video_id, Some(recovery), remaining - 1);
+            }
         }
         self.remember_reply_tokens(video_id, &json, &state)?;
         let verified_empty = page.next.is_none() && page.comments.comments.is_empty();
@@ -899,6 +917,52 @@ mod tests {
         assert!(core.fetch_watch_metadata(id).is_err());
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
         assert_eq!(core.refresh_comments(id).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_continuation_only_first_page_can_reach_a_confirmed_page() {
+        struct RecoveryFake(Mutex<Vec<String>>);
+        impl Fetcher for RecoveryFake {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(&str, String)],
+                body: Option<&[u8]>,
+                _: u64,
+            ) -> Result<HttpResponse> {
+                let request: Value = serde_json::from_slice(body.unwrap()).unwrap();
+                let token = request["continuation"].as_str().unwrap();
+                self.0.lock().unwrap().push(token.to_owned());
+                let items = match token {
+                    "TOKEN-1" => vec![json!({"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-2"}}
+                    }})],
+                    "TOKEN-2" => vec![comment("recovered")],
+                    _ => panic!("unexpected token {token}"),
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    content_encoding: None,
+                    body: json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                        "targetId": "comments-section", "continuationItems": items
+                    }}]})
+                    .to_string()
+                    .into_bytes(),
+                })
+            }
+        }
+        let fake = Arc::new(RecoveryFake(Mutex::new(Vec::new())));
+        let (_d, core) = test_core(None, Some(fake.clone()));
+        let id = "aaaaaaaaaaa";
+        let initial = json!({"token": "TOKEN-1", "client_version": "2.20261015.01.00"});
+        assert_eq!(core.fetch_comment_page(id, Some(initial)).unwrap(), 1);
+        assert_eq!(*fake.0.lock().unwrap(), vec!["TOKEN-1", "TOKEN-2"]);
+        assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
     }
 
     #[test]
