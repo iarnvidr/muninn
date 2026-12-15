@@ -1910,7 +1910,7 @@
   async function fetchDetail(c, explicit = false) {
     const selection = c.sourceGeneration || 0;
     if (!explicit && c.commentsBusy && c.commentsMutationApplied) return false;
-    const reconcileCursor = explicit && c.commentsRetryReason === 'pagination_unconfirmed';
+    const reconcileCursor = c.commentsRetryReason === 'pagination_unconfirmed';
     const request = c.detailRequest = {
       selection, commentsRevision: c.metadataStatus?.comments_revision,
       commentsMutation: c.commentsRevision || 0,
@@ -1950,7 +1950,9 @@
         c.detailFailed = false;
         c.detailAt = Date.now();
         renderDetail(c);
-        if (c.commentsRetryAction === 'detail') {
+        if (c.commentsRetryAction === 'detail' &&
+            (c.commentsRetryReason !== 'pagination_unconfirmed' ||
+             (reconcileCursor && typeof d.has_more_comments === 'boolean'))) {
           if (c.metadataStatus?.comments_failed) {
             commentFailure(c, 'refresh', { reason: 'background_fetch' });
           } else {
