@@ -42,6 +42,19 @@ pub struct WatchFetch {
     pub comments: usize,
 }
 
+/// Retains the reservation even if the request handler stops awaiting the worker.
+pub struct PendingCommentMutation {
+    core: std::sync::Arc<Core>,
+    slot: usize,
+}
+
+impl Drop for PendingCommentMutation {
+    fn drop(&mut self) {
+        self.core.pending_comment_mutations[self.slot]
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Core {
     pub(crate) fn fetch_watch_metadata(&self, video_id: &str) -> Result<WatchFetch> {
         self.fetch_watch_inner(video_id, false, true)
@@ -154,13 +167,43 @@ impl Core {
 
     // Serialize the read/merge/publish sequence for each video without holding
     // the SQLite lock during network I/O. Capture writes are guarded by generation.
-    fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
+    fn comment_fetch_slot(&self, video_id: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         video_id.hash(&mut hasher);
-        self.comment_fetch_gates[(hasher.finish() as usize) % self.comment_fetch_gates.len()]
+        (hasher.finish() as usize) % self.comment_fetch_gates.len()
+    }
+
+    fn comment_fetch_gate(&self, video_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        self.comment_fetch_gates[self.comment_fetch_slot(video_id)]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn try_comment_fetch_gate(
+        &self,
+        video_id: &str,
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let slot = self.comment_fetch_slot(video_id);
+        let guard = match self.comment_fetch_gates[slot].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }?;
+        (self.pending_comment_mutations[slot].load(std::sync::atomic::Ordering::SeqCst) == 0)
+            .then_some(guard)
+    }
+
+    pub fn reserve_comment_mutation(
+        self: &std::sync::Arc<Self>,
+        video_id: &str,
+    ) -> PendingCommentMutation {
+        let slot = self.comment_fetch_slot(video_id);
+        self.pending_comment_mutations[slot].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PendingCommentMutation {
+            core: self.clone(),
+            slot,
+        }
     }
 
     fn rebuild_comment_session(&self, video_id: &str) -> Result<usize> {
@@ -174,6 +217,15 @@ impl Core {
     }
 
     fn fetch_comment_page(&self, video_id: &str, initial: Option<Value>) -> Result<usize> {
+        self.fetch_comment_page_with_budget(video_id, initial, 2)
+    }
+
+    fn fetch_comment_page_with_budget(
+        &self,
+        video_id: &str,
+        initial: Option<Value>,
+        remaining: usize,
+    ) -> Result<usize> {
         let now = self.now();
         let first_page = initial.is_some();
         let state = match initial {
@@ -232,6 +284,19 @@ impl Core {
         let json: Value = serde_json::from_slice(&raw)?;
         let page = top_level_comment_page(&json, Some(&token))
             .ok_or_else(|| Error::other("YouTube returned an unrecognized comments page"))?;
+        if first_page && page.comments.comments.is_empty() {
+            if let Some(next) = &page.next {
+                if remaining == 0 || next == &token {
+                    return Err(Error::other(
+                        "YouTube did not confirm the first comments page",
+                    ));
+                }
+                let mut recovery = state;
+                recovery["token"] = json!(next);
+                let budget = remaining - 1;
+                return self.fetch_comment_page_with_budget(video_id, Some(recovery), budget);
+            }
+        }
         self.remember_reply_tokens(video_id, &json, &state)?;
         let verified_empty = page.next.is_none() && page.comments.comments.is_empty();
         let next = page.next;
@@ -856,6 +921,19 @@ mod tests {
     }
 
     #[test]
+    fn detail_does_not_confirm_a_cursor_while_comment_fetch_holds_the_gate() {
+        let (_d, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        let gate = core.comment_fetch_gate(id);
+        assert!(core.video_detail(id).unwrap()["has_more_comments"].is_null());
+        drop(gate);
+        let queued = core.reserve_comment_mutation(id);
+        assert!(core.video_detail(id).unwrap()["has_more_comments"].is_null());
+        drop(queued);
+        assert_eq!(core.video_detail(id).unwrap()["has_more_comments"], false);
+    }
+
+    #[test]
     fn retained_comments_without_a_cursor_offer_recovery() {
         let (_d, core) = test_core(None, None);
         let id = "aaaaaaaaaaa";
@@ -896,6 +974,52 @@ mod tests {
         assert!(core.fetch_watch_metadata(id).is_err());
         assert_eq!(fake.calls.lock().unwrap().len(), 1);
         assert_eq!(core.refresh_comments(id).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_continuation_only_first_page_can_reach_a_confirmed_page() {
+        struct RecoveryFake(Mutex<Vec<String>>);
+        impl Fetcher for RecoveryFake {
+            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(&str, String)],
+                body: Option<&[u8]>,
+                _: u64,
+            ) -> Result<HttpResponse> {
+                let request: Value = serde_json::from_slice(body.unwrap()).unwrap();
+                let token = request["continuation"].as_str().unwrap();
+                self.0.lock().unwrap().push(token.to_owned());
+                let items = match token {
+                    "TOKEN-1" => vec![json!({"continuationItemRenderer": {
+                        "continuationEndpoint": {"continuationCommand": {"token": "TOKEN-2"}}
+                    }})],
+                    "TOKEN-2" => vec![comment("recovered")],
+                    _ => panic!("unexpected token {token}"),
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    content_encoding: None,
+                    body: json!({"onResponseReceivedActions": [{"appendContinuationItemsAction": {
+                        "targetId": "comments-section", "continuationItems": items
+                    }}]})
+                    .to_string()
+                    .into_bytes(),
+                })
+            }
+        }
+        let fake = Arc::new(RecoveryFake(Mutex::new(Vec::new())));
+        let (_d, core) = test_core(None, Some(fake.clone()));
+        let id = "aaaaaaaaaaa";
+        let initial = json!({"token": "TOKEN-1", "client_version": "2.20261015.01.00"});
+        assert_eq!(core.fetch_comment_page(id, Some(initial)).unwrap(), 1);
+        assert_eq!(*fake.0.lock().unwrap(), vec!["TOKEN-1", "TOKEN-2"]);
+        assert!(core.content.is_fresh(KIND_COMMENTS, id, core.now()));
     }
 
     #[test]

@@ -159,6 +159,7 @@ fn project_detail(detail: &Value) -> Value {
     let mut projected = json!({
         "video_id": detail["video_id"], "meta": meta,
         "has_more_comments": detail["has_more_comments"], "related": detail["related"],
+        "comments_fresh": detail["comments_fresh"],
         "comments": {"comments": project_comments(detail)},
         "entries": detail["entries"], "position_seconds": detail["position_seconds"],
         "watch_height": detail["watch_height"], "serves": detail["serves"],

@@ -87,7 +87,7 @@ for (const scenario of ['pending', 'completed', 'decode', 'stall']) {
       }
       let body = {};
       if (pathname === '/fixture/filled') body = advertised();
-      if (pathname === '/api/video/' + videoId) body = { meta: { title: 'Seek fixture', duration_seconds: 45 }, entries: [] };
+      if (pathname === '/api/video/' + videoId) body = { video_id: videoId, comments: null, meta: { title: 'Seek fixture', duration_seconds: 45 }, entries: [] };
       if (pathname === '/api/entries/' + videoId + '.360') {
         exactReads++;
         body = filled ? { id: videoId + '.360', video_id: videoId, status: 'complete', ext: 'mp4', media_url: mediaPath } : null;
@@ -297,7 +297,7 @@ test('retained HLS EOF reopens the longer exact file; real file EOF latches and 
     }
     let body = {};
     if (pathname === '/fixture/filled') body = filled;
-    if (pathname === '/api/video/' + videoId) body = { meta: { title: 'Retained HLS fixture', duration_seconds: 45 }, entries: [] };
+    if (pathname === '/api/video/' + videoId) body = { video_id: videoId, comments: null, meta: { title: 'Retained HLS fixture', duration_seconds: 45 }, entries: [] };
     if (pathname === '/api/entries/' + videoId + '.360') {
       exactReads++;
       await holdEntry;

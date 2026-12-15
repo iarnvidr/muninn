@@ -3,33 +3,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const L = require('../lib.js');
 
-test('tab tooltip keeps ordinary media states quiet and marks attention states on new lines', () => {
+test('tab tooltip is title and optional channel', () => {
   const title = 'A title (with parentheses)';
-  const watch = { face: 'watch', video_id: 'abcdefghijk', state: 'watch' };
-  const tooltip = (tab, media, sleeping = false) => L.tabTooltip(title, tab, media, sleeping);
-  for (const media of [
-    L.tabMediaIndicator({...watch, media_cache:{state:'cached',variant:'720'}}),
-    L.tabMediaIndicator({...watch, media_cache:{state:'cached',variant:'unknown'}}),
-    L.tabMediaIndicator({...watch, media_cache:{state:'unknown'}}),
-    null,
-  ]) assert.equal(tooltip(watch, media), title);
-  assert.equal(tooltip({face:'yt',state:'live',live:true}, null), title);
-  for (const state of ['failed', 'queued', 'missing', 'downloading']) {
-    const media = L.tabMediaIndicator({...watch, media_cache:{state,progress_percent:45}});
-    const status = state === 'downloading' ? 'Downloading video 45%' : media.description;
-    assert.equal(tooltip(watch, media), title + '\n' + status);
-    assert.doesNotMatch(tooltip(watch, media), /\n\([^\n]*\)/);
-  }
-  const audio = L.tabMediaIndicator({...watch, media_cache:{state:'cached',variant:'audio'}});
-  assert.equal(tooltip(watch, audio), title + '\n' + audio.description);
-  const unknown = L.tabMediaIndicator({...watch, media_cache:{state:'unknown'}});
-  assert.equal(tooltip(watch, unknown), title);
-  assert.equal(unknown.description, 'Media cache status unavailable');
-  const sleeping = {face:'yt',state:'sleeping'};
-  assert.equal(tooltip(sleeping, null, true), title + '\nBrowser view unloaded; page state cached');
-  assert.equal(tooltip({face:'yt',state:'restoring'}, null), title + '\nWaking');
+  assert.equal(L.tabTooltip(title), title);
+  assert.equal(L.tabTooltip(title, '  Channel Name '), title + ' — Channel Name');
 });
-
 
 test('restored titleless tabs hydrate locally offline, then backfill once per miss with a shared cap', async () => {
   const rows = Array.from({length: 12}, (_, id) => ({
@@ -60,7 +38,7 @@ test('restored titleless tabs hydrate locally offline, then backfill once per mi
   const row = rows[0];
   const title = L.tabTitle(row, backfill.title(row.video_id));
   assert.equal(title, 'Saved 0');
-  assert.equal(L.tabTooltip(title, row, L.tabMediaIndicator(row)), 'Saved 0\nMedia not downloaded yet.');
+  assert.equal(L.tabTooltip(title, backfill.channel(row.video_id)), 'Saved 0');
   online = true;
   for (let i = 0; i < 10; i++) {
     backfill.hydrate([...rows, ...rows]);

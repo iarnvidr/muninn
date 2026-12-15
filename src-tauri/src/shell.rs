@@ -130,6 +130,7 @@ struct TabView {
     id: u64,
     title: String,
     saved_title: Option<String>,
+    channel: Option<String>,
     url: String,
     face: Face,
     video_id: Option<String>,
@@ -299,26 +300,34 @@ impl Shell {
                 } else {
                     "live"
                 };
+                let meta = if t.face() == Face::Watch {
+                    t.video_id.as_deref().and_then(|v| {
+                        self.core
+                            .content
+                            .get_json(muninn_core::content::KIND_META, v, self.core.now())
+                            .ok()
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
                 let title = match t.face() {
-                    Face::Watch => t
-                        .video_id
-                        .as_deref()
-                        .and_then(|v| {
-                            self.core
-                                .content
-                                .get_json(muninn_core::content::KIND_META, v, self.core.now())
-                                .ok()
-                                .flatten()
-                        })
-                        .and_then(|m| m["title"].as_str().map(|title| title.trim().to_owned()))
-                        .filter(|title| !title.is_empty())
-                        .unwrap_or_default(),
+                    Face::Watch => meta
+                        .as_ref()
+                        .and_then(|m| m["title"].as_str())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned(),
                     Face::Yt if t.title.is_empty() => youtube_tab_label(&t.url()),
                     Face::Yt => t.title.clone(),
                 };
                 TabView {
                     id: t.id,
                     title,
+                    channel: meta
+                        .as_ref()
+                        .and_then(|m| m["channel"].as_str())
+                        .map(str::to_owned),
                     saved_title: (t.face() == Face::Watch && !t.title.trim().is_empty())
                         .then(|| t.title.trim().to_owned()),
                     url: t.shown_url(),
@@ -559,8 +568,54 @@ impl Shell {
     }
 
     pub fn close_tab(self: &Arc<Self>, id: u64) {
+        self.close_tab_selecting(id, None);
+    }
+
+    pub fn close_tab_selecting(self: &Arc<Self>, id: u64, successor: Option<u64>) {
+        let organization = self.core.organization();
         let (removed, next, instance) = {
             let mut inner = self.lock();
+            let visible_successor = if inner.active == Some(id) {
+                let mut ordered: Vec<_> = inner
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, tab)| {
+                        let key = tab.id.to_string();
+                        let group = organization
+                            .tab_groups
+                            .iter()
+                            .find(|(_, group)| group.tab_ids.contains(&key));
+                        if tab.id != id && group.is_some_and(|(_, group)| group.collapsed) {
+                            return None;
+                        }
+                        let (name, ids) = match group {
+                            Some((name, group)) => (name.as_str(), &group.tab_ids),
+                            None => ("", &organization.tab_order),
+                        };
+                        let rank = ids.iter().position(|candidate| candidate == &key);
+                        Some(((name, rank.is_none(), rank.unwrap_or(index)), tab.id))
+                    })
+                    .collect();
+                // Match the sidebar's UTF-16 string ordering, independent of locale.
+                ordered.sort_by(|a, b| {
+                    let ((a_name, a_unranked, a_rank), _) = a;
+                    let ((b_name, b_unranked, b_rank), _) = b;
+                    a_name
+                        .encode_utf16()
+                        .cmp(b_name.encode_utf16())
+                        .then_with(|| (a_unranked, a_rank).cmp(&(b_unranked, b_rank)))
+                });
+                let hint = successor
+                    .filter(|hint| *hint != id && ordered.iter().any(|row| row.1 == *hint));
+                hint.or_else(|| {
+                    let pos = ordered.iter().position(|row| row.1 == id)?;
+                    let previous = pos.checked_sub(1).and_then(|prev| ordered.get(prev));
+                    ordered.get(pos + 1).or(previous).map(|row| row.1)
+                })
+            } else {
+                None
+            };
             let instance = inner.view_instances.remove(&id);
             inner.early_loads.remove(&id);
             inner.load_attempts.remove(&id);
@@ -571,14 +626,15 @@ impl Shell {
             let pos = inner.tabs.iter().position(|t| t.id == id);
             let removed = pos.map(|p| inner.tabs.remove(p));
             let next = if inner.active == Some(id) {
-                let n = pos
-                    .and_then(|p| {
+                let n = visible_successor.or_else(|| {
+                    pos.and_then(|p| {
                         inner
                             .tabs
                             .get(p)
                             .or_else(|| inner.tabs.get(p.saturating_sub(1)))
+                            .map(|t| t.id)
                     })
-                    .map(|t| t.id);
+                });
                 inner.active = n;
                 n
             } else {

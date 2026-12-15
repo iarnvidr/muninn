@@ -415,6 +415,9 @@ async fn client_log(State(core): S, body: Bytes) -> ApiResult {
             | "ui.playback.state"
             | "ui.playback.seek"
             | "ui.player.theatre"
+            | "ui.comments.requested"
+            | "ui.comments.loaded"
+            | "ui.comments.failed"
             | "player.pip"
     ) {
         return Err(Error::bad("Unsupported client log event").into());
@@ -1060,7 +1063,9 @@ async fn comments_more(
     let c = core.clone();
     let id2 = id.clone();
     let refresh = q.get("refresh").is_some_and(|v| v == "1");
+    let reservation = core.reserve_comment_mutation(&id);
     let stored = tokio::task::spawn_blocking(move || {
+        let _reservation = reservation;
         if refresh {
             c.refresh_comments(&id2)
         } else {
@@ -1672,6 +1677,23 @@ mod tests {
         assert!(logs.contains("ui.error"));
         assert!(!logs.contains("sig=private"));
         assert!(!logs.contains(&h.core.token()));
+    }
+
+    #[tokio::test]
+    async fn desktop_comment_diagnostics_are_accepted() {
+        let h = harness();
+        for event in [
+            "ui.comments.requested",
+            "ui.comments.loaded",
+            "ui.comments.failed",
+        ] {
+            let message = json!({"event": event, "message": "fixture"});
+            assert_eq!(
+                h.json("POST", "/api/logs", &message.to_string()).await.0,
+                StatusCode::OK
+            );
+            assert!(h.core.logs(1).to_string().contains(event));
+        }
     }
 
     #[tokio::test]

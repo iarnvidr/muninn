@@ -235,10 +235,14 @@ test('watch-tab badges update as download progresses without a new tab revision'
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(`${base}/ui/index.html?mock=1&active=5&watch=file#token=t`);
-    const badge = page.locator('.tab[data-id="5"] .tab-media');
+    const row = page.locator('.tab[data-id="5"]');
+    const tab = row.getByRole('tab');
+    const title = await row.getAttribute('title');
     await page.waitForFunction(() => document.querySelector('.tab[data-id="5"] .tab-media')?.textContent === '↓');
     const rev = await page.evaluate(() => window.Muninn.tabs.rev);
-    assert.equal(await badge.getAttribute('title'), 'Media not downloaded yet.');
+    assert.match(await tab.getAttribute('aria-label'), /Media not downloaded yet\./);
+    assert.ok(title);
+    assert.doesNotMatch(title, /not downloaded/i);
     await page.evaluate(() => window.__mock.setMediaCache(5,{state:'downloading',progress_percent:42}));
     await page.evaluate(() => window.Muninn.refreshTabs());
     await page.waitForFunction(() => document.querySelector('.tab[data-id="5"] .tab-media')?.textContent === '42%');
@@ -246,7 +250,9 @@ test('watch-tab badges update as download progresses without a new tab revision'
     await page.evaluate(() => window.__mock.setMediaCache(5,{state:'cached',variant:'720'}));
     await page.evaluate(() => window.Muninn.refreshTabs());
     await page.waitForFunction(() => document.querySelector('.tab[data-id="5"] .tab-media')?.textContent === '✓');
-    assert.match(await badge.getAttribute('title'), /720p/);
+    assert.match(await tab.getAttribute('aria-label'), /720p/);
+    assert.equal(await row.getAttribute('title'), title);
+    assert.equal(await page.evaluate(() => window.Muninn.tabs.rev), rev);
     assert.deepEqual(errors, []);
     await ctx.close();
   } finally {

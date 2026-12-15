@@ -72,7 +72,7 @@
       headers:{'X-Muninn-Client':'pwa',...(body?{'Content-Type':'application/json'}:{})},
       body:body?JSON.stringify(body):undefined});
     const value=await response.json();
-    if(!response.ok){if(response.status===401&&path==='/api/session'&&epoch===state.epoch&&isCurrent())setConnection(false);throw new Error(value.error||'Server request failed.');}
+    if(!response.ok){if(response.status===401&&path==='/api/session'&&epoch===state.epoch&&isCurrent())setConnection(false);throw Object.assign(new Error(value.error||'Server request failed.'),{status:response.status,reason:value.reason==='server_offline'?value.reason:undefined});}
     return value;
   }
   function setConnection(signedIn) {
@@ -85,6 +85,9 @@
   function stopPlayer() {
     state.playingDeviceId=null;watchVideoId=null;
     $('#player-comments').hidden=true;
+    commentsRequest=null;
+    commentsNeedBackgroundRetry=false;
+    commentsServerOffline=false;
     $('#player-comments .comments').replaceChildren();
     const player=$('#player');player.onloadedmetadata=null;player.pause();player.removeAttribute('src');player.load();
     if(state.hls){state.hls.destroy();state.hls=null;}
@@ -184,33 +187,107 @@
     // Once media is attached, navigation should leave playback alone.
     if(state.watchController&&watchVideoId===null)stopPlayer();
   }
-  function waitForWatchPoll(signal) {
+  const waitForWatchPoll = signal => watchDelay(signal, 1000);
+  function watchDelay(signal, ms) {
     return new Promise(resolve=>{
       if(signal.aborted){resolve();return;}
       const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};
-      const timer=setTimeout(finish,1000);
+      const timer=setTimeout(finish,ms);
       signal.addEventListener('abort',finish,{once:true});
     });
   }
-  async function loadWatchComments(id, controller, loading) {
-    try {
-      const signal=controller.signal;
-      const options={signal};
-      for(let attempts=0;loading&&attempts<30;attempts++){
-        await waitForWatchPoll(signal);
-        if(!isCurrentWatch(controller))return;
-        const status=await api('/api/watch/'+id,options);
-        if(!isCurrentWatch(controller))return;
-        loading=status.comments_loading===true;
+  let commentsRequest=null, commentsNeedBackgroundRetry=false, commentsServerOffline=false;
+  async function readCommentsWithRetry(read, controller, action, current) {
+    for(let attempt=0;attempt<3&&current();attempt++) {
+      console.info('ui.comments.requested',{action,attempt:attempt+1});
+      try{return await read();}catch(error){
+        if(!current())return;
+        if(attempt===2||(error.status>=400&&error.status<500&&error.status!==429))throw error;
+        await watchDelay(controller.signal,250*2**attempt);
       }
-      const detail=await api('/api/video/'+id,options);
-      if(!isCurrentWatch(controller))return;
+    }
+  }
+  async function loadWatchComments(id, controller, watchStatus, retryBackground = false) {
+    if(commentsRequest||!isCurrentWatch(controller))return;
+    const request=commentsRequest={};
+    const current=()=>commentsRequest===request&&isCurrentWatch(controller);
+    const options={signal:controller.signal};
+    const supported=!id.startsWith('tt_');
+    let loading=false, backgroundFailed=false;
+    let restartPending=supported&&retryBackground, detailPending=false;
+    function observe(result){
+      if(!supported)return;
+      if(typeof result.comments_server_offline==='boolean')commentsServerOffline=result.comments_server_offline;
+      loading=result.comments_loading===true;
+      backgroundFailed=result.comments_failed===true;
+      if(result.comments_cached===true)commentsNeedBackgroundRetry=false;
+      else if(backgroundFailed||result.comments_cached===false)commentsNeedBackgroundRetry=true;
+    }
+    if(watchStatus)observe(watchStatus);
+    const panel=$('#player-comments'), status=$('#player-comments-status');
+    const refresh=$('#player-comments-refresh'), retry=$('#player-comments-retry');
+    panel.hidden=false;refresh.hidden=false;refresh.disabled=true;retry.hidden=true;
+    status.textContent='Loading comments…';
+    const reload=()=>loadWatchComments(id,controller);
+    refresh.onclick=retry.onclick=reload;
+    try {
+      if(!navigator.onLine)throw Object.assign(new Error('Offline'),{reason:'offline'});
+      let statusError;
+      try {
+        if(!watchStatus){
+          let result=await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
+          if(!current())return;
+          observe(result);
+          // Observe first: a previous POST may have succeeded despite a lost response.
+          if(restartPending && !commentsServerOffline && result.comments_cached!==true && result.comments_loading!==true){
+            console.info('ui.comments.requested',{action:'retry_background',attempt:1});
+            result=await api('/api/watch/'+id+'/comments/retry',{...options,method:'POST'});
+            if(!current())return;
+          }
+          restartPending=false;
+          observe(result);
+        }
+        for(let attempts=0;loading&&attempts<30;attempts++){
+          await watchDelay(controller.signal,1000);
+          if(!current())return;
+          const result=await readCommentsWithRetry(()=>api('/api/watch/'+id,options),controller,'status',current);
+          if(!current())return;
+          observe(result);
+        }
+      } catch(error) {
+        if(!current())return;
+        statusError=error;
+        if(error?.reason==='server_offline')commentsServerOffline=true;
+      }
+      detailPending=true;
+      const detail=await readCommentsWithRetry(async()=>{
+        const result=await api('/api/video/'+id,options);
+        if(result?.video_id!==id||!Array.isArray(result.comments?.comments)||
+          result.comments.comments.some(comment=>!comment||typeof comment!=='object'||Array.isArray(comment)||typeof comment.text!=='string'))throw new Error('Invalid comments response');
+        return result;
+      },controller,'detail',current);
+      if(!current())return;
+      detailPending=false;
+      if(supported&&detail.comments_fresh===true){
+        commentsNeedBackgroundRetry=false;loading=false;backgroundFailed=false;
+      }
+      else if(supported&&detail.comments_fresh===false)commentsNeedBackgroundRetry=true;
       const comments=(detail.comments?.comments||[]).filter(comment=>!comment.is_reply);
-      if(!comments.length)return;
-      $('#player-comments .comments').replaceChildren(...comments.map(comment=>
+      const list=panel.querySelector('.comments');
+      if((!loading&&!backgroundFailed&&!commentsNeedBackgroundRetry)||comments.length&&!list.childElementCount)list.replaceChildren(...comments.map(comment=>
         window.MuninnComments.render(window.MuninnLib.commentView(comment))));
-      $('#player-comments').hidden=false;
-    }catch{ /* Cached comments are optional; don't interrupt playback. */ }
+      if(statusError&&(detail.comments_fresh!==true||statusError.reason==='server_offline'))throw statusError;
+      if(backgroundFailed||loading||commentsNeedBackgroundRetry)throw Object.assign(new Error('Background comments unavailable'),{reason:loading?'pending_timeout':'background_fetch'});
+      status.textContent=list.childElementCount?'':'No comments cached for this video.';
+      console.info('ui.comments.loaded',{count:list.childElementCount});
+    }catch(error){
+      if(!current())return;
+      status.textContent=commentsServerOffline?'The server is offline.':'Comments could not load.';retry.hidden=commentsServerOffline;
+      if(!detailPending&&!commentsServerOffline&&(commentsNeedBackgroundRetry||backgroundFailed||restartPending))retry.onclick=()=>loadWatchComments(id,controller,undefined,true);
+      console.info('ui.comments.failed',{reason:error?.reason||(loading?'pending_or_status':error?.status?'http_error':'transport_or_response')});
+    }finally{
+      if(current()){commentsRequest=null;refresh.disabled=false;}
+    }
   }
   async function playWatch(videoId,title) {
     stopPlayer();
@@ -219,6 +296,9 @@
     try{
       let status=await api('/api/watch/'+id,{method:'POST',signal:controller.signal});
       if(!isCurrentWatch(controller))return;
+      $('#playing-title').textContent=title||videoId;
+      $('#player-panel').hidden=false;
+      void loadWatchComments(id,controller,status);
       const initialPlaybackUrl=status.playback_url;
       let playback=status.playback||status;
       const readWatchMetadata=value=>{
@@ -249,9 +329,7 @@
         else if(window.Hls?.isSupported?.()) {const hls=new window.Hls();hls.loadSource(url);hls.attachMedia(player);state.hls=hls;}
         else throw new Error('This browser does not support HLS playback.');
       } else player.src=url;
-      $('#playing-title').textContent=title||videoId;
-      $('#player-panel').hidden=false;watchVideoId=videoId;
-      void loadWatchComments(id,controller,status.comments_loading===true);
+      watchVideoId=videoId;
       let autoplayBlocked=false;
       try{await player.play();}catch{autoplayBlocked=true;}
       if(!isCurrentWatch(controller))return;

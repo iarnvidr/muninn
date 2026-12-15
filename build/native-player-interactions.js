@@ -56,7 +56,7 @@
       }
       if (path === '/api/video/' + activeId && method === 'GET') {
         calls.push({method,path});
-        return {meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30},entries:[],comments:[],related:[{video_id:'Sm0keRel001',title:'Compact recommendation fixture',channel:'Fixture channel',duration_seconds:30}]};
+        return {video_id:activeId,meta:{video_id:activeId,title:'Synthetic native player fixture',duration_seconds:30},entries:[],comments:{comments:[]},related:[{video_id:'Sm0keRel001',title:'Compact recommendation fixture',channel:'Fixture channel',duration_seconds:30}]};
       }
       if (path.startsWith('/api/playlist?') && method === 'GET') {
         const requestUrl = new URL(path, M.origin);

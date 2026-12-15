@@ -2,9 +2,10 @@
 //! comments and a playable source exist for a video, and report how far along
 //! each is. Cache-only: a finished cache entry wins over growing disk-backed HLS.
 
-use crate::content::KIND_META;
+use crate::content::{KIND_COMMENTS, KIND_META};
 use crate::engine::Core;
 use crate::error::{Error, Result};
+use crate::innertube::WatchFetch;
 use crate::stream::{playlist_progress, playlist_progress_for_web};
 use crate::util::valid_video_id;
 use crate::videodb::EntryRow;
@@ -28,18 +29,28 @@ pub(crate) enum MetaFetch {
     Finished { error: Option<String>, at: Instant },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MetaAdmission {
+    Start,
+    Join,
+    Cached,
+    CoolingDown,
+    Busy,
+}
+
 /// Must be called under the metadata map lock, so the slot is reserved before spawning.
 fn reserve_meta(
     fetches: &mut HashMap<String, MetaFetch>,
     id: &str,
     have_meta: bool,
-) -> Option<bool> {
+) -> MetaAdmission {
     match fetches.get(id) {
-        Some(MetaFetch::Running) => return Some(false),
-        Some(MetaFetch::Finished { error, at })
-            if (error.is_none() && have_meta) || at.elapsed() < META_RETRY_DELAY =>
-        {
-            return Some(false)
+        Some(MetaFetch::Running) => return MetaAdmission::Join,
+        Some(MetaFetch::Finished { error: None, .. }) if have_meta => {
+            return MetaAdmission::Cached;
+        }
+        Some(MetaFetch::Finished { at, .. }) if at.elapsed() < META_RETRY_DELAY => {
+            return MetaAdmission::CoolingDown;
         }
         _ => (),
     }
@@ -54,7 +65,10 @@ fn reserve_meta(
             })
             .min_by_key(|(_, at)| *at)
             .map(|(id, _)| id.clone());
-        fetches.remove(&oldest?);
+        let Some(oldest) = oldest else {
+            return MetaAdmission::Busy;
+        };
+        fetches.remove(&oldest);
     }
     if fetches
         .values()
@@ -63,10 +77,10 @@ fn reserve_meta(
         >= MAX_META_WORKERS
     {
         fetches.insert(id.into(), MetaFetch::Busy { at: Instant::now() });
-        return None;
+        return MetaAdmission::Busy;
     }
     fetches.insert(id.into(), MetaFetch::Running);
-    Some(true)
+    MetaAdmission::Start
 }
 
 /// Frees a reserved worker slot on both normal exit and unwind.
@@ -419,12 +433,8 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let retained_comments = self
-            .content
-            .has(crate::content::KIND_COMMENTS, video_id, now);
-        let have_comments = self
-            .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
+        let retained_comments = self.content.has(KIND_COMMENTS, video_id, now);
+        let have_comments = self.content.is_fresh(KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return;
         }
@@ -442,7 +452,7 @@ impl Core {
         let spawned = std::thread::Builder::new()
             .name(format!("muninn-meta-{id}"))
             .spawn(move || {
-                let result = core.fetch_watch(&id);
+                let result = core.fetch_watch_with_confirmed_comments(&id);
                 let state = match result {
                     Ok(_) => "ok".to_string(),
                     Err(e) => e.to_string(),
@@ -468,7 +478,7 @@ impl Core {
         if self.is_offline() || !valid_video_id(video_id) || video_id.starts_with("tt_") {
             return false;
         }
-        self.start_bounded_metadata(video_id, false, true)
+        self.start_bounded_metadata(video_id, false, true, false)
     }
 
     pub fn title_backfill_running(&self, video_id: &str) -> bool {
@@ -497,13 +507,45 @@ impl Core {
     }
 
     pub fn title_backfill_deferred(&self, video_id: &str) -> bool {
-        matches!(
-            self.web_meta_fetches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&format!("title:{video_id}")),
-            Some(MetaFetch::Deferred { .. })
-        )
+        let fetches = self
+            .web_meta_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fetch = fetches.get(&format!("title:{video_id}"));
+        matches!(fetch, Some(MetaFetch::Deferred { .. }))
+    }
+
+    fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<WatchFetch> {
+        let fetched = self.fetch_watch(id)?;
+        let now = self.now();
+        let confirmed = self.content.is_fresh(KIND_COMMENTS, id, now);
+        if confirmed {
+            Ok(fetched)
+        } else {
+            Err(Error::other("Watch comments could not be confirmed"))
+        }
+    }
+
+    /// Re-admit metadata work from an explicit PWA retry without opening playback.
+    pub fn retry_watch_comments_for_web(self: &Arc<Self>, video_id: &str) -> Result<Value> {
+        if !valid_video_id(video_id) {
+            return Err(Error::bad("invalid video id"));
+        }
+        if self.is_offline() {
+            return Err(Error::Conflict(crate::offline::OFFLINE_MESSAGE.into()));
+        }
+        if self
+            .content
+            .is_fresh(crate::content::KIND_COMMENTS, video_id, self.now())
+        {
+            return Ok(self.watch_status_for_web(video_id));
+        }
+        if !video_id.starts_with("tt_")
+            && !self.start_bounded_metadata(video_id, false, false, true)
+        {
+            return Err(Error::Conflict(META_BUSY.into()));
+        }
+        Ok(self.watch_status_for_web(video_id))
     }
 
     /// Bounded metadata admission for web Watch preparation.
@@ -515,9 +557,7 @@ impl Core {
         }
         let now = self.now();
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let have_comments = self
-            .content
-            .is_fresh(crate::content::KIND_COMMENTS, video_id, now);
+        let have_comments = self.content.is_fresh(KIND_COMMENTS, video_id, now);
         if have_meta && have_comments {
             return true;
         }
@@ -525,7 +565,7 @@ impl Core {
             && !self
                 .content
                 .has(crate::content::KIND_COMMENTS, video_id, now);
-        self.start_bounded_metadata(video_id, already_tried_without_comments, false)
+        self.start_bounded_metadata(video_id, already_tried_without_comments, false, false)
     }
 
     fn start_bounded_metadata(
@@ -533,6 +573,7 @@ impl Core {
         video_id: &str,
         have_meta: bool,
         title_only: bool,
+        explicit_retry: bool,
     ) -> bool {
         let key = if title_only {
             format!("title:{video_id}")
@@ -545,9 +586,10 @@ impl Core {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match reserve_meta(&mut fetches, &key, have_meta) {
-                Some(true) => (),
-                Some(false) => return true,
-                None => return false,
+                MetaAdmission::Start => (),
+                MetaAdmission::Join | MetaAdmission::Cached => return true,
+                MetaAdmission::CoolingDown => return !explicit_retry,
+                MetaAdmission::Busy => return false,
             }
         }
         let core = self.clone();
@@ -568,7 +610,7 @@ impl Core {
                 let result = if title_only {
                     core.fetch_watch_metadata(&id)
                 } else {
-                    core.fetch_watch(&id)
+                    core.fetch_watch_with_confirmed_comments(&id)
                 };
                 slot.deferred = title_only
                     && matches!(&result, Err(crate::Error::Conflict(message)) if message == crate::offline::OFFLINE_MESSAGE);
@@ -620,7 +662,9 @@ impl Core {
     fn watch_status_inner(&self, video_id: &str, web: bool, playback: Option<Value>) -> Value {
         let now = if self.is_offline() { 0 } else { self.now() };
         let have_meta = self.content.has(KIND_META, video_id, now);
-        let (meta_state, meta_error, comments_loading, meta_retryable) = if web {
+        let comments_now = self.now();
+        let comments_fresh = self.content.is_fresh(KIND_COMMENTS, video_id, comments_now);
+        let (meta_state, meta_error, comments_loading, meta_retryable, comments_failed) = if web {
             let fetch = self
                 .web_meta_fetches
                 .lock()
@@ -630,6 +674,10 @@ impl Core {
             let loading = matches!(fetch, Some(MetaFetch::Running));
             let retryable = matches!(
                 fetch,
+                Some(MetaFetch::Busy { .. } | MetaFetch::Finished { error: Some(_), .. })
+            );
+            let failed = matches!(
+                &fetch,
                 Some(MetaFetch::Busy { .. } | MetaFetch::Finished { error: Some(_), .. })
             );
             let (state, error) = match (have_meta, fetch) {
@@ -644,7 +692,7 @@ impl Core {
                 ) => ("error", Some(error)),
                 (false, _) => ("idle", None),
             };
-            (state, error, loading, retryable)
+            (state, error, loading, retryable, failed)
         } else {
             let fetch = self
                 .meta_fetches
@@ -657,7 +705,10 @@ impl Core {
                 (false, Some("" | "ok") | None) => ("loading", None),
                 (false, Some(err)) => ("error", Some(err.to_string())),
             };
-            (state, error, fetch.as_deref() == Some(""), false)
+            let failed = fetch
+                .as_deref()
+                .is_some_and(|state| !state.is_empty() && state != "ok");
+            (state, error, fetch.as_deref() == Some(""), false, failed)
         };
         let playback = if let Some(playback) = playback {
             playback
@@ -718,9 +769,10 @@ impl Core {
             value.to_string().hash(&mut hasher);
             format!("{:016x}", hasher.finish())
         });
-        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
+        let mut status = json!({"video_id": video_id, "meta_state": meta_state, "meta_error": meta_error, "comments_loading":comments_loading,"comments_failed":comments_failed && !comments_fresh,"comments_cached":comments_fresh,"comments_count":comments_count,"comments_revision":comments_revision,"has_more_comments": self.has_more_comments(video_id), "playback": playback, "completion_policy": self.completion_policy(video_id)});
         if web {
             status["meta_retryable"] = json!(meta_retryable);
+            status["comments_server_offline"] = json!(self.is_offline());
         }
         status
     }
@@ -864,6 +916,7 @@ mod tests {
         assert_eq!(status["meta_retryable"], true);
         assert_eq!(status["comments_loading"], false);
         assert_eq!(core.watch_status(id)["meta_state"], "ready");
+        assert_eq!(core.watch_status(id)["comments_failed"], true);
         assert!(core.watch_status(id).get("meta_retryable").is_none());
     }
 
@@ -1014,17 +1067,131 @@ mod tests {
         }
     }
 
+    struct NoCommentsToken;
+
+    impl Fetcher for NoCommentsToken {
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>> {
+            unreachable!("watch pages are loaded through request")
+        }
+
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(&str, String)],
+            _: Option<&[u8]>,
+            _: u64,
+        ) -> Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                content_encoding: None,
+                body: br#"<script>var ytInitialData = {};</script>"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261015.01.00""#
+                    .to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn titled_watch_without_a_comment_token_reports_failure_on_both_clients() {
+        let (_dir, core) = test_core(None, Some(Arc::new(NoCommentsToken)));
+        let id = "aaaaaaaaaaa";
+        core.content
+            .put_json(
+                KIND_META,
+                id,
+                &json!({"title": "Fixture"}),
+                Some(60_000),
+                core.now(),
+            )
+            .unwrap();
+        assert_eq!(core.fetch_watch(id).unwrap().title, "Fixture");
+        core.ensure_meta(id);
+        let wait_for_failure = |web: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = if web {
+                    core.watch_status_for_web(id)
+                } else {
+                    core.watch_status(id)
+                };
+                if status["comments_failed"] == true {
+                    assert_eq!(status["meta_state"], "ready");
+                    assert_eq!(status["comments_loading"], false);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker never reported failure");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_failure(false);
+        let _ = core.retry_watch_comments_for_web(id);
+        wait_for_failure(true);
+        assert!(matches!(
+            core.retry_watch_comments_for_web(id),
+            Err(Error::Conflict(_))
+        ));
+        if let Some(MetaFetch::Finished { at, .. }) =
+            core.web_meta_fetches.lock().unwrap().get_mut(id)
+        {
+            *at -= META_RETRY_DELAY;
+        }
+        // Admission succeeds even if the deterministic worker finishes before status is read.
+        assert!(core.retry_watch_comments_for_web(id).is_ok());
+        wait_for_failure(true);
+        assert!(core.stream_job(id).is_none());
+    }
+
+    #[test]
+    fn explicit_web_comments_retry_reports_cooldown_and_prefers_fresh_cache() {
+        let (_dir, core) = test_core(None, None);
+        let id = "aaaaaaaaaaa";
+        core.web_meta_fetches.lock().unwrap().insert(
+            id.into(),
+            MetaFetch::Finished {
+                error: Some("fixture upstream failure".into()),
+                at: Instant::now(),
+            },
+        );
+        assert_eq!(core.watch_status_for_web(id)["comments_failed"], true);
+        assert!(matches!(
+            core.retry_watch_comments_for_web(id),
+            Err(Error::Conflict(_))
+        ));
+        for n in 0..MAX_META_WORKERS {
+            core.web_meta_fetches
+                .lock()
+                .unwrap()
+                .insert(n.to_string(), MetaFetch::Running);
+        }
+        core.content
+            .put_json(
+                crate::content::KIND_COMMENTS,
+                id,
+                &json!({"comments": []}),
+                Some(60_000),
+                core.now(),
+            )
+            .unwrap();
+        let status = core.retry_watch_comments_for_web(id).unwrap();
+        assert_eq!(status["comments_failed"], false);
+        assert_eq!(status["comments_loading"], false);
+        assert!(core.stream_job(id).is_none());
+    }
+
     #[test]
     fn metadata_reservations_bound_workers_and_retained_results() {
         let mut fetches = HashMap::new();
         for n in 0..MAX_META_WORKERS {
             assert_eq!(
                 reserve_meta(&mut fetches, &n.to_string(), false),
-                Some(true)
+                MetaAdmission::Start
             );
         }
-        assert_eq!(reserve_meta(&mut fetches, "0", false), Some(false));
-        assert_eq!(reserve_meta(&mut fetches, "overflow", false), None);
+        assert_eq!(reserve_meta(&mut fetches, "0", false), MetaAdmission::Join);
+        assert_eq!(
+            reserve_meta(&mut fetches, "overflow", false),
+            MetaAdmission::Busy
+        );
         fetches.insert(
             "0".into(),
             MetaFetch::Finished {
@@ -1034,7 +1201,7 @@ mod tests {
         );
         for n in MAX_META_WORKERS..MAX_META_RECORDS * 2 {
             let id = n.to_string();
-            assert_eq!(reserve_meta(&mut fetches, &id, false), Some(true));
+            assert_eq!(reserve_meta(&mut fetches, &id, false), MetaAdmission::Start);
             let result = MetaFetch::Finished {
                 error: Some("fixture".into()),
                 at: Instant::now(),

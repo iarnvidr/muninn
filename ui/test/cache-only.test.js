@@ -147,7 +147,8 @@ function watchHarness(promote = () => Promise.resolve({}), options = {}) {
         typeof options.status === 'function' ? options.status(method) : options.status);
       if (method === 'GET' && url.startsWith('/api/entries/') && options.entry) return Promise.resolve(
         typeof options.entry === 'function' ? options.entry() : options.entry);
-      if (url.startsWith('/api/video/') && options.detail) return Promise.resolve(typeof options.detail === 'function' ? options.detail() : options.detail);
+      if (url.startsWith('/api/video/') && options.detail) return Promise.resolve(typeof options.detail === 'function' ? options.detail() : options.detail)
+        .then(detail => ({ video_id: tab.video_id, comments: null, ...detail }));
       if (url.includes('/playback/stop?')) return Promise.resolve({});
       // Hold unrelated detail/watch refreshes instead of inventing remote data.
       return new Promise(() => {});
@@ -156,7 +157,7 @@ function watchHarness(promote = () => Promise.resolve({}), options = {}) {
     errText: error => error?.message || String(error),
   };
   const document = { querySelector: selector => selector === 'dialog[open]' ? null : select(selector), body: new Element('body'), head: new Element('head'), createElement: tag => new Element(tag), addEventListener() {} };
-  const window = { Muninn: M, MuninnQueue: Q, Hls: options.Hls, addEventListener(type, fn) { handlers.set(type, fn); } };
+  const window = { Muninn: M, MuninnQueue: Q, MuninnComments: { render: row => M.h('article', { text: row.text }) }, Hls: options.Hls, addEventListener(type, fn) { handlers.set(type, fn); } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../watch.js'), 'utf8'), {
     window, document, URL, URLSearchParams, console, Date: { now: () => now },
     localStorage: { getItem: () => null, setItem() {} },
@@ -1142,22 +1143,42 @@ test('newest detail wins within a source and failures/successes cannot cross a c
 });
 
 test('initial detail transport failure retries with settled playback and replaces fallback position', async () => {
-  let tries = 0;
+  let tries = 0, metadataReady = false;
   const h = watchHarness(undefined, { seed: false, nativeSeeks: true,
-    detail: () => ++tries <= 2 ? Promise.reject(new Error('detail unavailable')) : { ...detailAt('recovered'), position_seconds: 18.5 },
-    status: { playback: finished, meta_state: 'ready' } });
+    detail: () => ++tries <= 3 ? Promise.reject(new Error('detail unavailable')) : { ...detailAt('recovered'), position_seconds: 18.5 },
+    status: () => ({ playback: finished, meta_state: metadataReady ? 'ready' : 'loading' }) });
   await flush();
   metadata(h.video, 60);
   assert.equal(h.state.resumeFromFallback, true);
   h.pagehide();
   assert.deepEqual(h.reports(), []);
-  for (let i = 0; i < 4 && !h.state.detail; i++) { await h.poll(); await flush(); }
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
   assert.equal(tries, 3);
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  metadataReady = true;
+  for (let i = 0; i < 4 && !h.state.detail; i++) { await h.poll(); await flush(); }
+  assert.equal(tries, 4);
   assert.equal(h.state.detail.meta.title, 'recovered');
   assert.equal(h.state.detailFailed, false);
   assert.deepEqual(h.video.assignments, [18.5]);
   seeked(h.video);
   assert.equal(h.reports().at(-1).position_seconds, 18);
+});
+
+test('a recovered detail read preserves Retry for a failed background fetch', async () => {
+  let reads = 0;
+  const h = watchHarness(undefined, { seed: false,
+    detail: () => ++reads <= 3 ? Promise.reject(new Error('unavailable')) : detailAt('recovered'),
+    status: { playback: finished, meta_state: 'loading', comments_failed: true } });
+  await flush();
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments').emit('click');
+  await flush();
+  assert.equal(h.state.detail.meta.title, 'recovered');
+  assert.equal(h.state.commentsRetryAction, 'refresh');
 });
 
 test('foreign Watch metadata is independent of playback and policy, including while comments are busy', async () => {
@@ -1175,7 +1196,7 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   more.emit('click');
   more.emit('click');
   const foreign = { ...compatibility, job_id: 7, generation: 3, state: 'error', prepared_until: 1000 };
-  pollStatus = { playback: foreign, comments_loading: true, completion_policy: { action: 'keep' }, meta_state: 'ready', comments_count: 7, has_more_comments: false };
+  pollStatus = { playback: foreign, comments_loading: true, completion_policy: { action: 'keep' }, meta_state: 'ready', comments_count: 7, comments_failed: false, has_more_comments: false };
   await h.poll();
   await flush();
   assert.equal(h.state.status.playback, compatibility, 'matching per-entry playback still wins');
@@ -1189,7 +1210,7 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
   localStatus = foreign;
   holdDetail = true;
-  comments.resolve({ stored: 7, has_more: true });
+  comments.resolve({ ok: true, stored: 7, has_more: true });
   await flush();
   assert.equal(more.hidden, false);
   await h.poll();
@@ -1203,30 +1224,179 @@ test('foreign Watch metadata is independent of playback and policy, including wh
   assert.equal(more.hidden, true, 'apply the latest independent status after the busy period');
 });
 
-test('a Watch poll issued before pagination cannot overwrite the successful cursor mutation', async () => {
+test('pagination preserves a failed manual refresh and retries malformed detail by GET', async () => {
+  const path = '/api/video/abcdefghijk';
+  let malformed = false, didRefresh = false, rejectMore = true, loseMore = false;
+  const cached = { has_more_comments: true, video_id: 'abcdefghijk', ...detailAt('cached'), comments: { comments: [{ id: 'cached', text: 'Readable cached comment' }] } };
+  const h = watchHarness(undefined, { seed: false,
+    status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+    request: (method, url) => {
+      if (method === 'GET' && url === path) return malformed ? { ...cached, comments: { comments: [{}] } } : cached;
+      if (url === path + '/comments/more?refresh=1') return didRefresh
+        ? { ok: true, stored: 0, has_more: true } : Promise.reject(Object.assign(new Error('Unavailable'), { status: 502 }));
+      if (url === path + '/comments/more') return rejectMore
+        ? Promise.reject(Object.assign(new Error('Conflict'), { status: 409 })) : loseMore ? Promise.reject(new Error('Response lost')) : { ok: true, stored: 2, has_more: true };
+    } });
+  await flush();
+  const more = h.elements.find(el => el.props.text === 'Load more comments');
+  const retry = h.elements.find(el => el.props['aria-label'] === 'Retry comments');
+  h.elements.find(el => el.props.text === 'Refresh comments').emit('click');
+  await flush();
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+  more.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh', 'a definitive pagination rejection preserves manual refresh');
+  rejectMore = false;
+  malformed = true;
+  more.emit('click');
+  await flush();
+  h.elapse(250); await flush();
+  h.elapse(500); await flush();
+  assert.equal(h.state.detail, cached);
+  const list = h.elements.find(el => el.props.class === 'comments');
+  assert.deepEqual(list.children.map(row => row.textContent), ['Readable cached comment']);
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  malformed = false;
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+  assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 2);
+  loseMore = true;
+  more.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryReason, 'pagination_unconfirmed');
+  assert.equal(more.hidden, true);
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+  assert.equal(more.hidden, false);
+  assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 3);
+  didRefresh = true;
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, null);
+});
+
+test('Retry after an ambiguous pagination POST reconciles without replaying it', async () => {
+  const mutation = deferred();
+  let details = 0;
+  const h = watchHarness(undefined, { seed: false,
+    detail: () => { details++; return { ...detailAt('reconciled'), has_more_comments: details === 1 }; },
+    status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+    request: (_method, url) => url.endsWith('/comments/more') ? mutation.promise : undefined });
+  await flush();
+  h.elements.find(el => el.props.text === 'Load more comments').emit('click');
+  mutation.reject(new Error('response lost after commit'));
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'detail');
+  const more = h.elements.find(el => el.props.text === 'Load more comments');
+  assert.equal(more.hidden, true);
+  more.emit('click');
+  assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
+  h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments').emit('click');
+  await flush();
+  assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, 1);
+  assert.ok(details >= 2);
+  assert.equal(h.elements.find(el => el.props.text === 'Load more comments').hidden, true);
+});
+
+test('a pagination response without a cursor keeps mutations blocked until reconciliation', async () => {
+  let details = 0;
+  const h = watchHarness(undefined, { seed: false,
+    detail: () => ({ ...detailAt('fixture'), has_more_comments: [true, null, false][Math.min(details++, 2)] }),
+    status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+    request: (_method, url) => url.includes('/comments/more') ? Promise.resolve({ ok: true }) : undefined });
+  await flush();
+  const retry = h.elements.find(el => el.props.text === 'Retry' && el.props['aria-label'] === 'Retry comments');
+  h.elements.find(el => el.props.text === 'Load more comments').emit('click');
+  await flush();
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryReason, 'pagination_unconfirmed');
+  h.elements.find(el => el.props.text === 'Load more comments').emit('click');
+  assert.equal(h.calls.filter(c => c.url.includes('/comments/more')).length, 1);
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, null);
+  assert.equal(h.state.metadataStatus.has_more_comments, false);
+});
+
+for (const resetBeforeAck of [true, false]) {
+  test(`playback Retry reconciles pagination when reset ${resetBeforeAck ? 'before ack' : 'during the follow-up read'}`, async () => {
+    const post = deferred();
+    let details = 0;
+    const h = watchHarness(undefined, { seed: false,
+      detail: () => {
+        const n = details++;
+        if (!resetBeforeAck && n === 1) return new Promise(() => {});
+        return { ...detailAt('fixture'), has_more_comments: n === 0 ? true : n >= 3 ? false : null };
+      },
+      status: { playback: growing, meta_state: 'loading', has_more_comments: true },
+      request: (_method, url) => url.includes('/comments/more') ? post.promise : undefined });
+    await flush();
+    const more = h.elements.find(el => el.props.text === 'Load more comments');
+    const refresh = h.elements.find(el => el.props.text === 'Refresh comments');
+    const retry = h.elements.find(el => el.props['aria-label'] === 'Retry comments');
+    more.emit('click');
+    if (!resetBeforeAck) { post.resolve({ ok: true, has_more: false }); await flush(); }
+    h.M.watch.retry();
+    await flush();
+    if (resetBeforeAck) { post.resolve({ ok: true, has_more: false }); await flush(); }
+    assert.equal(h.state.commentsRetryReason, 'pagination_unconfirmed');
+    assert.equal(refresh.disabled, true);
+    more.emit('click');
+    refresh.emit('click');
+    assert.equal(h.calls.filter(c => c.url.includes('/comments/more')).length, 1);
+    retry.emit('click');
+    await flush();
+    assert.equal(more.hidden, true);
+    assert.equal(refresh.disabled, false);
+    assert.equal(h.calls.filter(c => c.url.includes('/comments/more')).length, 1);
+  });
+}
+
+for (const rejectRecheck of [false, true]) test(`a stale Watch poll requires a fresh cursor read (initial recheck rejected: ${rejectRecheck})`, async () => {
   const oldPoll = deferred(), mutation = deferred(), refreshed = deferred();
   let reads = 0, detailReads = 0;
   const h = watchHarness(undefined, { seed: false, nativeHls: true,
     status: method => method === 'POST' ? { playback: growing, meta_state: 'loading', has_more_comments: true }
-      : ++reads === 1 ? oldPoll.promise : { playback: growing, meta_state: 'ready', comments_count: 7, has_more_comments: false },
+      : ++reads === 1 ? oldPoll.promise : rejectRecheck && reads <= 4 ? (reads === 3 ? {} : Promise.reject(new Error('Unavailable'))) : { playback: growing, meta_state: 'ready', comments_count: 7, comments_failed: false, has_more_comments: false },
     detail: () => ++detailReads === 1 ? detailAt('initial') : refreshed.promise,
     request: (_method, url) => url.endsWith('/comments/more') ? mutation.promise : undefined });
   await flush();
   const more = h.elements.find(el => el.props.text === 'Load more comments');
   const pending = h.poll();
   more.emit('click');
-  mutation.resolve({ stored: 7, has_more: true });
+  mutation.resolve({ ok: true, stored: 7, has_more: true });
   await flush();
-  oldPoll.resolve({ playback: growing, meta_state: 'ready', comments_count: 7, has_more_comments: false });
+  oldPoll.resolve({ playback: growing, meta_state: 'ready', comments_count: 7, comments_failed: true, has_more_comments: false });
   await pending;
   assert.equal(h.state.metadataStatus.comments_count, 7, 'unrelated metadata is still applied');
+  assert.notEqual(h.state.metadataStatus.comments_failed, true, 'pre-mutation failure is stale');
+  assert.equal(h.state.commentsStatusRecheck, true, 'discarded failure requires a fresh poll');
+  assert.equal(h.state.commentsRetryAction, null);
   refreshed.resolve({ ...detailAt('refreshed'), has_more_comments: false });
   await flush();
   assert.equal(h.state.commentsBusy, false);
   assert.equal(h.state.metadataStatus.has_more_comments, true);
   assert.equal(more.hidden, false);
+  if (rejectRecheck) {
+    await h.poll();
+    assert.equal(h.state.commentsStatusRecheck, true);
+    await h.poll();
+    await h.poll();
+    assert.equal(h.state.commentsRetryAction, 'status');
+    more.emit('click');
+    await flush();
+    assert.equal(h.state.commentsRetryAction, 'status', 'another pagination cannot discard unresolved status');
+    h.elements.find(el => el.props['aria-label'] === 'Retry comments').emit('click');
+  }
   await h.poll();
+  assert.equal(h.calls.filter(c => c.url.endsWith('/comments/more')).length, rejectRecheck ? 2 : 1);
   assert.equal(more.hidden, true, 'status requested after the mutation remains authoritative');
+  assert.equal(h.state.commentsStatusRecheck, false);
 });
 
 test('an attached completed window keeps polling while matching status is unready', async () => {
