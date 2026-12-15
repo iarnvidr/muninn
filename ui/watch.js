@@ -1979,6 +1979,7 @@
         if (c.commentsRetryAction === 'detail' &&
             (c.commentsRetryReason !== 'pagination_unconfirmed' ||
              reconciled)) {
+          if (reconciled) c.commentsRetryReason = null;
           if (c.manualCommentsRefreshFailure) {
             commentFailure(c, 'refresh', c.manualCommentsRefreshFailure);
           } else if (c.metadataStatus?.comments_failed) {

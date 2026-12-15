@@ -1226,8 +1226,8 @@ test('foreign Watch metadata is independent of playback and policy, including wh
 
 test('pagination preserves a failed manual refresh and retries malformed detail by GET', async () => {
   const path = '/api/video/abcdefghijk';
-  let malformed = false, didRefresh = false, rejectMore = true;
-  const cached = { video_id: 'abcdefghijk', ...detailAt('cached'), comments: { comments: [{ id: 'cached', text: 'Readable cached comment' }] } };
+  let malformed = false, didRefresh = false, rejectMore = true, loseMore = false;
+  const cached = { has_more_comments: true, video_id: 'abcdefghijk', ...detailAt('cached'), comments: { comments: [{ id: 'cached', text: 'Readable cached comment' }] } };
   const h = watchHarness(undefined, { seed: false,
     status: { playback: growing, meta_state: 'loading', has_more_comments: true },
     request: (method, url) => {
@@ -1235,7 +1235,7 @@ test('pagination preserves a failed manual refresh and retries malformed detail 
       if (url === path + '/comments/more?refresh=1') return didRefresh
         ? { ok: true, stored: 0, has_more: true } : Promise.reject(Object.assign(new Error('Unavailable'), { status: 502 }));
       if (url === path + '/comments/more') return rejectMore
-        ? Promise.reject(Object.assign(new Error('Conflict'), { status: 409 })) : { ok: true, stored: 2, has_more: true };
+        ? Promise.reject(Object.assign(new Error('Conflict'), { status: 409 })) : loseMore ? Promise.reject(new Error('Response lost')) : { ok: true, stored: 2, has_more: true };
     } });
   await flush();
   const more = h.elements.find(el => el.props.text === 'Load more comments');
@@ -1263,6 +1263,16 @@ test('pagination preserves a failed manual refresh and retries malformed detail 
   await flush();
   assert.equal(h.state.commentsRetryAction, 'refresh');
   assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 2);
+  loseMore = true;
+  more.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryReason, 'pagination_unconfirmed');
+  assert.equal(more.hidden, true);
+  retry.emit('click');
+  await flush();
+  assert.equal(h.state.commentsRetryAction, 'refresh');
+  assert.equal(more.hidden, false);
+  assert.equal(h.calls.filter(c => c.method === 'POST' && c.url === path + '/comments/more').length, 3);
   didRefresh = true;
   retry.emit('click');
   await flush();
