@@ -28,18 +28,24 @@ pub(crate) enum MetaFetch {
     Finished { error: Option<String>, at: Instant },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MetaAdmission {
+    Start,
+    Join,
+    Cached,
+    CoolingDown,
+    Busy,
+}
+
 /// Must be called under the metadata map lock, so the slot is reserved before spawning.
-fn reserve_meta(
-    fetches: &mut HashMap<String, MetaFetch>,
-    id: &str,
-    have_meta: bool,
-) -> Option<bool> {
+fn reserve_meta(fetches: &mut HashMap<String, MetaFetch>, id: &str, have_meta: bool) -> MetaAdmission {
     match fetches.get(id) {
-        Some(MetaFetch::Running) => return Some(false),
-        Some(MetaFetch::Finished { error, at })
-            if (error.is_none() && have_meta) || at.elapsed() < META_RETRY_DELAY =>
-        {
-            return Some(false)
+        Some(MetaFetch::Running) => return MetaAdmission::Join,
+        Some(MetaFetch::Finished { error: None, .. }) if have_meta => {
+            return MetaAdmission::Cached;
+        }
+        Some(MetaFetch::Finished { at, .. }) if at.elapsed() < META_RETRY_DELAY => {
+            return MetaAdmission::CoolingDown;
         }
         _ => (),
     }
@@ -54,7 +60,10 @@ fn reserve_meta(
             })
             .min_by_key(|(_, at)| *at)
             .map(|(id, _)| id.clone());
-        fetches.remove(&oldest?);
+        let Some(oldest) = oldest else {
+            return MetaAdmission::Busy;
+        };
+        fetches.remove(&oldest);
     }
     if fetches
         .values()
@@ -63,10 +72,10 @@ fn reserve_meta(
         >= MAX_META_WORKERS
     {
         fetches.insert(id.into(), MetaFetch::Busy { at: Instant::now() });
-        return None;
+        return MetaAdmission::Busy;
     }
     fetches.insert(id.into(), MetaFetch::Running);
-    Some(true)
+    MetaAdmission::Start
 }
 
 /// Frees a reserved worker slot on both normal exit and unwind.
@@ -468,7 +477,7 @@ impl Core {
         if self.is_offline() || !valid_video_id(video_id) || video_id.starts_with("tt_") {
             return false;
         }
-        self.start_bounded_metadata(video_id, false, true)
+        self.start_bounded_metadata(video_id, false, true, false)
     }
 
     pub fn title_backfill_running(&self, video_id: &str) -> bool {
@@ -508,10 +517,9 @@ impl Core {
 
     fn fetch_watch_with_confirmed_comments(&self, id: &str) -> Result<crate::innertube::WatchFetch> {
         let fetched = self.fetch_watch(id)?;
-        if fetched.has_comments_token
-            || self
-                .content
-                .is_fresh(crate::content::KIND_COMMENTS, id, self.now())
+        if self
+            .content
+            .is_fresh(crate::content::KIND_COMMENTS, id, self.now())
         {
             Ok(fetched)
         } else {
@@ -533,14 +541,10 @@ impl Core {
         {
             return Ok(self.watch_status_for_web(video_id));
         }
-        if !self.ensure_meta_for_web(video_id) {
+        if !video_id.starts_with("tt_") && !self.start_bounded_metadata(video_id, false, false, true) {
             return Err(Error::Conflict(META_BUSY.into()));
         }
-        let status = self.watch_status_for_web(video_id);
-        if status["comments_failed"] == true {
-            return Err(Error::Conflict(META_BUSY.into()));
-        }
-        Ok(status)
+        Ok(self.watch_status_for_web(video_id))
     }
 
     /// Bounded metadata admission for web Watch preparation.
@@ -562,7 +566,7 @@ impl Core {
             && !self
                 .content
                 .has(crate::content::KIND_COMMENTS, video_id, now);
-        self.start_bounded_metadata(video_id, already_tried_without_comments, false)
+        self.start_bounded_metadata(video_id, already_tried_without_comments, false, false)
     }
 
     fn start_bounded_metadata(
@@ -570,6 +574,7 @@ impl Core {
         video_id: &str,
         have_meta: bool,
         title_only: bool,
+        explicit_retry: bool,
     ) -> bool {
         let key = if title_only {
             format!("title:{video_id}")
@@ -582,9 +587,10 @@ impl Core {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match reserve_meta(&mut fetches, &key, have_meta) {
-                Some(true) => (),
-                Some(false) => return true,
-                None => return false,
+                MetaAdmission::Start => (),
+                MetaAdmission::Join | MetaAdmission::Cached => return true,
+                MetaAdmission::CoolingDown => return !explicit_retry,
+                MetaAdmission::Busy => return false,
             }
         }
         let core = self.clone();
@@ -1129,7 +1135,7 @@ mod tests {
             *at -= META_RETRY_DELAY;
         }
         // Admission succeeds even if the deterministic worker finishes before status is read.
-        assert!(core.ensure_meta_for_web(id));
+        assert!(core.retry_watch_comments_for_web(id).is_ok());
         wait_for_failure(true);
         assert!(core.stream_job(id).is_none());
     }
@@ -1177,11 +1183,17 @@ mod tests {
         for n in 0..MAX_META_WORKERS {
             assert_eq!(
                 reserve_meta(&mut fetches, &n.to_string(), false),
-                Some(true)
+                MetaAdmission::Start
             );
         }
-        assert_eq!(reserve_meta(&mut fetches, "0", false), Some(false));
-        assert_eq!(reserve_meta(&mut fetches, "overflow", false), None);
+        assert_eq!(
+            reserve_meta(&mut fetches, "0", false),
+            MetaAdmission::Join
+        );
+        assert_eq!(
+            reserve_meta(&mut fetches, "overflow", false),
+            MetaAdmission::Busy
+        );
         fetches.insert(
             "0".into(),
             MetaFetch::Finished {
@@ -1191,7 +1203,10 @@ mod tests {
         );
         for n in MAX_META_WORKERS..MAX_META_RECORDS * 2 {
             let id = n.to_string();
-            assert_eq!(reserve_meta(&mut fetches, &id, false), Some(true));
+            assert_eq!(
+                reserve_meta(&mut fetches, &id, false),
+                MetaAdmission::Start
+            );
             let result = MetaFetch::Finished {
                 error: Some("fixture".into()),
                 at: Instant::now(),
