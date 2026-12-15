@@ -770,12 +770,13 @@
     tabsDrag = { id: ev.pointerId, x: ev.clientX, width: tabRow.offsetWidth };
     tabsResizer.setPointerCapture(ev.pointerId);
   });
-  tabsResizer.addEventListener('pointermove', ev => {
+  window.addEventListener('pointermove', ev => {
     if (tabsDrag?.id === ev.pointerId) changeTabsWidth(tabsDrag.width + ev.clientX - tabsDrag.x);
   });
-  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-    tabsResizer.addEventListener(event, ev => { if (tabsDrag?.id === ev.pointerId) tabsDrag = null; });
-  }
+  function finishTabsDrag(ev) { if (tabsDrag?.id === ev.pointerId) tabsDrag = null; }
+  window.addEventListener('pointerup', finishTabsDrag);
+  window.addEventListener('pointercancel', finishTabsDrag);
+  window.addEventListener('blur', () => { tabsDrag = null; });
   tabsResizer.addEventListener('dblclick', () => changeTabsWidth(null));
   tabsResizer.addEventListener('keydown', ev => {
     if (!['ArrowLeft', 'ArrowRight', 'Home'].includes(ev.key)) return;
