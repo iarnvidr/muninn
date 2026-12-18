@@ -30,6 +30,27 @@ const INJECT_JS: &str = include_str!("../inject.js");
 #[cfg(target_os = "macos")]
 const YT_STORE: [u8; 16] = *b"muninn-yt-store1";
 
+fn watch_video_ids(tabs: &[Tab]) -> Vec<String> {
+    tabs.iter()
+        .filter(|tab| tab.face() == Face::Watch)
+        .filter_map(|tab| tab.video_id.clone())
+        .collect()
+}
+
+/// Protect the same restored Watch tabs that the shell will install, before workers or HTTP start.
+pub fn seed_open_videos(core: &Core) -> (tabs::Reconciled, u64) {
+    let rows = core.browsing.tabs().unwrap_or_default();
+    let active = core
+        .video
+        .kv_get("active_tab")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok());
+    let restored = tabs::restore_from_rows(&rows, active);
+    core.set_open_videos(&watch_video_ids(&restored.0.tabs));
+    restored
+}
+
 /// Called by helper workers before each request. The blank view has the same
 /// persistent store as Browse/sign-in, without navigating or waiting for page JS.
 pub fn youtube_cookie_reader(app: AppHandle) -> muninn_core::youtube_session::CookieReader {
@@ -276,14 +297,7 @@ impl Shell {
     pub fn tabs_state(&self) -> Value {
         let settings = self.core.video.settings();
         let inner = self.lock();
-        let video_ids: Vec<String> = inner
-            .tabs
-            .iter()
-            .filter(|tab| tab.face() == Face::Watch)
-            .filter_map(|tab| tab.video_id.clone())
-            .collect();
-        // The tab list is the only place that knows which videos are open; eviction must not delete their copies.
-        self.core.set_open_videos(&video_ids);
+        let video_ids = watch_video_ids(&inner.tabs);
         let media = self.core.tab_media_caches(&video_ids).unwrap_or_default();
         let tabs: Vec<TabView> = inner
             .tabs
@@ -354,6 +368,11 @@ impl Shell {
         json!({"rev": inner.rev, "active": inner.active, "handoff_rev": inner.handoff_rev, "auto_hibernate_tabs": settings.auto_hibernate_tabs, "warm_tabs": settings.warm_tabs, "hibernate_after_secs": settings.hibernate_after_secs, "tabs": tabs})
     }
 
+    // Call while holding the shell lock so concurrent tab mutations cannot publish out of order.
+    fn publish_open_videos(&self, inner: &Inner) {
+        self.core.set_open_videos(&watch_video_ids(&inner.tabs));
+    }
+
     // --- persistence ---------------------------------------------------------------------------
 
     fn persist(&self, tab: &Tab, state: &str) {
@@ -382,21 +401,13 @@ impl Shell {
 
     /// Restores the tab list from the browsing DB (all tabs start asleep). Tabs that show
     /// the same destination are collapsed to one and the duplicates leave the DB.
-    pub fn restore_tabs(self: &Arc<Self>) {
-        let rows = self.core.browsing.tabs().unwrap_or_default();
-        let active_id = self
-            .core
-            .video
-            .kv_get("active_tab")
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<u64>().ok());
-        let (restored, next_id) = tabs::restore_from_rows(&rows, active_id);
+    pub fn restore_tabs(self: &Arc<Self>, (restored, next_id): (tabs::Reconciled, u64)) {
         let active_id = restored.active;
         let kept: Vec<Tab> = {
             let mut inner = self.lock();
             inner.next_id = inner.next_id.max(next_id);
             inner.tabs = restored.tabs;
+            self.publish_open_videos(&inner);
             Self::bump(&mut inner);
             inner.tabs.clone()
         };
@@ -450,6 +461,7 @@ impl Shell {
             if let Some(t) = inner.tabs.iter_mut().find(|t| t.id == id) {
                 t.restoring = false;
             }
+            self.publish_open_videos(inner);
             Self::bump(inner);
         }
         (opened.id(), matches!(opened, tabs::Opened::Created(_)))
@@ -643,6 +655,7 @@ impl Shell {
                 None
             };
             Self::bump(&mut inner);
+            self.publish_open_videos(&inner);
             (removed, next, instance)
         };
         if let Some(wv) = instance.and_then(|instance| self.app.get_webview(&label(id, instance))) {
@@ -696,6 +709,7 @@ impl Shell {
                     tab.playlist = Some(playlist.clone());
                 }
                 tab.open_video(&video_id);
+                self.publish_open_videos(&inner);
                 Self::bump(&mut inner);
             }
             other
@@ -742,6 +756,7 @@ impl Shell {
             tab.loading = true;
             tab.restoring = false;
             let live = tab.live;
+            self.publish_open_videos(&inner);
             Self::bump(&mut inner);
             let instance = inner.view_instances.get(&tab_id).copied().filter(|_| live);
             Self::reserve_navigation(&mut inner, tab_id, instance)
@@ -770,6 +785,9 @@ impl Shell {
                     .find(|t| t.id == tab_id)
                     .and_then(|t| Self::history_move(t, true, instance, confirmed.as_deref()))
             };
+            if mv.is_some() {
+                self.publish_open_videos(&inner);
+            }
             let mv = mv.map(|navigation| Self::reserve_navigation(&mut inner, tab_id, navigation));
             Self::bump(&mut inner);
             (mv, other)
@@ -803,6 +821,9 @@ impl Shell {
                     .find(|t| t.id == tab_id)
                     .and_then(|t| Self::history_move(t, false, instance, confirmed.as_deref()))
             };
+            if mv.is_some() {
+                self.publish_open_videos(&inner);
+            }
             let mv = mv.map(|navigation| Self::reserve_navigation(&mut inner, tab_id, navigation));
             Self::bump(&mut inner);
             (mv, other)
@@ -1911,6 +1932,18 @@ mod navigation_tests {
         assert!(!inner.confirmed_urls.contains_key(&7));
         assert_ne!(label(7, 1), label(7, 4));
         assert_eq!(tab_owner_of(&label(7, 4)), Some((7, 4)));
+    }
+
+    #[test]
+    fn watch_membership_follows_the_current_destination_not_history() {
+        let mut tab = Tab::new(7, Loc::Yt(HOME_URL.into()), 0);
+        tab.open_video("abcdefghijk");
+        let mut tabs = [tab];
+        assert_eq!(watch_video_ids(&tabs), vec!["abcdefghijk".to_string()]);
+        assert!(tabs[0].back().is_some());
+        assert!(watch_video_ids(&tabs).is_empty());
+        assert!(tabs[0].forward().is_some());
+        assert_eq!(watch_video_ids(&tabs), vec!["abcdefghijk".to_string()]);
     }
 
     #[test]
