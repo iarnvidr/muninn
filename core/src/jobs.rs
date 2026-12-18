@@ -20,6 +20,33 @@ use std::time::{Duration, Instant};
 
 const THUMB_QUEUE_CAPACITY: usize = 2_000;
 
+enum EvictOutcome {
+    Deleted,
+    SkippedOpen,
+}
+
+pub(crate) struct CapShortfall {
+    pub(crate) bytes: u64,
+    open_tab_bytes: u64,
+}
+
+impl CapShortfall {
+    pub(crate) fn message(&self) -> String {
+        const MIB: u64 = 1024 * 1024;
+        let mut message = format!(
+            "not enough disk: {} MiB short under the cache cap or minimum free space",
+            self.bytes.div_ceil(MIB)
+        );
+        if self.open_tab_bytes > 0 {
+            message.push_str(&format!(
+                "; {} MiB of otherwise evictable cached copies were held by open tabs",
+                self.open_tab_bytes.div_ceil(MIB)
+            ));
+        }
+        message
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskUsage {
     pub cache_bytes: u64,
@@ -87,6 +114,10 @@ impl Core {
 
     /// Starts as many queued jobs as the concurrency limit and disk caps allow.
     pub fn start_queued(self: &Arc<Self>) {
+        self.start_queued_with(|| free_space(&self.paths.data_dir));
+    }
+
+    fn start_queued_with(self: &Arc<Self>, free_bytes: impl Fn() -> Option<u64>) {
         let Some(runner) = self.runner() else { return };
         let settings = self.video.settings();
         let queued = match self.video.entries_with_status(STATUS_QUEUED) {
@@ -137,7 +168,7 @@ impl Core {
             // Admission: make room under both disk caps or fail the job with a clear reason.
             let estimate =
                 estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
-            let Ok(short) = self.enforce_caps(estimate) else {
+            let Ok(short) = self.admit_under_caps_with(estimate, &free_bytes) else {
                 continue;
             };
             // Watch commits its replacement and registers under the same lock.
@@ -155,11 +186,8 @@ impl Core {
             {
                 continue;
             }
-            if short > 0 {
-                let msg = format!(
-                    "not enough disk: {} MB short under the cache cap or minimum free space",
-                    short / 1_000_000 + 1
-                );
+            if short.bytes > 0 {
+                let msg = short.message();
                 let _ = self
                     .video
                     .set_status(&entry.id, STATUS_FAILED, Some(&msg), self.now());
@@ -591,7 +619,7 @@ impl Core {
 
     /// `evict` that records why, so an `entry.deleted` in the log can be explained.
     pub(crate) fn evict_for(&self, id: &str, force: bool, cause: &str) -> Result<()> {
-        self.evict_entry(id, force, cause, None)
+        self.evict_entry(id, force, cause, None).map(|_| ())
     }
 
     fn evict_entry(
@@ -600,7 +628,7 @@ impl Core {
         force: bool,
         cause: &str,
         selected: Option<&EntryRow>,
-    ) -> Result<()> {
+    ) -> Result<EvictOutcome> {
         let _guard = self.entry_lock.lock().unwrap_or_else(|e| e.into_inner());
         let entry = self
             .video
@@ -636,13 +664,21 @@ impl Core {
             job.state.lock().unwrap_or_else(|e| e.into_inner()).entry_id == entry.id
         });
         let claim = selected.map(|_| self.running.lock().unwrap_or_else(|e| e.into_inner()));
-        let entry = if let (Some(running), Some(selected)) = (&claim, selected) {
+        // The final membership check and deletion must serialize with publication.
+        let open_videos =
+            selected.map(|_| self.open_videos.lock().unwrap_or_else(|e| e.into_inner()));
+        let entry = if let (Some(running), Some(selected), Some(open_videos)) =
+            (&claim, selected, &open_videos)
+        {
             // A cap pass may only delete idle entries. Exclude new claims and hold
             // the scheduler's lock until the files and row have been removed.
             let row = self
                 .video
                 .get_entry(id)?
                 .ok_or_else(|| Error::not_found("no such entry"))?;
+            if open_videos.contains(&row.video_id) {
+                return Ok(EvictOutcome::SkippedOpen);
+            }
             // Skip stale rankings even if the worker has already released its claim.
             if running.contains_key(id)
                 || &row != selected
@@ -683,9 +719,10 @@ impl Core {
                 .retain(|key, _| !key.starts_with(&format!("{}/", entry.video_id)));
         }
         self.video.delete_entry(id)?;
+        drop(open_videos);
         drop(claim);
         self.log_event("info", "entry.deleted", serde_json::json!({"entry_id":id,"cause":cause,"status":entry.status,"complete":entry.is_complete()}));
-        Ok(())
+        Ok(EvictOutcome::Deleted)
     }
 
     // --- disk caps -------------------------------------------------------------------------
@@ -706,6 +743,15 @@ impl Core {
     }
 
     fn eviction_snapshot(&self) -> (Vec<EntryRow>, Vec<Candidate>) {
+        let (rows, mut candidates) = self.base_eviction_snapshot();
+        let open = self.open_videos.lock().unwrap_or_else(|e| e.into_inner());
+        for (row, candidate) in rows.iter().zip(&mut candidates) {
+            candidate.active |= open.contains(&row.video_id);
+        }
+        (rows, candidates)
+    }
+
+    fn base_eviction_snapshot(&self) -> (Vec<EntryRow>, Vec<Candidate>) {
         let rows = self.video.list_entries().unwrap_or_default();
         let candidates = rows
             .iter()
@@ -735,21 +781,73 @@ impl Core {
     /// Evicts per policy so that `incoming` more bytes fit under the caps.
     /// Returns the bytes still missing afterwards (0 = it fits).
     pub fn enforce_caps(&self, incoming: u64) -> Result<u64> {
+        self.admit_under_caps(incoming).map(|short| short.bytes)
+    }
+
+    pub(crate) fn admit_under_caps(&self, incoming: u64) -> Result<CapShortfall> {
+        self.admit_under_caps_with(incoming, || free_space(&self.paths.data_dir))
+    }
+
+    fn admit_under_caps_with(
+        &self,
+        incoming: u64,
+        free_bytes: impl Fn() -> Option<u64>,
+    ) -> Result<CapShortfall> {
         let settings = self.video.settings();
         let caps = Caps {
             max_disk_bytes: settings.max_disk_bytes,
             min_free_bytes: settings.min_free_bytes,
         };
+        let (rows, plan) = self.cap_plan(incoming, caps, &free_bytes);
+        let bytes = self.apply_cap_evictions(plan, &rows, incoming, caps, &free_bytes);
+        let open_tab_bytes = if bytes > 0 && incoming > 0 {
+            self.open_tab_cache_bytes()
+        } else {
+            0
+        };
+        if open_tab_bytes > 0 {
+            self.log_event(
+                "warn",
+                "cache.short",
+                serde_json::json!({"short_bytes":bytes,"open_tab_bytes":open_tab_bytes,"incoming_bytes":incoming}),
+            );
+        }
+        Ok(CapShortfall {
+            bytes,
+            open_tab_bytes,
+        })
+    }
+
+    /// Bytes in copies that pass policy eligibility except for desktop tab membership.
+    /// This is context, not a claim that closing tabs would satisfy the deficit.
+    fn open_tab_cache_bytes(&self) -> u64 {
+        let (rows, candidates) = self.base_eviction_snapshot();
+        let open = self.open_videos.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now();
+        rows.iter()
+            .zip(candidates.iter())
+            .filter(|(row, candidate)| {
+                open.contains(&row.video_id) && eviction::classify(candidate, now).is_some()
+            })
+            .fold(0u64, |bytes, (row, _)| bytes.saturating_add(row.size_bytes))
+    }
+
+    fn cap_plan(
+        &self,
+        incoming: u64,
+        caps: Caps,
+        free_bytes: &impl Fn() -> Option<u64>,
+    ) -> (Vec<EntryRow>, eviction::Plan) {
         let (rows, candidates) = self.eviction_snapshot();
         let plan = eviction::plan(
             &candidates,
             self.now(),
             self.video.cache_bytes(),
-            free_space(&self.paths.data_dir),
+            free_bytes(),
             incoming,
             caps,
         );
-        Ok(self.apply_cap_evictions(plan, &rows, incoming, caps))
+        (rows, plan)
     }
 
     fn apply_cap_evictions(
@@ -758,24 +856,44 @@ impl Core {
         rows: &[EntryRow],
         incoming: u64,
         caps: Caps,
+        free_bytes: &impl Fn() -> Option<u64>,
     ) -> u64 {
+        let (short, skipped_open) = self.apply_cap_plan(plan, rows, incoming, caps, free_bytes);
+        if skipped_open {
+            // A stale victim might have been replaced by another eligible copy.
+            // Replan once, even at zero shortfall, to handle stale expiry selections.
+            let (rows, plan) = self.cap_plan(incoming, caps, free_bytes);
+            let (remaining, _) = self.apply_cap_plan(plan, &rows, incoming, caps, free_bytes);
+            return remaining;
+        }
+        short
+    }
+
+    fn apply_cap_plan(
+        &self,
+        plan: eviction::Plan,
+        rows: &[EntryRow],
+        incoming: u64,
+        caps: Caps,
+        free_bytes: &impl Fn() -> Option<u64>,
+    ) -> (u64, bool) {
         if plan.evict.is_empty() {
-            return plan.shortfall;
+            return (plan.shortfall, false);
         }
         let selected: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+        let mut skipped_open = false;
         for id in &plan.evict {
-            if let Some(&row) = selected.get(id.as_str()) {
-                let _ = self.evict_entry(id, false, "cap_eviction", Some(row));
-            }
+            let Some(&row) = selected.get(id.as_str()) else {
+                continue;
+            };
+            skipped_open |= matches!(
+                self.evict_entry(id, false, "cap_eviction", Some(row)),
+                Ok(EvictOutcome::SkippedOpen)
+            );
         }
-        // A plan's projected savings include skipped or failed deletions. Use
-        // the actual cache and free space after applying the plan instead.
-        eviction::bytes_needed(
-            self.video.cache_bytes(),
-            free_space(&self.paths.data_dir),
-            incoming,
-            caps,
-        )
+        // Use actual cache usage and free space, not the projected savings.
+        let bytes = eviction::bytes_needed(self.video.cache_bytes(), free_bytes(), incoming, caps);
+        (bytes, skipped_open)
     }
 
     // --- serving -----------------------------------------------------------------------------
@@ -1291,6 +1409,201 @@ mod tests {
         );
     }
 
+    /// A finished, unkept copy on disk, last used at `last_access`, expiring a minute from now.
+    fn finished_copy(core: &Core, video: &str, size: u64, last_access: i64) -> EntryRow {
+        let mut entry = EntryRow::new(video, "360", "360", "manual", core.now());
+        let path = core.paths.video_dir.join(format!("{}.mp4", entry.id));
+        entry.file_path = Some(path.display().to_string());
+        entry.status = STATUS_DOWNLOADING.into();
+        entry.size_bytes = size;
+        entry.expires_at = Some(core.now() + 60_000);
+        core.video.insert_entry(&entry).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        core.video.complete_entry(&entry.id, size, None).unwrap();
+        core.video.touch(&entry.id, last_access).unwrap();
+        core.video.get_entry(&entry.id).unwrap().unwrap()
+    }
+
+    /// Only the cache cap applies. The cap cannot be set below 256 MiB through the settings API, so
+    /// tests create pressure with `incoming` bytes instead: `incoming_leaving(core, room)` is the
+    /// download size that leaves exactly `room` bytes under the cap.
+    fn cap_only(core: &Core) {
+        let mut settings = core.video.settings();
+        settings.min_free_bytes = 0;
+        settings.max_disk_bytes = 256 * 1024 * 1024;
+        core.video.put_settings(&settings).unwrap();
+    }
+
+    fn incoming_leaving(core: &Core, room: u64) -> u64 {
+        core.video.settings().max_disk_bytes - room
+    }
+
+    #[test]
+    fn cap_eviction_frees_other_copies_before_one_open_in_a_tab() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let now = core.now();
+        // The open copy is the least recently used, so it would be the first to go.
+        let open = finished_copy(&core, "aaaaaaaaaaa", 10, now - 3000);
+        let older = finished_copy(&core, "bbbbbbbbbbb", 10, now - 2000);
+        let newer = finished_copy(&core, "ccccccccccc", 10, now - 1000);
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+
+        // The incoming download leaves room for 25 cached bytes; 5 bytes must go.
+        let short = core
+            .admit_under_caps_with(incoming_leaving(&core, 25), || Some(u64::MAX))
+            .unwrap()
+            .bytes;
+
+        assert_eq!(short, 0, "other copies were enough to fit under the cap");
+        assert!(core.video.get_entry(&open.id).unwrap().is_some());
+        assert!(std::path::Path::new(open.file_path.as_deref().unwrap()).exists());
+        assert!(core.video.get_entry(&older.id).unwrap().is_none());
+        assert!(core.video.get_entry(&newer.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn cap_eviction_never_deletes_the_only_copy_open_in_a_tab_and_says_why() {
+        const MIB: u64 = 1024 * 1024;
+        let (_d, core) = test_core(Some(FakeRunner::new(1, 1)), None);
+        let mut settings = core.video.settings();
+        settings.min_free_bytes = 0;
+        settings.max_disk_bytes = 256 * MIB;
+        core.video.put_settings(&settings).unwrap();
+        let cap = core.video.settings().max_disk_bytes;
+        let open = finished_copy(&core, "aaaaaaaaaaa", cap, core.now());
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        queue(&core, "bbbbbbbbbbb", "360");
+        let queued = core.video.entries_with_status(STATUS_QUEUED).unwrap();
+        assert_eq!(queued.len(), 1);
+        let entry = &queued[0];
+        let incoming = estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
+
+        let free_bytes = || Some(u64::MAX);
+        core.start_queued_with(&free_bytes);
+
+        assert!(core.video.get_entry(&open.id).unwrap().is_some());
+        assert!(Path::new(open.file_path.as_deref().unwrap()).exists());
+        let refused = core.video.get_entry(&entry.id).unwrap().unwrap();
+        assert_eq!(refused.status, STATUS_FAILED);
+        let logs = core.logs(1000);
+        let short = logs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["event"] == "cache.short")
+            .expect("admission logged the same shortfall as the refusal");
+        assert_eq!(short["data"]["short_bytes"].as_u64(), Some(incoming));
+        assert_eq!(short["data"]["open_tab_bytes"].as_u64(), Some(cap));
+        let message = CapShortfall {
+            bytes: incoming,
+            open_tab_bytes: cap,
+        }
+        .message();
+        assert!(message.starts_with("not enough disk:"));
+        assert!(message.contains(&format!("{} MiB of otherwise evictable", cap.div_ceil(MIB))));
+        assert_eq!(refused.error.as_deref(), Some(message.as_str()));
+
+        // Closing the tab makes room for the same incoming download.
+        core.set_open_videos(&[]);
+        let short = core.admit_under_caps_with(incoming, &free_bytes).unwrap();
+        assert_eq!(short.bytes, 0);
+        assert!(core.video.get_entry(&open.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_expired_copy_open_in_a_tab_is_kept_until_the_tab_closes() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let open = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
+        let other = finished_copy(&core, "bbbbbbbbbbb", 10, core.now());
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        core.set_now_for_tests(Some(core.now() + 3650 * crate::util::DAY_MS));
+
+        core.enforce_caps(0).unwrap();
+
+        // Past retention, the open copy stays and an unrelated expired copy still goes.
+        assert!(core.video.get_entry(&open.id).unwrap().is_some());
+        assert!(core.video.get_entry(&other.id).unwrap().is_none());
+        core.set_open_videos(&[]);
+        core.enforce_caps(0).unwrap();
+        assert!(core.video.get_entry(&open.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stale_cap_selection_cannot_delete_a_copy_whose_tab_opened_afterwards() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let entry = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
+        let caps = Caps {
+            max_disk_bytes: 5,
+            min_free_bytes: 0,
+        };
+        let (rows, candidates) = core.eviction_snapshot();
+        let plan = eviction::plan(
+            &candidates,
+            core.now(),
+            core.video.cache_bytes(),
+            None,
+            0,
+            caps,
+        );
+        assert_eq!(plan.evict, vec![entry.id.clone()]);
+
+        // The user opens the video between selection and deletion.
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        let short = core.apply_cap_evictions(plan, &rows, 0, caps, &|| Some(u64::MAX));
+
+        assert!(short > 0, "the skipped deletion freed nothing");
+        assert!(core.video.get_entry(&entry.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn cap_eviction_replans_when_a_selected_copy_becomes_open() {
+        let (_d, core) = test_core(None, None);
+        let now = core.now();
+        let victim = finished_copy(&core, "aaaaaaaaaaa", 10, now - 2000);
+        let fallback = finished_copy(&core, "bbbbbbbbbbb", 10, now - 1000);
+        let caps = Caps {
+            max_disk_bytes: 10,
+            min_free_bytes: 0,
+        };
+        let (rows, plan) = core.cap_plan(0, caps, &|| Some(u64::MAX));
+        assert_eq!(plan.evict, vec![victim.id.clone()]);
+        core.set_open_videos(&[victim.video_id]);
+
+        assert_eq!(
+            core.apply_cap_evictions(plan, &rows, 0, caps, &|| Some(u64::MAX)),
+            0
+        );
+        assert!(core.video.get_entry(&victim.id).unwrap().is_some());
+        assert!(core.video.get_entry(&fallback.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn cap_eviction_replans_even_if_a_skipped_tab_closes_before_replanning() {
+        let (_d, core) = test_core(None, None);
+        let victim = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
+        let caps = Caps {
+            max_disk_bytes: 5,
+            min_free_bytes: 0,
+        };
+        let (rows, plan) = core.cap_plan(0, caps, &|| Some(u64::MAX));
+        assert_eq!(plan.evict, vec![victim.id.clone()]);
+        core.set_open_videos(&[victim.video_id]);
+
+        // The first free-space reading happens after the locked deletion check.
+        let free_bytes = || {
+            core.set_open_videos(&[]);
+            Some(u64::MAX)
+        };
+        assert_eq!(
+            core.apply_cap_evictions(plan, &rows, 0, caps, &free_bytes),
+            0
+        );
+        assert!(core.video.get_entry(&victim.id).unwrap().is_none());
+    }
+
     #[test]
     fn cap_eviction_skips_an_entry_claimed_after_selection() {
         struct HeldRunner(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
@@ -1338,7 +1651,7 @@ mod tests {
             .get(&entry.id)
             .cloned()
             .expect("scheduler claimed the retry");
-        let shortfall = core.apply_cap_evictions(plan, &rows, 10, caps);
+        let shortfall = core.apply_cap_evictions(plan, &rows, 10, caps, &|| Some(u64::MAX));
         // A matching row must still be rejected while the scheduler owns it.
         let current = core.video.get_entry(&entry.id).unwrap().unwrap();
         let while_owned = core.evict_entry(&entry.id, false, "cap_eviction", Some(&current));
@@ -1394,7 +1707,7 @@ mod tests {
             .complete_entry(&entry.id, entry.size_bytes, None)
             .unwrap();
         assert!(!core.is_running(&entry.id));
-        let shortfall = core.apply_cap_evictions(plan, &rows, 10, caps);
+        let shortfall = core.apply_cap_evictions(plan, &rows, 10, caps, &|| Some(u64::MAX));
 
         assert_eq!(
             shortfall, 10,

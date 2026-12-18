@@ -1370,8 +1370,13 @@ impl Service {
 
     /// The desktop can opt into maintenance on launch, before Core workers,
     /// the loopback API, the capture proxy, or the bridge have started.
-    pub fn start_desktop(config: CoreConfig, port: u16) -> muninn_core::error::Result<Service> {
+    pub fn start_desktop(
+        config: CoreConfig,
+        port: u16,
+        prepare_tabs: impl FnOnce(&Core),
+    ) -> muninn_core::error::Result<Service> {
         Self::start_before_workers(config, port, |_core| {
+            prepare_tabs(_core);
             #[cfg(target_os = "macos")]
             if std::env::var_os("MUNINN_DESKTOP_REMOTE_INDEX_MAINTENANCE").is_some_and(|v| v == "1")
             {

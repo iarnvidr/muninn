@@ -1173,12 +1173,9 @@ impl Core {
         // entry, or preempt downloads. Native callers retain the legacy job
         // shape and lifecycle, including the registered failed disk job.
         let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
-        if let Ok(short) = self.enforce_caps(estimate) {
-            if short > 0 {
-                let message = format!(
-                    "not enough disk: {} MB short under the cache cap or minimum free space",
-                    short / 1_000_000 + 1
-                );
+        if let Ok(short) = self.admit_under_caps(estimate) {
+            if short.bytes > 0 {
+                let message = short.message();
                 if web {
                     return Err(Error::other(message));
                 }

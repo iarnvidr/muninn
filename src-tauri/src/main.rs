@@ -232,6 +232,7 @@ fn main() {
         .setup(|app| {
             // ~/Library/Application Support/io.github.iarnvidr.muninn (follows the bundle id)
             let data_dir = app.path().app_data_dir()?;
+            let mut restored_tabs = None;
             let service = Arc::new(Service::start_desktop(
                 CoreConfig {
                     data_dir,
@@ -240,6 +241,7 @@ fn main() {
                     ..CoreConfig::default()
                 },
                 0,
+                |core| restored_tabs = Some(shell::seed_open_videos(core)),
             )?);
             let window = tauri::window::WindowBuilder::new(app, shell::MAIN)
                 .title("Muninn")
@@ -261,10 +263,11 @@ fn main() {
                     }
                 }
             });
-            let shell = Shell::new(app.handle().clone(), service);
+            let restored_tabs = restored_tabs.expect("desktop startup prepares tabs");
+            let shell = Shell::new(app.handle().clone(), service, &restored_tabs);
             app.manage(shell.clone());
             shell::build_chrome(&shell)?;
-            shell.restore_tabs();
+            shell.restore_tabs(restored_tabs);
             flush_app_links(app.handle());
             // Direct executable launches (macOS Launch Services uses RunEvent::Opened).
             open_app_links(app.handle(), std::env::args().skip(1));
