@@ -263,10 +263,11 @@ fn main() {
                     }
                 }
             });
-            let shell = Shell::new(app.handle().clone(), service);
+            let restored_tabs = restored_tabs.expect("desktop startup prepares tabs");
+            let shell = Shell::new(app.handle().clone(), service, &restored_tabs);
             app.manage(shell.clone());
             shell::build_chrome(&shell)?;
-            shell.restore_tabs(restored_tabs.expect("desktop startup prepares tabs"));
+            shell.restore_tabs(restored_tabs);
             flush_app_links(app.handle());
             // Direct executable launches (macOS Launch Services uses RunEvent::Opened).
             open_app_links(app.handle(), std::env::args().skip(1));

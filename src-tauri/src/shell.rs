@@ -10,6 +10,7 @@ use muninn_client::{
     tabs::{self, classify_input, Face, Input, Loc, Move, Tab, HOME_URL},
     Client,
 };
+use muninn_core::browsing::TabRow;
 use muninn_core::model::TabIngest;
 use muninn_core::Core;
 use muninn_server::{EmbeddedBackend, Service};
@@ -37,8 +38,46 @@ fn watch_video_ids(tabs: &[Tab]) -> Vec<String> {
         .collect()
 }
 
-/// Protect the same restored Watch tabs that the shell will install, before workers or HTTP start.
-pub fn seed_open_videos(core: &Core) -> (tabs::Reconciled, u64) {
+fn pending_imports(rows: impl IntoIterator<Item = TabRow>) -> impl Iterator<Item = TabRow> {
+    rows.into_iter()
+        .filter(|row| row.tab_id.starts_with("import-") && row.state != "closed")
+}
+
+fn import_destination(url: &str) -> Loc {
+    match tabs::video_id_of_url(url) {
+        Some(video_id) => match tabs::playlist_context_of_url(url) {
+            Some(playlist) => Loc::WatchInPlaylist { video_id, playlist },
+            None => Loc::Watch(video_id),
+        },
+        None => Loc::Yt(url.into()),
+    }
+}
+
+fn import_watch_ids(rows: &[TabRow]) -> HashSet<String> {
+    rows.iter()
+        .filter_map(|row| match import_destination(&row.url) {
+            Loc::Watch(id) | Loc::WatchInPlaylist { video_id: id, .. } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+pub struct StartupTabs {
+    restored: tabs::Reconciled,
+    next_id: u64,
+    imports: Vec<TabRow>,
+}
+
+impl StartupTabs {
+    fn watch_ids(&self) -> Vec<String> {
+        let mut ids = watch_video_ids(&self.restored.tabs);
+        ids.extend(import_watch_ids(&self.imports));
+        ids
+    }
+}
+
+/// Protect the restored Watch tabs and pending Watch imports before workers or HTTP start.
+pub fn seed_open_videos(core: &Core) -> StartupTabs {
     let rows = core.browsing.tabs().unwrap_or_default();
     let active = core
         .video
@@ -46,9 +85,15 @@ pub fn seed_open_videos(core: &Core) -> (tabs::Reconciled, u64) {
         .ok()
         .flatten()
         .and_then(|v| v.parse::<u64>().ok());
-    let restored = tabs::restore_from_rows(&rows, active);
-    core.set_open_videos(&watch_video_ids(&restored.0.tabs));
-    restored
+    let (restored, next_id) = tabs::restore_from_rows(&rows, active);
+    let imports: Vec<_> = pending_imports(rows).collect();
+    let startup = StartupTabs {
+        restored,
+        next_id,
+        imports,
+    };
+    core.set_open_videos(&startup.watch_ids());
+    startup
 }
 
 /// Called by helper workers before each request. The blank view has the same
@@ -118,6 +163,7 @@ enum LoadEffect {
 #[derive(Default)]
 pub struct Inner {
     pub tabs: Vec<Tab>,
+    startup_watch_ids: HashSet<String>,
     pub active: Option<u64>,
     pub next_id: u64,
     pub rev: u64,
@@ -172,7 +218,7 @@ fn now_ms() -> i64 {
 }
 
 impl Shell {
-    pub fn new(app: AppHandle, service: Arc<Service>) -> Arc<Shell> {
+    pub fn new(app: AppHandle, service: Arc<Service>, startup: &StartupTabs) -> Arc<Shell> {
         let core = service.core.clone();
         let client = Client::new(Arc::new(EmbeddedBackend::new(core.clone())));
         let shell = Arc::new(Shell {
@@ -182,6 +228,8 @@ impl Shell {
             service,
             inner: Mutex::new(Inner {
                 next_id: 1,
+                // Until the snapshot is installed, any early publication must retain all seeds.
+                startup_watch_ids: startup.watch_ids().into_iter().collect(),
                 native_visible: true,
                 ..Inner::default()
             }),
@@ -370,7 +418,9 @@ impl Shell {
 
     // Call while holding the shell lock so concurrent tab mutations cannot publish out of order.
     fn publish_open_videos(&self, inner: &Inner) {
-        self.core.set_open_videos(&watch_video_ids(&inner.tabs));
+        let mut ids = watch_video_ids(&inner.tabs);
+        ids.extend(inner.startup_watch_ids.iter().cloned());
+        self.core.set_open_videos(&ids);
     }
 
     // --- persistence ---------------------------------------------------------------------------
@@ -401,12 +451,18 @@ impl Shell {
 
     /// Restores the tab list from the browsing DB (all tabs start asleep). Tabs that show
     /// the same destination are collapsed to one and the duplicates leave the DB.
-    pub fn restore_tabs(self: &Arc<Self>, (restored, next_id): (tabs::Reconciled, u64)) {
+    pub fn restore_tabs(self: &Arc<Self>, startup: StartupTabs) {
+        let StartupTabs {
+            restored,
+            next_id,
+            imports,
+        } = startup;
         let active_id = restored.active;
         let kept: Vec<Tab> = {
             let mut inner = self.lock();
             inner.next_id = inner.next_id.max(next_id);
             inner.tabs = restored.tabs;
+            inner.startup_watch_ids = import_watch_ids(&imports);
             self.publish_open_videos(&inner);
             Self::bump(&mut inner);
             inner.tabs.clone()
@@ -431,9 +487,11 @@ impl Shell {
                 json!({"removed": restored.removed.len()}),
             );
         }
-        self.adopt_imported_tabs();
+        self.adopt_import_rows(imports);
         let first = {
-            let inner = self.lock();
+            let mut inner = self.lock();
+            inner.startup_watch_ids.clear();
+            self.publish_open_videos(&inner);
             active_id
                 .filter(|a| inner.tabs.iter().any(|t| t.id == *a))
                 .or_else(|| inner.tabs.first().map(|t| t.id))
@@ -1813,24 +1871,13 @@ impl Shell {
     /// CLI imports arrive as `import-*` rows: each becomes a sleeping tab unless its
     /// destination is already open, in which case the existing tab is kept untouched.
     fn adopt_imported_tabs(&self) {
-        for row in self
-            .core
-            .browsing
-            .tabs()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.tab_id.starts_with("import-") && r.state != "closed")
-        {
-            let loc = match tabs::video_id_of_url(&row.url) {
-                Some(v) => match tabs::playlist_context_of_url(&row.url) {
-                    Some(playlist) => Loc::WatchInPlaylist {
-                        video_id: v,
-                        playlist,
-                    },
-                    None => Loc::Watch(v),
-                },
-                None => Loc::Yt(row.url.clone()),
-            };
+        let rows = self.core.browsing.tabs().unwrap_or_default();
+        self.adopt_import_rows(pending_imports(rows));
+    }
+
+    fn adopt_import_rows(&self, rows: impl IntoIterator<Item = TabRow>) {
+        for row in rows {
+            let loc = import_destination(&row.url);
             let (id, created) = self.find_or_open(loc);
             if created {
                 let tab = {
@@ -1932,6 +1979,35 @@ mod navigation_tests {
         assert!(!inner.confirmed_urls.contains_key(&7));
         assert_ne!(label(7, 1), label(7, 4));
         assert_eq!(tab_owner_of(&label(7, 4)), Some((7, 4)));
+    }
+
+    #[test]
+    fn startup_protects_pending_watch_imports_but_not_closed_or_browse_imports() {
+        let row = |id: &str, url: &str, state: &str| TabRow {
+            tab_id: id.into(),
+            url: url.into(),
+            title: None,
+            video_id: None,
+            scroll_y: None,
+            position_seconds: None,
+            duration_seconds: None,
+            watch_height: None,
+            state: state.into(),
+            updated_at: 0,
+        };
+        let rows = vec![
+            row("import-1", "https://youtu.be/abcdefghijk", "hidden"),
+            row("import-2", "https://youtu.be/lmnopqrstuv", "closed"),
+            row("import-3", HOME_URL, "hidden"),
+        ];
+        let (restored, next_id) = tabs::restore_from_rows(&rows, None);
+        assert!(restored.tabs.is_empty());
+        let startup = StartupTabs {
+            restored,
+            next_id,
+            imports: pending_imports(rows).collect(),
+        };
+        assert_eq!(startup.watch_ids(), vec!["abcdefghijk".to_string()]);
     }
 
     #[test]
