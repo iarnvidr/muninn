@@ -1343,17 +1343,23 @@ mod tests {
         core.video.get_entry(&entry.id).unwrap().unwrap()
     }
 
-    fn cap_settings(core: &Core, max_disk_bytes: u64) {
+    /// Only the cache cap applies. The cap cannot be set below 256 MiB through the settings API, so
+    /// tests create pressure with `incoming` bytes instead: `incoming_leaving(core, room)` is the
+    /// download size that leaves exactly `room` bytes under the cap.
+    fn cap_only(core: &Core) {
         let mut settings = core.video.settings();
         settings.min_free_bytes = 0;
-        settings.max_disk_bytes = max_disk_bytes;
         core.video.put_settings(&settings).unwrap();
+    }
+
+    fn incoming_leaving(core: &Core, room: u64) -> u64 {
+        core.video.settings().max_disk_bytes - room
     }
 
     #[test]
     fn cap_eviction_frees_other_copies_before_one_open_in_a_tab() {
         let (_d, core) = test_core(None, None);
-        cap_settings(&core, 25);
+        cap_only(&core);
         let now = core.now();
         // The open copy is the least recently used, so it would be the first to go.
         let open = finished_copy(&core, "aaaaaaaaaaa", 10, now - 3000);
@@ -1361,7 +1367,8 @@ mod tests {
         let newer = finished_copy(&core, "ccccccccccc", 10, now - 1000);
         core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
 
-        let short = core.enforce_caps(0).unwrap();
+        // 30 bytes cached, room for 25 more downloads' worth: 5 bytes must go.
+        let short = core.enforce_caps(incoming_leaving(&core, 25)).unwrap();
 
         assert_eq!(short, 0, "other copies were enough to fit under the cap");
         assert!(core.video.get_entry(&open.id).unwrap().is_some());
@@ -1373,11 +1380,12 @@ mod tests {
     #[test]
     fn cap_eviction_never_deletes_the_only_copy_open_in_a_tab_and_says_why() {
         let (_d, core) = test_core(None, None);
-        cap_settings(&core, 5);
+        cap_only(&core);
         let open = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
         core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        let incoming = incoming_leaving(&core, 5);
 
-        let short = core.enforce_caps(0).unwrap();
+        let short = core.enforce_caps(incoming).unwrap();
 
         assert!(short > 0, "the cap cannot be met without the open copy");
         assert!(core.video.get_entry(&open.id).unwrap().is_some());
@@ -1387,7 +1395,7 @@ mod tests {
         assert!(message.contains("open in tabs were kept"), "{message}");
         // With no open tab the same pass does free it: the tab was the only reason it stayed.
         core.set_open_videos(&[]);
-        assert_eq!(core.enforce_caps(0).unwrap(), 0);
+        assert_eq!(core.enforce_caps(incoming).unwrap(), 0);
         assert!(core.video.get_entry(&open.id).unwrap().is_none());
         assert!(!core.disk_short_message(1).contains("open in tabs"));
     }
@@ -1395,7 +1403,7 @@ mod tests {
     #[test]
     fn an_expired_copy_open_in_a_tab_is_kept_until_the_tab_closes() {
         let (_d, core) = test_core(None, None);
-        cap_settings(&core, 1 << 40);
+        cap_only(&core);
         let open = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
         let other = finished_copy(&core, "bbbbbbbbbbb", 10, core.now());
         core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
@@ -1414,7 +1422,7 @@ mod tests {
     #[test]
     fn a_stale_cap_selection_cannot_delete_a_copy_whose_tab_opened_afterwards() {
         let (_d, core) = test_core(None, None);
-        cap_settings(&core, 5);
+        cap_only(&core);
         let entry = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
         let caps = Caps {
             max_disk_bytes: 5,
