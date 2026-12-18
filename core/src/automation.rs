@@ -101,6 +101,19 @@ impl Core {
             .get(video_id)
             .is_some_and(|until| *until > self.now())
     }
+    /// Replaces the set of videos that are open in a tab. Cap and expiry eviction
+    /// treat their copies like a download in progress: never chosen.
+    pub fn set_open_videos(&self, video_ids: &[String]) {
+        let mut open = self.open_videos.lock().unwrap_or_else(|e| e.into_inner());
+        open.clear();
+        open.extend(video_ids.iter().cloned());
+    }
+    pub fn video_open(&self, video_id: &str) -> bool {
+        self.open_videos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(video_id)
+    }
     pub fn automation(&self) -> Automation {
         Self::automation_in(&self.video, false).unwrap_or_default()
     }

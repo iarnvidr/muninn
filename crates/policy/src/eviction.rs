@@ -14,7 +14,7 @@
 pub struct Candidate {
     pub id: String,
     pub protected: bool,
-    /// A download is running right now.
+    /// In use right now: a download is running, the video is playing, or it is open in a tab.
     pub active: bool,
     /// Waiting in the durable download queue.
     pub queued: bool,

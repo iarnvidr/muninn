@@ -1175,10 +1175,7 @@ impl Core {
         let estimate = crate::jobs::estimate_bytes(&variant, facts.duration_seconds, None);
         if let Ok(short) = self.enforce_caps(estimate) {
             if short > 0 {
-                let message = format!(
-                    "not enough disk: {} MB short under the cache cap or minimum free space",
-                    short / 1_000_000 + 1
-                );
+                let message = self.disk_short_message(short);
                 if web {
                     return Err(Error::other(message));
                 }
