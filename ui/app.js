@@ -296,6 +296,7 @@
         lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
         render();
+        M.watch?.mediaStateChanged?.(M.tabs.list);
       } else if (s && (mediaFingerprint !== lastMediaFingerprint || titleFingerprint !== lastTitleFingerprint)) {
         // Download progress and eviction do NOT change the browser-tab revision.
         // Refresh just the tab badges, without resetting the active player.
@@ -303,6 +304,7 @@
         lastMediaFingerprint = mediaFingerprint;
         M.tabs.list = s.tabs || [];
         renderTabs();
+        M.watch?.mediaStateChanged?.(M.tabs.list);
       } else if (s) {
         tabTitles.hydrate(M.tabs.list);
       }
