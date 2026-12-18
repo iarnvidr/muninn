@@ -656,7 +656,8 @@ impl Core {
         });
         let claim = selected.map(|_| self.running.lock().unwrap_or_else(|e| e.into_inner()));
         // The final membership check and deletion must serialize with publication.
-        let open_videos = selected.map(|_| self.open_videos.lock().unwrap_or_else(|e| e.into_inner()));
+        let open_videos =
+            selected.map(|_| self.open_videos.lock().unwrap_or_else(|e| e.into_inner()));
         let entry = if let (Some(running), Some(selected), Some(open_videos)) =
             (&claim, selected, &open_videos)
         {
@@ -792,7 +793,10 @@ impl Core {
                 serde_json::json!({"short_bytes":bytes,"open_tab_bytes":open_tab_bytes,"incoming_bytes":incoming}),
             );
         }
-        Ok(CapShortfall { bytes, open_tab_bytes })
+        Ok(CapShortfall {
+            bytes,
+            open_tab_bytes,
+        })
     }
 
     /// Bytes in copies that pass policy eligibility except for desktop tab membership.
@@ -852,13 +856,11 @@ impl Core {
         let selected: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
         let mut skipped_open = false;
         for id in &plan.evict {
-            if let Some(&row) = selected.get(id.as_str()) {
-                if self.evict_entry(id, false, "cap_eviction", Some(row)).is_err()
-                    && self.video_open(&row.video_id)
-                {
-                    skipped_open = true;
-                }
-            }
+            let Some(&row) = selected.get(id.as_str()) else {
+                continue;
+            };
+            let result = self.evict_entry(id, false, "cap_eviction", Some(row));
+            skipped_open |= result.is_err() && self.video_open(&row.video_id);
         }
         // Use actual cache usage and free space, not the projected savings.
         let bytes = eviction::bytes_needed(
