@@ -351,14 +351,14 @@
       setAttr(ctl.mute, 'aria-label', muted ? 'Unmute' : 'Mute');
     }
     ctl.play.disabled = !has;
-    setText(notes.stream, c ? L.streamLabel(c.status && c.status.playback) : '');
+    updateControlsNote(c);
     updateKeepPoint();
   }
 
   function updateKeepPoint() {
     const c = cur;
     const entry = c?.detail?.entries?.find(e => e.id === c.playbackEntry);
-    const point = c?.sourceSet && c.resumeDone && entry && !entry.protected && !c.keptEntries?.has(entry.id)
+    const point = c?.sourceSet && c.resumeDone && entry && !entry.protected && !c.keptEntries?.has(entry.id) && !c.goneEntries?.has(entry.id)
       ? L.cleanupPoint(c.completionPolicy, originalDuration(c), confirmedPosition(c) ?? 0) : null;
     setHidden(ctl.cleanupPoint, !point);
     setAttr(ctl.seek, 'aria-describedby', point ? 'player-cleanup-point' : null);
@@ -379,6 +379,49 @@
     setText(keepPrompt.keep, c?.keepPointBusy ? 'Keeping…' : 'Keep');
   }
 
+  function keepDiagnostic(c, id, error) {
+    const detail = L.redactDetail(error && error.message, 200);
+    M.api('POST', '/api/logs', { event: 'ui.keep.failed', message: JSON.stringify({ video_id: c.videoId, entry_id: id, status: error && error.status, detail, tab_media: c.tabMediaState || null, version: M.boot?.version }) }).catch(() => {});
+  }
+
+  /** The row was deleted from the library DB: it is no longer a copy on disk. */
+  function markCopyGone(c, id) {
+    if (!c.goneEntries) c.goneEntries = new Set();
+    c.goneEntries.add(id);
+    fetchDetail(c);
+    if (c === cur) { updateKeepPoint(); updateControlsNote(c); }
+  }
+
+  /** Playback of a copy that no longer exists on disk can only come from what is already buffered. */
+  function copyGone(c) { return !!(c && c.playbackEntry && c.goneEntries?.has(c.playbackEntry)); }
+
+  function updateControlsNote(c) {
+    setText(notes.stream, c ? (copyGone(c) ? 'Playing from memory' : L.streamLabel(c.status && c.status.playback)) : '');
+  }
+
+  /**
+   * The tab list (native, polled twice a second) is the source of truth for what is on disk.
+   * When it changes, re-read the player's own entry list so "on disk" labels, the Keep
+   * prompt and the sidebar icon cannot disagree for long.
+   */
+  function mediaStateChanged(tabs) {
+    const c = cur;
+    if (!c || !c.videoId) return;
+    const tab = (tabs || []).find((t) => t.face === 'watch' && t.video_id === c.videoId);
+    const state = tab && tab.media_cache && tab.media_cache.state;
+    if (!state || state === c.tabMediaState) return;
+    c.tabMediaState = state;
+    if (!c.detail || !c.playbackEntry) return;
+    // Never cancel an in-flight read (an explicit comments Retry may own it); re-read once it lands.
+    if (c.detailRequest) { c.detailRecheck = true; return; }
+    if (state === 'missing' || state === 'failed') {
+      if (c.detail.entries?.some((e) => e.id === c.playbackEntry && e.status === 'complete')) fetchDetail(c);
+    } else if (state === 'cached') {
+      c.goneEntries?.delete(c.playbackEntry);
+      if (!c.detail.entries?.some((e) => e.status === 'complete')) fetchDetail(c);
+    }
+  }
+
   async function keepCurrentCopy() {
     const c = cur, id = c?.playbackEntry;
     if (!c || !id || c.keepPointBusy) return;
@@ -389,7 +432,13 @@
       c.keptEntries.add(id);
       if (c === cur) { notice('Copy kept in your library'); fetchDetail(c); }
     } catch (e) {
-      c.keepPointError = 'Could not keep this copy. Try again.';
+      keepDiagnostic(c, id, e);
+      if (e && e.status === 404) {
+        // The cache cap (or another cleanup) already deleted this copy. Playback can
+        // continue from the webview's buffer, but there is nothing left to protect.
+        markCopyGone(c, id);
+        if (c === cur) notice('This copy was already removed from disk to free space, so it cannot be kept.', 9000);
+      } else c.keepPointError = 'Could not keep this copy. Try again.';
     } finally {
       c.keepPointBusy = false;
       if (c === cur) updateKeepPoint();
@@ -1964,6 +2013,19 @@
         if (!current()) return false;
         if (c.detail?.comments && d.comments == null) d.comments = c.detail.comments;
         c.detail = d;
+        if (c.playbackEntry) {
+          const native = c.tabMediaState;
+          const complete = d.entries?.some((e) => e.id === c.playbackEntry && e.status === 'complete');
+          if (complete) {
+            (c.seenComplete || (c.seenComplete = new Set())).add(c.playbackEntry);
+            c.goneEntries?.delete(c.playbackEntry);
+          } else if ((native === 'missing' || native === 'failed') && Array.isArray(d.entries)
+              && !d.entries.some((e) => e.id === c.playbackEntry) && c.seenComplete?.has(c.playbackEntry)) {
+            // Only a copy this player saw finished can have been removed; one that never completed was never "gone".
+            (c.goneEntries || (c.goneEntries = new Set())).add(c.playbackEntry);
+          }
+          if (c === cur) { updateKeepPoint(); updateControlsNote(c); }
+        }
         const reconciled = reconcileCursor && typeof d.has_more_comments === 'boolean';
         if (reconciled) {
           unconfirmedPagination.delete(c.videoId);
@@ -2001,6 +2063,7 @@
       if (c.detailRequest === request) {
         c.detailRequest = null;
         if (c === cur) pollKick(c);
+        if (c.detailRecheck) { c.detailRecheck = false; if (c === cur) fetchDetail(c); }
       }
     }
     return false;
@@ -2558,7 +2621,7 @@
 
   let appliedPipMode=null;
   M.watch = {
-    playingTab, errorTab,
+    playingTab, errorTab, mediaStateChanged,
     sync(tab) {
       if (cur && !M.tabs.list.some((t) => t.id === cur.tabId)) leave();
       if (!tab) {
