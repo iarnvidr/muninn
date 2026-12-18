@@ -432,7 +432,11 @@ async fn client_log(State(core): S, body: Bytes) -> ApiResult {
     core.log_event(
         if matches!(
             event,
-            "ui.error" | "ui.unhandled" | "ui.playback.error" | "ui.playback.stall" | "ui.keep.failed"
+            "ui.error"
+                | "ui.unhandled"
+                | "ui.playback.error"
+                | "ui.playback.stall"
+                | "ui.keep.failed"
         ) {
             "warn"
         } else {
