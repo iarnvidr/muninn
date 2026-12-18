@@ -114,6 +114,10 @@ impl Core {
 
     /// Starts as many queued jobs as the concurrency limit and disk caps allow.
     pub fn start_queued(self: &Arc<Self>) {
+        self.start_queued_with(|| free_space(&self.paths.data_dir));
+    }
+
+    fn start_queued_with(self: &Arc<Self>, free_bytes: impl Fn() -> Option<u64>) {
         let Some(runner) = self.runner() else { return };
         let settings = self.video.settings();
         let queued = match self.video.entries_with_status(STATUS_QUEUED) {
@@ -164,7 +168,7 @@ impl Core {
             // Admission: make room under both disk caps or fail the job with a clear reason.
             let estimate =
                 estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
-            let Ok(short) = self.admit_under_caps(estimate) else {
+            let Ok(short) = self.admit_under_caps_with(estimate, &free_bytes) else {
                 continue;
             };
             // Watch commits its replacement and registers under the same lock.
@@ -859,7 +863,8 @@ impl Core {
             // A stale victim might have been replaced by another eligible copy.
             // Replan once, even at zero shortfall, to handle stale expiry selections.
             let (rows, plan) = self.cap_plan(incoming, caps, free_bytes);
-            return self.apply_cap_plan(plan, &rows, incoming, caps, free_bytes).0;
+            let (remaining, _) = self.apply_cap_plan(plan, &rows, incoming, caps, free_bytes);
+            return remaining;
         }
         short
     }
@@ -1474,7 +1479,8 @@ mod tests {
         let entry = &queued[0];
         let incoming = estimate_bytes(&entry.variant, entry.duration_seconds, entry.expected_bytes);
 
-        core.start_queued();
+        let free_bytes = || Some(u64::MAX);
+        core.start_queued_with(&free_bytes);
 
         assert!(core.video.get_entry(&open.id).unwrap().is_some());
         assert!(Path::new(open.file_path.as_deref().unwrap()).exists());
@@ -1500,7 +1506,8 @@ mod tests {
 
         // Closing the tab makes room for the same incoming download.
         core.set_open_videos(&[]);
-        assert_eq!(core.enforce_caps(incoming).unwrap(), 0);
+        let short = core.admit_under_caps_with(incoming, &free_bytes).unwrap();
+        assert_eq!(short.bytes, 0);
         assert!(core.video.get_entry(&open.id).unwrap().is_none());
     }
 
