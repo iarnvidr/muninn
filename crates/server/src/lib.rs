@@ -418,6 +418,7 @@ async fn client_log(State(core): S, body: Bytes) -> ApiResult {
             | "ui.comments.requested"
             | "ui.comments.loaded"
             | "ui.comments.failed"
+            | "ui.keep.failed"
             | "player.pip"
     ) {
         return Err(Error::bad("Unsupported client log event").into());
@@ -431,7 +432,7 @@ async fn client_log(State(core): S, body: Bytes) -> ApiResult {
     core.log_event(
         if matches!(
             event,
-            "ui.error" | "ui.unhandled" | "ui.playback.error" | "ui.playback.stall"
+            "ui.error" | "ui.unhandled" | "ui.playback.error" | "ui.playback.stall" | "ui.keep.failed"
         ) {
             "warn"
         } else {
@@ -1694,6 +1695,17 @@ mod tests {
             );
             assert!(h.core.logs(1).to_string().contains(event));
         }
+    }
+
+    #[tokio::test]
+    async fn keep_failure_diagnostics_are_accepted_and_recorded() {
+        let h = harness();
+        let message = json!({"event": "ui.keep.failed", "message": "{\"status\":404}"});
+        assert_eq!(
+            h.json("POST", "/api/logs", &message.to_string()).await.0,
+            StatusCode::OK
+        );
+        assert!(h.core.logs(1).to_string().contains("ui.keep.failed"));
     }
 
     #[tokio::test]

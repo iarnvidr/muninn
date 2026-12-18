@@ -396,7 +396,7 @@
   function copyGone(c) { return !!(c && c.playbackEntry && c.goneEntries?.has(c.playbackEntry)); }
 
   function updateControlsNote(c) {
-    setText(notes.stream, c ? (copyGone(c) ? 'Playing from memory; the copy was removed from disk' : L.streamLabel(c.status && c.status.playback)) : '');
+    setText(notes.stream, c ? (copyGone(c) ? 'Playing from memory' : L.streamLabel(c.status && c.status.playback)) : '');
   }
 
   /**
@@ -411,8 +411,9 @@
     const state = tab && tab.media_cache && tab.media_cache.state;
     if (!state || state === c.tabMediaState) return;
     c.tabMediaState = state;
-    // A newer request supersedes any older in-flight one, so a stale answer cannot land.
     if (!c.detail || !c.playbackEntry) return;
+    // Never cancel an in-flight read (an explicit comments Retry may own it); re-read once it lands.
+    if (c.detailRequest) { c.detailRecheck = true; return; }
     if (state === 'missing' || state === 'failed') {
       if (c.detail.entries?.some((e) => e.id === c.playbackEntry && e.status === 'complete')) fetchDetail(c);
     } else if (state === 'cached') {
@@ -2014,9 +2015,15 @@
         c.detail = d;
         if (c.playbackEntry) {
           const native = c.tabMediaState;
-          if ((native === 'missing' || native === 'failed') && Array.isArray(d.entries) && !d.entries.some((e) => e.id === c.playbackEntry)) {
+          const complete = d.entries?.some((e) => e.id === c.playbackEntry && e.status === 'complete');
+          if (complete) {
+            (c.seenComplete || (c.seenComplete = new Set())).add(c.playbackEntry);
+            c.goneEntries?.delete(c.playbackEntry);
+          } else if ((native === 'missing' || native === 'failed') && Array.isArray(d.entries)
+              && !d.entries.some((e) => e.id === c.playbackEntry) && c.seenComplete?.has(c.playbackEntry)) {
+            // Only a copy this player saw finished can have been removed; one that never completed was never "gone".
             (c.goneEntries || (c.goneEntries = new Set())).add(c.playbackEntry);
-          } else if (d.entries?.some((e) => e.id === c.playbackEntry && e.status === 'complete')) c.goneEntries?.delete(c.playbackEntry);
+          }
           if (c === cur) { updateKeepPoint(); updateControlsNote(c); }
         }
         const reconciled = reconcileCursor && typeof d.has_more_comments === 'boolean';
@@ -2056,6 +2063,7 @@
       if (c.detailRequest === request) {
         c.detailRequest = null;
         if (c === cur) pollKick(c);
+        if (c.detailRecheck) { c.detailRecheck = false; if (c === cur) fetchDetail(c); }
       }
     }
     return false;

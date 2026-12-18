@@ -329,7 +329,7 @@ test('Keep on a copy the cache cap already deleted says so, hides the prompt and
   assert.equal(h.prompt.hidden, true, 'a copy that no longer exists cannot be offered for Keep');
   assert.doesNotMatch(String(h.state.keepPointError || ''), /Try again/);
   assert.match(textOf(h, 'pn-notice'), /already removed from disk to free space/);
-  assert.match(textOf(h, 'pn-stream'), /from memory.*removed from disk/);
+  assert.equal(textOf(h, 'pn-stream'), 'Playing from memory');
   const log = h.calls.find(call => call.url === '/api/logs' && /ui\.keep\.failed/.test(call.body.event));
   assert.ok(log, 'the failure reason must reach the diagnostics log');
   assert.equal(JSON.parse(log.body.message).status, 404);
@@ -374,6 +374,41 @@ test('when the native tab list says the playing copy left the disk, the player s
   h.M.watch.mediaStateChanged(h.M.tabs.list);
   await flush(); await flush();
   assert.equal(h.state.goneEntries.has('abcdefghijk.720'), false);
+});
+
+test('a copy that never finished is not reported as removed from disk (missing native state, empty entry list)', async () => {
+  // Fixtures and failed downloads play or fail with no complete row; the native state is "missing" from the start.
+  const h = watchHarness(undefined, { detail: () => ({ entries: [] }) });
+  h.state.detail = { entries: [] };
+  const tab = h.M.tabs.list[0];
+  tab.media_cache = { state: 'missing' };
+  h.M.watch.mediaStateChanged(h.M.tabs.list);
+  await flush(); await flush();
+  assert.equal(h.state.goneEntries?.size || 0, 0);
+  assert.notEqual(textOf(h, 'pn-stream'), 'Playing from memory');
+  tab.media_cache = { state: 'failed' };
+  h.M.watch.mediaStateChanged(h.M.tabs.list);
+  await flush(); await flush();
+  assert.equal(h.state.goneEntries?.size || 0, 0);
+});
+
+test('a media-state change during an in-flight detail read waits for it instead of cancelling it', async () => {
+  const complete = { id: 'abcdefghijk.720', status: 'complete', protected: false, actual_height: 720, variant: '720' };
+  let release;
+  let listed = [complete];
+  const h = watchHarness(undefined, { detail: () => new Promise(resolve => { const snapshot = listed; release = () => resolve({ entries: snapshot }); }) });
+  await flush();
+  const first = h.state.detailRequest;
+  assert.ok(first, 'a detail read is in flight');
+  h.state.detail = { entries: [complete] };
+  h.state.seenComplete = new Set(['abcdefghijk.720']);
+  h.M.tabs.list[0].media_cache = { state: 'missing' };
+  listed = [];
+  h.M.watch.mediaStateChanged(h.M.tabs.list);
+  assert.equal(h.state.detailRequest, first, 'the in-flight request is not replaced');
+  release(); await flush(); await flush();
+  release(); await flush(); await flush();
+  assert.equal(h.state.goneEntries.has('abcdefghijk.720'), true, 're-read after the landed request sees the deleted copy');
 });
 
 const entryId = 'abcdefghijk.720';
