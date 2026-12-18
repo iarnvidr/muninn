@@ -156,10 +156,7 @@ impl Core {
                 continue;
             }
             if short > 0 {
-                let msg = format!(
-                    "not enough disk: {} MB short under the cache cap or minimum free space",
-                    short / 1_000_000 + 1
-                );
+                let msg = self.disk_short_message(short);
                 let _ = self
                     .video
                     .set_status(&entry.id, STATUS_FAILED, Some(&msg), self.now());
@@ -649,6 +646,7 @@ impl Core {
                 || row.protected
                 || row.status == STATUS_QUEUED
                 || self.playback_active(&row.video_id)
+                || self.video_open(&row.video_id)
             {
                 return Err(Error::Conflict(
                     "entry is no longer eligible for cap eviction".into(),
@@ -716,7 +714,9 @@ impl Core {
                     .ok()
                     .flatten();
                 Candidate {
-                    active: self.is_running(&e.id) || self.playback_active(&e.video_id),
+                    active: self.is_running(&e.id)
+                        || self.playback_active(&e.video_id)
+                        || self.video_open(&e.video_id),
                     queued: e.status == STATUS_QUEUED,
                     complete: e.is_complete(),
                     id: e.id.clone(),
@@ -749,7 +749,44 @@ impl Core {
             incoming,
             caps,
         );
-        Ok(self.apply_cap_evictions(plan, &rows, incoming, caps))
+        let short = self.apply_cap_evictions(plan, &rows, incoming, caps);
+        let held = self.open_tab_cache_bytes();
+        if short > 0 && incoming > 0 && held > 0 {
+            // Nothing else could be freed: say why, so a "not enough disk" report is decidable.
+            self.log_event(
+                "warn",
+                "cache.short",
+                serde_json::json!({"short_bytes":short,"open_tab_bytes":held,"incoming_bytes":incoming}),
+            );
+        }
+        Ok(short)
+    }
+
+    /// Cached bytes of finished, unkept copies that are open in a tab and therefore kept out of eviction.
+    fn open_tab_cache_bytes(&self) -> u64 {
+        self.video
+            .list_entries()
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| !e.protected && e.is_complete() && self.video_open(&e.video_id))
+            .map(|e| e.size_bytes)
+            .sum::<u64>()
+    }
+
+    /// Why a download could not be admitted for lack of space (the prefix is relied on by callers).
+    pub(crate) fn disk_short_message(&self, short: u64) -> String {
+        let mut message = format!(
+            "not enough disk: {} MB short under the cache cap or minimum free space",
+            short / 1_000_000 + 1
+        );
+        let held = self.open_tab_cache_bytes();
+        if held > 0 {
+            message.push_str(&format!(
+                "; {} MB of cached copies open in tabs were kept",
+                held / 1_000_000 + 1
+            ));
+        }
+        message
     }
 
     fn apply_cap_evictions(
@@ -1289,6 +1326,125 @@ mod tests {
             vec!["bbbbbbbbbbb.audio"],
             "speculative unplayed goes first, though the partially watched one is older"
         );
+    }
+
+    /// A finished, unkept copy on disk, last used at `last_access`, expiring a minute from now.
+    fn finished_copy(core: &Core, video: &str, size: u64, last_access: i64) -> EntryRow {
+        let mut entry = EntryRow::new(video, "360", "360", "manual", core.now());
+        let path = core.paths.video_dir.join(format!("{}.mp4", entry.id));
+        entry.file_path = Some(path.display().to_string());
+        entry.status = STATUS_DOWNLOADING.into();
+        entry.size_bytes = size;
+        entry.expires_at = Some(core.now() + 60_000);
+        core.video.insert_entry(&entry).unwrap();
+        std::fs::write(&path, vec![0u8; size as usize]).unwrap();
+        core.video.complete_entry(&entry.id, size, None).unwrap();
+        core.video.touch(&entry.id, last_access).unwrap();
+        core.video.get_entry(&entry.id).unwrap().unwrap()
+    }
+
+    /// Only the cache cap applies. The cap cannot be set below 256 MiB through the settings API, so
+    /// tests create pressure with `incoming` bytes instead: `incoming_leaving(core, room)` is the
+    /// download size that leaves exactly `room` bytes under the cap.
+    fn cap_only(core: &Core) {
+        let mut settings = core.video.settings();
+        settings.min_free_bytes = 0;
+        core.video.put_settings(&settings).unwrap();
+    }
+
+    fn incoming_leaving(core: &Core, room: u64) -> u64 {
+        core.video.settings().max_disk_bytes - room
+    }
+
+    #[test]
+    fn cap_eviction_frees_other_copies_before_one_open_in_a_tab() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let now = core.now();
+        // The open copy is the least recently used, so it would be the first to go.
+        let open = finished_copy(&core, "aaaaaaaaaaa", 10, now - 3000);
+        let older = finished_copy(&core, "bbbbbbbbbbb", 10, now - 2000);
+        let newer = finished_copy(&core, "ccccccccccc", 10, now - 1000);
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+
+        // 30 bytes cached, room for 25 more downloads' worth: 5 bytes must go.
+        let short = core.enforce_caps(incoming_leaving(&core, 25)).unwrap();
+
+        assert_eq!(short, 0, "other copies were enough to fit under the cap");
+        assert!(core.video.get_entry(&open.id).unwrap().is_some());
+        assert!(std::path::Path::new(open.file_path.as_deref().unwrap()).exists());
+        assert!(core.video.get_entry(&older.id).unwrap().is_none());
+        assert!(core.video.get_entry(&newer.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn cap_eviction_never_deletes_the_only_copy_open_in_a_tab_and_says_why() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let open = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        let incoming = incoming_leaving(&core, 5);
+
+        let short = core.enforce_caps(incoming).unwrap();
+
+        assert!(short > 0, "the cap cannot be met without the open copy");
+        assert!(core.video.get_entry(&open.id).unwrap().is_some());
+        assert!(std::path::Path::new(open.file_path.as_deref().unwrap()).exists());
+        let message = core.disk_short_message(short);
+        assert!(message.starts_with("not enough disk:"), "{message}");
+        assert!(message.contains("open in tabs were kept"), "{message}");
+        // With no open tab the same pass does free it: the tab was the only reason it stayed.
+        core.set_open_videos(&[]);
+        assert_eq!(core.enforce_caps(incoming).unwrap(), 0);
+        assert!(core.video.get_entry(&open.id).unwrap().is_none());
+        assert!(!core.disk_short_message(1).contains("open in tabs"));
+    }
+
+    #[test]
+    fn an_expired_copy_open_in_a_tab_is_kept_until_the_tab_closes() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let open = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
+        let other = finished_copy(&core, "bbbbbbbbbbb", 10, core.now());
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        core.set_now_for_tests(Some(core.now() + 3650 * crate::util::DAY_MS));
+
+        core.enforce_caps(0).unwrap();
+
+        // Past retention, the open copy stays and an unrelated expired copy still goes.
+        assert!(core.video.get_entry(&open.id).unwrap().is_some());
+        assert!(core.video.get_entry(&other.id).unwrap().is_none());
+        core.set_open_videos(&[]);
+        core.enforce_caps(0).unwrap();
+        assert!(core.video.get_entry(&open.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stale_cap_selection_cannot_delete_a_copy_whose_tab_opened_afterwards() {
+        let (_d, core) = test_core(None, None);
+        cap_only(&core);
+        let entry = finished_copy(&core, "aaaaaaaaaaa", 10, core.now());
+        let caps = Caps {
+            max_disk_bytes: 5,
+            min_free_bytes: 0,
+        };
+        let (rows, candidates) = core.eviction_snapshot();
+        let plan = eviction::plan(
+            &candidates,
+            core.now(),
+            core.video.cache_bytes(),
+            None,
+            0,
+            caps,
+        );
+        assert_eq!(plan.evict, vec![entry.id.clone()]);
+
+        // The user opens the video between selection and deletion.
+        core.set_open_videos(&["aaaaaaaaaaa".to_string()]);
+        let short = core.apply_cap_evictions(plan, &rows, 0, caps);
+
+        assert!(short > 0, "the skipped deletion freed nothing");
+        assert!(core.video.get_entry(&entry.id).unwrap().is_some());
     }
 
     #[test]

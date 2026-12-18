@@ -282,6 +282,8 @@ impl Shell {
             .filter(|tab| tab.face() == Face::Watch)
             .filter_map(|tab| tab.video_id.clone())
             .collect();
+        // The tab list is the only place that knows which videos are open; eviction must not delete their copies.
+        self.core.set_open_videos(&video_ids);
         let media = self.core.tab_media_caches(&video_ids).unwrap_or_default();
         let tabs: Vec<TabView> = inner
             .tabs

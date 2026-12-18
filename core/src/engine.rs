@@ -102,6 +102,8 @@ pub struct Core {
     pub(crate) entry_lock: Mutex<()>,
     pub(crate) organization_lock: Mutex<()>,
     pub(crate) playback_leases: Mutex<HashMap<String, i64>>,
+    /// Videos shown in an open tab (set by the shell). Their cached copies are never evicted.
+    pub(crate) open_videos: Mutex<HashSet<String>>,
     pub(crate) subscription_polling: AtomicBool,
     pub paths: Paths,
     pub video: VideoDb,
@@ -178,6 +180,7 @@ impl Core {
             entry_lock: Mutex::new(()),
             organization_lock: Mutex::new(()),
             playback_leases: Mutex::new(HashMap::new()),
+            open_videos: Mutex::new(HashSet::new()),
             subscription_polling: AtomicBool::new(false),
             paths,
             video,
