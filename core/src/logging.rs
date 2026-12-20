@@ -77,6 +77,17 @@ impl Core {
         }
     }
 
+    /// Why a comments request failed; the HTTP status alone says nothing. Coalesced per message.
+    pub fn log_comments_failure(&self, action: &str, error: &str) {
+        let error: String = error.chars().take(300).collect();
+        self.log_coalesced(
+            "warn",
+            "comments.fetch_failed",
+            format!("comments.fetch_failed {action} {error}"),
+            json!({"action":action,"error":error}),
+        );
+    }
+
     pub fn logs(&self, limit: usize) -> Value {
         let _guard = self.log_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.paths.data_dir.join("logs");
