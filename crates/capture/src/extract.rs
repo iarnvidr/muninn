@@ -1836,17 +1836,28 @@ pub fn valid_top_level_comment_item(item: &Value) -> bool {
 }
 
 /// The unambiguous first-page token of a Watch comments section or panel.
+///
+/// Each scoped section must agree with itself: two different tokens inside one section, a
+/// malformed item or a stand-alone reply is still rejected. Different sections may carry
+/// different tokens, though: YouTube now serves one token in the page's comment
+/// section and another in the comments engagement panel, and both open the same first page. The
+/// first section's token (page order, the main column before the panel) is the one returned.
 pub fn comments_section_token(json: &Value) -> Option<String> {
-    let mut cursor = None;
+    let mut cursor: Option<String> = None;
     let valid = visit_watch_comment_sections(json, |section| {
-        section["contents"].as_array().is_some_and(|items| {
+        let mut own = None;
+        let ok = section["contents"].as_array().is_some_and(|items| {
             items.iter().all(|item| {
                 valid_top_level_comment_item(item)
                     && item
                         .get("continuationItemRenderer")
-                        .is_none_or(|renderer| merge_comment_cursor(&mut cursor, renderer))
+                        .is_none_or(|renderer| merge_comment_cursor(&mut own, renderer))
             })
-        })
+        });
+        if ok && cursor.is_none() {
+            cursor = own;
+        }
+        ok
     });
     valid.then_some(cursor).flatten()
 }
@@ -2946,6 +2957,35 @@ mod tests {
             }}]}}}}});
             assert!(comments_section_token(&data).is_none());
         }
+    }
+
+    #[test]
+    fn comment_section_and_panel_with_different_tokens_use_the_first() {
+        let data = json!({
+            "contents": {"twoColumnWatchNextResults": {"results": {"results": {"contents": [
+                {"itemSectionRenderer": {"sectionIdentifier": "comment-item-section", "contents": [cir("MAIN")]}}
+            ]}}}},
+            "engagementPanels": [{"engagementPanelSectionListRenderer": {
+                "panelIdentifier": "engagement-panel-comments-section",
+                "content": {"sectionListRenderer": {"contents": [
+                    {"itemSectionRenderer": {"contents": [cir("PANEL")]}}
+                ]}}
+            }}]
+        });
+        assert_eq!(comments_section_token(&data).as_deref(), Some("MAIN"));
+        // a panel-only page still works, and a conflict inside one section is still rejected
+        let panel_only = json!({"engagementPanels": data["engagementPanels"].clone()});
+        assert_eq!(
+            comments_section_token(&panel_only).as_deref(),
+            Some("PANEL")
+        );
+        let mut conflict = data.clone();
+        conflict["contents"]["twoColumnWatchNextResults"]["results"]["results"]["contents"][0]
+            ["itemSectionRenderer"]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(cir("OTHER"));
+        assert!(comments_section_token(&conflict).is_none());
     }
 
     #[test]

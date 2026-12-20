@@ -1078,7 +1078,10 @@ async fn comments_more(
         }
     })
     .await
-    .map_err(|e| Error::other(e.to_string()))??;
+    .map_err(|e| Error::other(e.to_string()))?;
+    let stored = stored.inspect_err(|e| {
+        core.log_comments_failure(if refresh { "refresh" } else { "more" }, &e.to_string());
+    })?;
     Ok(Json(
         json!({"ok": true, "stored": stored, "has_more": core.has_more_comments(&id)}),
     ))
