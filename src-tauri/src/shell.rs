@@ -1382,6 +1382,13 @@ impl Shell {
 
     // --- native views --------------------------------------------------------------------------------------
 
+    pub(crate) fn card_view_active(&self, id: u64) -> bool {
+        let inner = self.lock();
+        inner.active == Some(id)
+            && !inner.native_visible
+            && inner.tabs.iter().any(|t| t.id == id && t.live && t.face() == Face::Yt)
+    }
+
     pub(crate) fn native_view(&self, id: u64) -> Option<tauri::Webview> {
         let instance = *self.lock().view_instances.get(&id)?;
         self.app.get_webview(&label(id, instance))

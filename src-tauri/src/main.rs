@@ -206,6 +206,7 @@ fn main() {
             commands::tab_activate,
             commands::tab_close,
             commands::tab_go,
+            commands::tab_cards,
             commands::tab_back,
             commands::tab_forward,
             commands::tab_reload,

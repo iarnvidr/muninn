@@ -633,6 +633,7 @@
     if (name === 'tab_reload' && tab.face === 'watch') { render(); if (M.watch) M.watch.retry(); return; }
     render();
     if (name === 'tab_back' || name === 'tab_forward') M.watch?.prepareBackground();
+    if(name==='tab_reload')M.desktopCards?.invalidate();
     cmd(name, { id: tab.id });
   }
   $('#nav-back').addEventListener('click', () => navAction('tab_back'));
@@ -731,6 +732,7 @@
     setHidden(hero,!visible);
     const height=visible?hero.getBoundingClientRect().height:0;
     views.restore.style.top=height+'px';
+    M.desktopCards?.layout(height);
     scheduleLayout();
   }
   M.refreshFeatured=async function(force=false){
@@ -853,6 +855,7 @@
     const tab = activeTab();
     let view = L.chooseView(M.page, tab);
     if(M.settings?.offline_mode && view==='native')view='restore';
+    if(M.desktopCards?.display(tab,view==='native'))view='cards';
     renderFeatured();
     if(!M.page&&tab?.face!=='watch')M.refreshFeatured();
     // Hide the native layer BEFORE showing anything of ours, show it AFTER everything else is hidden.

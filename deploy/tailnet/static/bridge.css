@@ -1,17 +1,3 @@
-#youtube-browse .browse-native-header { align-items:center; flex-wrap:wrap; margin-bottom:0; }
-#youtube-browse .h1, #youtube-browse .h2, #youtube-browse p { margin:0; }
-#youtube-browse .h2 { overflow-wrap:anywhere; }
-#youtube-browse .yt-account { margin-left:auto; color:var(--accent); }
-#youtube-browse .browse-native-filters { flex-wrap:wrap; }
-#youtube-browse .browse-native-section-head { gap:12px; align-items:baseline; flex-wrap:wrap; }
-.yt-query { display:flex; flex:1 1 270px; gap:8px; max-width:620px; }
-.yt-query input { min-width:0; flex:1; padding:8px 14px; border-radius:18px; }
-.yt-query button { border-radius:18px; padding:6px 18px; }
-.yt-result { min-width:0; display:flex; flex-direction:column; }
-button.yt-byline { padding:0; border:0; background:none; align-self:flex-start; max-width:100%; }
-button.yt-byline:hover { text-decoration:underline; }
-.yt-more { margin:26px auto; }
-.yt-more:not([hidden]) { display:block; }
 .app { height:100dvh; }
 @media (max-width:680px) {
   #app { --side-w:46px; }

@@ -1,0 +1,119 @@
+// Render a desktop Browse tab using the local proxy and its WebKit document.
+// No remote Muninn service is needed to browse, download or play YouTube.
+(() => {
+  'use strict';
+  const M = window.Muninn;
+  const switcher = document.getElementById('renderer');
+  const kinds = new Set(['home','subscriptions','search','channel']);
+  let view, page, lastKey, wasLoading, session={state:'unknown'};
+  const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  function matches(tab, doc) {
+    if (!doc?.items?.length) return false;
+    const url = new URL(tab.url);
+    return doc.path.replace(/\/$/,'') === url.pathname.replace(/\/$/,'') &&
+      (tab.kind !== 'search' || doc.query === url.searchParams.get('search_query'));
+  }
+
+  async function localCapture(tab) {
+    if (['home','subscriptions'].includes(tab.kind)) {
+      return M.api('GET','/api/feeds/latest?kind='+tab.kind).catch(()=>null);
+    }
+    const meta=await M.api('GET','/api/feeds?kind='+tab.kind+'&limit=40');
+    const hit=meta.find(x=>x.kind===tab.kind && x.count &&
+      (tab.kind==='search' ? x.query && x.query===tab.query :
+        x.source_url && x.source_url.split('?')[0]===tab.url.split('?')[0]));
+    return hit ? M.api('GET','/api/feeds/'+hit.id) : null;
+  }
+
+  function adapter(tab, key) {
+    const seen=new Set();
+    return async ({id,more})=>{
+      const items=[];
+      const add=rows=>{
+        for(const row of rows||[]){
+          if(!/^[\w-]{11}$/.test(row.video_id) || seen.has(row.video_id))continue;
+          seen.add(row.video_id);
+          items.push(row);
+        }
+      };
+      const snapshot=more ? null : await localCapture(tab).catch(()=>null);
+      const cached=!!snapshot?.items?.length;
+      if(cached)add(snapshot.items);
+      let current=false;
+      const deadline=Date.now()+9000;
+      for(let attempt=0;attempt<10 && Date.now()<deadline;attempt++){
+        if(lastKey!==key || view.hidden)throw Error('Tab changed');
+        const request=M.invoke('tab_cards',{id,more:more && attempt===0}).catch(()=>null);
+        const doc=cached ? await Promise.race([request,pause(400)]) : await request;
+        if(matches(tab,doc)){
+          current=true;
+          add(doc.items);
+        }
+        if(more && attempt===2) {
+          const next=await localCapture(tab).catch(()=>null);
+          if(next?.items)add(next.items);
+        }
+        if(items.length && (!more || attempt>0))break;
+        await pause(450);
+      }
+      return {items,cached:cached&&!current,failed:!cached&&!current,
+        more:items.length>0 && seen.size<400};
+    };
+  }
+
+  switcher.addEventListener('click',async e=>{
+    const choice=e.target.closest('button')?.dataset.renderer;
+    if(!choice || !M.boot?.local_cards)return;
+    const target=choice==='cards';
+    if(target===M.settings.youtube_cards)return;
+    try{
+      M.settings=await M.api('PUT','/api/settings',{youtube_cards:target});
+      M.render();
+    }catch(error){M.flashError(error);}
+  });
+  function account(root) {
+    const btn=root.querySelector('.yt-account');
+    btn.textContent=session.state==='present'?'Manage account':'Sign in to YouTube';
+    btn.title='Uses YouTube on this computer';
+  }
+  M.desktopCards={
+    layout(height){if(view)view.style.top=height+'px';},
+    display(tab, native) {
+      const offered=!!(M.boot?.local_cards && native && tab?.face==='yt' && kinds.has(tab.kind));
+      switcher.hidden=!offered;
+      const active=!!(offered && M.settings?.youtube_cards);
+      if(offered)for(const button of switcher.children){
+        button.setAttribute('aria-pressed',String((button.dataset.renderer==='cards')===active));
+      }
+      if(!active){
+        if(view && !view.hidden){view.hidden=true;view.replaceChildren();page=null;lastKey=null;}
+        return false;
+      }
+      if(!view){
+        view=document.createElement('section');
+        view.id='youtube-browse';
+        view.className='view view-internal';
+        view.setAttribute('aria-label','Browse YouTube');
+        document.getElementById('content').prepend(view);
+      }
+      view.hidden=false;
+      const key=tab.id+' '+tab.url;
+      if(!page || key!==lastKey || (wasLoading && tab.state==='live')){
+        lastKey=key;
+        page=M.makeBrowseCards(tab,{
+          capture:adapter(tab,key), signIn:()=>M.invoke('signin_popup'), updateAccount:account,
+          session:()=>session
+        });
+        view.replaceChildren(page.root);
+        view.scrollTop=0;
+        M.invoke('youtube_session_status').then(value=>{
+          session=value;
+          if(page)account(page.root);
+        }).catch(()=>{});
+      }
+      wasLoading=tab.state==='loading';
+      return true;
+    },
+    invalidate(){lastKey=null;}
+  };
+})();

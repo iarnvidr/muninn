@@ -39,6 +39,12 @@ Browse accepts searches and YouTube links. The menu beside a result can open it 
 
 ## Connect YouTube
 
+On desktop, use the **Muninn** and **YouTube** buttons beside the address bar to
+switch between cards and the original site on Home, Subscriptions, search and
+channel tabs. The preference persists across restarts. Both modes use the Mac's
+local browser, proxy, player and downloads. The Browse start page setting still
+controls whether the sidebar opens live tabs or the custom home layout.
+
 For a read-only copy of Home and Subscriptions, build the owner's Mac client with
 `MUNINN_MIRROR_FEEDS=1` and the private `MUNINN_SOCIAL_ORIGIN` described below.
 While running online and signed in, it checks for new desktop captures every minute

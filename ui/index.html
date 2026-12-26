@@ -33,6 +33,10 @@
         <input type="text" id="address" class="address" placeholder="Search Muninn or enter an address" aria-label="Address or search" spellcheck="false" autocapitalize="off" autocorrect="off">
       </form>
       <span id="view-context" class="view-context" hidden></span>
+      <div id="renderer" role="group" aria-label="YouTube display" hidden>
+        <button type="button" data-renderer="cards" title="Show local Muninn cards">Muninn</button>
+        <button type="button" data-renderer="native" title="Show the original YouTube page">YouTube</button>
+      </div>
       <button type="button" id="copy-tab-url" class="icon-btn" data-icon="copy" title="Copy current tab URL" aria-label="Copy current tab URL"></button>
       <button type="button" id="search-open" class="icon-btn" data-icon="search" title="Search Muninn (Cmd/Ctrl+L or K)" aria-label="Search Muninn"></button>
       <div id="status" class="status" data-kind="none" role="status" aria-live="polite">
@@ -98,6 +102,8 @@
 <script src="/ui/social.js"></script>
 <script src="/ui/feed-graph.js"></script>
 <script src="/ui/browse-custom.js"></script>
+<script src="/ui/browse-cards.js"></script>
+<script src="/ui/desktop-cards.js"></script>
 <script src="/ui/organize.js"></script>
 <script src="/ui/channels.js"></script>
 <script src="/ui/search.js"></script>
