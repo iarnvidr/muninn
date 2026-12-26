@@ -27,7 +27,8 @@ services:
       - no-new-privileges:true
       - seccomp=./chromium-seccomp.json
     cap_drop: [ALL]
-    pids_limit: 512
+    # YouTube plus both persistent social browsers can exceed 512 threads.
+    pids_limit: 1024
     cpus: 4
     mem_limit: 4g
     healthcheck:
