@@ -1576,8 +1576,9 @@ mod tests {
                 .unwrap();
             let mut request = [0; 1024];
             let _ = socket.read(&mut request);
-            let _ =
-                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nxy");
+            let _ = socket.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/6\r\nContent-Length: 2\r\n\r\nxy",
+            );
         });
         let source = muninn_core::stream::Source {
             url: format!("http://{upstream_addr}/"),

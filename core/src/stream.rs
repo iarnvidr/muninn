@@ -259,6 +259,9 @@ pub fn ffmpeg_args(
         "-hide_banner",
         "-loglevel",
         "warning",
+        "-xerror",
+        "-abort_on",
+        "empty_output_stream",
         "-y",
         "-progress",
         "pipe:1",
@@ -463,7 +466,27 @@ fn get_following_redirects(
     max_hops: usize,
     cookie_for: Option<&dyn Fn(&str) -> Option<String>>,
 ) -> std::result::Result<(ureq::Response, String), ureq::Error> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    fetch_range(
+        url,
+        headers,
+        range,
+        max_hops,
+        cookie_for,
+        false,
+        Duration::from_secs(30),
+    )
+}
+
+fn fetch_range(
+    url: &str,
+    headers: &[(String, String)],
+    range: &str,
+    max_hops: usize,
+    cookie_for: Option<&dyn Fn(&str) -> Option<String>>,
+    streaming: bool,
+    budget: Duration,
+) -> std::result::Result<(ureq::Response, String), ureq::Error> {
+    let deadline = Instant::now() + budget;
     let mut cur = url.to_owned();
     let mut credentials_allowed = true;
     let mut visited = std::collections::HashSet::new();
@@ -475,6 +498,7 @@ fn get_following_redirects(
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(remaining.min(Duration::from_secs(15)))
             .timeout_read(remaining.min(Duration::from_secs(30)))
+            .timeout_write(remaining.min(Duration::from_secs(30)))
             .redirects(0)
             .build();
         let parsed =
@@ -500,11 +524,15 @@ fn get_following_redirects(
             filtered.retain(|(key, _)| !key.eq_ignore_ascii_case("cookie"));
             filtered.push(("Cookie".into(), cookie));
         }
-        // This per-hop timeout bounds connect/write/response headers; probes read at most one body byte,
-        // while media fetches consume bodies under their own read timeout and Range chunk size.
-        let result = with_headers(agent.get(&cur).timeout(remaining), &filtered)
-            .set("Range", range)
-            .call();
+        // ureq's request deadline includes the response body and time spent
+        // blocked writing to FFmpeg. Use idle timeouts for streaming bodies.
+        let request = agent.get(&cur);
+        let request = if streaming {
+            request
+        } else {
+            request.timeout(remaining)
+        };
+        let result = with_headers(request, &filtered).set("Range", range).call();
         let response = match result {
             Ok(response) => response,
             Err(ureq::Error::Status(code, response))
@@ -679,14 +707,16 @@ pub fn pump_range(
         })
     };
     while pos <= end {
-        let chunk_end = (pos + CHUNK - 1).min(end);
+        let chunk_end = pos.saturating_add(CHUNK - 1).min(end);
         let range = format!("bytes={pos}-{chunk_end}");
-        let resp = match get_following_redirects(
+        let resp = match fetch_range(
             &source.url,
             &source.headers,
             &range,
             5,
             Some(&cookie_provider),
+            true,
+            Duration::from_secs(30),
         )
         .map(|(response, _)| response)
         {
@@ -700,14 +730,33 @@ pub fn pump_range(
                 continue;
             }
         };
-        let mut reader = resp.into_reader();
+        // Never splice a restarted resource into the middle of a track.
+        let valid_range = resp.header("Content-Range").is_some_and(|value| {
+            let Some((span, total)) = value.strip_prefix("bytes ").and_then(|v| v.split_once('/'))
+            else {
+                return false;
+            };
+            let Some((first, last)) = span.split_once('-') else {
+                return false;
+            };
+            first.parse::<u64>() == Ok(pos)
+                && last
+                    .parse::<u64>()
+                    .is_ok_and(|n| n >= pos && n <= chunk_end)
+                && total.parse::<u64>() == Ok(source.len)
+        });
+        if !matches!((resp.status(), pos), (200, 0)) && !(resp.status() == 206 && valid_range) {
+            return Err("upstream returned a mismatched media range".into());
+        }
+        let mut reader = resp.into_reader().take(chunk_end - pos + 1);
         let mut buf = vec![0u8; 64 * 1024];
-        let mut got_any = false;
+        let before = pos;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    got_any = true;
+                    // Retry consecutive stalls, not every hiccup since playback began.
+                    failures = 0;
                     if let Some(flag) = &source.first_byte {
                         flag.store(true, Ordering::SeqCst);
                     }
@@ -719,20 +768,15 @@ pub fn pump_range(
                         break;
                     }
                 }
-                Err(e) => {
-                    failures += 1;
-                    if failures > 3 {
-                        return Err(format!("upstream read: {e}"));
-                    }
-                    break;
-                }
+                Err(_) => break,
             }
         }
-        if !got_any && pos <= chunk_end {
+        if pos == before {
             failures += 1;
             if failures > 3 {
                 return Err("upstream returned no data".into());
             }
+            std::thread::sleep(Duration::from_millis(400 * failures));
         }
     }
     Ok(())
@@ -2062,6 +2106,26 @@ impl Core {
         }
         match status {
             Some(st) if st.success() && partial.exists() => {
+                #[cfg(unix)]
+                if !crate::local_playback::verify_stream_output(
+                    ffmpeg,
+                    &partial.to_string_lossy(),
+                    resolved.duration,
+                    !audio_only,
+                    audio_only || resolved.streams.iter().any(|s| s.has_audio),
+                ) {
+                    let _ = std::fs::remove_file(&partial);
+                    let mut f = Failure::new(
+                        FailureReason::HelperExit,
+                        "Incomplete media. The audio or video ended early. Retry the download.",
+                    );
+                    f.after_first_bytes = true;
+                    return Outcome::Failed(f);
+                }
+                if running.cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&partial);
+                    return Outcome::Canceled;
+                }
                 let current = self.video.get_entry(&entry).ok().flatten();
                 let protect = current.as_ref().is_some_and(|e| e.protected);
                 let target = if protect {
@@ -2374,6 +2438,105 @@ mod tests {
         assert_eq!(recorded_playlist_start("not a playlist"), "not a playlist");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stream_cache_requires_both_tracks_to_reach_the_end() {
+        use crate::local_playback::verify_stream_output;
+        // Generate small local fixtures, without network or external media.
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.partial.mp4");
+        let path = file.to_str().unwrap();
+        for (video, audio, expected, valid) in [
+            (5, 5, 5.0, true),
+            (1, 5, 5.0, false),
+            (5, 1, 5.0, false),
+            (5, 5, 10.0, false),
+        ] {
+            let result = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("color=size=64x64:rate=10:duration={video}"))
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!("anullsrc=r=44100:cl=mono:d={audio}"))
+                .args(["-c:v", "mpeg4", "-c:a", "aac", path])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                verify_stream_output("ffmpeg", path, Some(expected), true, true),
+                valid,
+                "video {video}, audio {audio}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_media_body_outlives_request_budget_while_making_progress() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video", server.local_addr().unwrap());
+        let sender = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).unwrap();
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\n").unwrap();
+            for byte in b"abcdef" {
+                socket.write_all(&[*byte]).unwrap();
+                std::thread::sleep(Duration::from_millis(70));
+            }
+        });
+        let (response, _) = fetch_range(
+            &url,
+            &[],
+            "bytes=0-5",
+            0,
+            None,
+            true,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(response.into_string().unwrap(), "abcdef");
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn resumes_after_separate_short_reads_and_rejects_replayed_ranges() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = Source {
+            url: format!("http://{}/video", server.local_addr().unwrap()),
+            headers: vec![],
+            len: 6,
+            cookies: None,
+            first_byte: None,
+        };
+        let sender = std::thread::spawn(move || {
+            for n in 0..=6 {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut req = [0; 2048];
+                let _ = socket.read(&mut req).unwrap();
+                let start = if n == 6 { 0 } else { n };
+                // Advertise the full remainder but disconnect after one byte.
+                write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-5/6\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{start}",6-start).unwrap();
+            }
+        });
+        let mut got = Vec::new();
+        pump_range(&source, 0, 5, &mut |b| {
+            got.extend(b);
+            true
+        })
+        .unwrap();
+        assert_eq!(got, b"012345");
+        assert!(pump_range(&source, 4, 5, &mut |_| panic!("wrong bytes")).is_err());
+        sender.join().unwrap();
+    }
+
     #[test]
     fn pumping_a_range_chunks_upstream_requests_and_stops_when_the_consumer_leaves() {
         use std::io::{Read as _, Write as _};
@@ -2407,7 +2570,7 @@ mod tests {
                     let (a, b) = spec.split_once('-').unwrap();
                     let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
                     let body = &d[a..=b.min(d.len() - 1)];
-                    let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", d.len(), body.len());
                     let _ = stream.write_all(head.as_bytes());
                     let _ = stream.write_all(body);
                 });
@@ -2482,7 +2645,14 @@ mod tests {
         script(
             bin.path(),
             "ffmpeg",
-            &format!("if [ \"$1\" = -version ]; then echo 'ffmpeg test'; exit 0; fi\n{ffmpeg}\n"),
+            &format!(
+                "if [ \"$1\" = -version ]; then echo 'ffmpeg test'; exit 0; fi\n\
+                case \" $* \" in *' -f null '*)\n\
+                echo 'Duration: 00:00:10.00, start: 0' >&2\n\
+                echo 'Stream #0:0: Video: h264, yuv420p' >&2\n\
+                echo 'Stream #0:1: Audio: aac' >&2\n\
+                echo out_time_us=750000 >&2; exit 0;; esac\n{ffmpeg}\n"
+            ),
         );
         let core = Core::open(CoreConfig {
             data_dir: data.path().to_path_buf(),

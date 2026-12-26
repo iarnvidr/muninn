@@ -800,6 +800,38 @@ impl CachedMedia {
     }
 }
 
+/// A successful mux may still have ended one track at an upstream disconnect.
+/// Decode both ends with every requested stream mapped explicitly. FFmpeg's
+/// empty_output_stream check then fails if even one has no packets at the tail.
+#[cfg(unix)]
+pub(crate) fn verify_stream_output(
+    ffmpeg: &str,
+    source: &str,
+    expected: Option<f64>,
+    video: bool,
+    audio: bool,
+) -> bool {
+    let mut tracks = Vec::new();
+    if video {
+        tracks.extend(["-map", "0:V:0", "-fps_mode:v", "passthrough"]);
+    }
+    if audio {
+        tracks.extend(["-map", "0:a:0"]);
+    }
+    let Some((probe, _)) = decode_cached_sample(ffmpeg, source, 0.0, "1", &tracks) else {
+        return false;
+    };
+    let Some(duration) = probe.duration.filter(|d| d.is_finite() && *d > 0.0) else {
+        return false;
+    };
+    // Provider metadata is often rounded up to whole seconds.
+    if expected.is_some_and(|d| d > duration + 2.0) {
+        return false;
+    }
+    duration <= 1.0
+        || decode_cached_sample(ffmpeg, source, (duration - 1.5).max(0.0), "1.5", &tracks).is_some()
+}
+
 fn decode_cached_sample(
     ffmpeg: &str,
     source: &str,
