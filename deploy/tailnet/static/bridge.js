@@ -3,19 +3,12 @@
   'use strict';
   const lib = window.MuninnLib;
   const host = document.querySelector('#content');
-  const view = document.createElement('canvas');
-  view.id = 'youtube-viewport';
-  view.tabIndex = 0;
-  view.setAttribute('aria-label', 'YouTube on Muninn server');
+  const view = document.createElement('section');
+  view.id = 'youtube-browse';
+  view.className = 'view view-internal';
+  view.setAttribute('aria-label', 'Browse YouTube');
   view.hidden = true;
   host.prepend(view);
-  const ctx = view.getContext('2d', {alpha:false});
-  const keyboard = document.createElement('input');
-  keyboard.id = 'youtube-keyboard';
-  keyboard.tabIndex = -1;
-  keyboard.autocomplete = 'off';
-  keyboard.setAttribute('aria-label', 'Type in YouTube');
-  host.append(keyboard);
   const note = document.querySelector('.sidebar-note');
   if (note) note.lastChild.textContent = ' Stored on server';
   // Keep the desktop path validator. Only the validated local path is mapped
@@ -37,116 +30,153 @@
     if (!response.ok) throw Error('Muninn server could not complete this action.');
     return response.json();
   }
-  let active = null, shown = false, drawing = false, timer, lastInput = Date.now();
-  function schedule(ms = 0) {
-    clearTimeout(timer);
-    if (shown && active && !document.hidden) timer = setTimeout(draw, ms);
+  let current;
+  const pages = new Map();
+  function node(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text) el.textContent = text;
+    return el;
   }
-  async function draw() {
-    if (drawing || !shown || !active || document.hidden) return;
-    drawing = true;
-    const id = active;
-    const w = view.clientWidth, h = view.clientHeight;
-    const idle = Date.now() - lastInput;
-    let delay = idle < 1800 ? 100 : idle < 10000 ? 500 : 2500;
-    try {
-      const response = await fetch('/frame?' + new URLSearchParams({id,w,h}), {cache:'no-store'});
-      if (!response.ok || response.status === 204) return;
-      const frame = await createImageBitmap(await response.blob());
-      if (shown && active === id) {
-        if (view.width !== frame.width || view.height !== frame.height) {
-          view.width = frame.width;
-          view.height = frame.height;
-        }
-        ctx.drawImage(frame, 0, 0);
+  function action(label, run, cls) {
+    const btn = node('button',cls,label);
+    btn.type = 'button';
+    btn.addEventListener('click',run);
+    return btn;
+  }
+  function makePage(tab) {
+    const M = window.Muninn;
+    const root = node('div','browse-native');
+    const header = node('header','browse-native-header');
+    const form = node('form','yt-query');
+    form.setAttribute('role','search');
+    const query = node('input');
+    query.type = 'search';
+    query.placeholder = 'Search YouTube';
+    query.setAttribute('aria-label',query.placeholder);
+    query.maxLength = 200;
+    query.value = tab.query || '';
+    const search = node('button','primary','Search');
+    search.type = 'submit';
+    form.append(query,search);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const q = query.value.trim();
+      if (q) M.go('https://www.youtube.com/results?search_query=' + encodeURIComponent(q));
+    });
+    header.append(node('h1','h1','YouTube'),form);
+    const filters = node('nav','browse-native-filters');
+    filters.setAttribute('aria-label','YouTube feeds');
+    for (const [kind,label,path] of [['home','Home',''],['subscriptions','Subscriptions','feed/subscriptions']]) {
+      const btn = action(label,()=>M.go('https://www.youtube.com/'+path));
+      btn.setAttribute('aria-pressed',String(tab.kind === kind));
+      filters.append(btn);
+    }
+    const title = node('h2','h2',tab.kind === 'search' ? 'Results for “'+tab.query+'”' :
+      tab.kind === 'home' ? 'Home' : tab.title);
+    const status = node('p','muted');
+    status.setAttribute('role','status');
+    const heading = node('div','browse-native-section-head');
+    heading.append(title,status);
+    const grid = node('div','browse-native-grid');
+    const more = action('Show more',()=>load(true),'yt-more');
+    more.hidden = true;
+    root.append(header,filters,heading,grid,more);
+
+    const seen = new Set();
+    function append(items) {
+      for (const row of items) {
+        const vid = row.video_id;
+        if (!/^[\w-]{11}$/.test(vid) || seen.has(vid)) continue;
+        seen.add(vid);
+        const card = M.videoCard({...row,thumb_url:'/thumb/'+vid}, v=>M.openVideo(v.video_id));
+        const img = card.querySelector('img');
+        if (img) img.loading = 'lazy';
+        const channel = card.querySelector('.vchan');
+        if (channel && row.channel && /^UC[\w-]{22}$/.test(row.channel_id)) {
+          const by = action(row.channel,ev=>{
+            ev.preventDefault(); ev.stopPropagation(); M.openChannel(row.channel_id);
+          },'vchan yt-byline');
+          by.title = 'Open '+row.channel;
+          // Keep the channel button outside the video's anchor.
+          const item = node('article','yt-result');
+          channel.remove();
+          item.append(card,by);
+          grid.append(item);
+        } else grid.append(card);
       }
-      frame.close();
-    } catch { delay = 1500; }
-    finally { drawing = false; schedule(delay); }
+    }
+    async function recent() {
+      // Signed-out YouTube Home can be empty. Use real saved captures and
+      // label the source explicitly, separate from a live recommendation feed.
+      const history = await M.api('GET','/api/feeds?limit=30');
+      const hit = history.find(f=>f.count && ['search','related','channel'].includes(f.kind));
+      if (!hit) return;
+      const snapshot = await M.api('GET','/api/feeds/'+hit.id);
+      append(snapshot.items || []);
+      if (seen.size) {
+        title.textContent = hit.kind === 'search' && hit.query ? 'Recent search · '+hit.query : 'Recently captured';
+        status.textContent = lib.relTime(hit.captured_at);
+      }
+    }
+    async function load(extend) {
+      more.disabled = true;
+      status.textContent = extend ? 'Loading more…' : 'Loading videos…';
+      try {
+        const data = await call('browse',{id:tab.id,navigation:tab.navigation,more:extend});
+        if (data.channel) title.textContent = data.channel;
+        append(data.items);
+        more.hidden = !data.more;
+        if (seen.size) {
+          status.textContent = (data.cached ? 'Saved capture · ' : '') + seen.size + ' videos';
+        } else {
+          status.textContent = data.failed ? 'Unable to load YouTube. Use Reload to retry.' :
+            tab.kind === 'subscriptions' ? 'No subscriptions are available in the server session.' :
+            tab.kind === 'home' ? 'No recommendations yet. Search YouTube above.' : 'No videos found.';
+          if (tab.kind === 'home') await recent();
+        }
+      } catch {
+        status.textContent = 'Could not load videos. Use Reload to retry.';
+      } finally { more.disabled = false; }
+    }
+    load(false);
+    return {root,navigation:tab.navigation};
   }
-  document.addEventListener('visibilitychange', () => schedule());
-  let pending = Promise.resolve();
-  function input(kind, data) {
-    const id = active;
-    if (!shown || !id) return;
-    lastInput = Date.now();
-    pending = pending.then(() => active === id && shown && call('input', {id,kind,...data}))
-      .then(editing => {
-        if (kind === 'click' && !editing) keyboard.blur();
-        schedule();
-      }).catch(() => schedule(500));
-  }
-  function position(event) {
-    const box = view.getBoundingClientRect();
-    return {x:Math.floor((event.clientX-box.left)*view.width/box.width),
-      y:Math.floor((event.clientY-box.top)*view.height/box.height)};
-  }
-  view.addEventListener('click', event => {
-    if (event.pointerType === 'touch') keyboard.focus({preventScroll:true});
-    else view.focus();
-    input('click',position(event));
-  });
-  let scroll = 0, wheelTimer;
-  function wheel(point, dy) {
-    scroll += dy;
-    if (!wheelTimer) wheelTimer = setTimeout(() => {
-      input('scroll',{...point,dy:Math.round(scroll)});
-      scroll = 0; wheelTimer = null;
-    },70);
-  }
-  view.addEventListener('wheel', e => {
-    e.preventDefault(); wheel(position(e),e.deltaY * (e.deltaMode === 1 ? 18 : 1));
-  },{passive:false});
-  let previous;
-  view.addEventListener('touchstart', e => { previous = position(e.touches[0]); });
-  view.addEventListener('touchmove', e => {
-    e.preventDefault();
-    const point = position(e.touches[0]);
-    wheel(point,previous.y-point.y); previous = point;
-  },{passive:false});
-  keyboard.addEventListener('input', () => {
-    if (keyboard.value) input('text',{text:keyboard.value});
-    keyboard.value = '';
-  });
-  for (const element of [view,keyboard]) {
-    element.addEventListener('keydown', e => {
-      if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
-      const key = e.key;
-      if (key.length === 1 && element === keyboard) return;
-      if (key.length === 1) input('text',{text:key});
-      else if (/^(Enter|Tab|Backspace|Delete|Escape|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown)$/.test(key))
-        input('key',{key});
-      else return;
-      e.preventDefault(); e.stopPropagation();
-    });
-    element.addEventListener('paste', e => {
-      e.preventDefault(); input('text',{text:e.clipboardData.getData('text').slice(0,2048)});
-    });
+  function showBrowse() {
+    if (!current?.live || current.face !== 'yt') return;
+    const tab = current;
+    let page = pages.get(tab.id);
+    if (!page || page.navigation !== tab.navigation) {
+      page = makePage(tab);
+      pages.set(tab.id, page);
+    }
+    if (view.firstChild === page.root) return;
+    if (view.firstChild) view.firstChild.savedScroll = view.scrollTop;
+    view.replaceChildren(page.root);
+    view.scrollTop = page.root.savedScroll || 0;
   }
   window.__TAURI_INTERNALS__ = {async invoke(name,args) {
     switch (name) {
       case 'app_boot': return {token:'tailnet',platform:'linux',version:'0.2.39'};
       case 'trust_status': return {state:'trusted'};
-      case 'layout': view.style.top = Math.max(0,args.y-host.getBoundingClientRect().top)+'px';
-        view.style.height = args.h+'px'; schedule(); return;
+      case 'layout':
+        view.style.top = Math.max(0,args.y-host.getBoundingClientRect().top)+'px';
+        return;
       case 'native_visible':
-        shown = args.visible;
-        view.hidden = !shown;
-        if (!shown) keyboard.blur();
-        schedule(); return;
+        view.hidden = !args.visible;
+        if (args.visible) showBrowse();
+        return;
       case 'tabs_state': {
         const state = await call(name,args);
-        if (state.active !== active) {
-          active = state.active;
-          ctx.clearRect(0,0,view.width,view.height);
-          schedule();
-        }
+        current = state.tabs.find(tab => tab.id === state.active);
+        for (const id of pages.keys()) if (!state.tabs.some(t => t.id === id)) pages.delete(id);
+        if (!view.hidden) showBrowse();
         return state;
       }
       case 'updater_status': case 'updater_check':
         return {state:'unavailable',reason:'This version is updated on the server.'};
       case 'youtube_session_status': return {state:'unknown'};
-      case 'signin_popup': return window.Muninn.newTab('https://www.youtube.com/');
+      case 'signin_popup': throw Error('YouTube sign-in is unavailable in this tailnet version.');
       default:
         if (name.startsWith('tab_')) return call(name,args);
         throw Error('Available in the Mac app only.');

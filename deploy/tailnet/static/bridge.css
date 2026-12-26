@@ -1,5 +1,15 @@
-#youtube-viewport { position:absolute; inset:0; width:100%; height:100%; touch-action:none; outline:none; }
-#youtube-keyboard { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+#youtube-browse .browse-native-header { align-items:center; flex-wrap:wrap; margin-bottom:0; }
+#youtube-browse .h1, #youtube-browse .h2, #youtube-browse p { margin:0; }
+#youtube-browse .h2 { overflow-wrap:anywhere; }
+#youtube-browse .browse-native-section-head { gap:12px; align-items:baseline; flex-wrap:wrap; }
+.yt-query { display:flex; flex:1 1 270px; gap:8px; max-width:620px; }
+.yt-query input { min-width:0; flex:1; padding:8px 14px; border-radius:18px; }
+.yt-query button { border-radius:18px; padding:6px 18px; }
+.yt-result { min-width:0; display:flex; flex-direction:column; }
+button.yt-byline { padding:0; border:0; background:none; align-self:flex-start; max-width:100%; }
+button.yt-byline:hover { text-decoration:underline; }
+.yt-more { margin:26px auto; }
+.yt-more:not([hidden]) { display:block; }
 .app { height:100dvh; }
 @media (max-width:680px) {
   #app { --side-w:46px; }
@@ -11,4 +21,9 @@
   #app .search-workspace { display:block; }
   #app .search-filters { display:flex; flex-wrap:wrap; gap:4px; }
   #app .library-cards { grid-template-columns:1fr; }
+  #youtube-browse { padding:14px; }
+  #youtube-browse .browse-native-header { gap:12px; }
+  #youtube-browse .browse-native-grid { grid-template-columns:repeat(auto-fill,minmax(min(205px,100%),1fr)); }
+  #youtube-browse .yt-query input { font-size:16px; }
+  #youtube-browse .browse-native-filters { top:-14px; }
 }

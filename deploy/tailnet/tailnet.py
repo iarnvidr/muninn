@@ -86,16 +86,6 @@ async def gateway(request):
                                      headers=PRIVATE, status=400)
         except Exception:
             raise web.HTTPBadGateway(text="Server browser unavailable") from None
-    if read and path == "/frame":
-        try:
-            body = await app["tabs"].frame(*(int(request.query[k]) for k in ("id", "w", "h")))
-            return web.Response(body=body, content_type="image/jpeg", headers=PRIVATE)
-        except ValueError:
-            # A frame requested before switching to Watch can arrive after
-            # the native viewport has closed.
-            return web.Response(status=204, headers=PRIVATE)
-        except Exception:
-            raise web.HTTPBadGateway(text="Viewport unavailable") from None
     if not (API.fullmatch(path) or read and (path in ("/health", "/ui/") or ASSET.fullmatch(path)
                                              or MEDIA.fullmatch(path) or HLS.fullmatch(path))):
         raise web.HTTPNotFound()

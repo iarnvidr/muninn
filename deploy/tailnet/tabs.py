@@ -4,12 +4,53 @@ from contextlib import suppress
 from pathlib import Path
 import re
 import time
-from urllib.parse import quote_plus, urlsplit
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 from patchright.async_api import async_playwright
-from policy import navigation_url, public_url, request_allowed, video_id, key_allowed
+from policy import navigation_url, public_url, request_allowed, video_id
 
 HOME = "https://www.youtube.com/"
+
+
+def source(url):
+    p = urlsplit(url)
+    if p.path == "/results":
+        query = parse_qs(p.query).get("search_query", [""])[0].strip()
+        return "search", query, query + " – YouTube"
+    if p.path == "/feed/subscriptions":
+        return "subscriptions", "", "Subscriptions"
+    if p.path.startswith(("/channel/", "/@", "/user/", "/c/")):
+        handle = p.path.split("/")[1]
+        return "channel", "", handle if handle.startswith("@") else "Channel"
+    if p.path == "/":
+        return "home", "", "YouTube"
+    return "other", "", "YouTube"
+
+
+def matches(meta, tab):
+    if meta.get("kind") != tab["kind"]:
+        return False
+    if tab["kind"] == "search":
+        return bool(tab["query"]) and (meta.get("query") or "").strip() == tab["query"]
+    if tab["kind"] in ("home", "subscriptions"):
+        return True
+    return public_url(meta.get("source_url") or "").rstrip("/") == tab["url"].rstrip("/")
+
+
+def videos(items):
+    result = {}
+    for row in items:
+        vid = row.get("video_id")
+        if not isinstance(vid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
+            continue
+        if vid not in result:
+            data = {field: row.get(field) for field in (
+                "title", "channel", "channel_id", "published_text", "view_text",
+                "duration_seconds", "position_seconds", "cached")}
+            result[vid] = dict(data, video_id=vid, thumb_url="/thumb/" + vid)
+        if len(result) == 80:
+            break
+    return list(result.values())
 
 
 def destination(value):
@@ -46,11 +87,12 @@ class Tabs:
     def __init__(self):
         self.rev = self.active = self.last = 0
         self.tabs = {}
-        self.pages = {}
+        self.snapshots = {}
         self.history = {}
         self.driver = self.context = None
         self.lock = asyncio.Lock()
         self.refresh_lock = asyncio.Lock()
+        self.browse_lock = asyncio.Lock()
 
     async def start(self, port, core):
         self.core = core
@@ -61,22 +103,19 @@ class Tabs:
         self.context = await self.driver.chromium.launch_persistent_context(
             str(Path.home() / "tailnet-browser"), headless=True, chromium_sandbox=True,
             proxy={"server": f"http://127.0.0.1:{port}", "bypass": "<-loopback>"},
-            viewport={"width": 1280, "height": 800}, service_workers="block",
+            service_workers="block",
             accept_downloads=False, args=["--disable-quic", "--mute-audio",
                                           "--disable-background-networking", "--disable-extensions"])
         await self.context.route("**/*", self.route)
         await self.context.route_web_socket("**/*", lambda ws: ws.close())
         for page in self.context.pages:
             await page.close()
-        try:
-            await self.new(HOME)
-        except ValueError:
-            # Library and saved media remain usable during a provider outage.
-            pass
+        await self.new(HOME)
 
     @staticmethod
     async def route(route, request):
-        if request_allowed(request.url, request.resource_type, request.is_navigation_request()):
+        if request.resource_type not in {"image", "font", "media"} and request_allowed(
+                request.url, request.resource_type, request.is_navigation_request()):
             await route.continue_()
         else:
             await route.abort()
@@ -92,6 +131,26 @@ class Tabs:
             if self.driver:
                 await self.driver.stop()
 
+    async def load_source(self, page, url):
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=16000)
+        if not response or response.status >= 400:
+            raise ValueError("YouTube unavailable")
+        if urlsplit(page.url).hostname == "consent.youtube.com":
+            # Dedicated server profile only. Decline optional cookies if
+            # offered. Never click an unrelated control or accept cookies.
+            reject = page.locator("button:visible").filter(
+                has_text=re.compile(r"^\s*(Reject all|Afvis alle)\s*$", re.I))
+            await reject.first.click(timeout=4500, no_wait_after=True)
+            # The consent redirect can replace an in-flight navigation. Reopen
+            # the validated destination after the server profile is updated.
+            await page.wait_for_timeout(1000)
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=16000)
+            if not response or response.status >= 400:
+                raise ValueError("YouTube unavailable")
+        if urlsplit(page.url).hostname not in {"www.youtube.com", "youtube.com", "m.youtube.com",
+                                               "music.youtube.com"}:
+            raise ValueError("Source needs an interactive session")
+
     async def refresh(self, kind):
         routes = {"home": "", "subscriptions": "feed/subscriptions", "channels": "feed/channels"}
         if kind not in routes:
@@ -102,7 +161,7 @@ class Tabs:
             page = await self.context.new_page()
             try:
                 since = int(time.time() * 1000)
-                await page.goto(HOME + routes[kind], wait_until="domcontentloaded", timeout=20000)
+                await self.load_source(page, HOME + routes[kind])
                 await page.wait_for_timeout(1500)
                 return {"kind": kind, "requested_at": since, "queued": True}
             finally:
@@ -136,41 +195,97 @@ class Tabs:
             pos = len(hist) - 1
             self.history[ident] = hist, pos
         video = video_id(url)
+        kind, query, title = source(url)
         self.tabs[ident].update(url=url, face="watch" if video else "yt", media_cache=None,
-                                video_id=video, kind="home" if url == HOME else "other",
-                                title="" if video else "YouTube", live=True, state="live",
+                                video_id=video, kind=kind, query=query, navigation=self.rev + 1,
+                                title="" if video else title, live=True, state="live",
                                 last_active_ms=int(time.time()*1000), can_back=pos > 0,
                                 can_forward=pos + 1 < len(hist), playlist=None)
         self.rev += 1
 
     async def unload(self, ident):
-        page = self.pages.pop(ident, None)
-        if page:
-            await page.close()
+        self.snapshots.pop(ident, None)
         self.tabs[ident].update(live=False, state="sleeping")
         self.rev += 1
 
     async def go(self, ident, url, push=True):
-        url = destination(url)
-        if video_id(url):
-            if ident in self.pages:
-                await self.unload(ident)
-            self.record(ident, url, push)
-            return
-        if ident not in self.pages:
-            if len(self.pages) >= 4:
-                await self.unload(next(t for t in self.pages if t != self.active))
-            page = await self.context.new_page()
-            page.on("popup", lambda popup: popup.close())
-            self.pages[ident] = page
-        self.record(ident, url, push)
-        page = self.pages[ident]
-        # Do not block the rest of the shell on YouTube's scripts or images.
+        self.record(ident, destination(url), push)
+        self.snapshots.pop(ident, None)
+
+    async def capture(self, tab, depth):
+        # A browser is a source worker only. The Rust proxy ingests provider
+        # responses. Return structured cards, never browser documents or events.
+        started = int(time.time() * 1000)
+        rows = []
+        channel = ""
+        page = await self.context.new_page()
+        failed = False
         try:
-            await page.goto(url, wait_until="commit", timeout=12000)
+            await self.load_source(page, tab["url"])
+            if tab["kind"] == "channel":
+                channel = (await page.title()).removesuffix(" - YouTube").strip()[:120]
+            for step in range(depth + 1):
+                if step:
+                    await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+                await page.wait_for_timeout(1000)
+            # Some channel layouts and continuation pages have no native feed
+            # snapshot. Read only the bounded public video link fields in situ.
+            rows = await page.evaluate("""() => {
+                const out = [], seen = new Set();
+                for (const link of document.querySelectorAll('a[href^="/watch?"],a[href^="/shorts/"]')) {
+                    const u = new URL(link.href);
+                    const id = u.searchParams.get('v') || u.pathname.split('/')[2];
+                    if (!id || seen.has(id)) continue;
+                    const card = link.closest('ytd-video-renderer,ytd-rich-item-renderer,ytd-grid-video-renderer,yt-lockup-view-model') || link;
+                    const label = card.querySelector('#video-title,.yt-lockup-metadata-view-model__title,h3');
+                    const title = (label?.textContent || link.title || link.textContent).trim();
+                    if (!title) continue;
+                    const author = card.querySelector('ytd-channel-name,a[href^="/@"],a[href^="/channel/"]');
+                    out.push({video_id:id,title:title.slice(0,300),
+                        channel:author?.textContent.trim().slice(0,160) || ''});
+                    seen.add(id);
+                    if (out.length === 80) break;
+                }
+                return out;
+            }""")
         except Exception:
-            await self.unload(ident)
-            raise ValueError("YouTube did not load. Reload this tab.") from None
+            failed = True
+        finally:
+            await page.close()
+        meta = await self.core("/api/feeds?kind=" + tab["kind"] + "&limit=40")
+        match = next((m for m in meta if matches(m, tab)), None)
+        fresh = match and match["captured_at"] >= started
+        cached = bool(match and not fresh and not rows)
+        if match and (fresh or not rows):
+            detail = await self.core("/api/feeds/" + str(match["id"]))
+            rows = detail.get("items", []) + rows
+        items = videos(rows)
+        return dict(items=items, cached=cached, channel=channel,
+                    failed=failed, more=bool(items and len(items) < 80 and depth < 3))
+
+    async def browse(self, args):
+        ident, navigation = args["id"], args["navigation"]
+        async with self.browse_lock:
+            tab = self.tabs.get(ident)
+            if (not tab or tab["face"] != "yt" or not tab["live"]
+                    or tab["navigation"] != navigation or self.active != ident):
+                raise ValueError("Tab changed")
+            previous = self.snapshots.get(ident)
+            if previous and not args.get("more"):
+                return previous
+            depth = min(3, previous["depth"] + 1) if previous else 0
+            value = await self.capture(dict(tab), depth)
+            if self.tabs.get(ident) is not tab or tab["navigation"] != navigation:
+                raise ValueError("Tab changed")
+            if previous:
+                value["items"] = videos(previous["items"] + value["items"])
+                value["more"] &= len(value["items"]) > len(previous["items"])
+            value["depth"] = depth
+            if value.get("channel"):
+                tab["title"] = value["channel"]
+            if value["items"] or not value["failed"]:
+                self.snapshots[ident] = value
+            return value
 
     async def report(self, ident, state):
         # Feed the desktop OpenTab rules without exposing the ingest API.
@@ -206,33 +321,14 @@ class Tabs:
                 tab["title"] = best["title"]
 
     async def state(self):
-        # YouTube uses history.pushState for SPA navigation, including Watch.
-        for ident, page in list(self.pages.items()):
-            tab = self.tabs[ident]
-            if page.is_closed():
-                await self.unload(ident)
-                continue
-            if page.url != tab["url"] and page.url.startswith("https://"):
-                try:
-                    url = public_url(navigation_url(page.url))
-                except ValueError:
-                    continue
-                if video_id(url):
-                    await self.unload(ident)
-                    self.record(ident, url)
-                    continue
-                if url and url != tab["url"]:
-                    self.record(ident, url)
-            try:
-                tab["title"] = (await page.title())[:220] or "YouTube"
-            except Exception:
-                pass  # Document swapped mid-navigation.
         for ident, tab in self.tabs.items():
             await self.report(ident, "open" if tab["live"] else "hidden")
         await self.update_badges()
         return dict(rev=self.rev, active=self.active or None, warm_tabs=4, tabs=list(self.tabs.values()))
 
     async def command(self, name, args):
+        if name == "browse":
+            return await self.browse(args)
         async with self.lock:
             if name == "tabs_state":
                 return await self.state()
@@ -278,46 +374,5 @@ class Tabs:
                 if 0 <= pos < len(hist):
                     self.history[ident] = hist, pos
                     await self.go(ident, hist[pos], False)
-            elif name == "input" and ident == self.active and ident in self.pages:
-                return await self.input(self.pages[ident], args)
             else:
                 raise ValueError("Unavailable tab command")
-
-    @staticmethod
-    async def input(page, args):
-        kind = args["kind"]
-        if kind in ("click", "scroll", "move"):
-            x, y = int(args["x"]), int(args["y"])
-            size = page.viewport_size
-            if not (0 <= x < size["width"] and 0 <= y < size["height"]):
-                raise ValueError("Outside viewport")
-            if kind == "click":
-                await page.mouse.click(x, y)
-                return await page.evaluate("""() => {
-                    const e = document.activeElement;
-                    return !!e && (e.isContentEditable || e.matches('input,textarea'));
-                }""")
-            else:
-                await page.mouse.move(x, y)
-                if kind == "scroll":
-                    await page.mouse.wheel(0, max(-1800, min(1800, int(args["dy"]))))
-        elif kind == "text" and isinstance(args["text"], str) and len(args["text"]) <= 2048:
-            await page.keyboard.insert_text(args["text"])
-        elif kind == "key" and key_allowed(args["key"]):
-            await page.keyboard.press(args["key"])
-        else:
-            raise ValueError("Invalid input")
-
-    async def frame(self, ident, width, height):
-        page = self.pages.get(ident)
-        if ident != self.active or not page:
-            raise ValueError("No visible browser")
-        size = dict(width=max(280, min(width, 1920)), height=max(180, min(height, 1200)))
-        if page.viewport_size != size:
-            await page.set_viewport_size(size)
-        try:
-            return await page.screenshot(type="jpeg", quality=82, timeout=5000)
-        except Exception:
-            if ident != self.active or ident not in self.pages:
-                raise ValueError("Viewport closed") from None
-            raise

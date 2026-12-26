@@ -6,7 +6,7 @@ from aiohttp import web
 from multidict import CIMultiDict
 
 from tailnet import API, HLS, authorize
-from tabs import Tabs, destination
+from tabs import Tabs, destination, matches, videos
 
 
 class AccessTests(unittest.TestCase):
@@ -45,6 +45,20 @@ class AccessTests(unittest.TestCase):
 
 
 class TabTests(unittest.TestCase):
+    def test_scoped_capture_and_card_projection(self):
+        tab = {"kind": "search", "query": "birds"}
+        self.assertTrue(matches({"kind": "search", "query": "birds"}, tab))
+        self.assertFalse(matches({"kind": "search", "query": "birds of prey"}, tab))
+        self.assertFalse(matches({"kind": "related", "query": "birds"}, tab))
+        item = {"video_id": "jNQXAC9IVRw", "title": "Title", "thumbnail": "https://example.test/a.jpg",
+                "thumb_url": "https://example.test/b.jpg", "html": "<script>", "cookie": "private"}
+        result = videos([item, item, {"video_id": "../bad"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["thumb_url"], "/thumb/jNQXAC9IVRw")
+        self.assertNotIn("thumbnail", result[0])
+        self.assertNotIn("html", result[0])
+        self.assertNotIn("cookie", result[0])
+
     def test_urls(self):
         for invalid in ("http://example.test", "https://127.0.0.1/",
                         "https://www.youtube.com.example.test/", "file:///home"):
@@ -61,6 +75,27 @@ class TabTests(unittest.TestCase):
         self.assertTrue(t.tabs[1]["can_back"])
         self.assertEqual(t.tabs[1]["face"], "watch")
         self.assertNotIn("private", t.tabs[1]["url"])
+        t.record(1, "https://www.youtube.com/@NASA/videos")
+        self.assertEqual(t.tabs[1]["title"], "@NASA")
+
+
+class BrowseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_data_actions(self):
+        t = Tabs()
+        ident = await t.new(destination("birds"))
+        args = {"id": ident, "navigation": t.tabs[ident]["navigation"]}
+
+        async def capture(tab, depth):
+            return {"items": [{"video_id": "jNQXAC9IVRw"}], "more": True}
+
+        t.capture = capture
+        data = await t.command("browse", args)
+        self.assertEqual(data["items"][0]["video_id"], "jNQXAC9IVRw")
+        with self.assertRaises(ValueError):
+            await t.command("input", {"id": ident, "kind": "click"})
+        await t.go(ident, "another search")
+        with self.assertRaises(ValueError):
+            await t.command("browse", args)
 
 
 if __name__ == "__main__":

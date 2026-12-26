@@ -1,11 +1,11 @@
 # Muninn on a private tailnet
 
-This optional deployment runs the ordinary `muninn-service` binary from Muninn 0.2.39. It serves the desktop HTML, JavaScript and CSS at `/ui/`. The adapter supplies the webview and tab commands normally handled by the macOS shell. The desktop app and its release process are unchanged.
+This optional deployment runs the ordinary `muninn-service` binary from Muninn 0.2.39. It serves the desktop HTML, JavaScript and CSS at `/ui/`. A small adapter connects the desktop tab commands to the server and renders Browse with the original Muninn video cards. The Mac app and its release process are unchanged.
 
 ## How it works
 
 - Tailscale Serve terminates HTTPS on a dedicated port and forwards requests to a private Unix socket. The adapter checks the exact Tailscale login, Host, and write Origin. The service token never goes to the PWA. The string `tailnet` in the UI is a fixed request marker.
-- The Rust service listens on container loopback. Its native proxy captures the server Chromium session. The client sends keyboard, scroll and click events for the YouTube pane and receives its rendered frames. Selecting a video hands it to the original Muninn player.
+- The Rust service listens on container loopback. Server-side Chromium uses the native capture proxy to fetch YouTube pages. Browse returns bounded video metadata from the matching feed, supplemented by public video links when needed. The client renders ordinary HTML with same-origin thumbnails. Search, pagination and navigation use named actions. Typing, scrolling and selection stay local. Opening a video hands it to the original Muninn player.
 - Muninn handles search, feed parsing, cache rules, downloading, processing, comments, playback and byte ranges on the server. Online search in the desktop Search page uses its original server-side yt-dlp implementation. The YouTube tab and feed refresh use Chromium through the native proxy.
 - A dedicated Docker volume holds the server profile, local CA, SQLite data and downloads. The PWA caches static assets only. It needs a connection for browsing and playback. No client certificate, device proxy, desktop listener or Mac session is required.
 
@@ -46,4 +46,4 @@ sudo tailscale serve --https=8444 off
 docker compose down
 ```
 
-The service uses a single shared owner session. Browser tabs reset on restart. The server library and browser profile persist. The server starts signed out. Public-video playback was tested. Google sign-in, subscriber-only media and macOS-specific controls such as native updates and diagnostic export are outside the verified path. The webview relays frames, so response time depends on network and server load. A mobile client may need the desktop site's compact layout. Keep this initial deployment private.
+The service uses a single shared owner session. Browser tabs reset on restart. The server library and browser profile persist. The server starts signed out and declines optional YouTube cookies when offered in English or Danish. If Home has no recommendations, it shows a labeled recent capture. YouTube sign-in and account-only browsing are unavailable in this version. Native Mac updates and diagnostic export remain desktop-only. After upgrading from the first tailnet build, reload the page or reopen the PWA to load the new Browse client.
