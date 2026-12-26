@@ -822,6 +822,16 @@ fn decode_cached_sample(
     .args(tracks)
     .args(["-t", length, "-f", "null", "-"]);
     let (output, success) = run_web_probe(&mut cmd, PROBE_TIMEOUT)?;
+    // FFmpeg 9 rejects the legacy -1 spelling. Only retry this specific
+    // option error, never a corrupt file, timeout or failed decode.
+    if !success
+        && tracks.ends_with(&["-enc_time_base:v", "-1"])
+        && output.contains("Invalid time base: -1")
+    {
+        let mut modern = tracks.to_vec();
+        *modern.last_mut()? = "demux";
+        return decode_cached_sample(ffmpeg, source, start, length, &modern);
+    }
     if !success {
         return None;
     }
