@@ -79,7 +79,11 @@
     form.addEventListener('submit', event => {
       event.preventDefault();
       const q = query.value.trim();
-      if (q) M.go('https://www.youtube.com/results?search_query=' + encodeURIComponent(q));
+      if (!q) return;
+      query.blur();
+      if (/^(?:https?:\/\/)?(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)\//i.test(q)) {
+        M.go(q.replace(/^http:/i,'https:'));
+      } else M.go('https://www.youtube.com/results?search_query=' + encodeURIComponent(q));
     });
     header.append(node('h1','h1','YouTube'),form);
     const filters = node('nav','browse-native-filters');
@@ -114,17 +118,19 @@
         const img = card.querySelector('img');
         if (img) img.loading = 'lazy';
         const channel = card.querySelector('.vchan');
+        const item = node('article','yt-result');
+        item.append(card);
         if (channel && row.channel && /^UC[\w-]{22}$/.test(row.channel_id)) {
           const by = action(row.channel,ev=>{
             ev.preventDefault(); ev.stopPropagation(); M.openChannel(row.channel_id);
           },'vchan yt-byline');
           by.title = 'Open '+row.channel;
           // Keep the channel button outside the video's anchor.
-          const item = node('article','yt-result');
           channel.remove();
-          item.append(card,by);
-          grid.append(item);
-        } else grid.append(card);
+          item.append(by);
+        }
+        window.MuninnMobile?.addActions(item,row);
+        grid.append(item);
       }
     }
     async function recent() {

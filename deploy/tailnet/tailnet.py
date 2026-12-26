@@ -61,7 +61,8 @@ async def gateway(request):
     read = request.method in ("GET", "HEAD")
     if read and path in ("/", "/app", "/app/", "/ui"):
         raise web.HTTPFound("/ui/")
-    if read and path in ("/ui/bridge.js", "/ui/bridge.css", "/ui/manifest.webmanifest"):
+    if read and path in ("/ui/bridge.js", "/ui/bridge.css", "/ui/mobile.css",
+                         "/ui/mobile.js", "/ui/manifest.webmanifest"):
         return local_file(path[4:], {".js": "application/javascript", ".css": "text/css",
                                       ".webmanifest": "application/manifest+json"}[Path(path).suffix])
     if read and path == "/ui/sw.js":
@@ -120,10 +121,14 @@ async def gateway(request):
             # Scrub all local capability paths, including those in status JSON.
             body = (await upstream.read()).replace(token.encode(), b"tailnet")
             if path == "/ui/":
+                body = body.replace(b'width=device-width, initial-scale=1"',
+                                    b'width=device-width, initial-scale=1, viewport-fit=cover"')
                 body = body.replace(b"</head>", b'<link rel="manifest" href="/ui/manifest.webmanifest">'
                                     b'<link rel="apple-touch-icon" href="/ui/icon-192.png">'
-                                    b'<link rel="stylesheet" href="/ui/bridge.css"></head>')
+                                    b'<link rel="stylesheet" href="/ui/bridge.css">'
+                                    b'<link rel="stylesheet" href="/ui/mobile.css"></head>')
                 body = body.replace(b'<script src="/ui/app.js">', b'<script src="/ui/bridge.js"></script>'
+                                    b'<script src="/ui/mobile.js"></script>'
                                     b'<script src="/ui/app.js">')
             return web.Response(body=body, status=upstream.status, headers=copied)
         if "Content-Length" in upstream.headers:

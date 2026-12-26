@@ -31,6 +31,12 @@ sudo tailscale serve --bg --https=8444 "unix:$PWD/state/socket/muninn.sock"
 
 Open `https://HOST.TAILNET.ts.net:8444/ui/` on an owner device with Tailscale connected. Use the browser's Install option or Safari's Add to Home Screen. Enter a YouTube URL in Browse, or open Search and press Enter to search online. Check Feeds after browsing and Library after a download.
 
+## Using Muninn on a phone
+
+The PWA moves navigation to the bottom on phones and to the side in short landscape windows. Use the tab count to switch, add or close YouTube tabs. Tap the active section again to scroll to the top. Drag a sheet down by its title to dismiss it.
+
+Browse accepts searches and YouTube links. The menu beside a result can open it in the background or request a protected 480p copy on the server. Tap the mini-player to return to playback. The magnifying glass searches the library as you type. Tap **YouTube** to search online. **More** includes the YouTube account, Rules and Settings.
+
 ## Connect YouTube
 
 1. Open Browse and choose **Sign in to YouTube**. The account control in Settings opens the same window. For the first sign-in, use a computer with a physical keyboard and allow the pop-up.
