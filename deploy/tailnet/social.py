@@ -76,6 +76,24 @@ def remember(db, platform, value, label, author="", caption="", created=None):
     return ident
 
 
+def instagram_liked_codes(body):
+    """Extract only the post codes from the Likes grid's web layout data."""
+    data = json.loads(body.removeprefix("for (;;);"))
+    pending = [data]
+    while pending:
+        value = pending.pop()
+        if isinstance(value,dict):
+            pending.extend(reversed(value.values()))
+        elif isinstance(value,list):
+            pending.extend(reversed(value))
+        elif isinstance(value,str) and "media_code" in value and "media_image_url" in value:
+            # The layout is a serialized string, not executable code.
+            yield from re.findall(
+                r'"media_id",\s*"media_code",\s*"media_product_type",\s*"media_type",'
+                r'\s*"media_image_url",[^)]{1,160}\),\s*\([^,]{1,60},\s*"[0-9_]{10,50}",'
+                r'\s*"([a-zA-Z0-9_-]{4,64})"',value.replace("\\",""))
+
+
 def first_url(candidates):
     if isinstance(candidates, dict):
         candidates = candidates.get("urlList") or candidates.get("url_list")
@@ -343,7 +361,7 @@ class Social:
         for _ in range(100):
             try:
                 data = await self.ig(ctx,endpoint,{"max_id":cursor} if cursor else {})
-            except FileNotFoundError:
+            except (FileNotFoundError, json.JSONDecodeError):
                 async for batch in self.instagram_page(ctx,label):
                     yield batch
                 return
@@ -362,17 +380,31 @@ class Social:
         # Some web accounts no longer receive the JSON feeds. Read only the
         # signed-in account's own Saved or Likes page, never a redirected Home.
         page = await ctx.new_page()
+        layouts = asyncio.Queue()
+        def capture_layout(response):
+            u = urlsplit(response.url)
+            if (u.hostname=="www.instagram.com" and u.path=="/async/wbloks/fetch/"
+                    and response.ok and urlsplit(page.url).path.rstrip("/")==path.rstrip("/")):
+                layouts.put_nowait(response)
         try:
             path = "/your_activity/interactions/likes/"
             if label == "saved":
-                account = await self.ig(ctx,"accounts/current_user/",{"edit":"true"})
-                username = account["user"]["username"]
-                if not re.fullmatch(r"[a-zA-Z0-9._]{1,30}",username):
-                    raise ValueError()
-                path = "/"+username+"/saved/all-posts/"
+                await page.goto("https://www.instagram.com/",wait_until="domcontentloaded",timeout=30000)
+                await page.locator('a[href^="/direct/inbox"]').first.wait_for(state="attached")
+                profile = await page.evaluate(r"""()=>{
+                  const link = [...document.querySelectorAll('a[href]')].find(a=>
+                    a.querySelector('img') && /^\/[\w.]{1,30}\/$/.test(a.pathname));
+                  return link?.pathname;
+                }""")
+                if not re.fullmatch(r"/[a-zA-Z0-9._]{1,30}/",profile or ""):
+                    raise PermissionError()
+                path = profile+"saved/all-posts/"
+            else:
+                page.on("response",capture_layout)
             await page.goto("https://www.instagram.com"+path,wait_until="domcontentloaded",timeout=30000)
             cards = page.locator('main a[href*="/p/"],main a[href*="/reel/"]')
-            await cards.first.wait_for(state="attached",timeout=15000)
+            scroll = cards if label=="saved" else page.locator('main [role="button"] img')
+            await scroll.first.wait_for(state="attached",timeout=15000)
             seen = set()
             empty = 0
             for _ in range(100):
@@ -380,6 +412,13 @@ class Social:
                 if current.hostname!="www.instagram.com" or current.path.rstrip("/")!=path.rstrip("/"):
                     raise PermissionError()
                 batch = []
+                while not layouts.empty():
+                    layout = layouts.get_nowait()
+                    with suppress(json.JSONDecodeError):
+                        for code in instagram_liked_codes(await layout.text()):
+                            if code not in seen:
+                                seen.add(code)
+                                batch.append({"code":code})
                 for href in await cards.evaluate_all("nodes=>nodes.map(a=>a.href)"):
                     with suppress(ValueError):
                         code = canonical("instagram",href).split("/")[-2]
@@ -395,7 +434,7 @@ class Social:
                         if not seen:
                             raise ValueError("No matching posts")
                         return
-                await cards.last.scroll_into_view_if_needed()
+                await scroll.last.scroll_into_view_if_needed()
                 await page.evaluate("window.scrollTo(0,document.body.scrollHeight)")
                 await asyncio.sleep(2)
             raise ValueError("Page limit")
@@ -404,28 +443,35 @@ class Social:
 
     async def tiktok_feed(self, ctx, label):
         page = await ctx.new_page()
-        segment = "/api/collection/item_list/" if label=="saved" else "/api/favorite/item_list/"
+        segments = {"/api/user/collect/item_list/","/api/collection/item_list/"} if label=="saved" else {"/api/favorite/item_list/"}
         selector = '[data-e2e="favorites-tab"]' if label=="saved" else '[data-e2e="liked-tab"]'
         responses = asyncio.Queue()
         def collect(r):
             u = urlsplit(r.url)
-            if u.hostname=="www.tiktok.com" and u.path==segment:
+            if u.hostname=="www.tiktok.com" and u.path in segments:
                 responses.put_nowait(r)
         page.on("response", collect)
         try:
             await page.goto("https://www.tiktok.com/",wait_until="domcontentloaded",timeout=30000)
-            profile = page.locator('a[data-e2e="nav-profile"], [data-e2e="nav-profile"] a').first
-            href = await profile.get_attribute("href")
-            if not re.fullmatch(r"(?:https://www\.tiktok\.com)?/@[\w.-]+/?",href or "",re.ASCII):
+            user = await page.evaluate("""()=>{
+              const root=JSON.parse(document.querySelector('script#__UNIVERSAL_DATA_FOR_REHYDRATION__')?.textContent||'{}');
+              return root.__DEFAULT_SCOPE__?.['webapp.app-context']?.user?.uniqueId;
+            }""")
+            if not user:
+                profile = page.locator('a[data-e2e="nav-profile"], [data-e2e="nav-profile"] a').first
+                href = await profile.get_attribute("href")
+                user = urlsplit(href or "").path.removeprefix("/@").rstrip("/")
+            if not re.fullmatch(r"[\w.-]{1,96}",user or "",re.ASCII):
                 raise PermissionError()
-            await profile.click()
-            await page.wait_for_url("**/@*")
+            await page.goto("https://www.tiktok.com/@"+user,wait_until="domcontentloaded",timeout=30000)
             if "/login" in page.url:
                 raise PermissionError()
+            await page.locator('[data-e2e="edit-profile-entrance"]').first.wait_for(state="attached")
             tab = page.locator(selector).first
             if not await tab.count():
                 tab = page.get_by_text("Favorites" if label=="saved" else "Liked",exact=True).first
             await tab.click()
+            previous = None
             for _ in range(100):
                 try:
                     r = await asyncio.wait_for(responses.get(),6)
@@ -455,6 +501,10 @@ class Social:
                 data = await r.json()
                 if data.get("statusCode",0) or not isinstance(data.get("itemList"),list):
                     raise ValueError()
+                ids = tuple(str(item.get("id")) for item in data["itemList"])
+                if ids and ids==previous:
+                    continue
+                previous = ids
                 yield data["itemList"]
                 if not data.get("hasMore"):
                     return

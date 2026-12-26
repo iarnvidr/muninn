@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from social import Social, canonical, extract, media_url, key
+from social import Social, canonical, extract, media_url, key, instagram_liked_codes
 from import_social import receive, source
 from cutover import reconcile
 
@@ -100,6 +100,22 @@ class Library(unittest.IsolatedAsyncioTestCase):
             yield [{"code":"ABC123"}]
         self.s.instagram_page = page
         self.assertEqual([x async for x in self.s.instagram_feed(None,"saved")],[[{"code":"ABC123"}]])
+
+    def test_instagram_likes_layout(self):
+        layout = ('(list, "media_id", "media_code", "media_product_type", "media_type", '
+                  '"media_image_url", "location_name"), (row, "123456789012345_123", '
+                  '"AbCd_12-3", "clips", (type, 2))')
+        body = "for (;;);" + json.dumps({"payload":[{"layout":json.dumps(layout)}]})
+        self.assertEqual(list(instagram_liked_codes(body)),["AbCd_12-3"])
+        self.assertEqual(list(instagram_liked_codes(body.replace('AbCd_12-3','../outside'))),[])
+        self.assertEqual(list(instagram_liked_codes('{"code":"not_a_grid"}')),[])
+
+    async def test_instagram_html_fallback(self):
+        self.s.ig = AsyncMock(side_effect=json.JSONDecodeError("HTML", "<", 0))
+        async def page(ctx,label):
+            yield [{"code":"post_1234"}]
+        self.s.instagram_page = page
+        self.assertEqual([x async for x in self.s.instagram_feed(None,"liked")],[[{"code":"post_1234"}]])
 
     async def test_pagination(self):
         self.s.ig = AsyncMock(side_effect=[{"items":[1],"next_max_id":"more"},{"items":[2]}])
