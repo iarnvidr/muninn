@@ -16,6 +16,7 @@ cp deploy/tailnet/Dockerfile deploy/tailnet/.dockerignore deploy/tailnet/compose
    deploy/tailnet/tailnet.py deploy/tailnet/tabs.py deploy/tailnet/signin.py deploy/tailnet/test_tailnet.py "$out/"
 cp server-preview/chromium-seccomp.json "$out/"
 cp deploy/tailnet/social.py deploy/tailnet/test_social.py deploy/tailnet/import_social.py "$out/"
+cp deploy/tailnet/worker.py deploy/tailnet/Dockerfile.analysis deploy/tailnet/test_worker.py "$out/"
 cp -R deploy/tailnet/static "$out/"
 mkdir "$out/src"
 cp -R Cargo.toml Cargo.lock rust-toolchain.toml crates core ui src-tauri shell LICENSE THIRD_PARTY_NOTICES.md app-icon.svg "$out/src/"

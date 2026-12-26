@@ -23,6 +23,12 @@
 .social-viewer article>.social-row:first-child { position:sticky; top:0; z-index:1; padding-block:8px; background:var(--bg); }
 .social-viewer p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; line-height:1.55; }
 .social-viewer summary { cursor:pointer; padding-block:10px; }
+.social-viewer audio { width:100%; }
+.social-find select { min-height:44px; max-width:100%; text-transform:capitalize; }
+@media(max-width:600px) {
+  .social .social-find input { flex-basis:100%; }
+  .social-find select { width:100%; font-size:16px; }
+}
 .social-frame { background:#000; border-radius:9px; overflow:hidden; }
 .social-frame :is(video,img) { display:block; object-fit:contain; width:100%; max-height:63dvh; }
 .social-frame+.social-row { justify-content:center; }

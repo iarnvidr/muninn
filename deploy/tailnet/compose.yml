@@ -36,5 +36,39 @@ services:
       timeout: 6s
       start_period: 30s
       retries: 3
+  analysis:
+    image: muninn-analysis:v3
+    build:
+      context: .
+      dockerfile: Dockerfile.analysis
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    # Use the verified CPU path on the virtualized docker host.
+    environment:
+      CT2_FORCE_CPU_ISA: GENERIC
+      OPENBLAS_CORETYPE: Nehalem
+      NPY_DISABLE_CPU_FEATURES: AVX512F,AVX2,FMA3
+      ONEDNN_MAX_CPU_ISA: SSE41
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 3
+    mem_limit: 3g
+    pids_limit: 150
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    volumes:
+      - type: volume
+        source: library
+        target: /library
+        volume:
+          subpath: social
+      - ./worker.py:/worker.py:ro
+      - ./models/whisper-base:/model:ro
 volumes:
   library:

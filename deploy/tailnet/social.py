@@ -29,11 +29,11 @@ def canonical(platform, value):
     if u.scheme != "https" or u.netloc.lower() not in {platform+".com", "www."+platform+".com", "m."+platform+".com"}:
         raise ValueError()
     if platform == "instagram":
-        m = re.fullmatch(r"/(?:[^/]+/)?(p|reels?|tv)/([a-zA-Z0-9_-]{4,24})/?", u.path)
+        m = re.fullmatch(r"/(?:[^/]+/)?(p|reels?|tv)/([a-zA-Z0-9_-]{4,64})/?", u.path)
         if m:
             return "https://www.instagram.com/p/" + m[2] + "/"
     if platform == "tiktok":
-        m = re.fullmatch(r"/(@[\w.-]{1,60})/(video|photo)/(\d{10,24})/?", u.path, re.ASCII)
+        m = re.fullmatch(r"/(@[\w.-]{1,96})/(video|photo)/(\d{10,24})/?", u.path, re.ASCII)
         if m:
             return "https://www.tiktok.com" + u.path.rstrip("/")
     raise ValueError()
@@ -189,7 +189,7 @@ class Social:
     async def handle(self, request, headers):
         path = request.path.removeprefix("/api/social/")
         read = request.method in ("GET", "HEAD")
-        match = re.fullmatch(r"file/([a-f0-9]{32})/(\d{1,5}\.(?:mp4|jpg|webp|png))", path)
+        match = re.fullmatch(r"file/([a-f0-9]{32})/(\d{1,5}\.(?:mp4|jpg|webp|png|m4a|mp3))", path)
         if read and match:
             file = self.root / match[1] / match[2]
             if not file.is_file() or file.resolve() != file:
@@ -204,14 +204,22 @@ class Social:
 
         if read and not action:
             rows = []
-            for r in self.db.execute("SELECT * FROM posts WHERE platform=? ORDER BY created DESC", (platform,)):
+            version = self.db.execute("PRAGMA data_version").fetchone()[0]
+            analyzed = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis'").fetchone()
+            query = "SELECT * FROM posts WHERE platform=? ORDER BY created DESC"
+            if analyzed:
+                query = """SELECT p.*,a.transcript AS speech,a.speech_state,a.ocr,a.ocr_state,
+                    a.category,a.subcategory,a.audio,a.classifier FROM posts p
+                    LEFT JOIN analysis a ON p.id=a.post_id WHERE p.platform=? ORDER BY p.created DESC"""
+            for r in self.db.execute(query, (platform,)):
                 post = dict(r)
+                post["transcript"] = post.pop("speech",None) or post["transcript"]
                 post["labels"] = [k for k in ("saved","liked","links") if post.pop(k)]
                 post["files"] = json.loads(post["files"])
                 rows.append(post)
             a = self.account(platform)
             busy = any(p == platform for p, _ in self.pending) or self.login == platform
-            return reply(dict(posts=rows, revision=f"{self.epoch}-{self.db.total_changes}",
+            return reply(dict(posts=rows, revision=f"{self.epoch}-{self.db.total_changes}-{version}",
                 busy=busy, connected=bool(a["connected"]),
                 status="Sign-in window open" if self.login == platform else
                        "Updating library…" if busy else a["status"],
@@ -512,8 +520,11 @@ class Social:
                 self.db.execute("""UPDATE posts SET state='ready',error='',files=?,poster=?,
                     author=coalesce(nullif(?,''),author),caption=coalesce(nullif(?,''),caption)
                     WHERE id=?""",(json.dumps(files),poster,str(author or "")[:150],str(caption or "")[:6000],ident))
+                if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis'").fetchone():
+                    self.db.execute("DELETE FROM analysis WHERE post_id=?",(ident,))
             for old in target.iterdir():
-                if old.name not in files and old.name!=poster and old.is_file():
+                if (old.name not in files and old.name!=poster and old.name not in ("998.mp3","998.m4a")
+                        and not old.name.startswith("preview-") and old.is_file()):
                     old.unlink()
 
     async def download(self, source, platform, directory, n):

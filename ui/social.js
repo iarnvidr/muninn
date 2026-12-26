@@ -36,7 +36,11 @@
     });
     const sync = button('Sync saved & liked',()=>send('sync',{}));
     const filters = el('div','social-row');
-    const search = field('search','Search captions, creators, tags and transcripts');
+    const search = field('search','Search creators, captions, speech and screen text');
+    const category = el('select');
+    category.setAttribute('aria-label','Filter by category');
+    category.onchange=()=>{limit=36;render();};
+    const topics = post => [post.category,post.subcategory].filter(Boolean);
     const link = field('url','Paste a '+label+' link');
     const more = button('Show more',()=>{limit+=36; render();});
     const viewer = el('dialog','social-viewer');
@@ -74,6 +78,15 @@
       }
       card.append(head);
       if(post.files.length){slide(0);card.append(frame,slides);}
+      if(post.audio){
+        const audio = el('audio');
+        audio.controls=true;
+        audio.preload='none';
+        audio.src=asset(post,post.audio);
+        card.append(audio);
+      }
+      if(post.category) card.append(el('small','muted',
+        (post.classifier==='imported'?'Imported category · ':'Category · ')+topics(post).join(' / ')));
       if(post.error) card.append(el('p','',post.error));
       card.append(el('p','',post.caption));
       if(post.transcript){
@@ -81,6 +94,15 @@
         transcript.append(el('summary','','Transcript'),el('p','',post.transcript));
         card.append(transcript);
       }
+      if(post.ocr){
+        const text=el('details');
+        text.append(el('summary','','Text on screen'),el('p','',post.ocr));
+        card.append(text);
+      }
+      if(post.speech_state==='failed'||post.ocr_state==='failed')
+        card.append(el('small','muted','Some processing failed. The server will retry automatically.'));
+      else if(post.state==='ready' && !post.ocr_state)
+        card.append(el('small','muted','Queued for analysis on the server.'));
       const edit = el('form','social-row');
       const tags = field('text','Tags, separated by commas');
       tags.value=post.tags;
@@ -102,9 +124,10 @@
     }
     function render() {
       const query=search.value.toLowerCase().trim();
-      const matches=rows.filter(r=>(filter==='All' || (filter==='Downloaded' ? r.files.length :
+      const matches=rows.filter(r=>(!category.value || r.category===category.value) &&
+        (filter==='All' || (filter==='Downloaded' ? r.files.length :
         r.labels.includes(filter.toLowerCase()))) && (!query ||
-        [r.author,r.caption,r.tags,r.transcript,r.url].join(' ').toLowerCase().includes(query)));
+        [r.author,r.caption,r.tags,r.transcript,r.ocr,...topics(r),r.url].join(' ').toLowerCase().includes(query)));
       count.textContent=matches.length+' post'+(matches.length===1?'':'s');
       grid.replaceChildren();
       for(const post of matches.slice(0,limit)){
@@ -118,7 +141,7 @@
         cover.append(el('small','',post.state==='pending'?'Queued':post.files.length>1?
           post.files.length+' slides':post.files.length?post.files[0].endsWith('.mp4')?'Video':'Photo':post.error?'Retry':'Link'));
         tile.append(cover,el('strong','',post.author || label),el('span','',post.caption || post.url),
-          el('small','',post.labels.join(' · ')+(post.tags?' · '+post.tags:'')));
+          el('small','',[...new Set([...post.labels,...topics(post),...post.tags.split(', ').filter(Boolean)])].join(' · ')));
         grid.append(tile);
       }
       if (!matches.length) grid.append(el('p','muted',rows.length?'No matching posts.':
@@ -139,6 +162,13 @@
         if (revision!==data.revision) {
           revision=data.revision;
           rows=data.posts;
+          const current=category.value;
+          const counts=new Map();
+          for(const row of rows) if(row.category) counts.set(row.category,(counts.get(row.category)||0)+1);
+          category.replaceChildren(new Option('All categories',''));
+          for(const name of [...counts.keys()].sort())
+            category.add(new Option(name+' ('+counts.get(name)+')',name));
+          if(counts.has(current)) category.value=current;
           render();
         }
         timer=setTimeout(load,data.busy?3000:60000);
@@ -164,7 +194,7 @@
         form.append(link,submit);
         form.onsubmit=async e=>{
           e.preventDefault();submit.disabled=true;
-          if(await send('add',{url:link.value.trim()})){link.value='';search.value='';filters.firstChild.click();}
+          if(await send('add',{url:link.value.trim()})){link.value='';search.value='';category.value='';filters.firstChild.click();}
           submit.disabled=false;
         };
         search.oninput=()=>{limit=36;render();};
@@ -177,7 +207,9 @@
           b.setAttribute('aria-pressed',String(filter===name));
           filters.append(b);
         }
-        root.append(bar,form,message,search,filters,grid,more,viewer);
+        const find=el('div','social-row social-find');
+        find.append(search,category);
+        root.append(bar,form,message,find,filters,grid,more,viewer);
         host.append(root);
         window.addEventListener('focus',focus);
         show('Opening your library…');

@@ -16,7 +16,7 @@ fn allowed(method: &Method, path: &str) -> bool {
                 && name.split_once('.').is_some_and(|(stem, ext)| {
                     !stem.is_empty()
                         && stem.bytes().all(|b| b.is_ascii_digit())
-                        && matches!(ext, "jpg" | "mp4" | "webp" | "png")
+                        && matches!(ext, "jpg" | "mp4" | "webp" | "png" | "mp3" | "m4a")
                 })
         }
         _ => false,

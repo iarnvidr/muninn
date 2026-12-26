@@ -23,9 +23,9 @@ printf 'PUBLIC_HOST=%s:8444\nTAILNET_LOGIN=%s\n' 'HOST.TAILNET.ts.net' 'OWNER_LO
 Replace the example host with the lowercase full MagicDNS name and set the exact owner login shown by Tailscale. Keep the parent directory private. Never publish a Docker port, use Funnel or share the socket. The login header is trustworthy only on this private Tailscale Serve path. Keep Chromium sandboxing and the supplied seccomp profile enabled.
 
 ```sh
-docker compose build web
+docker compose build web analysis
 docker compose run --rm --no-deps -T -v "$PWD/test_tailnet.py:/test_tailnet.py:ro" --entrypoint python3 web /test_tailnet.py
-docker compose up -d --wait
+docker compose up -d --wait web
 sudo tailscale serve --bg --https=8444 "unix:$PWD/state/socket/muninn.sock"
 ```
 
@@ -55,17 +55,29 @@ Open **Library → Instagram** or **Library → TikTok**. Paste an HTTPS post UR
 
 The same pages ship in the Mac app. Build the desktop client with `MUNINN_SOCIAL_ORIGIN=https://your-host.your-tailnet.ts.net:8444 cargo build --locked -p muninn --features custom-protocol`, or set that environment variable when starting the executable. Use the root origin with no trailing slash. The Rust service relays only the social library routes to this host and keeps the desktop API token local. Both clients require a tailnet connection for the social archive.
 
+### Transcription, OCR and categories
+
+The analysis container runs offline. From your existing faster-whisper base snapshot, copy the actual files `model.bin`, `config.json`, `tokenizer.json` and `vocabulary.txt` into `models/whisper-base/` on the deployment host. Use readable files for UID 10001, with no dangling cache symlinks. Models, account data and user media are excluded from the source distribution. Start the web service first so the social volume subdirectory exists, then run `docker compose up -d analysis`. The shipped CPU settings were verified on the virtualized x86-64 host with a spoken test clip.
+
+The worker processes new saves before the historical archive. It transcribes available speech with Whisper, reads every slide and samples up to three video frames with English and Danish Tesseract. In Library, open a post for **Transcript** and **Text on screen**, or use search and the category selector. A local classifier combines keyword scores and word frequencies from previously categorized posts. Uncertain predictions remain unclassified. Imported categories, existing transcripts and personal tags are preserved.
+
+The worker stores results in the social catalog, checks file changes on restart and retries failed steps with backoff. `docker compose logs --tail 20 analysis` shows processing counts. To check completed and pending work without displaying content, run
+
+```sh
+docker compose exec -T analysis python3 -c 'import sqlite3; db=sqlite3.connect("/library/catalog.sqlite"); print(db.execute("SELECT count(*),sum(a.updated>0),sum(a.retry_after>0) FROM posts p LEFT JOIN analysis a ON p.id=a.post_id WHERE p.state=?",("ready",)).fetchone())'
+```
+
 ### Optional import from Social Video Inbox
 
 Run `python3 import_social.py --audit --source /pb/pb_data` on a read-only mount of the old PocketBase data **including storage**. This prints counts and sizes. The importer selects post and asset fields only. Its export stream can contain private media and text. Keep it on trusted machines and use an encrypted pipe for transfers.
 
-For an approved migration, stop the Muninn web worker and pipe the source's `python3 import_social.py --export --source /pb/pb_data` into the following command from the staged Muninn deployment directory. Use `--metadata-only` on export to omit media.
+For an approved migration, stop both Muninn services and pipe the source's `python3 import_social.py --export --source /pb/pb_data` into the following command from the staged Muninn deployment directory. Use `--metadata-only` on export to omit media.
 
 ```sh
 docker compose run --rm --no-deps -T -v "$PWD/import_social.py:/import_social.py:ro" --entrypoint python3 web /import_social.py --import
 ```
 
-Restart with `docker compose up -d web`. The importer merges saved and liked labels by provider post ID, preserves existing downloads, imports available transcripts and categories, and ignores account tables. It handles photos, slides and MP4s. Separate slideshow audio, automatic transcription, OCR and automatic classification of new posts remain outside this version.
+Restart with `docker compose up -d web analysis`. The importer merges saved and liked labels by provider post ID, preserves existing downloads, imports available transcripts and categories, and ignores account tables. It checks SHA-256 digests for exported attachments, including slides and their MP3 or M4A audio. Import is a snapshot. Later changes on the old service do not automatically replicate to Muninn.
 
 ## Operations
 
