@@ -1,0 +1,49 @@
+# Muninn on a private tailnet
+
+This optional deployment runs the ordinary `muninn-service` binary from Muninn 0.2.39. It serves the desktop HTML, JavaScript and CSS at `/ui/`. The adapter supplies the webview and tab commands normally handled by the macOS shell. The desktop app and its release process are unchanged.
+
+## How it works
+
+- Tailscale Serve terminates HTTPS on a dedicated port and forwards requests to a private Unix socket. The adapter checks the exact Tailscale login, Host, and write Origin. The service token never goes to the PWA. The string `tailnet` in the UI is a fixed request marker.
+- The Rust service listens on container loopback. Its native proxy captures the server Chromium session. The client sends keyboard, scroll and click events for the YouTube pane and receives its rendered frames. Selecting a video hands it to the original Muninn player.
+- Muninn handles search, feed parsing, cache rules, downloading, processing, comments, playback and byte ranges on the server. Online search in the desktop Search page uses its original server-side yt-dlp implementation. The YouTube tab and feed refresh use Chromium through the native proxy.
+- A dedicated Docker volume holds the server profile, local CA, SQLite data and downloads. The PWA caches static assets only. It needs a connection for browsing and playback. No client certificate, device proxy, desktop listener or Mac session is required.
+
+## Deploy from a clean source archive
+
+On the target Linux host with Docker Compose and Tailscale, choose a free HTTPS port in `tailscale serve status`. Use a new directory outside the unzipped source tree. Run from the repository root.
+
+```sh
+sh deploy/tailnet/stage.sh "$HOME/muninn-pwa-test"
+cd "$HOME/muninn-pwa-test"
+umask 077
+printf 'PUBLIC_HOST=%s:8444\nTAILNET_LOGIN=%s\n' 'HOST.TAILNET.ts.net' 'OWNER_LOGIN' > .env
+```
+
+Replace the example host with the lowercase full MagicDNS name and set the exact owner login shown by Tailscale. Keep the parent directory private. Never publish a Docker port, use Funnel or share the socket. The login header is trustworthy only on this private Tailscale Serve path. Keep Chromium sandboxing and the supplied seccomp profile enabled.
+
+```sh
+docker compose build web
+docker compose run --rm --no-deps -T -v "$PWD/test_tailnet.py:/test_tailnet.py:ro" --entrypoint python3 web /test_tailnet.py
+docker compose up -d --wait
+sudo tailscale serve --bg --https=8444 "unix:$PWD/state/socket/muninn.sock"
+```
+
+Open `https://HOST.TAILNET.ts.net:8444/ui/` on an owner device with Tailscale connected. Use the browser's Install option or Safari's Add to Home Screen. Enter a YouTube URL in Browse, or open Search and press Enter to search online. Check Feeds after browsing and Library after a download.
+
+## Operations
+
+```sh
+docker compose ps
+docker compose exec -T web python3 /tailnet.py --check
+sudo tailscale serve status
+```
+
+To stop only this deployment while retaining its library, run the following in the staged directory.
+
+```sh
+sudo tailscale serve --https=8444 off
+docker compose down
+```
+
+The service uses a single shared owner session. Browser tabs reset on restart. The server library and browser profile persist. The server starts signed out. Public-video playback was tested. Google sign-in, subscriber-only media and macOS-specific controls such as native updates and diagnostic export are outside the verified path. The webview relays frames, so response time depends on network and server load. A mobile client may need the desktop site's compact layout. Keep this initial deployment private.

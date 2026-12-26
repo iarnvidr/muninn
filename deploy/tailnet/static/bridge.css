@@ -1,0 +1,14 @@
+#youtube-viewport { position:absolute; inset:0; width:100%; height:100%; touch-action:none; outline:none; }
+#youtube-keyboard { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+.app { height:100dvh; }
+@media (max-width:680px) {
+  #app { --side-w:46px; }
+  #app .side-label, #app .sidebar-note, #side-toggle, #app .muninn-brand-copy { display:none; }
+  #app .side-item { padding:0; justify-content:center; }
+  #app .toolbar { gap:0; padding:2px; }
+  #app .address-form { min-width:0; }
+  #app .address { padding:0 6px; font-size:16px; }
+  #app .search-workspace { display:block; }
+  #app .search-filters { display:flex; flex-wrap:wrap; gap:4px; }
+  #app .library-cards { grid-template-columns:1fr; }
+}

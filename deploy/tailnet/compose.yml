@@ -1,0 +1,38 @@
+name: muninn-tailnet
+services:
+  web:
+    build: .
+    entrypoint: ["python3", "/tailnet.py"]
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set the exact Tailscale DNS name and port}
+      TAILNET_LOGIN: ${TAILNET_LOGIN:?Set the owner Tailscale login}
+    volumes:
+      - ./tailnet.py:/tailnet.py:ro
+      - ./tabs.py:/tabs.py:ro
+      - ./static:/static:ro
+      - ./src/ui/pwa:/icons:ro
+      - ./state/socket:/socket
+      - library:/var/lib/muninn
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    shm_size: 512m
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./chromium-seccomp.json
+    cap_drop: [ALL]
+    pids_limit: 512
+    cpus: 4
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "python3", "/tailnet.py", "--check"]
+      interval: 30s
+      timeout: 6s
+      start_period: 30s
+      retries: 3
+volumes:
+  library:
