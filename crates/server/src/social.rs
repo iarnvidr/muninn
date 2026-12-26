@@ -8,8 +8,11 @@ fn allowed(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         ["instagram" | "tiktok"] => *method == Method::GET,
-        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry"] => *method == Method::POST,
-        ["file", id, name] => {
+        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed"] => {
+            *method == Method::POST
+        }
+        ["desktop", "home" | "subscriptions"] => *method == Method::POST,
+        ["file" | "stream", id, name] => {
             (*method == Method::GET || *method == Method::HEAD)
                 && id.len() == 32
                 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -29,7 +32,12 @@ pub(super) async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !allowed(&method, &path) || body.len() > 32768 {
+    let limit = if path.starts_with("desktop/") {
+        262144
+    } else {
+        32768
+    };
+    if !allowed(&method, &path) || body.len() > limit {
         return json_error(StatusCode::BAD_REQUEST, "Invalid social library request");
     }
     let Some(origin) = std::env::var("MUNINN_SOCIAL_ORIGIN")
@@ -137,6 +145,13 @@ mod tests {
     #[test]
     fn only_known_operations_and_assets() {
         assert!(allowed(&Method::POST, "instagram/add"));
+        assert!(allowed(&Method::POST, "instagram/feed"));
+        assert!(allowed(&Method::POST, "desktop/subscriptions"));
+        assert!(!allowed(&Method::POST, "desktop/other"));
+        assert!(allowed(
+            &Method::GET,
+            "stream/0123456789abcdef0123456789abcdef/0.mp4"
+        ));
         assert!(allowed(
             &Method::GET,
             "file/0123456789abcdef0123456789abcdef/3.mp4"

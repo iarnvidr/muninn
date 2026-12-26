@@ -155,11 +155,149 @@ def extension(head):
     raise ValueError()
 
 
+class LiveFeed:
+    """One short-lived recommendation page per provider, shared with the library worker."""
+    def __init__(self, platform, browser):
+        self.platform, self.browser = platform, browser
+        self.queue = asyncio.Queue(12)
+        self.sources = {}
+        self.details = {}
+        self.last = time.monotonic()
+        self.page = None
+        self.origin = "https://www."+platform+".com/"
+
+    def note(self, response):
+        u = urlsplit(response.url)
+        if response.status != 200 or u.hostname != "www."+self.platform+".com":
+            return
+        if self.platform == "instagram":
+            if ("graphql" not in u.path or response.request.headers.get("x-fb-friendly-name")
+                    != "PolarisClipsTabDesktopPaginationQuery"):
+                return
+        elif u.path != "/api/recommend/item_list/":
+            return
+        if not self.queue.full():
+            self.queue.put_nowait(response)
+
+    def decode(self, packet):
+        ig = self.platform == "instagram"
+        nodes = ([edge["node"] for edge in packet["data"]["xdt_api__v1__clips__home__connection_v2"]["edges"]]
+                 if ig else packet.get("itemList", []))
+        posts = []
+        for node in nodes[:40]:
+            try:
+                url, author, caption, sources = extract(self.platform, node)
+                ident = key(self.platform, url)
+                if (ident in self.sources or not 1 <= len(sources) <= 40 or
+                        not all(media_url(self.platform, src) for src in sources)):
+                    continue
+                video = not node.get("imagePost") if not ig else bool(
+                    (node.get("media") or node).get("video_versions") or node.get("video_url"))
+                files = [str(n)+(".mp4" if video else ".jpg") for n in range(len(sources))]
+                posts.append(dict(id=ident, url=url, files=files, live=True,
+                                  author=str(author or "")[:150], caption=str(caption or "")[:4000]))
+                self.sources[ident] = dict(zip(files, sources))
+                self.details[ident] = (author, caption)
+                if len(self.sources) > 160:
+                    oldest = next(iter(self.sources))
+                    del self.sources[oldest], self.details[oldest]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+        return posts
+
+    async def next(self, reset):
+        self.last = time.monotonic()
+        if not self.page or self.page.is_closed():
+            self.page = await self.ctx.new_page()
+            self.page.on("response", self.note)
+            await self.page.add_init_script("""document.addEventListener('play',e=>{
+                if(e.target.tagName==='VIDEO'){ e.target.muted=true; e.target.pause(); }
+            },true)""")
+            reset = True
+        if reset:
+            self.queue = asyncio.Queue(12)
+            # A recommendation request can complete well before the site has
+            # finished loading its scripts, especially on a busy server.
+            await self.page.goto(self.origin+("reels/" if self.platform=="instagram" else ""),
+                                 wait_until="commit", timeout=18000)
+        for step in range(13):
+            if self.queue.empty() and (not reset or step):
+                await self.page.keyboard.press("ArrowDown")
+            try:
+                response = await asyncio.wait_for(self.queue.get(), 8 if reset and not step else 0.9)
+                posts = self.decode(await response.json())
+                if posts:
+                    return posts
+            except (TimeoutError, KeyError, TypeError, ValueError):
+                continue
+        raise ValueError("No recommendations")
+
+    async def chunk(self, source, start, end):
+        # The provider URL comes exclusively from this page. No caller-supplied
+        # destination, cookies or headers are forwarded.
+        if not media_url(self.platform, source):
+            raise ValueError()
+        self.last = time.monotonic()
+        end = min(start+2097151, end)
+        response = await self.ctx.request.get(source, max_redirects=0, timeout=18000,
+            headers={"Referer":self.origin, "Range":f"bytes={start}-{end}"})
+        try:
+            mime = response.headers.get("content-type","").split(";")[0]
+            if mime not in ("video/mp4","image/jpeg","image/webp","image/png","application/octet-stream"):
+                raise ValueError()
+            if response.status not in (200,206):
+                raise ValueError()
+            body = await response.body()
+            if response.status == 206:
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",response.headers.get("content-range",""))
+                if not match or int(match[1]) != start or int(match[2])+1 != start+len(body):
+                    raise ValueError()
+                size = int(match[3])
+            else:
+                size = len(body)
+                body = body[start:end+1]
+            if not body or size > LIMIT or start+len(body)>size:
+                raise ValueError()
+            return body, size, mime
+        finally:
+            await response.dispose()
+
+    async def stream(self, request, source, headers):
+        raw = request.headers.get("Range")
+        match = re.fullmatch(r"bytes=(\d{1,15})-(\d{0,15})", raw or "bytes=0-")
+        if not match:
+            raise web.HTTPRequestRangeNotSatisfiable()
+        start, end = int(match[1]), int(match[2] or LIMIT)
+        if end < start or start >= LIMIT:
+            raise web.HTTPRequestRangeNotSatisfiable()
+        async with asyncio.timeout(25):
+            data, size, mime = await self.chunk(source, start, end)
+        last = min(size-1,end)
+        h = dict(headers, **{"Accept-Ranges":"bytes","Content-Length":str(last-start+1)})
+        if raw:
+            h["Content-Range"] = f"bytes {start}-{last}/{size}"
+        response = web.StreamResponse(status=206 if raw else 200, headers=h)
+        response.content_type = mime
+        await response.prepare(request)
+        # A swipe or seek cancels the previous browser range request.
+        with suppress(ConnectionError):
+            if request.method != "HEAD":
+                while True:
+                    await response.write(data)
+                    start += len(data)
+                    if start > last or not request.transport or request.transport.is_closing():
+                        break
+                    data, _, _ = await self.chunk(source, start, last)
+            await response.write_eof()
+        return response
+
+
 class Social:
     def __init__(self, root, driver, http):
         self.root, self.driver, self.http = root, driver, http
         self.db = create_db(root)
         self.login = None
+        self.live = {}
         self.locks = {p: asyncio.Lock() for p in PROVIDERS}
         self.queue = asyncio.Queue()
         self.pending = set()
@@ -194,7 +332,38 @@ class Social:
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        for platform in list(self.live):
+            await self.end_feed(platform)
         self.db.close()
+
+    async def end_feed(self, platform):
+        feed = self.live.pop(platform, None)
+        if feed:
+            with suppress(Exception):
+                await feed.browser.__aexit__(None, None, None)
+
+    async def recommendations(self, platform, reset):
+        async with self.locks[platform]:
+            try:
+                async with asyncio.timeout(39):
+                    if platform not in self.live:
+                        feed = LiveFeed(platform, self.browser(platform))
+                        feed.ctx = await feed.browser.__aenter__()
+                        self.live[platform] = feed
+                    feed = self.live[platform]
+                    try:
+                        return await feed.next(reset)
+                    except ValueError:
+                        if reset:
+                            raise
+                        return await feed.next(True)
+            except Exception as exc:
+                # Keep previous playable posts if just the next page failed.
+                print("Recommendations unavailable", platform, type(exc).__name__, flush=True)
+                feed = self.live.get(platform)
+                if feed and (not feed.sources or not feed.ctx.browser or not feed.ctx.browser.is_connected()):
+                    await self.end_feed(platform)
+                return []
 
     async def timer(self):
         while True:
@@ -202,11 +371,33 @@ class Social:
                 a = self.account(p)
                 if a["connected"] and time.time()-a["last"] >= 43200:
                     self.schedule(p)
-            await asyncio.sleep(300)
+                if p in self.live and not self.locks[p].locked():
+                    async with self.locks[p]:
+                        if time.monotonic()-self.live[p].last > 300:
+                            await self.end_feed(p)
+            await asyncio.sleep(45)
 
     async def handle(self, request, headers):
         path = request.path.removeprefix("/api/social/")
         read = request.method in ("GET", "HEAD")
+        if path.startswith("desktop/") and request.method == "POST":
+            try:
+                changed = request.app["tabs"].publish_feed(path[8:], await request.json())
+                return web.json_response({"updated":changed},headers=headers)
+            except (ValueError,TypeError):
+                raise web.HTTPBadRequest() from None
+        stream = re.fullmatch(r"stream/([a-f0-9]{32})/(\d{1,2}\.(?:mp4|jpg))",path)
+        if read and stream:
+            for feed in list(self.live.values()):
+                source = feed.sources.get(stream[1],{}).get(stream[2])
+                if source:
+                    try:
+                        return await feed.stream(request,source,headers)
+                    except (web.HTTPException,ConnectionError):
+                        raise
+                    except Exception:
+                        raise web.HTTPBadGateway() from None
+            raise web.HTTPGone()
         match = re.fullmatch(r"file/([a-f0-9]{32})/(\d{1,5}\.(?:mp4|jpg|webp|png|m4a|mp3))", path)
         if read and match:
             file = self.root / match[1] / match[2]
@@ -267,11 +458,22 @@ class Social:
             data = await request.json()
             if not isinstance(data, dict):
                 raise ValueError()
+            if action == "feed":
+                if self.login == platform or self.locks[platform].locked():
+                    return reply({"error":"Library busy. Try again shortly."},409)
+                posts = await self.recommendations(platform, data.get("reset") is True)
+                if not posts:
+                    return reply({"error":"No more posts returned. Retry or check sign-in."},503)
+                return reply({"posts":posts})
             if action == "add":
                 url = await self.resolve(platform, data["url"])
+                feed = self.live.get(platform)
+                info = feed.details.get(key(platform,url), ("","")) if feed else ("","")
                 with self.db:
-                    ident = remember(self.db, platform, url, "links")
+                    ident = remember(self.db, platform, url, "links", *info)
                 if self.db.execute("SELECT files FROM posts WHERE id=?", (ident,)).fetchone()[0] == "[]":
+                    if platform in self.live and ident in self.live[platform].sources:
+                        self.sources[ident] = list(self.live[platform].sources[ident].values())
                     self.schedule(platform, ident)
                 return reply({"ok":True,"id":ident,"platform":platform}, 202)
             if action == "sync":
@@ -306,9 +508,20 @@ class Social:
 
     @asynccontextmanager
     async def browser(self, platform):
+        if platform in self.live:
+            ctx = self.live[platform].ctx
+            before = set(ctx.pages)
+            try:
+                yield ctx
+            finally:
+                for page in set(ctx.pages)-before:
+                    with suppress(Exception):
+                        await page.close()
+            return
         ctx = await self.driver.chromium.launch_persistent_context(str(self.profile(platform)),
             executable_path=chrome_path(), headless=True, chromium_sandbox=True, service_workers="block",
             accept_downloads=False, args=["--mute-audio", "--disable-background-networking",
+                                          "--disk-cache-size=16777216", "--media-cache-size=8388608",
                                           "--disable-extensions", "--password-store=basic"])
         try:
             ctx.set_default_timeout(12000)
@@ -650,6 +863,16 @@ class Social:
     async def download(self, source, platform, directory, n):
         if not media_url(platform,source):
             raise ValueError()
+        if platform in self.live:
+            feed = self.live[platform]
+            body, size, _ = await feed.chunk(source,0,LIMIT)
+            name = str(n)+"."+extension(body[:16])
+            with (directory/name).open("wb") as file:
+                file.write(body)
+                while file.tell()<size:
+                    body, _, _ = await feed.chunk(source,file.tell(),size-1)
+                    file.write(body)
+            return name
         async with self.http.get(source,allow_redirects=False,timeout=100,
                 headers={"Referer":"https://www."+platform+".com/"}) as r:
             if r.status != 200 or (r.content_length or 0)>LIMIT:

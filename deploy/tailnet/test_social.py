@@ -17,6 +17,26 @@ from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
+    async def test_recommendations_private_ranges_and_expiry(self):
+        from social import LiveFeed
+        feed = self.s.live["instagram"] = LiveFeed("instagram", None)
+        node = {"media":{"code":"Abc_123","video_versions":[{"url":"https://v.cdninstagram.com/movie.mp4"}]}}
+        packet = {"data":{"xdt_api__v1__clips__home__connection_v2":{"edges":[{"node":node}]}}}
+        posts = feed.decode(packet)
+        self.assertEqual(feed.decode(packet),[])
+        self.assertEqual(len(posts),1)
+        self.assertNotIn("cdninstagram",str(posts))
+        self.assertEqual(posts[0]["files"],["0.mp4"])
+        url = "/api/social/stream/"+posts[0]["id"]+"/0.mp4"
+        feed.chunk = AsyncMock(return_value=(b"abcd",10,"video/mp4"))
+        r = await self.client.get(url,headers={"Range":"bytes=2-5"})
+        self.assertEqual(r.status,206)
+        self.assertEqual(r.headers["Content-Range"],"bytes 2-5/10")
+        self.assertEqual(await r.read(),b"abcd")
+        self.assertEqual((await self.client.get(url,headers={"Range":"bytes=8-5"})).status,416)
+        self.s.live.clear()
+        self.assertEqual((await self.client.get(url)).status,410)
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

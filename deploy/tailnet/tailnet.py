@@ -63,6 +63,10 @@ async def gateway(request):
     app = request.app
     authorize(request, app["host"], app["owner"])
     path = request.path
+    if path == "/api/feeds/latest" and request.method == "GET":
+        snapshot = app["tabs"].desktop_feed(request.query.get("kind"))
+        if snapshot:
+            return web.json_response(snapshot, headers=PRIVATE)
     if path == "/api/ingest" or path.startswith("/api/social/"):
         return await app["social"].handle(request, PRIVATE)
     if path.startswith(("/youtube/", "/instagram/", "/tiktok/")):

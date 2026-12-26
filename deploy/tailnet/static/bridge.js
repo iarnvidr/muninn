@@ -155,7 +155,9 @@
         append(data.items);
         more.hidden = !data.more;
         if (seen.size) {
-          status.textContent = (data.cached ? 'Saved capture · ' : '') + seen.size + ' videos';
+          const source = data.desktop ? 'From desktop · '+lib.relTime(data.desktop)+' · ' :
+            data.cached ? 'Saved capture · ' : '';
+          status.textContent = source + seen.size + ' videos';
         } else {
           status.textContent = data.failed ? 'Unable to load YouTube. Use Reload to retry.' :
             tab.kind === 'subscriptions' ? (session.state === 'present' ?

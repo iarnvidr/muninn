@@ -106,6 +106,27 @@ class TabTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_feeds_are_filtered_persistent_and_yield_to_login(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            t = Tabs()
+            rows = [{"video_id":str(i).zfill(11), "title":"Video", "thumbnail":"external",
+                     "cached":True, "private":"omit"} for i in range(104)]
+            self.assertTrue(t.publish_feed("subscriptions",dict(captured_at=10,items=rows)))
+            self.assertFalse(t.publish_feed("subscriptions",dict(captured_at=9,items=rows)))
+            with self.assertRaises(ValueError):
+                t.publish_feed("../home",dict(captured_at=12,items=rows))
+            t = Tabs()
+            feed = t.desktop_feed("subscriptions")
+            self.assertEqual(len(feed["items"]),104)
+            self.assertNotIn("private",feed["items"][0])
+            self.assertFalse(feed["items"][0]["cached"])
+            self.assertEqual(feed["items"][0]["thumb_url"],"/thumb/00000000000")
+            t.session = "present"
+            self.assertIsNone(t.desktop_feed("subscriptions"))
+
     async def test_return_from_login_reloads_both_feeds(self):
         t = Tabs()
         home = await t.new(destination(""))

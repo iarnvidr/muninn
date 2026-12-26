@@ -39,6 +39,15 @@ Browse accepts searches and YouTube links. The menu beside a result can open it 
 
 ## Connect YouTube
 
+For a read-only copy of Home and Subscriptions, build the owner's Mac client with
+`MUNINN_MIRROR_FEEDS=1` and the private `MUNINN_SOCIAL_ORIGIN` described below.
+While running online and signed in, it checks for new desktop captures every minute
+and requests fresh feeds when captures are over 30 minutes old. Only video metadata
+is sent. The PWA labels these captures **From desktop** and shows their age.
+The last snapshots persist in the service's private `desktop-feeds` directory.
+Signing in on the server takes precedence. Remove both snapshots if changing owners.
+For independent access from the server, follow the sign-in steps below.
+
 1. Open Browse and choose **Sign in to YouTube**. The account control in Settings opens the same window. For the first sign-in, use a computer with a physical keyboard and allow the pop-up.
 2. Complete Google's sign-in and any device confirmation in the temporary Chrome window. The account is shared by this owner's Muninn clients. Select **Done** once YouTube has opened.
 3. Muninn closes the window, reopens the profile for capture, checks the signed-in state on YouTube Home, and requests Subscriptions. Browse updates its cards automatically. Choose **Manage account** to open the server session again, including to sign out in YouTube. Closing a window only ends the interactive connection.
@@ -48,6 +57,13 @@ The login window is a separate, temporary remote display on the server. It belon
 The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside the private library volume. Keep that volume and its backups private. Do not copy browser profiles or export cookies. Removing the volume removes the login as well as downloaded content. Google can expire or challenge a saved login. Sign in again in that case. The login is used for feed capture. It does not grant yt-dlp account-only downloads.
 
 ## Instagram and TikTok
+
+Choose **Reels** or **For You** for live posts. Swipe vertically or use the up and
+down keys. Use **Save to library** to queue the selected post for download and
+processing. Scrolling alone does not save posts. **Play library** and individual
+tiles play the current filtered selection. Swipe across a carousel to change photos.
+Open **Details** for tags, transcripts and OCR. The server keeps recent media
+references in memory and closes an idle feed after about five minutes.
 
 Open **Library → Instagram** or **Library → TikTok**. Paste an HTTPS post URL and select **Save link**. The server stores a searchable link immediately and queues a download. If the provider restricts a post, its link remains in the library. Sign in, open the post and choose **Download** to retry. The viewer supports images, carousels, video and editable tags. Search also includes any imported transcripts.
 

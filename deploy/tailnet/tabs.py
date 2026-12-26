@@ -1,5 +1,6 @@
 """Server-side counterpart of the desktop shell's tab and webview commands."""
 import asyncio
+import json
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import re
@@ -38,7 +39,7 @@ def matches(meta, tab):
     return public_url(meta.get("source_url") or "").rstrip("/") == tab["url"].rstrip("/")
 
 
-def videos(items):
+def videos(items, limit=80):
     result = {}
     for row in items:
         vid = row.get("video_id")
@@ -49,7 +50,7 @@ def videos(items):
                 "title", "channel", "channel_id", "published_text", "view_text",
                 "duration_seconds", "position_seconds", "cached")}
             result[vid] = dict(data, video_id=vid, thumb_url="/thumb/" + vid)
-        if len(result) == 80:
+        if len(result) == limit:
             break
     return list(result.values())
 
@@ -338,6 +339,49 @@ class Tabs:
         return dict(items=items, cached=cached, channel=channel,
                     failed=failed, more=bool(items and len(items) < 80 and depth < 3))
 
+    def desktop_feed(self, kind):
+        if kind not in ("home", "subscriptions") or self.session == "present":
+            return None
+        try:
+            return json.loads((Path.home() / "desktop-feeds" / (kind+".json")).read_text())
+        except (OSError, ValueError):
+            return None
+
+    def publish_feed(self, kind, data):
+        if kind not in ("home", "subscriptions") or not isinstance(data, dict):
+            raise ValueError()
+        stamp, rows = data.get("captured_at"), data.get("items")
+        if (type(stamp) is not int or not 0 < stamp <= time.time()*1000+300000
+                or not isinstance(rows, list) or len(rows) > 200):
+            raise ValueError()
+        clean = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError()
+            fields = {k:v[:350] for k,v in row.items() if isinstance(v,str) and k in
+                      ("video_id","title","channel","channel_id","published_text","view_text")}
+            if type(row.get("duration_seconds")) is int:
+                fields["duration_seconds"] = row["duration_seconds"]
+            clean.append(fields)
+        items = videos(clean, 200)
+        if not items:
+            raise ValueError()
+        folder = Path.home() / "desktop-feeds"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        target = folder / (kind+".json")
+        if target.exists() and json.loads(target.read_text())["captured_at"] >= stamp:
+            return False
+        temp = target.with_suffix(".tmp")
+        temp.write_text(json.dumps(dict(kind=kind, captured_at=stamp, desktop=stamp,
+                                        items=items, count=len(items))))
+        temp.replace(target)
+        for ident, tab in self.tabs.items():
+            if tab["kind"] == kind and self.session != "present":
+                self.snapshots.pop(ident, None)
+                self.rev += 1
+                tab["navigation"] = self.rev
+        return True
+
     async def browse(self, args):
         ident, navigation = args["id"], args["navigation"]
         async with self.browse_lock:
@@ -347,6 +391,9 @@ class Tabs:
             if (not tab or tab["face"] != "yt" or not tab["live"]
                     or tab["navigation"] != navigation or self.active != ident):
                 raise ValueError("Tab changed")
+            mirror = self.desktop_feed(tab["kind"])
+            if mirror:
+                return dict(mirror, failed=False, more=False, cached=True, channel="")
             previous = self.snapshots.get(ident)
             if previous and not args.get("more"):
                 return previous

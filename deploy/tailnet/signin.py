@@ -154,6 +154,7 @@ async def signin(request):
         try:
             await ws.prepare(request)
             async with social.locks[platform]:
+                await social.end_feed(platform)
                 async with display(False, social.profile(platform), social.login_url(platform)) as connection:
                     await relay(ws, *connection)
                 social.schedule(platform, check=True)
