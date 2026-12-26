@@ -1,6 +1,6 @@
 """Server-side counterpart of the desktop shell's tab and webview commands."""
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import re
 import time
@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, quote_plus, urlsplit
 
 from patchright.async_api import async_playwright
 from policy import navigation_url, public_url, request_allowed, video_id
+from signin import PROFILE, chrome_path
 
 HOME = "https://www.youtube.com/"
 
@@ -93,6 +94,9 @@ class Tabs:
         self.lock = asyncio.Lock()
         self.refresh_lock = asyncio.Lock()
         self.browse_lock = asyncio.Lock()
+        self.signing_in = False
+        self.session = "unknown"
+        self.session_epoch = 0
 
     async def start(self, port, core):
         self.core = core
@@ -100,9 +104,16 @@ class Tabs:
         self.next_badges = 0
         await trust_proxy()
         self.driver = await async_playwright().start()
+        self.port = port
+        await self.open_worker()
+        await self.new(HOME)
+
+    async def open_worker(self):
+        # Use the same Chrome binary and persistent data directory as the
+        # interactive login window. Never copy credentials between browsers.
         self.context = await self.driver.chromium.launch_persistent_context(
-            str(Path.home() / "tailnet-browser"), headless=True, chromium_sandbox=True,
-            proxy={"server": f"http://127.0.0.1:{port}", "bypass": "<-loopback>"},
+            str(PROFILE), executable_path=chrome_path(), headless=True, chromium_sandbox=True,
+            proxy={"server": f"http://127.0.0.1:{self.port}", "bypass": "<-loopback>"},
             service_workers="block",
             accept_downloads=False, args=["--disable-quic", "--mute-audio",
                                           "--disable-background-networking", "--disable-extensions"])
@@ -110,7 +121,58 @@ class Tabs:
         await self.context.route_web_socket("**/*", lambda ws: ws.close())
         for page in self.context.pages:
             await page.close()
-        await self.new(HOME)
+
+    @asynccontextmanager
+    async def login_profile(self):
+        async with self.browse_lock, self.refresh_lock:
+            if self.context:
+                await self.context.close()
+                self.context = None
+            try:
+                yield
+            finally:
+                self.session = "unknown"
+                self.snapshots.clear()
+                try:
+                    await self.open_worker()
+                    with suppress(Exception):
+                        await self.check_session()
+                    if self.session == "present":
+                        # Populate both desktop feed stores immediately, even
+                        # when the sign-in was started from Settings.
+                        with suppress(Exception):
+                            await self.refresh_source("subscriptions")
+                finally:
+                    self.session_epoch += 1
+                    self.rev += 1
+                    for tab in self.tabs.values():
+                        if tab["face"] == "yt":
+                            tab["navigation"] = self.rev
+
+    async def observe_session(self, page):
+        # Only the provider's signed-in flag. Never query cookie contents,
+        # account identifiers, or fields from the sign-in page.
+        if urlsplit(page.url).hostname != "www.youtube.com":
+            return
+        flag = await page.evaluate("""() => {
+            const flag = window.ytcfg?.get?.('LOGGED_IN');
+            if (typeof flag === 'boolean') return flag;
+            if (document.querySelector('ytd-masthead #avatar-btn')) return true;
+            if (document.querySelector('ytd-masthead a[href*="accounts.google.com"]')) return false;
+            return null;
+        }""")
+        if isinstance(flag, bool):
+            self.session = "present" if flag else "absent"
+
+    async def check_session(self):
+        page = await self.context.new_page()
+        try:
+            async with asyncio.timeout(22):
+                await self.load_source(page, HOME)
+                await page.wait_for_timeout(1200)
+                await self.observe_session(page)
+        finally:
+            await page.close()
 
     @staticmethod
     async def route(route, request):
@@ -152,20 +214,29 @@ class Tabs:
             raise ValueError("Source needs an interactive session")
 
     async def refresh(self, kind):
+        async with self.refresh_lock:
+            return await self.refresh_source(kind)
+
+    async def refresh_source(self, kind):
         routes = {"home": "", "subscriptions": "feed/subscriptions", "channels": "feed/channels"}
         if kind not in routes:
             raise ValueError("Unsupported feed")
         # A temporary background page shares the server session and native
         # capture proxy without replacing the active YouTube viewport.
-        async with self.refresh_lock:
-            page = await self.context.new_page()
-            try:
-                since = int(time.time() * 1000)
-                await self.load_source(page, HOME + routes[kind])
-                await page.wait_for_timeout(1500)
-                return {"kind": kind, "requested_at": since, "queued": True}
-            finally:
-                await page.close()
+        page = await self.context.new_page()
+        try:
+            since = int(time.time() * 1000)
+            await self.load_source(page, HOME + routes[kind])
+            await page.wait_for_timeout(1500)
+            await self.observe_session(page)
+            for ident, tab in self.tabs.items():
+                if tab["kind"] == kind:
+                    self.snapshots.pop(ident, None)
+                    self.rev += 1
+                    tab["navigation"] = self.rev
+            return {"kind": kind, "requested_at": since, "queued": True}
+        finally:
+            await page.close()
 
     async def new(self, url, background=False):
         for ident, tab in self.tabs.items():
@@ -228,6 +299,7 @@ class Tabs:
                 if step:
                     await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
                 await page.wait_for_timeout(1000)
+            await self.observe_session(page)
             # Some channel layouts and continuation pages have no native feed
             # snapshot. Read only the bounded public video link fields in situ.
             rows = await page.evaluate("""() => {
@@ -255,6 +327,9 @@ class Tabs:
         meta = await self.core("/api/feeds?kind=" + tab["kind"] + "&limit=40")
         match = next((m for m in meta if matches(m, tab)), None)
         fresh = match and match["captured_at"] >= started
+        if tab["kind"] in {"home", "subscriptions"} and not fresh:
+            # Old recommendation feeds may belong to a prior account.
+            match = None
         cached = bool(match and not fresh and not rows)
         if match and (fresh or not rows):
             detail = await self.core("/api/feeds/" + str(match["id"]))
@@ -266,6 +341,8 @@ class Tabs:
     async def browse(self, args):
         ident, navigation = args["id"], args["navigation"]
         async with self.browse_lock:
+            if self.context is None and self.driver is not None:
+                await self.open_worker()
             tab = self.tabs.get(ident)
             if (not tab or tab["face"] != "yt" or not tab["live"]
                     or tab["navigation"] != navigation or self.active != ident):
@@ -324,9 +401,19 @@ class Tabs:
         for ident, tab in self.tabs.items():
             await self.report(ident, "open" if tab["live"] else "hidden")
         await self.update_badges()
-        return dict(rev=self.rev, active=self.active or None, warm_tabs=4, tabs=list(self.tabs.values()))
+        return dict(rev=self.rev, active=self.active or None, warm_tabs=4, tabs=list(self.tabs.values()),
+                    youtube=self.session_status())
+
+    def session_status(self):
+        return dict(state=self.session, active=self.signing_in, epoch=self.session_epoch)
 
     async def command(self, name, args):
+        if name == "youtube_session_status":
+            if self.session == "unknown" and not self.signing_in and not self.browse_lock.locked():
+                async with self.browse_lock:
+                    with suppress(Exception):
+                        await self.check_session()
+            return self.session_status()
         if name == "browse":
             return await self.browse(args)
         async with self.lock:

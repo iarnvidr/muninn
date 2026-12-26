@@ -1,11 +1,13 @@
 """Run in the deployed image with the same browser policy as the server."""
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
 from aiohttp import web
 from multidict import CIMultiDict
 
 from tailnet import API, HLS, authorize
+from signin import check_origin
 from tabs import Tabs, destination, matches, videos
 
 
@@ -42,6 +44,19 @@ class AccessTests(unittest.TestCase):
         self.assertTrue(API.fullmatch("/api/watch/jNQXAC9IVRw"))
         self.assertTrue(HLS.fullmatch("/h/tailnet/jNQXAC9IVRw.720/seg_00001.m4s"))
         self.assertFalse(HLS.fullmatch("/h/private/jNQXAC9IVRw.720/index.m3u8"))
+
+    def test_signin_socket_requires_one_same_origin(self):
+        req = SimpleNamespace(app={"host": self.host}, headers=CIMultiDict())
+        with self.assertRaises(web.HTTPForbidden):
+            check_origin(req)
+        req.headers.add("Origin", "https://" + self.host)
+        check_origin(req)
+        req.headers.add("Origin", "https://example.test")
+        with self.assertRaises(web.HTTPForbidden):
+            check_origin(req)
+        req.headers = CIMultiDict({"Origin":"https://" + self.host, "Sec-Fetch-Site":"cross-site"})
+        with self.assertRaises(web.HTTPForbidden):
+            check_origin(req)
 
 
 class TabTests(unittest.TestCase):
@@ -80,6 +95,42 @@ class TabTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_return_from_login_reloads_both_feeds(self):
+        t = Tabs()
+        home = await t.new(destination(""))
+        await t.new(destination("https://www.youtube.com/feed/subscriptions"))
+        t.snapshots[home] = {"items": ["old"]}
+        old_context = t.context = AsyncMock()
+        before = t.rev
+        t.open_worker = AsyncMock()
+        t.refresh_source = AsyncMock()
+
+        async def verify():
+            t.session = "present"
+
+        t.check_session = verify
+        async with t.login_profile():
+            self.assertIsNone(t.context)
+            old_context.close.assert_awaited_once()
+        t.open_worker.assert_awaited_once()
+        t.refresh_source.assert_awaited_once_with("subscriptions")
+        self.assertEqual(t.session_status(), {"state":"present", "epoch":1, "active":False})
+        self.assertFalse(t.snapshots)
+        self.assertTrue(all(tab["navigation"] > before for tab in t.tabs.values()))
+
+    async def test_cancelled_window_restores_capture(self):
+        t = Tabs()
+        t.context = AsyncMock()
+        t.open_worker = AsyncMock()
+        t.check_session = AsyncMock(side_effect=TimeoutError)
+        t.refresh_source = AsyncMock()
+        with self.assertRaises(ConnectionError):
+            async with t.login_profile():
+                raise ConnectionError
+        t.open_worker.assert_awaited_once()
+        t.refresh_source.assert_not_awaited()
+        self.assertEqual(t.session, "unknown")
+
     async def test_native_data_actions(self):
         t = Tabs()
         ident = await t.new(destination("birds"))

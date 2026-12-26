@@ -31,6 +31,16 @@ sudo tailscale serve --bg --https=8444 "unix:$PWD/state/socket/muninn.sock"
 
 Open `https://HOST.TAILNET.ts.net:8444/ui/` on an owner device with Tailscale connected. Use the browser's Install option or Safari's Add to Home Screen. Enter a YouTube URL in Browse, or open Search and press Enter to search online. Check Feeds after browsing and Library after a download.
 
+## Connect YouTube
+
+1. Open Browse and choose **Sign in to YouTube**. The account control in Settings opens the same window. For the first sign-in, use a computer with a physical keyboard and allow the pop-up.
+2. Complete Google's sign-in and any device confirmation in the temporary Chrome window. The account is shared by this owner's Muninn clients. Select **Done** once YouTube has opened.
+3. Muninn closes the window, reopens the profile for capture, checks the signed-in state on YouTube Home, and requests Subscriptions. Browse updates its cards automatically. Choose **Manage account** to open the server session again, including to sign out in YouTube. Closing a window only ends the interactive connection.
+
+The login window is a separate, temporary remote display on the server. It belongs exclusively to the server's Chrome process. Google sign-in traffic goes directly to Google outside the capture proxy. X11 and VNC have no published ports. The same owner and exact HTTPS Origin checks protect the WebSocket. The display is removed on disconnection or after 10 minutes. Clipboard forwarding is off. Ordinary Browse uses local HTML cards.
+
+The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside the private library volume. Keep that volume and its backups private. Do not copy browser profiles or export cookies. Removing the volume removes the login as well as downloaded content. Google can expire or challenge a saved login. Sign in again in that case. The login is used for feed capture. It does not grant yt-dlp account-only downloads.
+
 ## Operations
 
 ```sh
@@ -46,4 +56,4 @@ sudo tailscale serve --https=8444 off
 docker compose down
 ```
 
-The service uses a single shared owner session. Browser tabs reset on restart. The server library and browser profile persist. The server starts signed out and declines optional YouTube cookies when offered in English or Danish. If Home has no recommendations, it shows a labeled recent capture. YouTube sign-in and account-only browsing are unavailable in this version. Native Mac updates and diagnostic export remain desktop-only. After upgrading from the first tailnet build, reload the page or reopen the PWA to load the new Browse client.
+The service uses a single shared owner session. Open tabs reset on restart. The server library and browser profile persist. The server starts signed out and declines optional YouTube cookies when offered in English or Danish. If signed-out Home has no recommendations, it shows a labeled recent capture. Native Mac updates and diagnostic export remain desktop-only. After upgrading from a previous build, reload the page or reopen the PWA.

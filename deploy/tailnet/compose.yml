@@ -13,6 +13,7 @@ services:
     volumes:
       - ./tailnet.py:/tailnet.py:ro
       - ./tabs.py:/tabs.py:ro
+      - ./signin.py:/signin.py:ro
       - ./static:/static:ro
       - ./src/ui/pwa:/icons:ro
       - ./state/socket:/socket

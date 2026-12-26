@@ -13,7 +13,7 @@ sudo install -d -m 700 -o 10001 -g 10001 "$out/state/socket"
 umask 022
 cd "$root"
 cp deploy/tailnet/Dockerfile deploy/tailnet/.dockerignore deploy/tailnet/compose.yml \
-   deploy/tailnet/tailnet.py deploy/tailnet/tabs.py deploy/tailnet/test_tailnet.py "$out/"
+   deploy/tailnet/tailnet.py deploy/tailnet/tabs.py deploy/tailnet/signin.py deploy/tailnet/test_tailnet.py "$out/"
 cp server-preview/chromium-seccomp.json "$out/"
 cp -R deploy/tailnet/static "$out/"
 mkdir "$out/src"
