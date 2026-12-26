@@ -88,6 +88,16 @@
       if(post.category) card.append(el('small','muted',
         (post.classifier==='imported'?'Imported category · ':'Category · ')+topics(post).join(' / ')));
       if(post.error) card.append(el('p','',post.error));
+      if(post.mealie){
+        const recipe=post.mealie;
+        card.append(el('small','muted',recipe.status==='drafted'?'Mealie · Drafted':'Mealie · Skipped'));
+        if(recipe.status==='drafted' && /^https:\/\/recipes\.ginnungagaps\.xyz\//.test(recipe.url)){
+          card.append(button(recipe.name || 'Open recipe',()=>{
+            if (window.MuninnMobile) window.open(recipe.url,'_blank','noopener,noreferrer');
+            else M.invoke('open_external',{url:recipe.url}).catch(e=>show(String(e)));
+          }));
+        }
+      }
       card.append(el('p','',post.caption));
       if(post.transcript){
         const transcript=el('details');
@@ -127,7 +137,8 @@
       const matches=rows.filter(r=>(!category.value || r.category===category.value) &&
         (filter==='All' || (filter==='Downloaded' ? r.files.length :
         r.labels.includes(filter.toLowerCase()))) && (!query ||
-        [r.author,r.caption,r.tags,r.transcript,r.ocr,...topics(r),r.url].join(' ').toLowerCase().includes(query)));
+        [r.author,r.caption,r.tags,r.transcript,r.ocr,...topics(r),r.url,r.mealie?.name,
+          r.mealie && 'Mealie '+r.mealie.status].join(' ').toLowerCase().includes(query)));
       count.textContent=matches.length+' post'+(matches.length===1?'':'s');
       grid.replaceChildren();
       for(const post of matches.slice(0,limit)){

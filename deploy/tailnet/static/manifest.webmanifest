@@ -4,6 +4,11 @@
   "short_name": "Muninn",
   "start_url": "/ui/",
   "scope": "/ui/",
+  "share_target": {
+    "action": "/ui/",
+    "method": "GET",
+    "params": {"url": "share_url", "text": "share_text"}
+  },
   "display": "standalone",
   "background_color": "#14161a",
   "theme_color": "#14161a",

@@ -38,6 +38,17 @@ class AccessTests(unittest.TestCase):
         with self.assertRaises(web.HTTPBadRequest):
             self.check(h, path="/api/settings/../import/media")
 
+    def test_native_ingest_only(self):
+        h = [("Host", self.host), ("Tailscale-User-Login", self.owner),
+             ("X-Muninn-Client","shortcut"),("Content-Type","application/json")]
+        self.check(h,"POST","/api/ingest")
+        for bad in (h[:2],h[1:],h[:3],h+[("Sec-Fetch-Site","cross-site")],
+                    h+[("Origin","https://other.invalid")]):
+            with self.assertRaises(web.HTTPForbidden):
+                self.check(bad,"POST","/api/ingest")
+        with self.assertRaises(web.HTTPForbidden):
+            self.check(h,"POST","/api/social/instagram/sync")
+
     def test_routes(self):
         for url in ("/api/import/media", "/api/ingest/tab", "/s/private/1/1", "/api/open"):
             self.assertFalse(API.fullmatch(url))

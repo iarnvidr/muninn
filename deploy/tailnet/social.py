@@ -195,7 +195,19 @@ class Social:
             if not file.is_file() or file.resolve() != file:
                 raise web.HTTPNotFound()
             return web.FileResponse(file, headers=headers)
-        platform, _, action = path.partition("/")
+        if request.path == "/api/ingest" and request.method == "POST":
+            try:
+                body = await request.json()
+                domain = urlsplit(body["url"]).hostname
+            except (ValueError,TypeError,KeyError,AttributeError):
+                domain = None
+            platform = next((p for p in PROVIDERS if domain and
+                (domain == p+".com" or domain.endswith("."+p+".com"))), None)
+            if not platform:
+                return web.json_response({"error":"Share an Instagram or TikTok link."},status=400,headers=headers)
+            action = "add"
+        else:
+            platform, _, action = path.partition("/")
         if platform not in PROVIDERS:
             raise web.HTTPNotFound()
 
@@ -205,6 +217,11 @@ class Social:
         if read and not action:
             rows = []
             version = self.db.execute("PRAGMA data_version").fetchone()[0]
+            exports = {}
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_exports'").fetchone():
+                for item in self.db.execute("""SELECT e.post_id,e.status,e.name,e.url FROM inbox_exports e
+                        JOIN posts p ON e.post_id=p.id WHERE p.platform=? AND e.consumer='mealie'""",(platform,)):
+                    exports[item["post_id"]] = dict(item)
             analyzed = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis'").fetchone()
             query = "SELECT * FROM posts WHERE platform=? ORDER BY created DESC"
             if analyzed:
@@ -213,6 +230,8 @@ class Social:
                     LEFT JOIN analysis a ON p.id=a.post_id WHERE p.platform=? ORDER BY p.created DESC"""
             for r in self.db.execute(query, (platform,)):
                 post = dict(r)
+                if post["id"] in exports:
+                    post["mealie"] = exports[post["id"]]
                 post["transcript"] = post.pop("speech",None) or post["transcript"]
                 post["labels"] = [k for k in ("saved","liked","links") if post.pop(k)]
                 post["files"] = json.loads(post["files"])
@@ -236,7 +255,7 @@ class Social:
                     ident = remember(self.db, platform, url, "links")
                 if self.db.execute("SELECT files FROM posts WHERE id=?", (ident,)).fetchone()[0] == "[]":
                     self.schedule(platform, ident)
-                return reply({"id": ident}, 202)
+                return reply({"ok":True,"id":ident,"platform":platform}, 202)
             if action == "sync":
                 if not self.account(platform)["connected"]:
                     return reply({"error":"Sign in before syncing saved and liked posts."}, 409)
@@ -307,6 +326,8 @@ class Social:
         try:
             if response.status in (401,403) or 300 <= response.status < 400:
                 raise PermissionError()
+            if response.status == 404:
+                raise FileNotFoundError("Instagram feed endpoint unavailable")
             data = await response.json()
             if data.get("message") == "login_required":
                 raise PermissionError()
@@ -320,7 +341,12 @@ class Social:
         endpoint = "feed/saved/posts/" if label=="saved" else "feed/liked/"
         cursor, seen = "", set()
         for _ in range(100):
-            data = await self.ig(ctx,endpoint,{"max_id":cursor} if cursor else {})
+            try:
+                data = await self.ig(ctx,endpoint,{"max_id":cursor} if cursor else {})
+            except FileNotFoundError:
+                async for batch in self.instagram_page(ctx,label):
+                    yield batch
+                return
             items = data["items"]
             yield items
             cursor = str(data.get("next_max_id") or data.get("max_id") or "")
@@ -331,6 +357,50 @@ class Social:
             seen.add(cursor)
             await asyncio.sleep(1)
         raise ValueError()
+
+    async def instagram_page(self,ctx,label):
+        # Some web accounts no longer receive the JSON feeds. Read only the
+        # signed-in account's own Saved or Likes page, never a redirected Home.
+        page = await ctx.new_page()
+        try:
+            path = "/your_activity/interactions/likes/"
+            if label == "saved":
+                account = await self.ig(ctx,"accounts/current_user/",{"edit":"true"})
+                username = account["user"]["username"]
+                if not re.fullmatch(r"[a-zA-Z0-9._]{1,30}",username):
+                    raise ValueError()
+                path = "/"+username+"/saved/all-posts/"
+            await page.goto("https://www.instagram.com"+path,wait_until="domcontentloaded",timeout=30000)
+            cards = page.locator('main a[href*="/p/"],main a[href*="/reel/"]')
+            await cards.first.wait_for(state="attached",timeout=15000)
+            seen = set()
+            empty = 0
+            for _ in range(100):
+                current = urlsplit(page.url)
+                if current.hostname!="www.instagram.com" or current.path.rstrip("/")!=path.rstrip("/"):
+                    raise PermissionError()
+                batch = []
+                for href in await cards.evaluate_all("nodes=>nodes.map(a=>a.href)"):
+                    with suppress(ValueError):
+                        code = canonical("instagram",href).split("/")[-2]
+                        if code not in seen:
+                            seen.add(code)
+                            batch.append({"code":code})
+                if batch:
+                    empty = 0
+                    yield batch
+                else:
+                    empty += 1
+                    if empty >= 3:
+                        if not seen:
+                            raise ValueError("No matching posts")
+                        return
+                await cards.last.scroll_into_view_if_needed()
+                await page.evaluate("window.scrollTo(0,document.body.scrollHeight)")
+                await asyncio.sleep(2)
+            raise ValueError("Page limit")
+        finally:
+            await page.close()
 
     async def tiktok_feed(self, ctx, label):
         page = await ctx.new_page()

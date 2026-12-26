@@ -37,5 +37,21 @@
     M.boot = boot;
     if (!M.token) M.flash('error', 'No access token. Open Muninn from the app.', 60000);
     await M.start();
+    if (window.MuninnMobile) {
+      const params = new URLSearchParams(location.search);
+      const shared = params.get('share_url') || params.get('share_text') || '';
+      const match = shared.match(/https:\/\/(?:[a-z0-9-]+\.)*(instagram|tiktok)\.com\/[^\s]+/i);
+      const section = match ? match[1].toLowerCase() : params.get('library');
+      if (params.has('share_url') || params.has('share_text')) history.replaceState(history.state,'',location.pathname);
+      if (section==='instagram' || section==='tiktok') {
+        M.librarySection=section;
+        M.page='library';
+        M.render();
+        if (match) {
+          const field = document.querySelector('.social input[type=url]');
+          if (field) field.value=match[0];
+        }
+      } else if (shared) M.flash('info','Share an Instagram or TikTok link to the social library.');
+    }
   })();
 })();

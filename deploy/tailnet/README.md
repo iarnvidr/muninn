@@ -55,6 +55,12 @@ Open **Library → Instagram** or **Library → TikTok**. Paste an HTTPS post UR
 
 The same pages ship in the Mac app. Build the desktop client with `MUNINN_SOCIAL_ORIGIN=https://your-host.your-tailnet.ts.net:8444 cargo build --locked -p muninn --features custom-protocol`, or set that environment variable when starting the executable. Use the root origin with no trailing slash. The Rust service relays only the social library routes to this host and keeps the desktop API token local. Both clients require a tailnet connection for the social archive.
 
+### Sharing to the library
+
+The PWA accepts shared Instagram and TikTok URLs on platforms that support installed web share targets. The link opens in the matching library section for confirmation. Direct entry points are `/ui/?library=instagram` and `/ui/?library=tiktok`.
+
+An iPhone Shortcut can use **Get Contents of URL** to POST to the private Muninn origin at `/api/ingest`. Supply the header `X-Muninn-Client` with value `shortcut` and a JSON request body with a single field `url` containing the shared URL. Use Tailscale on the owner device. A 202 response acknowledges the link and queues any missing media. The header marks a native client. The Tailscale owner check still applies. Remove the old inbox key and do not send it to Muninn.
+
 ### Transcription, OCR and categories
 
 The analysis container runs offline. From your existing faster-whisper base snapshot, copy the actual files `model.bin`, `config.json`, `tokenizer.json` and `vocabulary.txt` into `models/whisper-base/` on the deployment host. Use readable files for UID 10001, with no dangling cache symlinks. Models, account data and user media are excluded from the source distribution. Start the web service first so the social volume subdirectory exists, then run `docker compose up -d analysis`. The shipped CPU settings were verified on the virtualized x86-64 host with a spoken test clip.
@@ -78,6 +84,8 @@ docker compose run --rm --no-deps -T -v "$PWD/import_social.py:/import_social.py
 ```
 
 Restart with `docker compose up -d web analysis`. The importer merges saved and liked labels by provider post ID, preserves existing downloads, imports available transcripts and categories, and ignores account tables. It checks SHA-256 digests for exported attachments, including slides and their MP3 or M4A audio. Import is a snapshot. Later changes on the old service do not automatically replicate to Muninn.
+
+After an import, `cutover.py --export` produces a final inventory from a read-only PocketBase database. Pipe it privately to `cutover.py --verify --deep` in the Muninn web container to check source identities, labels, local file references and MP4 checksums. Run with `--apply` on the receiving side to reconcile Mealie draft or skip records and the original category dictionaries in one transaction. Reconcile from a frozen database at retirement. Do not copy login sessions, credentials or user tables.
 
 ## Operations
 

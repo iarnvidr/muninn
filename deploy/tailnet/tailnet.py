@@ -40,7 +40,13 @@ def authorize(request, host, owner):
     origins = h.getall("Origin", [])
     if origins and origins != ["https://" + host]:
         raise web.HTTPForbidden()
-    if request.method not in ("GET", "HEAD"):
+    # Native share shortcuts have no browser Origin. Limit that exception to a
+    # single owner-only JSON operation with a non-simple custom header.
+    shortcut = (request.method == "POST" and request.path == "/api/ingest"
+                and not origins and not h.getall("Sec-Fetch-Site", [])
+                and h.getall("X-Muninn-Client", []) == ["shortcut"]
+                and h.get("Content-Type","").split(";")[0].strip().lower() == "application/json")
+    if request.method not in ("GET", "HEAD") and not shortcut:
         # 'tailnet' is a fixed UI marker. The real credential stays in here.
         if (origins != ["https://" + host] or h.getall("Authorization", []) != ["Bearer tailnet"]
                 or h.get("Sec-Fetch-Site") == "cross-site"):
@@ -57,7 +63,7 @@ async def gateway(request):
     app = request.app
     authorize(request, app["host"], app["owner"])
     path = request.path
-    if path.startswith("/api/social/"):
+    if path == "/api/ingest" or path.startswith("/api/social/"):
         return await app["social"].handle(request, PRIVATE)
     if path.startswith(("/youtube/", "/instagram/", "/tiktok/")):
         return await signin(request)

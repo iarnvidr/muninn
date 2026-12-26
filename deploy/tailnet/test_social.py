@@ -13,6 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from social import Social, canonical, extract, media_url, key
 from import_social import receive, source
+from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
@@ -83,6 +84,23 @@ class Library(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.s.sources[item["id"]],expected)
             self.assertNotIn("sources",item)
 
+    async def test_legacy_share_body(self):
+        for platform,url in (("instagram","https://instagram.com/p/ABC123/"),
+                             ("tiktok","https://www.tiktok.com/@author/video/123456789012345")):
+            response = await self.client.post("/api/ingest",json={"url":url})
+            self.assertEqual(response.status,202)
+            self.assertEqual((await response.json())["platform"],platform)
+        for url in ("https://instagram.com.fake/p/ABC123/","http://localhost","file:///etc/hosts"):
+            self.assertEqual((await self.client.post("/api/ingest",json={"url":url})).status,400)
+
+    async def test_missing_ig_feed(self):
+        self.s.ig = AsyncMock(side_effect=FileNotFoundError())
+        async def page(ctx,label):
+            self.assertEqual(label,"saved")
+            yield [{"code":"ABC123"}]
+        self.s.instagram_page = page
+        self.assertEqual([x async for x in self.s.instagram_feed(None,"saved")],[[{"code":"ABC123"}]])
+
     async def test_pagination(self):
         self.s.ig = AsyncMock(side_effect=[{"items":[1],"next_max_id":"more"},{"items":[2]}])
         self.assertEqual([x async for x in self.s.instagram_feed(None,"liked")],[[1],[2]])
@@ -128,6 +146,19 @@ class Library(unittest.IsolatedAsyncioTestCase):
         row = rows[0]
         self.assertEqual(row["transcript"],"Hello")
         self.assertEqual(row["tags"],"Recipe, Bread")
+        final = dict(rows=[dict(id="item",platform="instagram",url="https://instagram.com/p/Abcdef",
+                               video_id="v",category="favorites",digest="")],
+                     exports=[dict(id="e",video_id="v",consumer="mealie",status="drafted",
+                                   external_url="https://recipes.ginnungagaps.xyz/g/home/r/bread",recipe_name="Bread")],
+                     categories=[],subcategories=[])
+        self.assertFalse(reconcile(final,self.root,False,True)["applied"])
+        for _ in range(2):
+            self.assertEqual(reconcile(final,self.root,True,True)["exports"],1)
+        posts = (await (await self.client.get("/api/social/instagram")).json())["posts"]
+        self.assertEqual(posts[0]["mealie"]["status"],"drafted")
+        final["rows"][0]["category"]="liked"
+        with self.assertRaises(ValueError):
+            reconcile(final,self.root,True,True)
         response = await self.client.get("/api/social/file/"+row["id"]+"/0.jpg", headers={"Range":"bytes=0-9"})
         self.assertEqual(response.status,206)
         self.assertEqual(len(await response.read()),10)
