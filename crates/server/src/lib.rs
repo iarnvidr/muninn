@@ -7,6 +7,7 @@
 //! service; this extraction does not enable remote access or change defaults.
 
 pub mod backend;
+mod social;
 pub mod web;
 pub use backend::EmbeddedBackend;
 use muninn_protocol::{WatchBackend, WatchRequest};
@@ -247,6 +248,7 @@ async fn audit(State(core): S, req: Request, next: Next) -> Response {
 
 pub fn router(core: Arc<Core>) -> Router {
     let protected = Router::new()
+        .route("/api/social/{*path}", get(social::relay).post(social::relay))
         // Ingest
         .route("/api/ingest/feed", post(ingest_feed))
         .route("/api/ingest/video", post(ingest_video))

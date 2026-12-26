@@ -12,6 +12,7 @@ from yarl import URL
 sys.path.append("/opt/muninn-preview")
 from tabs import Tabs
 from signin import signin
+from social import Social
 
 SOCKET = Path("/socket/muninn.sock")
 CORE = "http://127.0.0.1:47872"
@@ -56,7 +57,9 @@ async def gateway(request):
     app = request.app
     authorize(request, app["host"], app["owner"])
     path = request.path
-    if path.startswith("/youtube/"):
+    if path.startswith("/api/social/"):
+        return await app["social"].handle(request, PRIVATE)
+    if path.startswith(("/youtube/", "/instagram/", "/tiktok/")):
         return await signin(request)
     read = request.method in ("GET", "HEAD")
     if read and path in ("/", "/app", "/app/", "/ui"):
@@ -178,7 +181,9 @@ async def lifetime(app):
             try:
                 await tabs.start(port, core)
                 app.update(token=token, tabs=tabs, http=http)
-                yield
+                async with Social(Path.home() / "social", tabs.driver, http) as social:
+                    app["social"] = social
+                    yield
             finally:
                 await tabs.close()
     finally:

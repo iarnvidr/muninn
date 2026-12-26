@@ -47,6 +47,26 @@ The login window is a separate, temporary remote display on the server. It belon
 
 The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside the private library volume. Keep that volume and its backups private. Do not copy browser profiles or export cookies. Removing the volume removes the login as well as downloaded content. Google can expire or challenge a saved login. Sign in again in that case. The login is used for feed capture. It does not grant yt-dlp account-only downloads.
 
+## Instagram and TikTok
+
+Open **Library → Instagram** or **Library → TikTok**. Paste an HTTPS post URL and select **Save link**. The server stores a searchable link immediately and queues a download. If the provider restricts a post, its link remains in the library. Sign in, open the post and choose **Download** to retry. The viewer supports images, carousels, video and editable tags. Search also includes any imported transcripts.
+
+**Sign in** opens an isolated Chrome profile for that provider on the server. Finish the provider's authentication in that window and choose **Done**. Muninn checks saved and liked feeds and repeats sync every 12 hours after a successful connection. TikTok access depends on its profile layout and account permissions. Sync merges duplicates and retains previously archived posts when they leave a feed. Signing out leaves stored media intact. Each provider has one profile shared by this owner's clients. The server runs one download at a time. Monitor the library volume as the archive grows.
+
+The same pages ship in the Mac app. Build the desktop client with `MUNINN_SOCIAL_ORIGIN=https://your-host.your-tailnet.ts.net:8444 cargo build --locked -p muninn --features custom-protocol`, or set that environment variable when starting the executable. Use the root origin with no trailing slash. The Rust service relays only the social library routes to this host and keeps the desktop API token local. Both clients require a tailnet connection for the social archive.
+
+### Optional import from Social Video Inbox
+
+Run `python3 import_social.py --audit --source /pb/pb_data` on a read-only mount of the old PocketBase data **including storage**. This prints counts and sizes. The importer selects post and asset fields only. Its export stream can contain private media and text. Keep it on trusted machines and use an encrypted pipe for transfers.
+
+For an approved migration, stop the Muninn web worker and pipe the source's `python3 import_social.py --export --source /pb/pb_data` into the following command from the staged Muninn deployment directory. Use `--metadata-only` on export to omit media.
+
+```sh
+docker compose run --rm --no-deps -T -v "$PWD/import_social.py:/import_social.py:ro" --entrypoint python3 web /import_social.py --import
+```
+
+Restart with `docker compose up -d web`. The importer merges saved and liked labels by provider post ID, preserves existing downloads, imports available transcripts and categories, and ignores account tables. It handles photos, slides and MP4s. Separate slideshow audio, automatic transcription, OCR and automatic classification of new posts remain outside this version.
+
 ## Operations
 
 ```sh

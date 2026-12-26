@@ -73,7 +73,7 @@ async def wait_socket(path, process):
 
 
 @asynccontextmanager
-async def display(manage):
+async def display(manage, profile=PROFILE, start=None):
     # This X display belongs solely to the login process in the isolated
     # container. No X11 or VNC port on the container, host or tailnet.
     with tempfile.TemporaryDirectory(prefix="signin-") as directory:
@@ -87,13 +87,13 @@ async def display(manage):
                 await wait_socket(sock, vnc)
                 # Regular headed Chrome, no automation or debugging port. While
                 # signing in, Google traffic does not pass through capture.
-                async with program(chrome_path(), "--user-data-dir=" + str(PROFILE),
+                async with program(chrome_path(), "--user-data-dir=" + str(profile),
                                    "--no-first-run", "--no-default-browser-check",
                                    "--disable-dev-shm-usage", "--disable-extensions",
                                    "--disable-sync", "--disable-background-networking",
                                    "--window-position=0,0", "--window-size=800,800",
                                    "--disable-session-crashed-bubble", "--password-store=basic",
-                                   "https://www.youtube.com/" if manage else LOGIN) as chrome:
+                                   start or ("https://www.youtube.com/" if manage else LOGIN)) as chrome:
                     reader, writer = await asyncio.open_unix_connection(str(sock))
                     try:
                         yield reader, writer, chrome
@@ -133,19 +133,36 @@ def check_origin(request):
 async def signin(request):
     if request.method != "GET":
         raise web.HTTPMethodNotAllowed(request.method, ["GET"])
-    if request.path != "/youtube/window":
-        if request.path == "/youtube/signin" and request.headers.get("Sec-Fetch-Site") == "cross-site":
+    platform = request.path.split("/")[1]
+    path = request.path.replace("/" + platform + "/", "/youtube/", 1)
+    if path != "/youtube/window":
+        if path == "/youtube/signin" and request.headers.get("Sec-Fetch-Site") == "cross-site":
             # Opening the direct link from a different site must not
             # automatically take over the active server profile.
             raise web.HTTPFound("/ui/")
-        return asset(request.path)
+        return asset(path)
     check_origin(request)
     tabs = request.app["tabs"]
     ws = web.WebSocketResponse(heartbeat=25, compress=False, max_msg_size=1024 * 1024)
     if not ws.can_prepare(request).ok:
         raise web.HTTPBadRequest()
-    if tabs.signing_in:
+    social = request.app["social"]
+    if tabs.signing_in or social.login or (platform != "youtube" and social.locks[platform].locked()):
         raise web.HTTPConflict()
+    if platform != "youtube":
+        social.login = platform
+        try:
+            await ws.prepare(request)
+            async with social.locks[platform]:
+                async with display(False, social.profile(platform), social.login_url(platform)) as connection:
+                    await relay(ws, *connection)
+                social.schedule(platform, check=True)
+        except Exception:
+            await ws.close(code=1011, message=b"Login window unavailable")
+        finally:
+            social.login = None
+            await ws.close()
+        return ws
     tabs.signing_in = True
     try:
         await ws.prepare(request)

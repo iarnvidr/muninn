@@ -50,6 +50,8 @@ pub fn asset(name: &str) -> Option<(&'static str, &'static str)> {
         "vendor/cytoscape.esm.min.mjs" => Some((JS, CYTOSCAPE_MJS)),
         "vendor/CYTOSCAPE-LICENSE" => Some(("text/plain; charset=utf-8", CYTOSCAPE_LICENSE)),
         "pages.js" => Some((JS, PAGES_JS)),
+        "social.js" => Some((JS, include_str!("../../../ui/social.js"))),
+        "social.css" => Some(("text/css; charset=utf-8", include_str!("../../../ui/social.css"))),
         "browse-custom.js" => Some((JS, BROWSE_CUSTOM_JS)),
         "updates.js" => Some((JS, UPDATES_JS)),
         "organize.js" => Some((JS, ORGANIZE_JS)),

@@ -1,0 +1,154 @@
+//! Desktop adapter to the owner's Muninn server. Never forward a local capability,
+//! cookie, query, redirect or arbitrary destination across the trust boundary.
+use super::{header, json_error, Body, Bytes, HeaderMap, Method, Path, Response, StatusCode};
+use std::io::Read;
+use std::time::Duration;
+
+fn allowed(method: &Method, path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        ["instagram" | "tiktok"] => *method == Method::GET,
+        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry"] => *method == Method::POST,
+        ["file", id, name] => {
+            (*method == Method::GET || *method == Method::HEAD)
+                && id.len() == 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && name.split_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty()
+                        && stem.bytes().all(|b| b.is_ascii_digit())
+                        && matches!(ext, "jpg" | "mp4" | "webp" | "png")
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(super) async fn relay(
+    Path(path): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !allowed(&method, &path) || body.len() > 32768 {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid social library request");
+    }
+    let Some(origin) = std::env::var("MUNINN_SOCIAL_ORIGIN")
+        .ok()
+        .or_else(|| option_env!("MUNINN_SOCIAL_ORIGIN").map(String::from))
+        .filter(|s| {
+            s.strip_prefix("https://").is_some_and(|host| {
+                !host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+            })
+        })
+    else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Configure MUNINN_SOCIAL_ORIGIN for the shared library.",
+        );
+    };
+    let failed = || {
+        json_error(
+            StatusCode::BAD_GATEWAY,
+            "Cannot reach Muninn. Check your tailnet connection.",
+        )
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(8))
+            .timeout_read(Duration::from_secs(45))
+            .build();
+        let mut req = agent
+            .request(method.as_str(), &format!("{origin}/api/social/{path}"))
+            .set("Origin", &origin)
+            .set("Authorization", "Bearer tailnet");
+        if let Some(range) = headers.get(header::RANGE).and_then(|h| h.to_str().ok()) {
+            req = req.set("Range", range);
+        }
+        let result = if method == Method::POST {
+            req.set("Content-Type", "application/json")
+                .send_bytes(&body)
+        } else {
+            req.call()
+        };
+        match result {
+            Ok(res) | Err(ureq::Error::Status(_, res)) if !matches!(res.status(), 300..=399) => {
+                Some((origin, res))
+            }
+            _ => None,
+        }
+    })
+    .await;
+    let Ok(Some((origin, res))) = result else {
+        return failed();
+    };
+    let mut builder = Response::builder()
+        .status(res.status())
+        .header("cache-control", "private, no-store")
+        .header("x-content-type-options", "nosniff");
+    for key in [
+        "content-type",
+        "content-range",
+        "accept-ranges",
+        "content-length",
+    ] {
+        if let Some(v) = res.header(key) {
+            builder = builder.header(key, v);
+        }
+    }
+    // Login opens in the system browser on the same configured tailnet host.
+    builder = builder.header("x-muninn-social-origin", origin);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let mut reader = res.into_reader();
+        let mut chunk = [0; 65536];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(Bytes::copy_from_slice(&chunk[..n])))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| failed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_known_operations_and_assets() {
+        assert!(allowed(&Method::POST, "instagram/add"));
+        assert!(allowed(
+            &Method::GET,
+            "file/0123456789abcdef0123456789abcdef/3.mp4"
+        ));
+        for path in [
+            "youtube",
+            "instagram/add",
+            "file/../1.jpg",
+            "file/0123456789abcdef0123456789abcdef/../1.jpg",
+            "tiktok?token=x",
+        ] {
+            assert!(!allowed(&Method::GET, path));
+        }
+    }
+}

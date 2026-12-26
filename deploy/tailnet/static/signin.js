@@ -8,12 +8,16 @@ const retry = document.querySelector('#retry');
 let connected = false;
 let finished = false;
 
-const client = new RFB(screen,'wss://' + location.host + '/youtube/window');
+const platform = location.pathname.split('/')[1];
+const social = platform === 'instagram' ? 'Instagram' : platform === 'tiktok' ? 'TikTok' : '';
+if (social) document.title = document.querySelector('h1').textContent = social+' sign-in';
+const client = new RFB(screen,'wss://' + location.host + '/'+platform+'/window');
 client.scaleViewport = true;
 client.resizeSession = false;
 client.addEventListener('connect', () => {
   connected = true;
   status.textContent = 'Sign in with Google. When YouTube opens, choose Done to refresh your feeds.';
+  if (social) status.textContent = 'Sign in to '+social+', then choose Done.';
   finish.disabled = false;
   client.focus();
 });
@@ -23,6 +27,11 @@ client.addEventListener('disconnect', async () => {
   if (!connected) {
     status.textContent = 'Could not open Chrome. Close any other sign-in window and try again.';
     retry.hidden = false;
+    return;
+  }
+  if (social) {
+    status.textContent = 'Checking '+social+' on the server. Return to Library for sync status.';
+    if (finished && window.opener) setTimeout(()=>window.close(),1000);
     return;
   }
   status.textContent = 'Checking the saved YouTube session…';
