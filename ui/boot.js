@@ -71,10 +71,9 @@
       const section = match ? match[1].toLowerCase() : params.get('library');
       if (params.has('share_url') || params.has('share_text')) history.replaceState(history.state,'',location.pathname);
       if (section==='instagram' || section==='tiktok') {
-        M.librarySection=section;
-        M.page='library';
+        M.socialStart = match || params.get('feed')!=='1' ? 'library' : 'feed';
+        M.page=section;
         M.render();
-        if (!match && params.get('feed')==='1') document.querySelector('.social-live')?.click();
         if (match) {
           const field = document.querySelector('.social input[type=url]');
           if (field) field.value=match[0];

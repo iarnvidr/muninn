@@ -74,7 +74,7 @@
     if (shell().activeTab()) option('Copy tab link','copy',()=>$('#copy-tab-url').click());
     if (!$('#nav-forward').disabled && !$('#nav-forward').hidden)
       option('Forward','forward',()=>$('#nav-forward').click());
-    for (const [k,label] of [['rules','Rules'],['settings','Settings']])
+    for (const [k,label] of [['feeds','Feeds'],['rules','Rules'],['settings','Settings']])
       option(label,k,()=>sidebar(k).click());
   }
   function actions(row) {
@@ -119,10 +119,11 @@
     header.append(back,logo,title,button('Reload','reload',()=>$('#nav-reload').click()),
       button('Search Muninn','search',()=>M.openSearch()),tabList);
     const buttons = new Map();
-    for (const [key,label,icon] of [['browse','Browse','browse'],['player','Player','play'],
-        ['library','Library','library'],['feeds','Feeds','feeds'],['more','More','more']]) {
+    for (const [key,label,icon] of [['browse','Browse','browse'],['instagram','Instagram','instagram'],
+        ['tiktok','TikTok','tiktok'],['player','Player','play'],['library','Library','library'],['more','More','more']]) {
       const btn = button(label,icon,()=>{
         if (key === 'more') return extras();
+        if (M.pages[key]?.showFeed) return sidebar(key).click();
         if (btn.hasAttribute('aria-current')) {
           const activeView = $('#content > .view:not([hidden]):not(.in-background)');
           activeView?.scrollTo({top:0,behavior:'instant'});
@@ -220,17 +221,39 @@
     function remember() {
       if (restoring || !compact.matches || M.tabs.rev < 0 || !M.tabs.active) return;
       const state = history.state, item = {section:M.page, tabId:M.tabs.active};
-      if (state?.section === item.section && state.tabId === item.tabId) return;
+      const mode = M.pages[M.page]?.showFeed && $('.social-tabs [aria-selected=true]')?.dataset.mode;
+      if (mode) item.socialMode=mode;
+      if (state?.section === item.section && state.tabId === item.tabId && state.socialMode===item.socialMode) return;
+      const url=new URL(location.href);
+      if (mode) {
+        url.searchParams.set('library',M.page);
+        if(mode==='feed')url.searchParams.set('feed','1');
+        else url.searchParams.delete('feed');
+      } else if (state?.socialMode) {
+        url.searchParams.delete('library');
+        url.searchParams.delete('feed');
+      }
       if (state?.muninnDepth == null)
-        history.replaceState({...item,muninnDepth:0},'');
-      else history.pushState({...item,muninnDepth:state.muninnDepth+1},'');
+        history.replaceState({...item,muninnDepth:0},'',url);
+      else history.pushState({...item,muninnDepth:state.muninnDepth+1},'',url);
     }
+    window.addEventListener('muninn-social-tab',remember);
     window.addEventListener('popstate',async e=>{
       if (!compact.matches || e.state?.muninnDepth == null) return;
       restoring = true;
       try {
         sheet.close();
         const {tabId,section} = e.state;
+        if(e.state.socialMode && M.pages[section]?.showFeed) {
+          if(M.page===section) {
+            $('.social-tabs [data-mode="'+(e.state.socialMode==='library'?'library':'feed')+'"]')?.click();
+          } else {
+            M.socialStart=e.state.socialMode==='library'?'library':'feed';
+            M.watch?.prepareBackground();
+            M.page=section; M.render();
+          }
+          return;
+        }
         if (M.tabs.list.some(tab=>tab.id === tabId)) await M.activateTab(tabId);
         else sidebar('browse').click();
         if (section === 'search') M.openSearch();
@@ -251,7 +274,7 @@
       count.textContent = String(M.tabs.list.length);
       tabList.setAttribute('aria-label','Open tabs, '+count.textContent);
       for (const [name,btn] of buttons) {
-        const on = key === name || (name === 'more' && ['rules','settings','diagnostics'].includes(page));
+        const on = key === name || (name === 'more' && ['feeds','rules','settings','diagnostics'].includes(page));
         if (on) btn.setAttribute('aria-current','page');
         else btn.removeAttribute('aria-current');
       }

@@ -2,7 +2,7 @@
 const cacheName = 'muninn-desktop-__BUILD__';
 const shell = new Set(['', 'style.css', 'social.css','social.js', 'bridge.css', 'mobile.css', 'raven.png', 'icon-192.png','icon-512.png',
   'manifest.webmanifest', ...['lib','bridge','mobile','app','queue','comments','watch','updates','pages',
-  'feed-graph','browse-custom','organize','channels','search','boot'].map(f=>f+'.js')].map(f=>'/ui/'+f));
+  'feed-graph','browse-custom','browse-cards','desktop-cards','organize','channels','search','boot'].map(f=>f+'.js')].map(f=>'/ui/'+f));
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(cacheName);
   await cache.addAll([...shell].map(path=>new Request(path,{redirect:'error',cache:'reload'})));

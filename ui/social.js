@@ -1,4 +1,4 @@
-// Shared library for desktop and PWA.
+// Shared social destinations for desktop and PWA.
 (() => {
   'use strict';
   const M = window.Muninn;
@@ -22,10 +22,12 @@
     return input;
   };
   const asset = (post, file) => M.url('/api/social/file/'+post.id+'/'+file);
-  M.socialPanel = platform => {
+  function socialPanel(platform) {
     const label = platform === 'instagram' ? 'Instagram' : 'TikTok';
     const path = '/api/social/'+platform;
     const root = el('section','social');
+    const libraryPane=el('div','social-library');
+    const feedPane=el('div','social-feed');
     const grid = el('div','social-grid');
     const message = el('p','social-status');
     message.setAttribute('role','status');
@@ -133,12 +135,52 @@
       viewer.showModal();
     }
     const liveName = platform==='instagram' ? 'Reels' : 'For You';
-    let playing, filtered=[];
+    let playing, feed, host, filtered=[];
+    const tabs=el('div','social-tabs');
+    tabs.setAttribute('role','tablist');
+    tabs.setAttribute('aria-label',label);
+    for (const [mode,name,pane,icon] of [['feed',liveName,feedPane,platform],['library','Library',libraryPane,'library']]) {
+      const tab=button(name,()=>select(mode));
+      tab.prepend(M.icon(icon));
+      tab.dataset.mode=mode;
+      tab.id=platform+'-'+mode+'-tab';
+      pane.id=platform+'-'+mode;
+      tab.setAttribute('role','tab');
+      tab.setAttribute('aria-controls',pane.id);
+      pane.setAttribute('role','tabpanel');
+      pane.setAttribute('aria-labelledby',tab.id);
+      tabs.append(tab);
+    }
+    tabs.onkeydown=e=>{
+      if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+      e.preventDefault();
+      const first=e.key==='Home'||(e.key!=='End'&&e.target===tabs.lastChild);
+      const tab=first?tabs.firstChild:tabs.lastChild;
+      tab.focus();tab.click();
+    };
+    function select(mode) {
+      const live=mode==='feed';
+      for (const tab of tabs.children) {
+        const selected=tab.dataset.mode===mode;
+        tab.setAttribute('aria-selected',String(selected));
+        tab.tabIndex=selected?0:-1;
+      }
+      if(!live)feed?.pause();
+      feedPane.hidden=!live;
+      libraryPane.hidden=live;
+      if(live){
+        if(!feed)feed=watch();
+        else feed.resume();
+      }
+      if(window.MuninnMobile)window.dispatchEvent(new Event('muninn-social-tab'));
+    }
     function watch(start) {
-      if (playing) return;
       const live = !start;
+      if (!live && playing) return;
       const posts = live ? [] : filtered.slice();
-      const dlg = playing = el('dialog','reel-player');
+      const dlg = live ? el('section','reel-player reel-inline') : el('dialog','reel-player');
+      const open=()=>!closed && (live ? dlg.isConnected : dlg.open);
+      const visible=()=>open() && !document.hidden && (!live || !feedPane.hidden);
       dlg.setAttribute('aria-label',label+' '+(live?liveName:'library'));
       const track=el('div','reel-track'), head=el('div','reel-head');
       const status=el('div','reel-status'), position=el('small');
@@ -150,7 +192,8 @@
         if(audio) {audio.muted=!sound;if(sound)audio.play().catch(()=>{});}
         soundButton.textContent=sound?'Mute':'Unmute';
       });
-      head.append(button('Close',()=>dlg.close()),el('strong','',live?liveName:label),position,soundButton);
+      if(!live)head.append(button('Close',()=>dlg.close()),el('strong','',label));
+      head.append(position,soundButton);
       function move(delta) {
         const to=Math.max(0,Math.min(posts.length-1,active+delta));
         track.scrollTo({top:to*track.clientHeight,behavior:'smooth'});
@@ -162,8 +205,13 @@
         arrows.append(b);
       }
       dlg.append(track,head,arrows,status);
-      document.body.append(dlg);
-      dlg.showModal();
+      if(live){
+        feedPane.append(dlg);
+      }else{
+        playing=dlg;
+        document.body.append(dlg);
+        dlg.showModal();
+      }
       function stop() {
         for(const n of [media,audio]) if(n){
           n.pause?.();n.removeAttribute('src');n.load?.();
@@ -171,38 +219,54 @@
         media=audio=null;
         if(active>=0) track.children[active]?.replaceChildren();
       }
+      let wasPlaying=false;
+      function pause(){
+        if(media?.tagName==='VIDEO' && !media.paused)wasPlaying=true;
+        media?.pause?.();audio?.pause();
+      }
+      function resume(){
+        if(!visible())return;
+        if(active<0 && posts.length)activate(0);
+        if(active>=0)track.scrollTop=active*track.clientHeight;
+        if(wasPlaying && media?.tagName==='VIDEO')media.play().catch(()=>{});
+        wasPlaying=false;
+      }
       function visibility(){
-        if(document.hidden){media?.pause?.();audio?.pause();}
+        if(document.hidden)pause();
+        else if(live)resume();
       }
       document.addEventListener('visibilitychange',visibility);
-      dlg.onclose=()=>{
+      function dispose(){
         document.removeEventListener('visibilitychange',visibility);
+        if(live)document.removeEventListener('keydown',keys);
         cancelAnimationFrame(frame);
-        stop();dlg.remove();playing=null;
-      };
+        stop();dlg.remove();
+        if(!live)playing=null;
+      }
+      if(!live)dlg.onclose=dispose;
       function placeholders(batch) {
         for(const post of batch) track.append(el('section','reel-slide'));
       }
       async function morePosts(reset=false) {
-        if(waiting || !dlg.open) return;
+        if(waiting || !open()) return;
         waiting=true;failed=false;
         status.textContent=posts.length?'Loading more…':'Opening '+liveName+'…';
         try{
           const data=await M.api('POST',path+'/feed',{reset});
-          if(!dlg.open) return;
+          if(!open()) return;
           const batch=data.posts.filter(item=>!posts.some(old=>old.id===item.id));
           if(!batch.length) throw Error('No new posts.');
           posts.push(...batch);
           placeholders(batch);
           status.replaceChildren();
-          if(active<0) activate(0);
+          if(active<0 && visible()) activate(0);
         }catch(e){
           failed=true;
           status.replaceChildren(el('span','',e.message),button('Retry',()=>morePosts(true)));
         }finally{waiting=false;}
       }
       function activate(i,index=0) {
-        if(!posts[i] || !dlg.open) return;
+        if(!posts[i] || !visible()) return;
         stop();active=i;slide=index;
         const post=posts[i], box=track.children[i], file=post.files[index];
         const video=file.endsWith('.mp4');
@@ -275,18 +339,24 @@
       track.onscroll=()=>{
         cancelAnimationFrame(frame);
         frame=requestAnimationFrame(()=>{
+          if(!visible() || !track.clientHeight)return;
           const i=Math.round(track.scrollTop/track.clientHeight);
           if(i!==active)activate(i);
         });
       };
-      dlg.onkeydown=e=>{
-        if(e.target.tagName==='INPUT')return;
+      function keys(e){
+        if(!visible() || e.defaultPrevented || e.target.closest('input,textarea,select') ||
+           (live && document.querySelector('dialog[open]')))return;
         if(['ArrowDown','ArrowUp','PageDown','PageUp'].includes(e.key)){
           e.preventDefault();e.stopPropagation();move(e.key.endsWith('Down')?1:-1);
         }
-      };
-      if(live)morePosts(true);
-      else {
+      }
+      if(live){
+        document.addEventListener('keydown',keys);
+        morePosts(true);
+        return {pause,resume,dispose};
+      } else {
+        dlg.onkeydown=keys;
         placeholders(posts);
         const i=Math.max(0,posts.indexOf(start));
         track.scrollTop=i*track.clientHeight;
@@ -359,10 +429,13 @@
     }
     function focus(){if(!closed)load();}
     return {
-      mount(host){
+      select,
+      mount(container,mode){
+        host=container;
+        host.classList.add('social-workspace');
         const bar=el('div','social-row');
         account.disabled=sync.disabled=true;
-        bar.append(el('h2','h2',label),count,button(liveName,()=>watch(),'primary social-live'),playLibrary,account,sync);
+        bar.append(el('h2','h2',label),count,playLibrary,account,sync);
         const form=el('form','social-row');
         const submit=el('button','primary','Save link');
         link.required=true;
@@ -386,12 +459,32 @@
         const find=el('div','social-row social-find');
         find.append(search,category);
         root.append(bar,form,message,find,filters,grid,more,viewer);
-        host.append(root);
+        libraryPane.append(root);
+        host.append(tabs,feedPane,libraryPane);
+        select(mode);
         window.addEventListener('focus',focus);
         show('Opening your library…');
         load();
       },
-      unmount(){closed=true;clearTimeout(timer);window.removeEventListener('focus',focus);playing?.close();viewer.close();root.remove();}
+      unmount(){
+        closed=true;clearTimeout(timer);window.removeEventListener('focus',focus);
+        feed?.dispose();playing?.close();viewer.close();host.classList.remove('social-workspace');
+        tabs.remove();feedPane.remove();libraryPane.remove();
+      }
     };
-  };
+  }
+  for(const [platform,title] of [['instagram','Instagram'],['tiktok','TikTok']]){
+    let panel;
+    M.pages[platform]={
+      title,
+      mount(host){
+        const mode=M.socialStart || 'feed';
+        M.socialStart=null;
+        panel=socialPanel(platform);
+        panel.mount(host,mode);
+      },
+      showFeed(){panel?.select('feed');},
+      unmount(){panel?.unmount();panel=null;}
+    };
+  }
 })();

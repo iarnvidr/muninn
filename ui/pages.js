@@ -53,12 +53,11 @@
     let instance = null,host=null;
     const content = h('div', { class: 'library-section' });
     const nav = h('div', { class: 'library-nav', role: 'group', 'aria-label': 'Library sections' });
-    const sections = [['videos','Videos'],['instagram','Instagram'],['tiktok','TikTok'],['collections','Collections & tags'],['tabs','Tab groups'],['channels','Channels'],['cleanup','Playback & cleanup']];
+    const sections = [['videos','Videos'],['collections','Collections & tags'],['tabs','Tab groups'],['channels','Channels'],['cleanup','Playback & cleanup']];
     function select(key) {
       instance?.unmount(); content.replaceChildren(); M.librarySection = key;
       for (const button of nav.children) button.setAttribute('aria-pressed', String(button.dataset.section === key));
-      instance = ['instagram','tiktok'].includes(key) ? M.socialPanel(key) :
-        key === 'videos' ? videosPage() : key === 'channels' ? M.channelsPanel() : key === 'cleanup' ? M.cleanupPanel() : M.organizationPanel(key);
+      instance = key === 'videos' ? videosPage() : key === 'channels' ? M.channelsPanel() : key === 'cleanup' ? M.cleanupPanel() : M.organizationPanel(key);
       instance.mount(content);
     }
     for (const [key,label] of sections) nav.append(h('button', { text:label,'data-section':key,onclick:()=>select(key) }));

@@ -64,7 +64,10 @@ The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside th
 
 ## Instagram and TikTok
 
-Choose **Reels** or **For You** for live posts. Swipe vertically or use the up and
+Open **Instagram** or **TikTok** from the desktop sidebar or the phone's bottom bar.
+Each opens its live feed. Switch between **Reels** or **For You** and **Library**
+using the tabs at the top. On phones, YouTube **Feeds** is under **More**.
+Swipe vertically or use the up and
 down keys. Use **Save to library** to queue the selected post for download and
 processing. Scrolling alone does not save posts. **Play library** and individual
 tiles play the current filtered selection. Swipe across a carousel to change photos.

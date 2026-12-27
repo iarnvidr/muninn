@@ -88,6 +88,8 @@
     close: SVG('<path d="M7 7l10 10M17 7L7 17"/>'),
     browse: SVG('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3.2 3.4 3.2 14.6 0 18M12 3c-3.2 3.4-3.2 14.6 0 18"/>'),
     library: SVG('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/>'),
+    instagram: SVG('<rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4.25"/><circle cx="17.4" cy="6.8" r="1.15" stroke="none" fill="currentColor"/>'),
+    tiktok: SVG('<path d="M13.2 2h3.5a5.4 5.4 0 0 0 5.2 5.2v3.5a9 9 0 0 1-5.2-1.6v6.5a6.6 6.6 0 1 1-7.9-6.5v3.6a3.1 3.1 0 1 0 4.4 2.9z"/>',true),
     feeds: SVG('<path d="M4 6h16M4 12h16M4 18h10"/>'),
     rules: SVG('<path d="M3 5h18l-7 8v6l-4 2v-8z"/>'),
     pulse: SVG('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
@@ -683,6 +685,10 @@
   function onSidebarClick(b) {
     M.watch?.prepareBackground();
     const p = b.dataset.page;
+    if (p===M.page && M.pages[p]?.showFeed) {
+      M.pages[p].showFeed();
+      return;
+    }
     if (p==='browse') {
       if(M.settings.browse_mode==='muninn') { M.page='browse_custom';render();return; }
       const tab=M.tabs.list.find(t=>t.id===M.lastBrowseTab && t.face!=='watch') || M.tabs.list.find(t=>t.face!=='watch');

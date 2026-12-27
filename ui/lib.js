@@ -967,7 +967,7 @@
   function resolvePage(page, settings) { return page && !pageAllowed(page, settings) ? 'settings' : page; }
   /** Sidebar pages in order; developer pages are absent unless the mode is on. */
   function sidebarPages(settings) {
-    const pages = ['browse', 'player', 'library', 'feeds', 'rules'];
+    const pages = ['browse', 'instagram', 'tiktok', 'player', 'library', 'feeds', 'rules'];
 
     pages.push('settings');
     return pages;
