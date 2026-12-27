@@ -33,8 +33,10 @@ async function check(engine, url) {
     await tap('Library');
     await current('Library');
     await fits();
-    await tap('Feeds');
-    await current('Feeds');
+    await tap('More');
+    await page.locator('.touch-sheet-body [aria-label="Feeds"]').tap();
+    await current('More');
+    await page.locator('.feed-kind-filters').waitFor();
     await fits();
     await page.goBack();
     await current('Library');
