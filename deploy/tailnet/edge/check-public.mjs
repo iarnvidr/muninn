@@ -6,6 +6,9 @@ const requests = [
   ['/'], ['/ui/'], ['/ui/sw.js'], ['/ui/manifest.webmanifest'],
   ['/api/social/instagram'], ['/api/social/tiktok'], ['/youtube/signin'],
   ['/instagram/signin'], ['/tiktok/signin'], ['/api/feeds/latest?kind=home'],
+  ['/api/social/youtube/session'],
+  ['/api/social/youtube/subscriptions',{method:'POST',headers:{Origin:origin,
+    Authorization:'Bearer tailnet','Content-Type':'application/json'},body:'{"depth":0}'}],
   ['/media/test.mp4',{headers:{Range:'bytes=0-9'}}],
   ['/shell',{method:'POST',headers:{Origin:origin,Authorization:'Bearer tailnet',
     'Content-Type':'application/json'},body:JSON.stringify({name:'tabs_state'})}]

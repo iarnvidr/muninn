@@ -1,6 +1,5 @@
 """Server-side counterpart of the desktop shell's tab and webview commands."""
 import asyncio
-import json
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import re
@@ -339,48 +338,37 @@ class Tabs:
         return dict(items=items, cached=cached, channel=channel,
                     failed=failed, more=bool(items and len(items) < 80 and depth < 3))
 
-    def desktop_feed(self, kind):
-        if kind not in ("home", "subscriptions") or self.session == "present":
-            return None
-        try:
-            return json.loads((Path.home() / "desktop-feeds" / (kind+".json")).read_text())
-        except (OSError, ValueError):
-            return None
+    async def personal_feed(self, kind, depth):
+        """Read a fixed account page without activating or changing a PWA tab."""
+        if kind not in ("home", "subscriptions") or type(depth) is not int or not 0 <= depth <= 3:
+            raise ValueError()
+        async with asyncio.timeout(38), self.browse_lock:
+            if self.signing_in or self.context is None:
+                raise RuntimeError("Browser busy")
+            url = HOME + ("feed/subscriptions" if kind == "subscriptions" else "")
+            result = await self.capture(dict(kind=kind, url=url), depth)
+            return dict(result, depth=depth, youtube=self.session_status())
 
-    def publish_feed(self, kind, data):
-        if kind not in ("home", "subscriptions") or not isinstance(data, dict):
-            raise ValueError()
-        stamp, rows = data.get("captured_at"), data.get("items")
-        if (type(stamp) is not int or not 0 < stamp <= time.time()*1000+300000
-                or not isinstance(rows, list) or len(rows) > 200):
-            raise ValueError()
-        clean = []
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError()
-            fields = {k:v[:350] for k,v in row.items() if isinstance(v,str) and k in
-                      ("video_id","title","channel","channel_id","published_text","view_text")}
-            if type(row.get("duration_seconds")) is int:
-                fields["duration_seconds"] = row["duration_seconds"]
-            clean.append(fields)
-        items = videos(clean, 200)
-        if not items:
-            raise ValueError()
-        folder = Path.home() / "desktop-feeds"
-        folder.mkdir(mode=0o700, exist_ok=True)
-        target = folder / (kind+".json")
-        if target.exists() and json.loads(target.read_text())["captured_at"] >= stamp:
-            return False
-        temp = target.with_suffix(".tmp")
-        temp.write_text(json.dumps(dict(kind=kind, captured_at=stamp, desktop=stamp,
-                                        items=items, count=len(items))))
-        temp.replace(target)
-        for ident, tab in self.tabs.items():
-            if tab["kind"] == kind and self.session != "present":
-                self.snapshots.pop(ident, None)
-                self.rev += 1
-                tab["navigation"] = self.rev
-        return True
+    async def refresh_account(self):
+        """Refresh from the persistent profile even when no clients are running."""
+        async with self.browse_lock, self.refresh_lock:
+            if self.signing_in or self.context is None:
+                return
+            if self.session != "present":
+                await self.check_session()
+            if self.session == "present":
+                for kind in ("home", "subscriptions"):
+                    if self.signing_in or self.session != "present":
+                        break
+                    await self.refresh_source(kind)
+
+    async def account_timer(self):
+        while True:
+            try:
+                await self.refresh_account()
+            except Exception as exc:
+                print("YouTube account refresh unavailable",type(exc).__name__,flush=True)
+            await asyncio.sleep(1800)
 
     async def browse(self, args):
         ident, navigation = args["id"], args["navigation"]
@@ -391,9 +379,6 @@ class Tabs:
             if (not tab or tab["face"] != "yt" or not tab["live"]
                     or tab["navigation"] != navigation or self.active != ident):
                 raise ValueError("Tab changed")
-            mirror = self.desktop_feed(tab["kind"])
-            if mirror:
-                return dict(mirror, failed=False, more=False, cached=True, channel="")
             previous = self.snapshots.get(ident)
             if previous and not args.get("more"):
                 return previous

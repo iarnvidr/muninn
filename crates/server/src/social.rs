@@ -11,7 +11,8 @@ fn allowed(method: &Method, path: &str) -> bool {
         ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments"] => {
             *method == Method::POST
         }
-        ["desktop", "home" | "subscriptions"] => *method == Method::POST,
+        ["youtube", "session"] => *method == Method::GET,
+        ["youtube", "home" | "subscriptions"] => *method == Method::POST,
         ["file" | "stream", id, name] => {
             (*method == Method::GET || *method == Method::HEAD)
                 && id.len() == 32
@@ -32,11 +33,7 @@ pub(super) async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let limit = if path.starts_with("desktop/") {
-        262144
-    } else {
-        32768
-    };
+    let limit = 32768;
     if !allowed(&method, &path) || body.len() > limit {
         return json_error(StatusCode::BAD_REQUEST, "Invalid social library request");
     }
@@ -152,7 +149,12 @@ mod tests {
             assert!(!allowed(&Method::GET, &path));
             assert!(!allowed(&Method::POST, &format!("{path}/other")));
         }
-        assert!(allowed(&Method::POST, "desktop/subscriptions"));
+        assert!(allowed(&Method::GET, "youtube/session"));
+        assert!(!allowed(&Method::POST, "youtube/session"));
+        for kind in ["home", "subscriptions"] {
+            assert!(allowed(&Method::POST, &format!("youtube/{kind}")));
+            assert!(!allowed(&Method::POST, &format!("desktop/{kind}")));
+        }
         assert!(!allowed(&Method::POST, "desktop/other"));
         assert!(allowed(
             &Method::GET,

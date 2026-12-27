@@ -17,6 +17,10 @@ from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
+    async def test_reject_desktop_feed_upload(self):
+        response = await self.client.post("/api/social/desktop/home",json={"items":[]})
+        self.assertEqual(response.status,404)
+
     async def test_instagram_post_comments_and_replies(self):
         from social import InstagramDiscussion, connection
         edge = {"node":{"pk":"100","text":"Hello","child_comment_count":1}}

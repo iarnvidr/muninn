@@ -63,10 +63,20 @@ async def gateway(request):
     app = request.app
     authorize(request, app["host"], app["owner"])
     path = request.path
-    if path == "/api/feeds/latest" and request.method == "GET":
-        snapshot = app["tabs"].desktop_feed(request.query.get("kind"))
-        if snapshot:
-            return web.json_response(snapshot, headers=PRIVATE)
+    if path == "/api/social/youtube/session" and request.method == "GET":
+        status = await app["tabs"].command("youtube_session_status", {})
+        return web.json_response(dict(status, signin="https://"+app["host"]+"/youtube/signin"), headers=PRIVATE)
+    if path in ("/api/social/youtube/home","/api/social/youtube/subscriptions") and request.method == "POST":
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) != {"depth"}:
+                raise ValueError()
+            result = await app["tabs"].personal_feed(path.rsplit("/",1)[1],data["depth"])
+            return web.json_response(result, headers=PRIVATE)
+        except (ValueError,TypeError):
+            raise web.HTTPBadRequest() from None
+        except Exception:
+            return web.json_response({"error":"YouTube is unavailable on the server."},headers=PRIVATE,status=503)
     if path == "/api/ingest" or path.startswith("/api/social/"):
         return await app["social"].handle(request, PRIVATE)
     if path.startswith(("/youtube/", "/instagram/", "/tiktok/")):
@@ -193,7 +203,12 @@ async def lifetime(app):
                 app.update(token=token, tabs=tabs, http=http)
                 async with Social(Path.home() / "social", tabs.driver, http) as social:
                     app["social"] = social
-                    yield
+                    timer = asyncio.create_task(tabs.account_timer())
+                    try:
+                        yield
+                    finally:
+                        timer.cancel()
+                        await asyncio.gather(timer,return_exceptions=True)
             finally:
                 await tabs.close()
     finally:

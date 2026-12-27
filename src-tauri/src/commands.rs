@@ -95,7 +95,8 @@ pub async fn app_boot(shell: Sh<'_>) -> Result<Value, String> {
     Ok(json!({
         "token": shell.core.token(), "version": muninn_core::VERSION, "platform": std::env::consts::OS,
         "data_dir": shell.core.paths.data_dir, "build": build_provenance(),
-        "mirror_feeds": option_env!("MUNINN_MIRROR_FEEDS") == Some("1"),
+        "server_youtube": option_env!("MUNINN_SERVER_YOUTUBE") == Some("1")
+            && option_env!("MUNINN_SOCIAL_ORIGIN").is_some(),
         "local_cards": true,
     }))
 }

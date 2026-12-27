@@ -1,5 +1,5 @@
-// Render a desktop Browse tab using the local proxy and its WebKit document.
-// No remote Muninn service is needed to browse, download or play YouTube.
+// Connected builds use the server account for personalized cards. Native
+// browsing, the player, downloads and standalone installations stay local.
 (() => {
   'use strict';
   const M = window.Muninn;
@@ -7,6 +7,30 @@
   const kinds = new Set(['home','subscriptions','search','channel']);
   let view, page, lastKey, wasLoading, session={state:'unknown'};
   const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  const connected = () => M.boot?.server_youtube === true && !window.MuninnMobile;
+  const personal = tab => connected() && ['home','subscriptions'].includes(tab.kind);
+  const accountState = () => connected()
+    ? M.api('GET','/api/social/youtube/session')
+    : M.invoke('youtube_session_status');
+  async function signIn() {
+    if(!connected())return M.invoke('signin_popup');
+    const state=await accountState();
+    if(state.active)throw Error('The server sign-in window is already open.');
+    await M.invoke('open_external',{url:state.signin});
+  }
+  M.serverYouTube={connected,accountState,signIn};
+  window.addEventListener('focus',async()=>{
+    if(!connected() || !page || view.hidden || M.offline || M.settings?.offline_mode)return;
+    const current=page;
+    try {
+      const state=await accountState();
+      if(page!==current)return;
+      const changed=state.state!==session.state || state.epoch!==session.epoch;
+      session=state;
+      if(changed && !state.active){lastKey=null;M.render();}
+      else account(page.root);
+    }catch{ /* The local browser remains available without the server. */ }
+  });
   function matches(tab, doc) {
     if (!doc?.items?.length) return false;
     const url = new URL(tab.url);
@@ -27,7 +51,16 @@
 
   function adapter(tab, key) {
     const seen=new Set();
+    let depth=0;
     return async ({id,more})=>{
+      if(personal(tab)){
+        const result=await M.api('POST','/api/social/youtube/'+tab.kind,{depth:more?Math.min(depth+1,3):0});
+        if(view.hidden || key!==lastKey)throw Error('Tab changed');
+        depth=result.depth;
+        session=result.youtube;
+        if(page)account(page.root);
+        return {...result,server:true};
+      }
       const items=[];
       const add=rows=>{
         for(const row of rows||[]){
@@ -73,6 +106,13 @@
   });
   function account(root) {
     const btn=root.querySelector('.yt-account');
+    if(connected()){
+      btn.textContent=session.active?'Sign-in in progress…':
+        session.state==='present'?'Manage server account':'Sign in on server';
+      btn.disabled=!!session.active;
+      btn.title='Home and Subscriptions use the YouTube session on the Muninn server';
+      return;
+    }
     btn.textContent=session.state==='present'?'Manage account':'Sign in to YouTube';
     btn.title='Uses YouTube on this computer';
   }
@@ -101,12 +141,13 @@
       if(!page || key!==lastKey || (wasLoading && tab.state==='live')){
         lastKey=key;
         page=M.makeBrowseCards(tab,{
-          capture:adapter(tab,key), signIn:()=>M.invoke('signin_popup'), updateAccount:account,
+          capture:adapter(tab,key), signIn, updateAccount:account,
           session:()=>session
         });
         view.replaceChildren(page.root);
         view.scrollTop=0;
-        M.invoke('youtube_session_status').then(value=>{
+        if(!personal(tab))accountState().then(value=>{
+          if(key!==lastKey)return;
           session=value;
           if(page)account(page.root);
         }).catch(()=>{});

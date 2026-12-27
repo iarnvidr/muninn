@@ -530,12 +530,6 @@ class Social:
     async def handle(self, request, headers):
         path = request.path.removeprefix("/api/social/")
         read = request.method in ("GET", "HEAD")
-        if path.startswith("desktop/") and request.method == "POST":
-            try:
-                changed = request.app["tabs"].publish_feed(path[8:], await request.json())
-                return web.json_response({"updated":changed},headers=headers)
-            except (ValueError,TypeError):
-                raise web.HTTPBadRequest() from None
         stream = re.fullmatch(r"stream/([a-f0-9]{32})/(\d{1,2}\.(?:mp4|jpg))",path)
         if read and stream:
             for feed in list(self.live.values()):

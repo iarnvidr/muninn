@@ -798,6 +798,19 @@
 
     async function refreshAccount(){
       if(accountBusy)return; accountBusy=true;
+      if(M.serverYouTube?.connected()){
+        try {
+          const state=await M.serverYouTube.accountState();
+          setText(accountLine,state.active?'Sign-in in progress on the server.':
+            state.state==='present'?'Signed in on the Muninn server.':
+            state.state==='absent'?'YouTube is signed out on the server.':'Checking the server session…');
+          setText(accountDetail,'The PWA and Muninn view share Home and Subscriptions. The YouTube web view keeps its local sign-in.');
+          signBtn.textContent=state.state==='present'?'Manage server account':'Sign in on server';
+          signBtn.disabled=!!state.active;
+        }catch{setText(accountLine,'Could not reach the Muninn server. Check your tailnet connection.');}
+        finally{accountBusy=false;}
+        return;
+      }
       try { const [account,session]=await Promise.allSettled([M.api('GET','/api/channels/status'),M.invoke('youtube_session_status')]);
         const observed=L.observedAccountState(account.status==='fulfilled'?account.value?.account:null);
         const saved=session.status==='fulfilled'?session.value:null;
@@ -878,7 +891,11 @@
     form.addEventListener('submit',event=>{event.preventDefault();flush();});
     const signBtn = h('button', { type: 'button', text: 'Sign in in a separate window', onclick: async () => {
       signBtn.disabled = true;
-      try { await M.invoke('signin_popup'); signMsg.say('Sign-in window opened', 'ok'); }
+      try {
+        if(M.serverYouTube?.connected())await M.serverYouTube.signIn();
+        else await M.invoke('signin_popup');
+        signMsg.say('Sign-in window opened', 'ok');
+      }
       catch (e) { signMsg.say(M.errText(e), 'error', 8000); }
       finally { signBtn.disabled = false; }
     } });
@@ -909,7 +926,9 @@
             h('h2', { class: 'h2', id: 'signin-h', text: 'Google sign-in' }),
 
             accountLine, accountDetail,
-            h('p', { class: 'muted', text: 'Downloads use your saved YouTube login. Open YouTube in Browse to refresh the account used for subscriptions.' }),
+            h('p', { class: 'muted', text: M.serverYouTube?.connected()
+              ? 'Playback and downloads on this Mac still use its local YouTube login.'
+              : 'Downloads use your saved YouTube login. Open YouTube in Browse to refresh the account used for subscriptions.' }),
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
         renderUpdate(); renderSetup(); setupPoll.kick(); accountPoll.kick();

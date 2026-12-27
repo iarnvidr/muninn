@@ -78,14 +78,16 @@ channel tabs. The preference persists across restarts. Both modes use the Mac's
 local browser, proxy, player and downloads. The Browse start page setting still
 controls whether the sidebar opens live tabs or the custom home layout.
 
-For a read-only copy of Home and Subscriptions, build the owner's Mac client with
-`MUNINN_MIRROR_FEEDS=1` and the private `MUNINN_SOCIAL_ORIGIN` described below.
-While running online and signed in, it checks for new desktop captures every minute
-and requests fresh feeds when captures are over 30 minutes old. Only video metadata
-is sent. The PWA labels these captures **From desktop** and shows their age.
-The last snapshots persist in the service's private `desktop-feeds` directory.
-Signing in on the server takes precedence. Remove both snapshots if changing owners.
-For independent access from the server, follow the sign-in steps below.
+The server reads Home and Subscriptions directly from its persistent YouTube
+profile. It checks the session on startup and refreshes signed-in feeds every
+30 minutes without a desktop client. Old desktop feed uploads are no longer
+accepted or read. Existing files in `desktop-feeds` are left untouched.
+
+Build the owner's Mac client with `MUNINN_SERVER_YOUTUBE=1` and the private
+`MUNINN_SOCIAL_ORIGIN` described below. Select **Muninn** in Browse to use the
+same Home and Subscriptions as the PWA. **Sign in on server** opens the same
+server Chrome profile. The native YouTube view and local downloads continue to
+use the Mac's own WebKit login. No credentials pass between the two browsers.
 
 1. Open Browse and choose **Sign in to YouTube**. The account control in Settings opens the same window. For the first sign-in, use a computer with a physical keyboard and allow the pop-up.
 2. Complete Google's sign-in and any device confirmation in the temporary Chrome window. The account is shared by this owner's Muninn clients. Select **Done** once YouTube has opened.

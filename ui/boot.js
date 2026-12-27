@@ -37,33 +37,6 @@
     M.boot = boot;
     if (!M.token) M.flash('error', 'No access token. Open Muninn from the app.', 60000);
     await M.start();
-    // Owner-configured desktop builds only. Publish video fields, never session state.
-    if (boot?.mirror_feeds && !window.MuninnMobile) {
-      const sent = {}, requested = {};
-      async function mirror() {
-        try {
-          if (M.offline || M.settings?.offline_mode !== false ||
-              (await M.invoke('youtube_session_status')).state !== 'present') return;
-          for (const kind of ['home','subscriptions']) {
-            const feed = await M.api('GET','/api/feeds/latest?kind='+kind).catch(()=>null);
-            const stamp = feed?.captured_at || 0;
-            if (feed?.items?.length && stamp > (sent[kind] || 0)) {
-              const items = feed.items.slice(0,200).map(({video_id,title,channel,channel_id,
-                published_text,view_text,duration_seconds}) =>
-                ({video_id,title,channel,channel_id,published_text,view_text,duration_seconds}));
-              await M.api('POST','/api/social/desktop/'+kind,{captured_at:stamp,items});
-              sent[kind] = stamp;
-            }
-            if (Date.now()-Math.max(stamp, requested[kind] || 0) > 1800000) {
-              requested[kind] = Date.now();
-              await M.api('POST','/api/feeds/refresh',{kind});
-            }
-          }
-        } catch { /* Retry when the desktop and tailnet are online together. */ }
-        finally { setTimeout(mirror,60000); }
-      }
-      mirror();
-    }
     if (window.MuninnMobile) {
       const params = new URLSearchParams(location.search);
       const shared = params.get('share_url') || params.get('share_text') || '';

@@ -106,26 +106,52 @@ class TabTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
-    async def test_desktop_feeds_are_filtered_persistent_and_yield_to_login(self):
+    async def test_connected_mac_uses_server_without_switching_pwa_tab(self):
+        t = Tabs()
+        t.context = AsyncMock()
+        t.session = "present"
+        active = await t.new(destination("cats"))
+        t.capture = AsyncMock(return_value={"items":[{"video_id":"jNQXAC9IVRw"}]})
+        data = await t.personal_feed("subscriptions", 2)
+        t.capture.assert_awaited_once_with(dict(kind="subscriptions",
+            url="https://www.youtube.com/feed/subscriptions"),2)
+        self.assertEqual(t.active,active)
+        self.assertEqual(data["youtube"]["state"],"present")
+        self.assertEqual(data["depth"],2)
+        for kind,depth in (("other",0),("home",True),("home",-1),("subscriptions",4)):
+            with self.assertRaises(ValueError):
+                await t.personal_feed(kind,depth)
+        t.signing_in = True
+        with self.assertRaises(RuntimeError):
+            await t.personal_feed("home",0)
+
+    async def test_background_refresh_does_not_need_a_mac(self):
+        t = Tabs()
+        t.context = AsyncMock()
+        t.check_session = AsyncMock()
+        t.refresh_source = AsyncMock()
+        await t.refresh_account()
+        t.check_session.assert_awaited_once()
+        t.refresh_source.assert_not_awaited()
+        t.session = "present"
+        await t.refresh_account()
+        self.assertEqual([x.args[0] for x in t.refresh_source.await_args_list],
+                         ["home","subscriptions"])
+
+    async def test_home_never_reads_an_old_mirror(self):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)):
+            old = Path(folder)/"desktop-feeds"
+            old.mkdir()
+            (old/"home.json").write_text('{"desktop":1,"items":[{"title":"stale"}]}')
             t = Tabs()
-            rows = [{"video_id":str(i).zfill(11), "title":"Video", "thumbnail":"external",
-                     "cached":True, "private":"omit"} for i in range(104)]
-            self.assertTrue(t.publish_feed("subscriptions",dict(captured_at=10,items=rows)))
-            self.assertFalse(t.publish_feed("subscriptions",dict(captured_at=9,items=rows)))
-            with self.assertRaises(ValueError):
-                t.publish_feed("../home",dict(captured_at=12,items=rows))
-            t = Tabs()
-            feed = t.desktop_feed("subscriptions")
-            self.assertEqual(len(feed["items"]),104)
-            self.assertNotIn("private",feed["items"][0])
-            self.assertFalse(feed["items"][0]["cached"])
-            self.assertEqual(feed["items"][0]["thumb_url"],"/thumb/00000000000")
-            t.session = "present"
-            self.assertIsNone(t.desktop_feed("subscriptions"))
+            ident = await t.new(destination(""))
+            t.capture = AsyncMock(return_value={"items":[], "failed":False,"more":False})
+            data = await t.browse(dict(id=ident,navigation=t.tabs[ident]["navigation"]))
+            self.assertEqual(data["items"],[])
+            t.capture.assert_awaited_once()
 
     async def test_return_from_login_reloads_both_feeds(self):
         t = Tabs()

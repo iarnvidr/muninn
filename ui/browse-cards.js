@@ -119,7 +119,7 @@
         append(data.items);
         more.hidden = !data.more;
         if (seen.size) {
-          const source = data.desktop ? 'From desktop · '+lib.relTime(data.desktop)+' · ' :
+          const source = data.server ? 'Muninn server · ' :
             data.cached ? 'Saved capture · ' : '';
           status.textContent = source + seen.size + ' videos';
         } else {
