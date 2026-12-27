@@ -7,7 +7,7 @@ const vm=require('node:vm');
 
 function client(connected){
   const calls=[];
-  let adapter;
+  let adapter, focus;
   const root={querySelector:()=>({})};
   const element=()=>({children:[],style:{},addEventListener(){},setAttribute(){},prepend(){},replaceChildren(){}});
   const M={
@@ -16,16 +16,21 @@ function client(connected){
     makeBrowseCards(tab,a){adapter=a;return {root};},
     async api(method,route,body){
       calls.push([method,route,body?.depth]);
+      if(route.startsWith('/api/feeds?'))return [];
       if(route.endsWith('/session'))return {state:'present',signin:'https://test.ts.net/youtube/signin'};
       return {items:[{video_id:'jNQXAC9IVRw'}],depth:body?.depth,youtube:{state:'present'}};
     },
-    async invoke(command,opts){calls.push([command,opts?.url]);return {state:'absent'};}
+    async invoke(command,opts){
+      calls.push([command,opts?.url]);
+      if(command==='tab_cards')return {path:'/'+opts.id,query:null,items:[{video_id:'jNQXAC9IVRw'}]};
+      return {state:'absent'};
+    }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../desktop-cards.js'),'utf8'),{
-    window:{Muninn:M,addEventListener(){}},
+    window:{Muninn:M,addEventListener(type,fn){if(type==='focus')focus=fn;}},
     document:{getElementById:element,createElement:element},URL,setTimeout
   });
-  return {M,calls,open(kind){
+  return {M,calls,focus:()=>focus(),open(kind){
     M.desktopCards.display({kind,id:1,state:'live',face:'yt',url:'https://www.youtube.com/'+kind},true);
     return adapter;
   }};
@@ -40,6 +45,25 @@ test('connected desktop asks for server cards and never posts a local feed',asyn
     assert.equal(page.session().state,'present');
     await page.capture({id:1,more:true});
     assert.deepEqual(calls.splice(0),[['POST','/api/social/youtube/'+kind,0],['POST','/api/social/youtube/'+kind,1]]);
+  }
+});
+
+test('search and channel pages use only the Mac account and local browser after a server feed',async()=>{
+  const {calls,open,focus}=client(true);
+  for(const kind of ['search','channel']){
+    await open('home').capture({id:1});
+    calls.length=0;
+    const page=open(kind);
+    await focus();
+    const data=await page.capture({id:kind});
+    assert.equal(data.items.length,1);
+    assert.equal(page.session().state,'absent');
+    await page.signIn();
+    assert.deepEqual(calls,[
+      ['youtube_session_status',undefined],
+      ['GET','/api/feeds?kind='+kind+'&limit=40',undefined],
+      ['tab_cards',undefined],['signin_popup',undefined]
+    ]);
   }
 });
 

@@ -5,7 +5,7 @@
   const M = window.Muninn;
   const switcher = document.getElementById('renderer');
   const kinds = new Set(['home','subscriptions','search','channel']);
-  let view, page, lastKey, wasLoading, session={state:'unknown'};
+  let view, page, lastKey, wasLoading, serverFeed=false, session={state:'unknown'};
   const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
   const connected = () => M.boot?.server_youtube === true && !window.MuninnMobile;
   const personal = tab => connected() && ['home','subscriptions'].includes(tab.kind);
@@ -20,7 +20,7 @@
   }
   M.serverYouTube={connected,accountState,signIn};
   window.addEventListener('focus',async()=>{
-    if(!connected() || !page || view.hidden || M.offline || M.settings?.offline_mode)return;
+    if(!serverFeed || !page || view.hidden || M.offline || M.settings?.offline_mode)return;
     const current=page;
     try {
       const state=await accountState();
@@ -106,7 +106,7 @@
   });
   function account(root) {
     const btn=root.querySelector('.yt-account');
-    if(connected()){
+    if(serverFeed){
       btn.textContent=session.active?'Sign-in in progress…':
         session.state==='present'?'Manage server account':'Sign in on server';
       btn.disabled=!!session.active;
@@ -140,13 +140,15 @@
       const key=tab.id+' '+tab.url;
       if(!page || key!==lastKey || (wasLoading && tab.state==='live')){
         lastKey=key;
+        serverFeed=personal(tab);
+        session={state:'unknown'};
         page=M.makeBrowseCards(tab,{
-          capture:adapter(tab,key), signIn, updateAccount:account,
+          capture:adapter(tab,key), signIn:serverFeed ? signIn : ()=>M.invoke('signin_popup'), updateAccount:account,
           session:()=>session
         });
         view.replaceChildren(page.root);
         view.scrollTop=0;
-        if(!personal(tab))accountState().then(value=>{
+        if(!serverFeed)M.invoke('youtube_session_status').then(value=>{
           if(key!==lastKey)return;
           session=value;
           if(page)account(page.root);
