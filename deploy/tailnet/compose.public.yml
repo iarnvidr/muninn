@@ -1,0 +1,44 @@
+# Optional second entrance to the existing owner-only Muninn instance.
+# docker compose -f compose.yml -f compose.public.yml up -d --no-deps public
+services:
+  public:
+    image: nginx@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    pull_policy: if_not_present
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "/edge/start.sh"]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    mem_limit: 96m
+    pids_limit: 32
+    networks: [proxy]
+    environment:
+      TAILNET_LOGIN: ${TAILNET_LOGIN:?Existing private owner login}
+      PRIVATE_HOST: ${PUBLIC_HOST:?Existing tailnet host with port}
+      EDGE_HOST: ${MUNINN_EDGE_HOST:?Public DNS name}
+      EDGE_OWNER: ${MUNINN_EDGE_OWNER:?Authelia username}
+    volumes:
+      - ./state/socket:/socket:ro
+      - ./edge:/edge:ro
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: proxy-network
+      traefik.http.routers.muninn.rule: Host(`${MUNINN_EDGE_HOST}`)
+      traefik.http.routers.muninn.entrypoints: web
+      traefik.http.routers.muninn.middlewares: muninn-clean,remote-authelia@file,muninn-private
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.Remote-User: ""
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.Remote-Groups: ""
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.Tailscale-User-Login: ""
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.X-Forwarded-Host: ${MUNINN_EDGE_HOST}
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.X-Forwarded-Proto: https
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.X-Forwarded-Port: "443"
+      traefik.http.middlewares.muninn-clean.headers.customrequestheaders.X-Forwarded-Uri: ""
+      traefik.http.middlewares.muninn-private.headers.customresponseheaders.Cache-Control: "private, no-store"
+      traefik.http.services.muninn.loadbalancer.server.port: "8090"
+networks:
+  proxy:
+    external: true
+    name: proxy-network

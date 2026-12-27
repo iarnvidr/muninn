@@ -1,4 +1,4 @@
-# Muninn on a private tailnet
+# Muninn on a private tailnet with optional Authelia access
 
 This optional deployment runs the ordinary `muninn-service` binary from Muninn 0.2.39. It serves the desktop HTML, JavaScript and CSS at `/ui/`. A small adapter connects the desktop tab commands to the server and renders Browse with the original Muninn video cards. The Mac app and its release process are unchanged.
 
@@ -8,6 +8,39 @@ This optional deployment runs the ordinary `muninn-service` binary from Muninn 0
 - The Rust service listens on container loopback. Server-side Chromium uses the native capture proxy to fetch YouTube pages. Browse returns bounded video metadata from the matching feed, supplemented by public video links when needed. The client renders ordinary HTML with same-origin thumbnails. Search, pagination and navigation use named actions. Typing, scrolling and selection stay local. Opening a video hands it to the original Muninn player.
 - Muninn handles search, feed parsing, cache rules, downloading, processing, comments, playback and byte ranges on the server. Online search in the desktop Search page uses its original server-side yt-dlp implementation. The YouTube tab and feed refresh use Chromium through the native proxy.
 - A dedicated Docker volume holds the server profile, local CA, SQLite data and downloads. The PWA caches static assets only. It needs a connection for browsing and playback. No client certificate, device proxy, desktop listener or Mac session is required.
+
+## Public access through Authelia
+
+The optional `compose.public.yml` overlay runs a small gateway on the existing
+`proxy-network`. Both URLs reach the same Muninn process, volume and browser
+profiles. The desktop app and native share shortcuts keep using the private URL.
+
+1. Install the exact-host Authelia policy first. Grant the owner one-factor
+   access, then deny all other users. Verify the authentication portal and
+   the `remote-authelia@file` ForwardAuth middleware on the homeserver Traefik.
+2. Keep the existing private `PUBLIC_HOST` and `TAILNET_LOGIN` settings intact.
+   Add `MUNINN_EDGE_HOST` (public DNS name without a scheme) and
+   `MUNINN_EDGE_OWNER` (exact Authelia username) to the protected Compose
+   environment. Set `COMPOSE_FILE=compose.yml:compose.public.yml` in that file
+   for future Compose updates on Linux. Use the current project's directory.
+3. Run `docker compose -f compose.yml -f compose.public.yml up -d --no-deps public`.
+   The gateway trusts only the Docker address of `homeserver-traefik-1` resolved
+   at startup. Restart the gateway if that address changes. Traefik discards
+   client identity headers before ForwardAuth. The gateway checks the host,
+   owner, scheme and origin, then supplies the configured local identity over
+   the Unix socket. It does not forward the browser's Authelia cookies.
+4. Route the hostname through the homeserver Cloudflare tunnel to
+   `http://traefik:8082` and create the proxied CNAME. Do not configure a
+   shared cache for this application. Use `/ui/` for the installed PWA.
+5. Run `node edge/check-public.mjs` with `MUNINN_EDGE_HOST` and
+   `AUTHELIA_HOST` in the environment. Every request must return to the
+   correct public host via the authentication portal. The separate
+   `edge/check-upstream.mjs` integration test checks the private gateway from
+   its trusted proxy peer using `EDGE_IP`, `EDGE_HOST` and `EDGE_OWNER`.
+
+To withdraw public access, remove that hostname from DNS and the tunnel,
+then run `docker compose -f compose.yml -f compose.public.yml stop public`.
+The private instance and library stay online.
 
 ## Deploy from a clean source archive
 
@@ -20,7 +53,7 @@ umask 077
 printf 'PUBLIC_HOST=%s:8444\nTAILNET_LOGIN=%s\n' 'HOST.TAILNET.ts.net' 'OWNER_LOGIN' > .env
 ```
 
-Replace the example host with the lowercase full MagicDNS name and set the exact owner login shown by Tailscale. Keep the parent directory private. Never publish a Docker port, use Funnel or share the socket. The login header is trustworthy only on this private Tailscale Serve path. Keep Chromium sandboxing and the supplied seccomp profile enabled.
+Replace the example host with the lowercase full MagicDNS name and set the exact owner login shown by Tailscale. Keep the parent directory private. Never publish a Docker port or use Funnel. Only Serve and the optional authenticated gateway below may use the private socket. Keep Chromium sandboxing and the supplied seccomp profile enabled.
 
 ```sh
 docker compose build web analysis

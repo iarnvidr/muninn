@@ -31,8 +31,8 @@ PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosn
 
 
 def authorize(request, host, owner):
-    # Serve rewrites Host to localhost for a Unix upstream. Never run this
-    # handler on a network listener or let other services mount the socket.
+    # Serve rewrites Host to localhost. Only Serve and the optional owner-only
+    # Authelia gateway may reach this socket. Never bind this handler to TCP.
     h = request.headers
     if (not owner or h.getall("Tailscale-User-Login", []) != [owner]
             or h.getall("Host", []) not in ([host], ["localhost"])):

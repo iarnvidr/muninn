@@ -19,6 +19,8 @@ cp deploy/tailnet/social.py deploy/tailnet/test_social.py deploy/tailnet/import_
 cp deploy/tailnet/worker.py deploy/tailnet/Dockerfile.analysis deploy/tailnet/test_worker.py "$out/"
 cp deploy/tailnet/cutover.py "$out/"
 cp -R deploy/tailnet/static "$out/"
+cp deploy/tailnet/compose.public.yml "$out/"
+cp -R deploy/tailnet/edge "$out/"
 mkdir "$out/src"
 cp -R Cargo.toml Cargo.lock rust-toolchain.toml crates core ui src-tauri shell LICENSE THIRD_PARTY_NOTICES.md app-icon.svg "$out/src/"
 echo "Staged Muninn at $out. Configure .env before starting Compose."
