@@ -18,7 +18,16 @@
     if(state.active)throw Error('The server sign-in window is already open.');
     await M.invoke('open_external',{url:state.signin});
   }
-  M.serverYouTube={connected,accountState,signIn};
+  async function refreshFeed(kind){
+    if(!personal({kind}))throw Error('Only Home and Subscriptions use the server account.');
+    const requested_at=Date.now();
+    const data=await M.api('POST','/api/social/youtube/'+kind,{depth:0});
+    if(!data.items?.length || data.youtube?.state!=='present')throw Error('No signed-in feed available.');
+    await M.api('POST','/api/ingest/feed',{kind,items:data.items,
+      source_url:'https://www.youtube.com/'+(kind==='home'?'':'feed/subscriptions')});
+    return {requested_at};
+  }
+  M.serverYouTube={connected,accountState,signIn,refreshFeed};
   window.addEventListener('focus',async()=>{
     if(!serverFeed || !page || view.hidden || M.offline || M.settings?.offline_mode)return;
     const current=page;
@@ -106,6 +115,7 @@
   });
   function account(root) {
     const btn=root.querySelector('.yt-account');
+    if(!btn)return;
     if(serverFeed){
       btn.textContent=session.active?'Sign-in in progress…':
         session.state==='present'?'Manage server account':'Sign in on server';
@@ -113,8 +123,7 @@
       btn.title='Home and Subscriptions use the YouTube session on the Muninn server';
       return;
     }
-    btn.textContent=session.state==='present'?'Manage account':'Sign in to YouTube';
-    btn.title='Uses YouTube on this computer';
+    btn.hidden=true;
   }
   M.desktopCards={
     layout(height){if(view)view.style.top=height+'px';},
@@ -141,18 +150,13 @@
       if(!page || key!==lastKey || (wasLoading && tab.state==='live')){
         lastKey=key;
         serverFeed=personal(tab);
-        session={state:'unknown'};
+        session={state:serverFeed?'unknown':'absent'};
         page=M.makeBrowseCards(tab,{
-          capture:adapter(tab,key), signIn:serverFeed ? signIn : ()=>M.invoke('signin_popup'), updateAccount:account,
+          capture:adapter(tab,key), signIn:serverFeed ? signIn : null, updateAccount:account,
           session:()=>session
         });
         view.replaceChildren(page.root);
         view.scrollTop=0;
-        if(!serverFeed)M.invoke('youtube_session_status').then(value=>{
-          if(key!==lastKey)return;
-          session=value;
-          if(page)account(page.root);
-        }).catch(()=>{});
       }
       wasLoading=tab.state==='loading';
       return true;

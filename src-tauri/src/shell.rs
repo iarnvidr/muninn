@@ -465,7 +465,7 @@ impl Shell {
                 }
                 // This explicit user intent acquires a device-local copy without
                 // activating the tab, creating a webview, or reporting a play.
-                // Native cookie reads must not block the main thread.
+                // Background downloads must not block the main thread.
                 let client = self.client.clone();
                 let core = self.core.clone();
                 tauri::async_runtime::spawn_blocking(move || {
@@ -484,7 +484,7 @@ impl Shell {
         id
     }
 
-    /// Load through the existing persistent YouTube session without switching away
+    /// Refresh the anonymous browser without switching away
     /// from the feed page or the video playing in picture-in-picture.
     fn refresh_feed(self: &Arc<Self>, kind: &str) {
         if self.core.is_offline() {
@@ -1386,7 +1386,10 @@ impl Shell {
         let inner = self.lock();
         inner.active == Some(id)
             && !inner.native_visible
-            && inner.tabs.iter().any(|t| t.id == id && t.live && t.face() == Face::Yt)
+            && inner
+                .tabs
+                .iter()
+                .any(|t| t.id == id && t.live && t.face() == Face::Yt)
     }
 
     pub(crate) fn native_view(&self, id: u64) -> Option<tauri::Webview> {
@@ -1486,6 +1489,12 @@ impl Shell {
             .user_agent(SAFARI_UA)
             .initialization_script(init)
             .on_navigation(move |u| {
+                if matches!(
+                    u.host_str(),
+                    Some("accounts.google.com" | "accounts.youtube.com")
+                ) {
+                    return false;
+                }
                 if u.host_str().is_some_and(tabs::is_youtube_host) {
                     if let Some(v) = tabs::video_id_of_url(u.as_str()) {
                         // A full page load of a video (typed link, redirect): Muninn's player takes it.
@@ -1531,15 +1540,9 @@ impl Shell {
                 }
                 NewWindowResponse::Deny
             });
-        builder = builder.proxy_url(proxy);
-        #[cfg(target_os = "macos")]
-        {
-            builder = builder.data_store_identifier(YT_STORE);
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(dir) = self.app.path().app_data_dir() {
-            builder = builder.data_directory(dir.join("webdata-youtube"));
-        }
+        // A tab can navigate from Home to any other page without a reload.
+        // Never attach the saved login to the interactive browsing surface.
+        builder = builder.proxy_url(proxy).incognito(true);
         match window.add_child(
             builder,
             LogicalPosition::new(rect.x, rect.y),

@@ -1,32 +1,18 @@
 //! Application operations used by the HTTP adapter.
 //!
-//! Helper discovery and browser credentials stay inside Core. The server only
-//! receives the bounded playlist metadata, never the credential jar or fetcher.
+//! YouTube playlist requests always run without a browser login.
 
 use crate::playlist::{self, Playlist};
 use crate::{Core, Error, Result};
 
 /// Every attempt is metadata-only, tightly bounded and kept on the local backend.
-fn playlist_attempts(
-    list_id: &str,
-    current_video: Option<&str>,
-    have_cookies: bool,
-) -> Vec<(String, bool)> {
+fn playlist_attempts(list_id: &str, current_video: Option<&str>) -> Vec<String> {
     let url = format!("https://www.youtube.com/playlist?list={list_id}");
     let watch = current_video
         .filter(|id| crate::util::valid_video_id(id))
         .map(|id| format!("https://www.youtube.com/watch?v={id}&list={list_id}"));
-    let mut attempts = vec![(url.clone(), have_cookies)];
-    if let Some(watch) = &watch {
-        attempts.push((watch.clone(), have_cookies));
-    }
-    // A rotated signed-in YouTube session must not prevent access to a public playlist.
-    if have_cookies {
-        attempts.push((url, false));
-        if let Some(watch) = watch {
-            attempts.push((watch, false));
-        }
-    }
+    let mut attempts = vec![url];
+    attempts.extend(watch);
     attempts
 }
 
@@ -74,10 +60,8 @@ impl Core {
         }
         let bin = crate::ytdlp::find_ytdlp(&self.paths.bin_dir, &self.tool_dirs)
             .ok_or_else(|| Error::bad("yt-dlp is not installed"))?;
-        // Private native cookie material never leaves Core or enters an error response.
-        let cookies = self.youtube_cookie_file()?;
         let mut last_error = "YouTube did not return playlist metadata.".to_string();
-        for (url, with_cookies) in playlist_attempts(list_id, current_video, cookies.is_some()) {
+        for url in playlist_attempts(list_id, current_video) {
             let mut command = tokio::process::Command::new(&bin);
             command.args([
                 "--ignore-config",
@@ -93,9 +77,6 @@ impl Core {
                 "1",
                 "--no-warnings",
             ]);
-            if with_cookies {
-                command.args(cookies.as_ref().map(|jar| jar.args()).into_iter().flatten());
-            }
             let output = tokio::time::timeout(
                 std::time::Duration::from_secs(18),
                 command
@@ -179,15 +160,12 @@ mod tests {
     }
 
     #[test]
-    fn public_playlists_retry_safely_with_watch_url_and_without_rotated_cookies() {
-        let x = playlist_attempts("PLknown", Some("aaaaaaaaaaa"), true);
-        assert_eq!(x.len(), 4);
-        assert!(x[0].0.contains("/playlist?list=PLknown") && x[0].1);
-        assert!(x[1].0.contains("watch?v=aaaaaaaaaaa&list=PLknown") && x[1].1);
-        assert!(!x[2].1 && !x[3].1);
-        let anonymous = playlist_attempts("PLknown", None, false);
-        assert_eq!(anonymous.len(), 1);
-        assert!(!anonymous[0].1);
+    fn public_playlists_retry_with_a_watch_url() {
+        let x = playlist_attempts("PLknown", Some("aaaaaaaaaaa"));
+        assert_eq!(x.len(), 2);
+        assert!(x[0].contains("/playlist?list=PLknown"));
+        assert!(x[1].contains("watch?v=aaaaaaaaaaa&list=PLknown"));
+        assert_eq!(playlist_attempts("PLknown", None).len(), 1);
     }
 
     #[cfg(unix)]
@@ -199,6 +177,7 @@ mod tests {
         std::fs::create_dir_all(&core.paths.bin_dir).unwrap();
         let script = r#"#!/bin/sh
 case "$*" in
+  *"--cookies"*) exit 7 ;;
   *"watch?v=aaaaaaaaaaa&list=PLsynthetic"*)
     printf '%s' '{"entries":[{"id":"aaaaaaaaaaa","title":"First"},{"id":"bbbbbbbbbbb","title":"Second"}]}'
     ;;

@@ -1479,23 +1479,17 @@ impl Core {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let (cookies, cookie_snapshot) = if video_id.starts_with("tt_") {
-            (
-                self.tiktok_cookie_file().map_err(|_| {
-                    Failure::new(
-                        FailureReason::HelperExit,
-                        "Could not prepare the provider session",
-                    )
-                })?,
-                None,
-            )
-        } else {
-            self.youtube_cookie_snapshot_and_file().map_err(|_| {
+        // Only the separate TikTok helper uses a provider jar. YouTube feeds
+        // live in the browser and must never authenticate media requests.
+        let cookies = if video_id.starts_with("tt_") {
+            self.tiktok_cookie_file().map_err(|_| {
                 Failure::new(
                     FailureReason::HelperExit,
                     "Could not prepare the provider session",
                 )
             })?
+        } else {
+            None
         };
         let request_context = self.video.settings().ytdlp_request_context
             || std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() == Ok("1");
@@ -1596,7 +1590,7 @@ impl Core {
                 "yt-dlp returned unreadable output",
             )
         })?;
-        let mut resolved = parse_resolved(&json).map_err(|e| {
+        let resolved = parse_resolved(&json).map_err(|e| {
             let message = e.to_string();
             if message.contains("selected format") {
                 Failure::new(FailureReason::FormatUnavailable, message)
@@ -1604,7 +1598,6 @@ impl Core {
                 Failure::from_text(message, FailureReason::Unknown)
             }
         })?;
-        resolved.cookie_snapshot = cookie_snapshot;
         Ok(resolved)
     }
 
@@ -2840,9 +2833,14 @@ mod tests {
     }
 
     #[test]
-    fn playback_resolver_receives_native_cookies_and_removes_jar_after_resolution() {
-        let body = format!("jar=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --cookies ]; then shift; jar=\"$1\"; fi; shift; done\n[ -n \"$jar\" ] && grep -q 'fixture-session' \"$jar\" || {{ echo 'ERROR: Sign in' >&2; exit 1; }}\nprintf '%s' \"$jar\" > \"$0.jar\"\n{}", ytdlp_json("http://127.0.0.1:9/v", true));
+    fn playback_ignores_saved_youtube_session() {
+        let body = format!(
+            "for arg in \"$@\"; do case \"$arg\" in --cookies*) exit 9;; esac; done\n{}",
+            ytdlp_json("http://127.0.0.1:9/v", true)
+        );
         let r = rig(&body, FFMPEG_OK, None);
+        *r.core.youtube_cookie_reader.write().unwrap() =
+            Some(Arc::new(|| panic!("playback read the feed login")));
         let key = "a".repeat(64);
         let now = r.core.now();
         r.core
@@ -2864,80 +2862,7 @@ mod tests {
         let job = r.core.start_stream(ID, false).unwrap();
         wait_terminal(&job);
         assert_eq!(phase(&job), "done", "{}", r.log_text());
-        let path = std::fs::read_to_string(r.bin.path().join("yt-dlp.jar")).unwrap();
-        assert!(!Path::new(&path).exists());
         assert!(!r.log_text().contains("fixture-session"));
-    }
-
-    #[test]
-    fn youtube_cookie_reader_exports_only_live_cookies_and_passes_one_jar_pair() {
-        let source = crate::util::source_video_url(ID).unwrap();
-        let now = 1_800_000_000i64;
-        let future = now + 200_000;
-        let body = format!(
-            r#"
-args="$@"
-set -- $args
-cookies=0
-before=1
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = -- ]; then before=0; shift; break; fi
-  if [ "$1" = --cookies ]; then cookies=$((cookies + 1)); shift; jar="$1"; fi
-  shift
-done
-[ "$cookies" -eq 1 ] && [ "$1" = '{source}' ] || exit 9
-[ "$(grep -c '^' "$jar")" -eq 6 ] || exit 8
-cp "$jar" "$(dirname "$0")/jar.actual"
-printf '%s\n' '# Netscape HTTP Cookie File' '.youtube.com	TRUE	/	TRUE	1800100000	secure	value-secure' '#HttpOnly_.youtube.com	TRUE	/	TRUE	0	http	value-http' 'www.youtube.com	FALSE	/	TRUE	0	host	value-host' '.youtube.com	TRUE	/	TRUE	0	session	value-session' '.youtube.com	TRUE	/	TRUE	1800200000	future	value-future' | cmp - "$jar" || exit 7
-{json}
-"#,
-            json = ytdlp_json("http://127.0.0.1:9/v", true)
-        );
-        let r = rig(&body, FFMPEG_OK, None);
-        let key = "b".repeat(64);
-        r.core
-            .observe_youtube_account(true, Some(&key), now)
-            .unwrap();
-        let cookie = |domain: &str, name: &str, expires| crate::youtube_session::YoutubeCookie {
-            domain: domain.into(),
-            path: "/".into(),
-            name: name.into(),
-            value: format!("value-{name}"),
-            secure: true,
-            http_only: false,
-            expires,
-        };
-        r.core.observe_youtube_cookies(
-            &key,
-            now,
-            vec![
-                cookie(".youtube.com", "secure", Some(1_800_100_000)),
-                crate::youtube_session::YoutubeCookie {
-                    http_only: true,
-                    ..cookie(".youtube.com", "http", None)
-                },
-                crate::youtube_session::YoutubeCookie {
-                    domain: "www.youtube.com".into(),
-                    ..cookie("www.youtube.com", "host", Some(0))
-                },
-                cookie(".youtube.com", "session", None),
-                cookie(".youtube.com", "future", Some(future)),
-                cookie(".youtube.com", "expired", Some(1)),
-                cookie(".example.com", "offdomain", None),
-            ],
-        );
-        let job = r.core.start_stream(ID, false).unwrap();
-        wait_terminal(&job);
-        assert_eq!(
-            phase(&job),
-            "done",
-            "{}; actual jar: {:?}",
-            r.log_text(),
-            std::fs::read_to_string(r.bin.path().join("jar.actual"))
-                .unwrap_or_default()
-                .replace('\t', "\\t")
-        );
-        assert!(!r.log_text().contains("value-"));
     }
 
     #[test]

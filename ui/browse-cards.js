@@ -46,7 +46,7 @@
       btn.setAttribute('aria-pressed',String(tab.kind === kind));
       filters.append(btn);
     }
-    filters.append(action('Sign in to YouTube',()=>{
+    if(signIn && ['home','subscriptions'].includes(tab.kind))filters.append(action('Sign in to YouTube',()=>{
       try { Promise.resolve(signIn()).catch(e=>M.flash('error',M.errText(e))); } catch (e) { M.flash('error',e.message); }
     },'yt-account'));
     const title = node('h2','h2',tab.kind === 'search' ? 'Results for “'+tab.query+'”' :

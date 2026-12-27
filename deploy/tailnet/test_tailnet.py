@@ -8,7 +8,7 @@ from multidict import CIMultiDict
 
 from tailnet import API, HLS, authorize
 from signin import check_origin
-from tabs import Tabs, destination, matches, videos
+from tabs import Tabs, HOME, feed_request, destination, matches, videos
 
 
 class AccessTests(unittest.TestCase):
@@ -106,6 +106,46 @@ class TabTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_canonical_account_feeds_reuse_the_login(self):
+        t = Tabs()
+        t.context = AsyncMock()
+        t.port = 1234
+        for kind, path in (("home", ""), ("subscriptions", "feed/subscriptions")):
+            self.assertIs(await t.source_page(kind, HOME + path), t.context.new_page.return_value)
+            with self.assertRaises(ValueError):
+                await t.source_page(kind, HOME + "watch?v=jNQXAC9IVRw")
+        for kind in ("search", "channel", "channels", "other"):
+            page = await t.source_page(kind, HOME + "results?search_query=demo")
+            self.assertIs(page, t.context.browser.new_page.return_value)
+        self.assertEqual(t.context.new_page.await_count, 2)
+        self.assertEqual(t.context.browser.new_page.await_count, 4)
+        t.context.browser.new_page.side_effect = RuntimeError("anonymous context failed")
+        with self.assertRaises(RuntimeError):
+            await t.source_page("channel", HOME + "@test")
+        self.assertEqual(t.context.new_page.await_count, 2)
+
+    def test_feed_profile_rejects_player_search_and_history(self):
+        self.assertTrue(feed_request(HOME, "document", True))
+        self.assertTrue(feed_request(HOME + "feed/subscriptions", "document", True))
+        self.assertTrue(feed_request(HOME + "youtubei/v1/browse?prettyPrint=false", "fetch", False))
+        for path in ("watch?v=jNQXAC9IVRw", "feed/history", "@channel", "results?search_query=x",
+                     "youtubei/v1/player", "youtubei/v1/next", "youtubei/v1/search", "api/stats/watchtime"):
+            self.assertFalse(feed_request(HOME + path, "document", True))
+            self.assertFalse(feed_request(HOME + path, "fetch", False))
+
+    async def test_anonymous_activity_cannot_change_feed_status(self):
+        t = Tabs()
+        t.session = "present"
+        t.source_page = AsyncMock()
+        t.load_source = AsyncMock()
+        t.observe_session = AsyncMock()
+        t.core = AsyncMock(return_value=[])
+        t.source_page.return_value.evaluate.return_value = []
+        await t.refresh_source("channels")
+        await t.capture(dict(kind="search", url=HOME + "results?search_query=x"), 0)
+        t.observe_session.assert_not_awaited()
+        self.assertEqual(t.session, "present")
+
     async def test_connected_mac_uses_server_without_switching_pwa_tab(self):
         t = Tabs()
         t.context = AsyncMock()

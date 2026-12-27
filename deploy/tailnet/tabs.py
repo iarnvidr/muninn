@@ -11,6 +11,17 @@ from policy import navigation_url, public_url, request_allowed, video_id
 from signin import PROFILE, chrome_path
 
 HOME = "https://www.youtube.com/"
+PERSONAL_FEEDS = {"home": HOME, "subscriptions": HOME + "feed/subscriptions"}
+
+
+def feed_request(url, resource_type, navigation):
+    # The persistent profile only serves the two canonical feed documents,
+    # their static assets and browse continuations. No player or watch history.
+    if navigation:
+        return url in PERSONAL_FEEDS.values()
+    p = urlsplit(url)
+    return (resource_type in {"script", "stylesheet"} or
+            (p.hostname == "www.youtube.com" and p.path == "/youtubei/v1/browse"))
 
 
 def source(url):
@@ -117,7 +128,7 @@ class Tabs:
             service_workers="block",
             accept_downloads=False, args=["--disable-quic", "--mute-audio",
                                           "--disable-background-networking", "--disable-extensions"])
-        await self.context.route("**/*", self.route)
+        await self.context.route("**/*", self.feed_route)
         await self.context.route_web_socket("**/*", lambda ws: ws.close())
         for page in self.context.pages:
             await page.close()
@@ -174,6 +185,30 @@ class Tabs:
         finally:
             await page.close()
 
+    async def feed_route(self, route, request):
+        if not feed_request(request.url, request.resource_type, request.is_navigation_request()):
+            await route.abort()
+            return
+        await self.route(route, request)
+
+    async def source_page(self, kind, url):
+        if kind in PERSONAL_FEEDS:
+            if url != PERSONAL_FEEDS[kind]:
+                raise ValueError("Invalid account feed URL")
+            return await self.context.new_page()
+        # Browser.new_page owns a fresh, isolated context. Closing the page
+        # drops its storage too. Never fall back to the persistent profile.
+        page = await self.context.browser.new_page(
+            service_workers="block", accept_downloads=False,
+            proxy={"server": f"http://127.0.0.1:{self.port}", "bypass": "<-loopback>"})
+        try:
+            await page.route("**/*", self.route)
+            await page.route_web_socket("**/*", lambda ws: ws.close())
+            return page
+        except BaseException:
+            await page.close()
+            raise
+
     @staticmethod
     async def route(route, request):
         if request.resource_type not in {"image", "font", "media"} and request_allowed(
@@ -221,14 +256,13 @@ class Tabs:
         routes = {"home": "", "subscriptions": "feed/subscriptions", "channels": "feed/channels"}
         if kind not in routes:
             raise ValueError("Unsupported feed")
-        # A temporary background page shares the server session and native
-        # capture proxy without replacing the active YouTube viewport.
-        page = await self.context.new_page()
+        page = await self.source_page(kind, HOME + routes[kind])
         try:
             since = int(time.time() * 1000)
             await self.load_source(page, HOME + routes[kind])
             await page.wait_for_timeout(1500)
-            await self.observe_session(page)
+            if kind in PERSONAL_FEEDS:
+                await self.observe_session(page)
             for ident, tab in self.tabs.items():
                 if tab["kind"] == kind:
                     self.snapshots.pop(ident, None)
@@ -260,6 +294,9 @@ class Tabs:
 
     def record(self, ident, url, push=True):
         url = public_url(url)
+        kind = source(url)[0]
+        if kind in PERSONAL_FEEDS:
+            url = PERSONAL_FEEDS[kind]
         hist, pos = self.history[ident]
         if push and (pos < 0 or hist[pos] != url):
             hist = (hist[:pos+1] + [url])[-50:]
@@ -289,7 +326,7 @@ class Tabs:
         started = int(time.time() * 1000)
         rows = []
         channel = ""
-        page = await self.context.new_page()
+        page = await self.source_page(tab["kind"], tab["url"])
         failed = False
         try:
             await self.load_source(page, tab["url"])
@@ -299,7 +336,8 @@ class Tabs:
                 if step:
                     await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
                 await page.wait_for_timeout(1000)
-            await self.observe_session(page)
+            if tab["kind"] in PERSONAL_FEEDS:
+                await self.observe_session(page)
             # Some channel layouts and continuation pages have no native feed
             # snapshot. Read only the bounded public video link fields in situ.
             rows = await page.evaluate("""() => {
@@ -345,7 +383,7 @@ class Tabs:
         async with asyncio.timeout(38), self.browse_lock:
             if self.signing_in or self.context is None:
                 raise RuntimeError("Browser busy")
-            url = HOME + ("feed/subscriptions" if kind == "subscriptions" else "")
+            url = PERSONAL_FEEDS[kind]
             result = await self.capture(dict(kind=kind, url=url), depth)
             return dict(result, depth=depth, youtube=self.session_status())
 

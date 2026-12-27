@@ -243,7 +243,7 @@ impl Core {
         let cookies = match if entry.video_id.starts_with("tt_") {
             self.tiktok_cookie_file()
         } else {
-            self.youtube_cookie_file()
+            Ok(None) // YouTube media never inherits the feed login.
         } {
             Ok(cookies) => cookies,
             Err(_) => {
@@ -1080,8 +1080,8 @@ mod tests {
     }
 
     #[test]
-    fn queued_download_receives_native_session_and_removes_jar_on_failure() {
-        struct AuthRunner(std::sync::Mutex<Option<PathBuf>>);
+    fn queued_download_is_anonymous_even_with_a_signed_in_feed() {
+        struct AuthRunner(AtomicBool);
         impl Runner for AuthRunner {
             fn run(
                 &self,
@@ -1089,21 +1089,15 @@ mod tests {
                 _: &mut dyn FnMut(Event),
                 _: &AtomicBool,
             ) -> std::result::Result<(), String> {
-                let path = spec
-                    .cookie_file
-                    .as_ref()
-                    .expect("signed-in queue must receive cookies");
-                let contents = std::fs::read_to_string(path).unwrap();
-                assert!(contents
-                    .contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-only"));
+                assert!(spec.cookie_file.is_none());
                 assert!(!crate::ytdlp::build_args(spec)
-                    .join(" ")
-                    .contains("fixture-only"));
-                *self.0.lock().unwrap() = Some(path.clone());
+                    .iter()
+                    .any(|a| a.starts_with("--cookies")));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err("fixture helper failure".into())
             }
         }
-        let runner = Arc::new(AuthRunner(std::sync::Mutex::new(None)));
+        let runner = Arc::new(AuthRunner(AtomicBool::new(false)));
         let (_d, core) = test_core(Some(runner.clone()), None);
         let key = "a".repeat(64);
         let now = core.now();
@@ -1122,7 +1116,7 @@ mod tests {
             }],
         );
         queue(&core, "aaaaaaaaaaa", "360");
-        wait_until(&core, "authenticated helper completion", || {
+        wait_until(&core, "anonymous helper completion", || {
             core.video
                 .get_entry("aaaaaaaaaaa.360")
                 .unwrap()
@@ -1131,7 +1125,7 @@ mod tests {
                 == STATUS_FAILED
                 && core.running_count() == 0
         });
-        assert!(!runner.0.lock().unwrap().as_ref().unwrap().exists());
+        assert!(runner.0.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

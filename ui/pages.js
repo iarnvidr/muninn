@@ -452,7 +452,9 @@
       S.attempted.add(feedKind); refreshButton.disabled = true;
       setText(refreshNote, 'Loading ' + feedKind + ' using your signed-in YouTube session…');
       try {
-        const result = await M.api('POST', '/api/feeds/refresh', { kind: feedKind });
+        const result = M.serverYouTube?.connected()
+          ? await M.serverYouTube.refreshFeed(feedKind)
+          : await M.api('POST', '/api/feeds/refresh', { kind: feedKind });
         S.refreshing = { kind: feedKind, since: result.requested_at, deadline: Date.now() + 45000 };
         pol.kick();
       } catch (e) {
@@ -804,7 +806,7 @@
           setText(accountLine,state.active?'Sign-in in progress on the server.':
             state.state==='present'?'Signed in on the Muninn server.':
             state.state==='absent'?'YouTube is signed out on the server.':'Checking the server session…');
-          setText(accountDetail,'The PWA and Muninn view share Home and Subscriptions. The YouTube web view keeps its local sign-in.');
+          setText(accountDetail,'Only Home recommendations and Subscriptions use your server login. The YouTube web view is signed out.');
           signBtn.textContent=state.state==='present'?'Manage server account':'Sign in on server';
           signBtn.disabled=!!state.active;
         }catch{setText(accountLine,'Could not reach the Muninn server. Check your tailnet connection.');}
@@ -926,9 +928,7 @@
             h('h2', { class: 'h2', id: 'signin-h', text: 'Google sign-in' }),
 
             accountLine, accountDetail,
-            h('p', { class: 'muted', text: M.serverYouTube?.connected()
-              ? 'Playback and downloads on this Mac still use its local YouTube login.'
-              : 'Downloads use your saved YouTube login. Open YouTube in Browse to refresh the account used for subscriptions.' }),
+            h('p', { class: 'muted', text: 'Search, channels, comments, playback and downloads run signed out.' }),
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
         renderUpdate(); renderSetup(); setupPoll.kick(); accountPoll.kick();

@@ -48,7 +48,7 @@ test('connected desktop asks for server cards and never posts a local feed',asyn
   }
 });
 
-test('search and channel pages use only the Mac account and local browser after a server feed',async()=>{
+test('search and channel pages never consult an account after a server feed',async()=>{
   const {calls,open,focus}=client(true);
   for(const kind of ['search','channel']){
     await open('home').capture({id:1});
@@ -58,13 +58,22 @@ test('search and channel pages use only the Mac account and local browser after 
     const data=await page.capture({id:kind});
     assert.equal(data.items.length,1);
     assert.equal(page.session().state,'absent');
-    await page.signIn();
+    assert.equal(page.signIn,null);
     assert.deepEqual(calls,[
-      ['youtube_session_status',undefined],
       ['GET','/api/feeds?kind='+kind+'&limit=40',undefined],
-      ['tab_cards',undefined],['signin_popup',undefined]
+      ['tab_cards',undefined]
     ]);
   }
+});
+
+test('desktop feed refresh uses only the signed-in feed endpoints and stores cards locally',async()=>{
+  const {M,calls}=client(true);
+  for(const kind of ['home','subscriptions']){
+    await M.serverYouTube.refreshFeed(kind);
+    assert.deepEqual(calls.splice(0),[['POST','/api/social/youtube/'+kind,0],['POST','/api/ingest/feed',undefined]]);
+  }
+  await assert.rejects(M.serverYouTube.refreshFeed('channel'));
+  assert.equal(calls.length,0);
 });
 
 test('account management follows the selected build',async()=>{

@@ -1099,8 +1099,8 @@
   }
 
   function youtubeSessionLabel(session) {
-    if (session?.state === 'present') return 'Saved YouTube login detected. Downloads use this browser session.';
-    if (session?.state === 'absent') return 'No saved YouTube login detected. Open YouTube in Browse to sign in.';
+    if (session?.state === 'present') return 'Saved YouTube login detected. Only Home and Subscriptions use this session.';
+    if (session?.state === 'absent') return 'No saved YouTube login detected.';
     return 'Saved YouTube login could not be checked. This does not mean you are signed out.';
   }
 

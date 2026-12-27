@@ -278,6 +278,9 @@
     setText(ov.text, text);
     setHidden(ov.detail, mode !== 'error');
     setText(ov.detail, detail);
+    const restricted = ['auth_restricted','geo_age'].includes(failure?.reason);
+    setText(ov.ext, restricted ? 'Open in YouTube to sign in' : 'Open on youtube.com');
+    if(restricted)setText(ov.detail, detail + ' Muninn stays signed out. You can try this video in your browser with your YouTube account.');
     setHidden(ov.retry, !!failure && !failure.retryable);
     setHidden(ov.bigPlay, mode !== 'play');
     setHidden(ov.actions, mode !== 'error');
