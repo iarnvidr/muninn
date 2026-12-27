@@ -44,6 +44,54 @@ def key(platform, url):
     return hashlib.sha256((platform+":"+code).encode()).hexdigest()[:32]
 
 
+def instagram_pk(code):
+    pk = 0
+    for c in code:
+        pk = pk*64+ALPHABET.index(c)
+    return pk
+
+
+def count(value):
+    if str(value).isascii() and str(value).isdigit() and len(str(value)) <= 15:
+        return int(value)
+    return None
+
+
+def comment_page(platform, packet, parent, cursor):
+    """Keep provider profiles, signed media and other opaque metadata server-side."""
+    ig = platform == "instagram"
+    field = "child_comments" if ig and parent else "comments"
+    items = packet.get(field)
+    total = count(packet.get(("child_comment_count" if parent else "comment_count") if ig else "total"))
+    if items is None and total == 0:
+        items = []
+    if not isinstance(items, list):
+        raise ValueError()
+    comments = []
+    for item in items[:100]:
+        if not isinstance(item, dict):
+            continue
+        ident = str(item.get("pk" if ig else "cid"))
+        user = item.get("user") or {}
+        text = item.get("text")
+        if not re.fullmatch(r"[0-9]{1,32}", ident) or not isinstance(user, dict):
+            continue
+        if not text and (item.get("image_list") or item.get("giphy_media_info") or item.get("sticker")):
+            text = "[Media]"
+        if not isinstance(text, str) or not text:
+            continue
+        author = user.get("username" if ig else "unique_id") or user.get("nickname") or "Unknown"
+        likes = count(item.get("comment_like_count" if ig else "digg_count"))
+        comments.append(dict(id=ident, author=str(author)[:150], text=text[:6000],
+            created=count(item.get("created_at" if ig else "create_time")),
+            likes=str(likes) if likes is not None else "",
+            replies=count(item.get("child_comment_count" if ig else "reply_comment_total")) or 0))
+    after = None
+    if packet.get("has_more") and count(packet.get("cursor")):
+        after = str(packet["cursor"])
+    return dict(comments=comments, total=total, cursor=after if after != cursor else None)
+
+
 def create_db(root):
     root.mkdir(exist_ok=True, mode=0o700, parents=True)
     db = sqlite3.connect(root / "catalog.sqlite")
@@ -155,6 +203,100 @@ def extension(head):
     raise ValueError()
 
 
+def connection(data, name):
+    """Find a Relay connection in an embedded post or a pagination response."""
+    if isinstance(data, dict):
+        if isinstance(data.get(name), dict) and isinstance(data[name].get("edges"), list):
+            return data[name]
+        data = data.values()
+    elif not isinstance(data, list):
+        return None
+    for value in data:
+        if (result := connection(value, name)) is not None:
+            return result
+
+
+class InstagramDiscussion:
+    """One read-only post page per profile. Let the site request each continuation."""
+    def __init__(self, page, url):
+        self.page, self.url = page, url
+        self.pages = {}
+        self.pending = asyncio.Queue(12)
+        page.on("response", self.note)
+
+    def note(self, response):
+        if response.status != 200 or urlsplit(response.url).hostname != "www.instagram.com":
+            return
+        name = response.request.headers.get("x-fb-friendly-name","")
+        if name == "PolarisPostCommentsPaginationQuery" and not self.pending.full():
+            self.pending.put_nowait(response)
+
+    async def initial(self):
+        await self.page.add_init_script("""document.addEventListener('play',e=>e.target.pause?.(),true)""")
+        await self.page.goto(self.url,wait_until="domcontentloaded",timeout=18000)
+        if "/accounts/login" in self.page.url:
+            raise PermissionError()
+        if canonical("instagram",self.page.url) != self.url:
+            raise ValueError()
+        scripts = await self.page.locator('script[type="application/json"]').evaluate_all("""
+          nodes=>nodes.filter(n=>n.textContent.includes('"comments_connection"')).map(n=>n.textContent)
+        """)
+        for script in scripts:
+            found = connection(json.loads(script), "comments_connection")
+            if found is not None:
+                return found
+        raise ValueError("No discussion in post")
+
+    async def more(self):
+        if self.pending.empty():
+            await self.page.evaluate("""()=>{
+              for(let n=document.querySelector('a[href*="/c/"]') || document.querySelector('time');n;n=n.parentElement){
+                if(n.scrollHeight>n.clientHeight && /auto|scroll/.test(getComputedStyle(n).overflowY)){
+                  n.scrollTop=n.scrollHeight;return;
+                }
+              }
+              window.scrollTo(0,document.documentElement.scrollHeight);
+            }""")
+        response = await asyncio.wait_for(self.pending.get(),9)
+        return connection(await response.json(),"comments_connection")
+
+    async def replies(self, parent):
+        # Scope the button to the row containing this comment's permalink.
+        link = self.page.locator(f'a[href*="/c/{parent}/"]').first
+        row = link.locator('xpath=ancestor::div[.//*[@role="button" and contains(., "repl")]][1]')
+        toggle = row.get_by_role("button",name=re.compile(r"^(View|Load).*repl",re.I)).first
+        def child_response(r):
+            return (r.status == 200 and urlsplit(r.url).hostname == "www.instagram.com"
+                    and "ChildComments" in r.request.headers.get("x-fb-friendly-name","")
+                    and parent in (r.request.post_data or ""))
+        async with self.page.expect_response(child_response,timeout=10000) as waiting:
+            await toggle.click(timeout=5500)
+        return connection(await (await waiting.value).json(),"child_comments_connection")
+
+    async def read(self, parent, cursor):
+        index = int(cursor or 0)
+        pages = self.pages.setdefault(parent,[])
+        if index < len(pages):
+            return pages[index]
+        if index != len(pages) or (index and not pages[-1]["cursor"]):
+            raise ValueError()
+        if parent:
+            if not any(item["id"] == parent for page in self.pages.get(None,[]) for item in page["comments"]):
+                raise ValueError()
+            data = await self.replies(parent)
+        else:
+            data = await self.more() if index else await self.initial()
+        if not data:
+            raise ValueError()
+        info = data.get("page_info") or {}
+        field = "child_comments" if parent else "comments"
+        packet = {field:[edge["node"] for edge in data["edges"]], "cursor":index+1,
+                  "has_more":info.get("has_next_page") or (parent and info.get("has_previous_page"))}
+        result = comment_page("instagram",packet,parent,cursor)
+        pages.append(result)
+        return result
+
+
 class LiveFeed:
     """One short-lived recommendation page per provider, shared with the library worker."""
     def __init__(self, platform, browser):
@@ -162,6 +304,8 @@ class LiveFeed:
         self.queue = asyncio.Queue(12)
         self.sources = {}
         self.details = {}
+        self.urls = {}
+        self.discussion = None
         self.last = time.monotonic()
         self.page = None
         self.origin = "https://www."+platform+".com/"
@@ -195,12 +339,15 @@ class LiveFeed:
                     (node.get("media") or node).get("video_versions") or node.get("video_url"))
                 files = [str(n)+(".mp4" if video else ".jpg") for n in range(len(sources))]
                 posts.append(dict(id=ident, url=url, files=files, live=True,
+                                  comment_count=count((node.get("media") or node).get("comment_count")
+                                      if ig else (node.get("stats") or {}).get("commentCount")),
                                   author=str(author or "")[:150], caption=str(caption or "")[:4000]))
                 self.sources[ident] = dict(zip(files, sources))
+                self.urls[ident] = url
                 self.details[ident] = (author, caption)
                 if len(self.sources) > 160:
                     oldest = next(iter(self.sources))
-                    del self.sources[oldest], self.details[oldest]
+                    del self.sources[oldest], self.details[oldest], self.urls[oldest]
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
         return posts
@@ -342,15 +489,18 @@ class Social:
             with suppress(Exception):
                 await feed.browser.__aexit__(None, None, None)
 
+    async def live_feed(self, platform):
+        if platform not in self.live:
+            feed = LiveFeed(platform, self.browser(platform))
+            feed.ctx = await feed.browser.__aenter__()
+            self.live[platform] = feed
+        return self.live[platform]
+
     async def recommendations(self, platform, reset):
         async with self.locks[platform]:
             try:
                 async with asyncio.timeout(39):
-                    if platform not in self.live:
-                        feed = LiveFeed(platform, self.browser(platform))
-                        feed.ctx = await feed.browser.__aenter__()
-                        self.live[platform] = feed
-                    feed = self.live[platform]
+                    feed = await self.live_feed(platform)
                     try:
                         return await feed.next(reset)
                     except ValueError:
@@ -458,6 +608,44 @@ class Social:
             data = await request.json()
             if not isinstance(data, dict):
                 raise ValueError()
+            if action == "comments":
+                ident, parent, cursor = data.get("id"), data.get("parent"), data.get("cursor")
+                if (not isinstance(ident,str) or not re.fullmatch("[a-f0-9]{32}",ident) or
+                        parent is not None and (not isinstance(parent,str) or not re.fullmatch("[0-9]{1,32}",parent)) or
+                        cursor is not None and (not isinstance(cursor,str) or not re.fullmatch("[0-9]{1,15}",cursor))):
+                    return reply({"error":"Invalid comment request."},400)
+                feed = self.live.get(platform)
+                url = feed.urls.get(ident) if feed else None
+                if not url:
+                    row = self.db.execute("SELECT url FROM posts WHERE platform=? AND id=?",(platform,ident)).fetchone()
+                    if not row:
+                        return reply({"error":"Post expired."},410)
+                    url = row["url"]
+                try:
+                    async with asyncio.timeout(34), self.locks[platform]:
+                        if self.login == platform:
+                            return reply({"error":"Sign-in in progress."},409)
+                        if platform == "instagram":
+                            feed = await self.live_feed(platform)
+                            feed.last = time.monotonic()
+                            url = canonical(platform,url)
+                            discussion = feed.discussion
+                            if not parent and not cursor:
+                                if discussion:
+                                    await discussion.page.close()
+                                discussion = feed.discussion = InstagramDiscussion(await feed.ctx.new_page(),url)
+                            if not discussion or discussion.url != url:
+                                return reply({"error":"Discussion expired."},410)
+                            return reply(await discussion.read(parent,cursor))
+                        if platform in self.live:
+                            self.live[platform].last = time.monotonic()
+                        async with self.browser(platform) as ctx:
+                            return reply(await self.tiktok_comments(ctx,canonical(platform,url),parent,cursor))
+                except PermissionError:
+                    return reply({"error":"Check sign-in."},403)
+                except Exception as exc:
+                    print("Comments unavailable", platform, type(exc).__name__, flush=True)
+                    return reply({"error":"Comments unavailable."},502)
             if action == "feed":
                 if self.login == platform or self.locks[platform].locked():
                     return reply({"error":"Library busy. Try again shortly."},409)
@@ -567,6 +755,27 @@ class Social:
             return data
         finally:
             await response.dispose()
+
+    async def tiktok_comments(self, ctx, url, parent, cursor):
+        code = url.rstrip("/").rsplit("/",1)[1]
+        endpoint = "https://www.tiktok.com/api/comment/list/"
+        params = dict(aid="1988",count="20",cursor=cursor or "0")
+        if parent:
+            endpoint += "reply/"
+            params.update(item_id=code,comment_id=parent)
+        else:
+            params.update(aweme_id=code)
+        response = await ctx.request.get(endpoint,params=params,timeout=18000,max_redirects=0,
+                                         headers={"Referer":url,"Accept":"application/json"})
+        try:
+            if response.status in (401,403):
+                raise PermissionError()
+            packet = await response.json()
+            if not response.ok or packet.get("status_code") != 0:
+                raise ValueError()
+        finally:
+            await response.dispose()
+        return comment_page("tiktok",packet,parent,cursor)
 
     async def instagram_feed(self, ctx, label):
         endpoint = "feed/saved/posts/" if label=="saved" else "feed/liked/"
@@ -777,9 +986,7 @@ class Social:
                 sources = []
         async with self.browser(platform) as ctx:
             if platform=="instagram" and self.account(platform)["connected"]:
-                pk = 0
-                for c in url.rstrip("/").split("/")[-1]:
-                    pk = pk*64+ALPHABET.index(c)
+                pk = instagram_pk(url.rstrip("/").split("/")[-1])
                 with suppress(Exception):
                     data = await self.ig(ctx,f"media/{pk}/info/")
                     _,author,caption,sources = extract(platform,data["items"][0])

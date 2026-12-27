@@ -8,7 +8,7 @@ fn allowed(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         ["instagram" | "tiktok"] => *method == Method::GET,
-        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed"] => {
+        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments"] => {
             *method == Method::POST
         }
         ["desktop", "home" | "subscriptions"] => *method == Method::POST,
@@ -146,6 +146,12 @@ mod tests {
     fn only_known_operations_and_assets() {
         assert!(allowed(&Method::POST, "instagram/add"));
         assert!(allowed(&Method::POST, "instagram/feed"));
+        for platform in ["instagram", "tiktok"] {
+            let path = format!("{platform}/comments");
+            assert!(allowed(&Method::POST, &path));
+            assert!(!allowed(&Method::GET, &path));
+            assert!(!allowed(&Method::POST, &format!("{path}/other")));
+        }
         assert!(allowed(&Method::POST, "desktop/subscriptions"));
         assert!(!allowed(&Method::POST, "desktop/other"));
         assert!(allowed(

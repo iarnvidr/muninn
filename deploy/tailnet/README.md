@@ -74,7 +74,9 @@ tiles play the current filtered selection. Swipe across a carousel to change pho
 Open **Details** for tags, transcripts and OCR. The server keeps recent media
 references in memory and closes an idle feed after about five minutes.
 
-Open **Library → Instagram** or **Library → TikTok**. Paste an HTTPS post URL and select **Save link**. The server stores a searchable link immediately and queues a download. If the provider restricts a post, its link remains in the library. Sign in, open the post and choose **Download** to retry. The viewer supports images, carousels, video and editable tags. Search also includes any imported transcripts.
+Select **Comments** in the feed, library player or post details to read comments and expand replies. Both clients use the YouTube comment renderer. Muninn requests the discussion on demand using the provider's server browser session. Instagram keeps one active discussion page per profile. Reopen Comments after switching devices or after the browser goes idle. Comments are read-only and are not archived with the media.
+
+Open **Instagram → Library** or **TikTok → Library**. Paste an HTTPS post URL and select **Save link**. The server stores a searchable link immediately and queues a download. If the provider restricts a post, its link remains in the library. Sign in, open the post and choose **Download** to retry. The viewer supports images, carousels, video and editable tags. Search also includes any imported transcripts.
 
 **Sign in** opens an isolated Chrome profile for that provider on the server. Finish the provider's authentication in that window and choose **Done**. Muninn checks saved and liked feeds and repeats sync every 12 hours after a successful connection. TikTok access depends on its profile layout and account permissions. Sync merges duplicates and retains previously archived posts when they leave a feed. Signing out leaves stored media intact. Each provider has one profile shared by this owner's clients. The server runs one download at a time. Monitor the library volume as the archive grows.
 

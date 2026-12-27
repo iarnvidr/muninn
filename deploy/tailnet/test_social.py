@@ -11,12 +11,73 @@ from unittest.mock import AsyncMock
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from social import Social, canonical, extract, media_url, key, instagram_liked_codes
+from social import Social, canonical, extract, media_url, key, instagram_liked_codes, comment_page
 from import_social import receive, source
 from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
+    async def test_instagram_post_comments_and_replies(self):
+        from social import InstagramDiscussion, connection
+        edge = {"node":{"pk":"100","text":"Hello","child_comment_count":1}}
+        first = {"edges":[edge],"page_info":{"has_next_page":True}}
+        second = {"edges":[{"node":{"pk":"101","text":"World"}}],"page_info":{"has_next_page":False}}
+        page = connection([{"data":{"comments_media":{"comments_connection":first}}}],"comments_connection")
+        self.assertEqual(page,first)
+        from unittest.mock import Mock
+        reader = InstagramDiscussion(Mock(),"https://www.instagram.com/p/Abc_123/")
+        reader.initial = AsyncMock(return_value=page)
+        reader.more = AsyncMock(return_value=second)
+        reader.replies = AsyncMock(return_value=second)
+        self.assertEqual((await reader.read(None,None))["cursor"],"1")
+        self.assertIsNone((await reader.read(None,"1"))["cursor"])
+        self.assertEqual((await reader.read(None,"1"))["comments"][0]["id"],"101")
+        reader.more.assert_awaited_once()
+        with self.assertRaises(ValueError):
+            await reader.read("200",None)
+        self.assertEqual((await reader.read("100",None))["comments"][0]["text"],"World")
+        reader.replies.assert_awaited_once_with("100")
+
+    async def test_social_comments_only_for_known_posts(self):
+        from social import LiveFeed
+        url = "/api/social/tiktok/comments"
+        feed = self.s.live["tiktok"] = LiveFeed("tiktok", None)
+        post = feed.decode({"itemList":[{"id":"123456789012345", "author":{"uniqueId":"user"},
+            "stats":{"commentCount":3}, "video":{"playAddr":"https://v.tiktokcdn.com/test.mp4"}}]})[0]
+        self.assertEqual(post["comment_count"],3)
+        query = {"id":post["id"]}
+        for invalid in [{"parent":"../"}, {"cursor":"a&b"}, {"id":[]}, {"url":post["url"], "id":None}]:
+            self.assertEqual((await self.client.post(url,json=query | invalid)).status,400)
+        self.assertEqual((await self.client.post("/api/social/instagram/comments",json=query)).status,410)
+        @asynccontextmanager
+        async def browser(platform):
+            yield None
+        self.s.browser = browser
+        self.s.tiktok_comments = AsyncMock(return_value=dict(comments=[],total=0,cursor=None))
+        self.assertEqual((await self.client.post(url,json=query)).status,200)
+        self.s.tiktok_comments.assert_awaited_once_with(None,post["url"],None,None)
+        self.s.live.clear()
+        self.assertEqual((await self.client.post(url,json=query)).status,410)
+        await self.client.post("/api/social/tiktok/add",json=dict(url=post["url"]))
+        self.assertEqual((await self.client.post(url,json=query | {"parent":"123","cursor":"20"})).status,200)
+        self.s.tiktok_comments.assert_awaited_with(None,post["url"],"123","20")
+
+    def test_scoped_comment_data_and_pagination(self):
+        ig = dict(pk=1234567891234567890,text="Hello",user=dict(username="name",private="hidden"),
+                  child_comment_count=3,comment_like_count=0)
+        page = comment_page("instagram",dict(comments=[ig],cursor=1,has_more=True),None,None)
+        self.assertEqual(page["cursor"],"1")
+        self.assertEqual(page["comments"][0]["id"],str(ig["pk"]))
+        self.assertEqual(page["comments"][0]["replies"],3)
+        self.assertNotIn("hidden",str(page))
+        self.assertEqual(comment_page("instagram",dict(child_comments=[ig]),"1",None)["comments"][0]["likes"],"0")
+        tt = dict(cid="123",text="Hello",user=dict(unique_id="name"),digg_count=7)
+        packet = dict(comments=[tt],cursor=20,has_more=1,total=300)
+        self.assertEqual(comment_page("tiktok",packet,None,None)["cursor"],"20")
+        self.assertIsNone(comment_page("tiktok",packet,None,"20")["cursor"])
+        with self.assertRaises(ValueError):
+            comment_page("instagram",{},None,None)
+
     async def test_recommendations_private_ranges_and_expiry(self):
         from social import LiveFeed
         feed = self.s.live["instagram"] = LiveFeed("instagram", None)

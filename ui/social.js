@@ -52,6 +52,75 @@
     let rows = [], filter = 'All', limit = 36, timer, closed=false, signin, revision;
     let serial = 0;
     function show(text) { message.textContent = text; }
+    let discussion;
+    function commentsButton(post) {
+      const count = Number.isSafeInteger(post.comment_count) ? ' · '+post.comment_count.toLocaleString() : '';
+      return button('Comments'+count,()=>openComments(post),'social-comments-button');
+    }
+    function openComments(post) {
+      if(discussion?.open)return;
+      const sheet=discussion=el('dialog','social-comments');
+      sheet.setAttribute('aria-label',label+' comments');
+      const header=el('div','social-row');
+      const title=el('strong','','Comments');
+      header.append(title,button('Close',()=>sheet.close()));
+      const body=el('div','social-discussion');
+      sheet.append(header,body);
+      sheet.onclose=()=>{sheet.remove();if(discussion===sheet)discussion=null;};
+      sheet.onclick=e=>{if(e.target===sheet)sheet.close();};
+      document.body.append(sheet);
+      sheet.showModal();
+      function thread(container,parent) {
+        const list=el('div'), status=el('div','muted'), more=button('',load);
+        const seen=new Set();
+        let cursor=null;
+        status.setAttribute('role','status');
+        container.append(list,status,more);
+        async function load(){
+          more.hidden=true;
+          status.textContent=parent?'Loading replies…':'Loading comments…';
+          try {
+            const result=await M.api('POST',path+'/comments',{id:post.id,parent,cursor});
+            if(!sheet.open)return;
+            if(!parent && Number.isSafeInteger(result.total))title.textContent='Comments · '+result.total.toLocaleString();
+            for(const item of result.comments){
+              if(seen.has(item.id))continue;
+              seen.add(item.id);
+              const time=item.created?new Date(item.created*1000).toLocaleDateString():'';
+              const article=window.MuninnComments.render({...item,time});
+              if(!parent && item.replies){
+                const nested=el('div','social-replies');
+                nested.hidden=true;
+                const name=item.replies.toLocaleString()+(item.replies===1?' reply':' replies');
+                const toggle=button('View '+name,()=>{
+                  nested.hidden=!nested.hidden;
+                  toggle.setAttribute('aria-expanded',String(!nested.hidden));
+                  toggle.textContent=nested.hidden?'View '+name:'Hide replies';
+                  if(!nested.childElementCount)thread(nested,item.id);
+                },'link');
+                toggle.setAttribute('aria-expanded','false');
+                article.append(toggle,nested);
+              }
+              list.append(article);
+            }
+            cursor=result.cursor;
+            more.hidden=!cursor;
+            more.textContent=parent?'Load more replies':'Load more comments';
+            status.textContent=seen.size || cursor?'':parent?'No replies available.':'No comments yet.';
+          } catch(e) {
+            if(!sheet.open)return;
+            status.textContent=e.status===409?'Library busy. Try again shortly.':
+              e.status===410?'This post has expired. Reopen the feed to refresh it.':
+              e.status===403?'Check your '+label+' sign-in in Library.':
+              label+' couldn’t load '+(parent?'replies.':'comments.');
+            more.textContent='Retry';
+            more.hidden=false;
+          }
+        }
+        load();
+      }
+      thread(body,null);
+    }
     function detail(post) {
       const card = el('article');
       const head = el('div','social-row');
@@ -80,6 +149,7 @@
       }
       card.append(head);
       if(post.files.length){slide(0);card.append(frame,slides);}
+      card.append(commentsButton(post));
       if(post.audio){
         const audio = el('audio');
         audio.controls=true;
@@ -317,6 +387,7 @@
           tools.append(button('‹',()=>changeSlide(-1)),el('small','',(index+1)+' / '+post.files.length),
             button('›',()=>changeSlide(1)));
         }
+        tools.append(commentsButton(post));
         if(live){
           const save=button('Save to library',async()=>{
             save.disabled=true;
@@ -345,7 +416,7 @@
         });
       };
       function keys(e){
-        if(!visible() || e.defaultPrevented || e.target.closest('input,textarea,select') ||
+        if(!visible() || discussion?.open || e.defaultPrevented || e.target.closest('input,textarea,select') ||
            (live && document.querySelector('dialog[open]')))return;
         if(['ArrowDown','ArrowUp','PageDown','PageUp'].includes(e.key)){
           e.preventDefault();e.stopPropagation();move(e.key.endsWith('Down')?1:-1);
@@ -468,6 +539,7 @@
       },
       unmount(){
         closed=true;clearTimeout(timer);window.removeEventListener('focus',focus);
+        discussion?.close();
         feed?.dispose();playing?.close();viewer.close();host.classList.remove('social-workspace');
         tabs.remove();feedPane.remove();libraryPane.remove();
       }
