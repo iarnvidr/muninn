@@ -100,6 +100,7 @@ class Tabs:
         self.rev = self.active = self.last = 0
         self.tabs = {}
         self.snapshots = {}
+        self.feed_cache = {}  # Only two first pages. Never persist or share across logins.
         self.history = {}
         self.driver = self.context = None
         self.lock = asyncio.Lock()
@@ -144,6 +145,7 @@ class Tabs:
             finally:
                 self.session = "unknown"
                 self.snapshots.clear()
+                self.feed_cache.clear()
                 try:
                     await self.open_worker()
                     with suppress(Exception):
@@ -173,7 +175,13 @@ class Tabs:
             return null;
         }""")
         if isinstance(flag, bool):
-            self.session = "present" if flag else "absent"
+            state = "present" if flag else "absent"
+            if self.session != state:
+                self.feed_cache.clear()
+                for ident, tab in self.tabs.items():
+                    if tab["kind"] in PERSONAL_FEEDS:
+                        self.snapshots.pop(ident, None)
+            self.session = state
 
     async def check_session(self):
         page = await self.context.new_page()
@@ -249,28 +257,34 @@ class Tabs:
             raise ValueError("Source needs an interactive session")
 
     async def refresh(self, kind):
-        async with self.refresh_lock:
+        async with self.browse_lock, self.refresh_lock:
             return await self.refresh_source(kind)
 
     async def refresh_source(self, kind):
         routes = {"home": "", "subscriptions": "feed/subscriptions", "channels": "feed/channels"}
         if kind not in routes:
             raise ValueError("Unsupported feed")
+        if kind in PERSONAL_FEEDS:
+            since = int(time.time() * 1000)
+            await self.cards(dict(kind=kind, url=PERSONAL_FEEDS[kind]), 0, force=True)
+            self.invalidate_tabs(kind)
+            return {"kind": kind, "requested_at": since, "queued": True}
         page = await self.source_page(kind, HOME + routes[kind])
         try:
             since = int(time.time() * 1000)
             await self.load_source(page, HOME + routes[kind])
             await page.wait_for_timeout(1500)
-            if kind in PERSONAL_FEEDS:
-                await self.observe_session(page)
-            for ident, tab in self.tabs.items():
-                if tab["kind"] == kind:
-                    self.snapshots.pop(ident, None)
-                    self.rev += 1
-                    tab["navigation"] = self.rev
+            self.invalidate_tabs(kind)
             return {"kind": kind, "requested_at": since, "queued": True}
         finally:
             await page.close()
+
+    def invalidate_tabs(self, kind):
+        for ident, tab in self.tabs.items():
+            if tab["kind"] == kind:
+                self.snapshots.pop(ident, None)
+                self.rev += 1
+                tab["navigation"] = self.rev
 
     async def new(self, url, background=False):
         for ident, tab in self.tabs.items():
@@ -335,7 +349,16 @@ class Tabs:
             for step in range(depth + 1):
                 if step:
                     await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
-                await page.wait_for_timeout(1000)
+                    await page.wait_for_timeout(1000)
+                else:
+                    # Complete as soon as the first screen has rendered. Small
+                    # channels and empty feeds still get a bounded settling time.
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(1.0):
+                            await page.wait_for_function(
+                                """() => document.querySelectorAll(
+                                'a[href^="/watch?"],a[href^="/shorts/"]').length >= 12""",
+                                polling=60, timeout=0)
             if tab["kind"] in PERSONAL_FEEDS:
                 await self.observe_session(page)
             # Some channel layouts and continuation pages have no native feed
@@ -376,15 +399,41 @@ class Tabs:
         return dict(items=items, cached=cached, channel=channel,
                     failed=failed, more=bool(items and len(items) < 80 and depth < 3))
 
-    async def personal_feed(self, kind, depth):
+    def recent(self, kind):
+        if self.session != "present" or self.signing_in or self.context is None:
+            return None
+        entry = self.feed_cache.get(kind)
+        if entry and time.monotonic() - entry[0] < 90:
+            return dict(entry[1])
+        return None
+
+    async def cards(self, tab, depth, force=False):
+        kind = tab["kind"]
+        if depth or kind not in PERSONAL_FEEDS or tab["url"] != PERSONAL_FEEDS[kind]:
+            return await self.capture(tab, depth)
+        if not force:
+            old = self.recent(kind)
+            if old:
+                return old
+        self.feed_cache.pop(kind, None)
+        value = await self.capture(tab, depth)
+        if self.session == "present" and value.get("items") and not value.get("failed"):
+            self.feed_cache[kind] = (time.monotonic(), dict(value))
+        return value
+
+    async def personal_feed(self, kind, depth, force=False):
         """Read a fixed account page without activating or changing a PWA tab."""
         if kind not in ("home", "subscriptions") or type(depth) is not int or not 0 <= depth <= 3:
             raise ValueError()
+        if not depth and not force:
+            old = self.recent(kind)
+            if old:
+                return dict(old, depth=0, youtube=self.session_status())
         async with asyncio.timeout(38), self.browse_lock:
             if self.signing_in or self.context is None:
                 raise RuntimeError("Browser busy")
             url = PERSONAL_FEEDS[kind]
-            result = await self.capture(dict(kind=kind, url=url), depth)
+            result = await self.cards(dict(kind=kind, url=url), depth, force)
             return dict(result, depth=depth, youtube=self.session_status())
 
     async def refresh_account(self):
@@ -421,7 +470,7 @@ class Tabs:
             if previous and not args.get("more"):
                 return previous
             depth = min(3, previous["depth"] + 1) if previous else 0
-            value = await self.capture(dict(tab), depth)
+            value = await self.cards(dict(tab), depth)
             if self.tabs.get(ident) is not tab or tab["navigation"] != navigation:
                 raise ValueError("Tab changed")
             if previous:
@@ -524,6 +573,7 @@ class Tabs:
             elif name == "tab_go":
                 await self.go(ident, args["input"])
             elif name == "tab_reload":
+                self.feed_cache.pop(tab["kind"], None)
                 await self.go(ident, tab["url"], False)
             elif name in ("tab_back", "tab_forward"):
                 hist, pos = self.history[ident]

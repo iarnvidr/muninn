@@ -86,8 +86,16 @@ accepted or read. Existing files in `desktop-feeds` are left untouched.
 Build the owner's Mac client with `MUNINN_SERVER_YOUTUBE=1` and the private
 `MUNINN_SOCIAL_ORIGIN` described below. Select **Muninn** in Browse to use the
 same Home and Subscriptions as the PWA. **Sign in on server** opens the same
-server Chrome profile. The native YouTube view and local downloads continue to
-use the Mac's own WebKit login. No credentials pass between the two browsers.
+server Chrome profile. The native YouTube view, searches, channels and comments
+stay signed out. The first page of each personalized feed is reused for up to
+90 seconds. Explicit refresh and account changes invalidate those results.
+
+Playback and manual downloads start anonymously. An explicit age, private video
+or membership restriction permits one retry for that video in Muninn. The PWA
+uses the dedicated server profile and the Mac uses its own Muninn WebKit login.
+Use **Settings → Google sign-in → Manage playback login on this Mac** to manage
+that local account. No login passes between devices. Background downloads,
+rate limits, bot checks and regional blocks never trigger this retry.
 
 1. Open Browse and choose **Sign in to YouTube**. The account control in Settings opens the same window. For the first sign-in, use a computer with a physical keyboard and allow the pop-up.
 2. Complete Google's sign-in and any device confirmation in the temporary Chrome window. The account is shared by this owner's Muninn clients. Select **Done** once YouTube has opened.
@@ -95,7 +103,7 @@ use the Mac's own WebKit login. No credentials pass between the two browsers.
 
 The login window is a separate, temporary remote display on the server. It belongs exclusively to the server's Chrome process. Google sign-in traffic goes directly to Google outside the capture proxy. X11 and VNC have no published ports. The same owner and exact HTTPS Origin checks protect the WebSocket. The display is removed on disconnection or after 10 minutes. Clipboard forwarding is off. Ordinary Browse uses local HTML cards.
 
-The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside the private library volume. Keep that volume and its backups private. Do not copy browser profiles or export cookies. Removing the volume removes the login as well as downloaded content. Google can expire or challenge a saved login. Sign in again in that case. The login is used for feed capture. It does not grant yt-dlp account-only downloads.
+The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside the private library volume. Keep that volume and its backups private. Do not copy browser profiles or export cookies. Removing the volume removes the login as well as downloaded content. Google can expire or challenge a saved login. Sign in again in that case. Only the feed reader and restricted media retries use this login. YouTube still decides whether the account can access a video.
 
 ## Instagram and TikTok
 

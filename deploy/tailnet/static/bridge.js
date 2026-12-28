@@ -91,13 +91,6 @@
       case 'updater_status': case 'updater_check':
         return {state:'unavailable',reason:'This version is updated on the server.'};
       case 'youtube_session_status': return call('youtube_session_status');
-      case 'open_external': {
-        // Only a deliberate click from the player can leave Muninn for YouTube.
-        if(!/^https:\/\/www\.youtube\.com\/watch\?v=[\w-]{11}$/.test(args?.url) || !navigator.userActivation?.isActive)
-          throw Error('Open the video from the player.');
-        window.open(args.url,'_blank','noopener,noreferrer');
-        return;
-      }
       case 'signin_popup': return signIn();
       default:
         if (name.startsWith('tab_')) return call(name,args);

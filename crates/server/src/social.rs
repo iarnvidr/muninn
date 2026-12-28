@@ -8,7 +8,7 @@ fn allowed(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         ["instagram" | "tiktok"] => *method == Method::GET,
-        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments"] => {
+        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments" | "library"] => {
             *method == Method::POST
         }
         ["youtube", "session"] => *method == Method::GET,
@@ -61,11 +61,15 @@ pub(super) async fn relay(
         )
     };
     let result = tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(8))
-            .timeout_read(Duration::from_secs(45))
-            .build();
+        // Reuse connections across feed, thumbnail, and range requests.
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let agent = AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout_connect(Duration::from_secs(8))
+                .timeout_read(Duration::from_secs(45))
+                .build()
+        });
         let mut req = agent
             .request(method.as_str(), &format!("{origin}/api/social/{path}"))
             .set("Origin", &origin)
@@ -143,6 +147,9 @@ mod tests {
     fn only_known_operations_and_assets() {
         assert!(allowed(&Method::POST, "instagram/add"));
         assert!(allowed(&Method::POST, "instagram/feed"));
+        assert!(allowed(&Method::POST, "instagram/library"));
+        assert!(allowed(&Method::POST, "tiktok/library"));
+        assert!(!allowed(&Method::POST, "youtube/library"));
         for platform in ["instagram", "tiktok"] {
             let path = format!("{platform}/comments");
             assert!(allowed(&Method::POST, &path));

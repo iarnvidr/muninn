@@ -238,7 +238,11 @@
       if(!live)feed?.pause();
       feedPane.hidden=!live;
       libraryPane.hidden=live;
-      if(live){
+      if(!live){
+        if(!revision)show('Opening your library…');
+        load();
+      }else{
+        clearTimeout(timer);
         if(!feed)feed=watch();
         else feed.resume();
       }
@@ -469,8 +473,9 @@
       clearTimeout(timer);
       const seq=++serial;
       try {
-        const data = await M.api('GET',path);
-        if(closed || seq!==serial)return;
+        if(libraryPane.hidden || closed)return;
+        const data = revision ? await M.api('POST',path+'/library',{revision}) : await M.api('GET',path);
+        if(closed || libraryPane.hidden || seq!==serial)return;
         signin=data.signin;
         account.disabled=false;
         account.textContent=data.connected?'Manage account':'Sign in';
@@ -534,8 +539,6 @@
         host.append(tabs,feedPane,libraryPane);
         select(mode);
         window.addEventListener('focus',focus);
-        show('Opening your library…');
-        load();
       },
       unmount(){
         closed=true;clearTimeout(timer);window.removeEventListener('focus',focus);

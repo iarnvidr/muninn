@@ -137,6 +137,7 @@ pub fn classify_text(text: &str) -> FailureReason {
         "age-restricted",
         "age restricted",
         "confirm your age",
+        "verify your age",
         "inappropriate for some users",
     ]) {
         GeoAge
@@ -144,6 +145,9 @@ pub fn classify_text(text: &str) -> FailureReason {
         "sign in",
         "log in to",
         "login required",
+        "requires authentication",
+        "must be logged in",
+        "requires a paid membership",
         "members-only",
         "members only",
         "join this channel",

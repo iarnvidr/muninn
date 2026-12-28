@@ -571,11 +571,14 @@ impl Core {
         let playlist = local_manifest(&job.dir, web).unwrap_or_default();
         let state = window_state(&playlist, job.offset, target);
         let prepared_until = job.offset + state.prepared_seconds;
-        json!({"state":if error.is_some(){"error"}else if state.finished{"cached"}else if state.segments>0{"streaming"}else{"resolving"},
+        // ffmpeg writes ENDLIST before exiting. Keep ready segments playable,
+        // but only advertise a reusable window once the worker committed it.
+        let complete = state.finished && job.done.load(Ordering::SeqCst) && job.alive();
+        json!({"state":if error.is_some(){"error"}else if complete{"cached"}else if state.segments>0{"streaming"}else{"resolving"},
             "kind":"hls","local":true,"entry_id":job.entry_id,"ready":error.is_none()&&state.ready,
-            "progress":if state.finished{1.0}else{0.0},"prepared_seconds":state.prepared_seconds,"error":error,
+            "progress":if complete{1.0}else{0.0},"prepared_seconds":state.prepared_seconds,"error":error,
             "mode":job.mode.name(),"job_id":job.id,"generation":job.generation.load(Ordering::SeqCst),
-            "offset_seconds":job.offset,"prepared_until":prepared_until,"window_complete":state.finished,
+            "offset_seconds":job.offset,"prepared_until":prepared_until,"window_complete":complete,
             "target_seconds":target,"duration_seconds":job.duration,
             "url_path":format!("/h/{}/{}/index.m3u8",self.token(),job.dir_name)})
     }

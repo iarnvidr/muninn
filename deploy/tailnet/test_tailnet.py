@@ -165,6 +165,32 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await t.personal_feed("home",0)
 
+    async def test_shared_first_page_is_bounded_and_refreshable(self):
+        t = Tabs()
+        t.session = "present"
+        t.context = AsyncMock()
+        t.capture = AsyncMock(return_value=dict(items=[{"video_id":"jNQXAC9IVRw"}],more=True))
+        tab = dict(kind="home", url=HOME)
+        await t.cards(tab, 0)
+        data = await t.personal_feed("home", 0)
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(t.capture.await_count, 1)
+        await t.personal_feed("home", 0, force=True)
+        self.assertEqual(t.capture.await_count, 2)
+        await t.personal_feed("home", 1)
+        self.assertEqual(t.capture.await_count, 3)
+        t.feed_cache["home"] = (0, t.feed_cache["home"][1])
+        await t.cards(tab, 0)
+        self.assertEqual(t.capture.await_count, 4)
+        t.signing_in = True
+        with self.assertRaises(RuntimeError):
+            await t.personal_feed("home",0)
+        t.signing_in = False
+        t.session = "absent"
+        t.capture.return_value = dict(items=[], failed=True)
+        await t.cards(tab, 0)
+        self.assertFalse(t.feed_cache)
+
     async def test_background_refresh_does_not_need_a_mac(self):
         t = Tabs()
         t.context = AsyncMock()

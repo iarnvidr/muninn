@@ -636,9 +636,9 @@
   const FAILURE_TITLE = "Couldn't start this video";
   const FAILURES = {
     unavailable: { detail: 'This video is unavailable. It may have been removed or made private.', retryable: false },
-    auth_restricted: { detail: 'This video needs a signed-in account, or it is private, members-only or restricted by YouTube.', retryable: false },
+    auth_restricted: { detail: 'YouTube restricted access. Check your account in Muninn Settings and retry.', retryable: false },
     geo_age: { detail: 'This video is age-restricted or not available in your region.', retryable: false },
-    live_stream: { detail: "Live streams can't be played here. Open it on youtube.com instead.", retryable: false },
+    live_stream: { detail: "Live streams can't be played here.", retryable: false },
     format_unavailable: { detail: 'YouTube offers no playable format for this video.', retryable: false },
     transport_retryable: { detail: 'The connection to YouTube was interrupted.', retryable: true },
     length_probe_failed: { detail: "Muninn couldn't read the video stream from YouTube.", retryable: true },
@@ -1099,7 +1099,7 @@
   }
 
   function youtubeSessionLabel(session) {
-    if (session?.state === 'present') return 'Saved YouTube login detected. Only Home and Subscriptions use this session.';
+    if (session?.state === 'present') return 'Saved YouTube login detected. Account-restricted playback and downloads can retry with this login.';
     if (session?.state === 'absent') return 'No saved YouTube login detected.';
     return 'Saved YouTube login could not be checked. This does not mean you are signed out.';
   }

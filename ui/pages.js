@@ -806,7 +806,7 @@
           setText(accountLine,state.active?'Sign-in in progress on the server.':
             state.state==='present'?'Signed in on the Muninn server.':
             state.state==='absent'?'YouTube is signed out on the server.':'Checking the server session…');
-          setText(accountDetail,'Only Home recommendations and Subscriptions use your server login. The YouTube web view is signed out.');
+          setText(accountDetail,'Home and Subscriptions use your server login. Search and browsing stay signed out.');
           signBtn.textContent=state.state==='present'?'Manage server account':'Sign in on server';
           signBtn.disabled=!!state.active;
         }catch{setText(accountLine,'Could not reach the Muninn server. Check your tailnet connection.');}
@@ -928,7 +928,9 @@
             h('h2', { class: 'h2', id: 'signin-h', text: 'Google sign-in' }),
 
             accountLine, accountDetail,
-            h('p', { class: 'muted', text: 'Search, channels, comments, playback and downloads run signed out.' }),
+            h('p', { class: 'muted', text: 'Playback and manual downloads start signed out. If a video requires an account, Muninn retries once with the login saved on this device or server.' }),
+            M.serverYouTube?.connected() ? h('button', { type:'button', text:'Manage playback login on this Mac',
+              onclick:()=>M.invoke('signin_popup').catch(e=>signMsg.say(M.errText(e),'error',8000)) }) : null,
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
         renderUpdate(); renderSetup(); setupPoll.kick(); accountPoll.kick();

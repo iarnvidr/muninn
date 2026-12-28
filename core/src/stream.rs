@@ -1454,6 +1454,7 @@ impl Core {
 
     fn resolve_streams(
         &self,
+        login: Option<&crate::ytdlp::MediaSession>,
         job: &StreamJob,
         selector: &str,
         cancel: &AtomicBool,
@@ -1479,8 +1480,6 @@ impl Core {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        // Only the separate TikTok helper uses a provider jar. YouTube feeds
-        // live in the browser and must never authenticate media requests.
         let cookies = if video_id.starts_with("tt_") {
             self.tiktok_cookie_file().map_err(|_| {
                 Failure::new(
@@ -1500,6 +1499,8 @@ impl Core {
         ));
         if let Some(jar) = &cookies {
             args.extend(jar.args());
+        } else if let Some(session) = login {
+            args.extend(session.args());
         }
         if let Some(dir) = tools.ffmpeg_dir() {
             args.push("--ffmpeg-location".into());
@@ -1611,7 +1612,7 @@ impl Core {
         cancel: &AtomicBool,
         tuning: &StreamTuning,
     ) -> std::result::Result<Resolved, Failure> {
-        let first = self.resolve_streams(job, selector, cancel, tuning);
+        let first = self.resolve_streams(None, job, selector, cancel, tuning);
         match first {
             Err(f)
                 if matches!(
@@ -1625,7 +1626,7 @@ impl Core {
                 if sleep_unless(cancel, tuning.resolve_backoff) {
                     return Err(Failure::cancelled());
                 }
-                self.resolve_streams(job, selector, cancel, tuning)
+                self.resolve_streams(None, job, selector, cancel, tuning)
             }
             other => other,
         }
@@ -1666,7 +1667,7 @@ impl Core {
                     );
                     if refreshed.is_none() {
                         let fresh = self
-                            .resolve_streams(job, selector, cancel, tuning)
+                            .resolve_streams(None, job, selector, cancel, tuning)
                             .map_err(|failure| {
                                 if failure.reason == FailureReason::Cancelled
                                     || cancel.load(Ordering::SeqCst)
@@ -1791,6 +1792,7 @@ impl Core {
     ) {
         let tuning = self.tuning();
         let mut attempt = 0;
+        let mut retry: Option<crate::youtube_session::MediaRetry> = None;
         loop {
             attempt += 1;
             {
@@ -1802,7 +1804,15 @@ impl Core {
                 let _ = std::fs::remove_dir_all(&job.hls_dir);
                 let _ = std::fs::create_dir_all(&job.hls_dir);
             }
-            match self.stream_attempt(job, running, ffmpeg, watch_height, audio_only, &tuning) {
+            match self.stream_attempt(
+                job,
+                running,
+                ffmpeg,
+                watch_height,
+                audio_only,
+                &tuning,
+                retry.as_ref(),
+            ) {
                 Outcome::Done => return,
                 Outcome::Canceled => {
                     self.finish_canceled(job);
@@ -1814,6 +1824,27 @@ impl Core {
                     if stopping {
                         self.finish_canceled(job);
                         return;
+                    }
+                    if retry.is_some() {
+                        self.fail_stream(job, &f);
+                        return;
+                    }
+                    if !f.after_first_bytes
+                        && matches!(
+                            f.reason,
+                            FailureReason::AuthRestricted | FailureReason::GeoAge
+                        )
+                    {
+                        retry = self.youtube_retry(&job.video_id, &f.message);
+                        if retry.is_some() {
+                            self.stream_event(
+                                "info",
+                                "source.account_retry",
+                                job,
+                                json!({"reason":f.reason.as_str()}),
+                            );
+                            continue;
+                        }
                     }
                     if !(f.reason.auto_retry()
                         && !f.after_first_bytes
@@ -1840,6 +1871,7 @@ impl Core {
         watch_height: u32,
         audio_only: bool,
         tuning: &StreamTuning,
+        retry: Option<&crate::youtube_session::MediaRetry>,
     ) -> Outcome {
         let (entry, variant) = {
             let s = job.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1854,7 +1886,13 @@ impl Core {
             selector_for(watch_height, audio_only)
         };
         let resolve_started = Instant::now();
-        let resolved = match self.resolve_with_retry(job, &selector, &running.cancel, tuning) {
+        let result = match retry {
+            Some(auth) => {
+                self.resolve_streams(Some(&auth.session), job, &selector, &running.cancel, tuning)
+            }
+            None => self.resolve_with_retry(job, &selector, &running.cancel, tuning),
+        };
+        let resolved = match result {
             Ok(r) => r,
             Err(f) if f.reason == FailureReason::Cancelled => return Outcome::Canceled,
             Err(f) => return Outcome::Failed(f),
@@ -2863,6 +2901,43 @@ mod tests {
         wait_terminal(&job);
         assert_eq!(phase(&job), "done", "{}", r.log_text());
         assert!(!r.log_text().contains("fixture-session"));
+    }
+
+    #[test]
+    fn age_gate_plays_after_one_account_retry() {
+        let body = format!(
+            r#"
+case " $* " in
+  *" --cookies "*) ;;
+  *) echo "ERROR: Sign in to confirm your age" >&2; exit 1;;
+esac
+{}"#,
+            ytdlp_json("http://127.0.0.1:9/v", true)
+        );
+        let r = rig(&body, FFMPEG_OK, None);
+        *r.core.youtube_cookie_reader.write().unwrap() =
+            Some(crate::youtube_session::fixture_login());
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert_eq!(r.ytdlp_calls(), 2);
+        assert_eq!(r.events("source.account_retry").len(), 1);
+        assert!(!r.log_text().contains("fixture-only"));
+    }
+
+    #[test]
+    fn persistent_restriction_stops_after_one_retry() {
+        let r = rig(
+            "echo 'ERROR: members-only video' >&2; exit 1",
+            FFMPEG_OK,
+            None,
+        );
+        *r.core.youtube_cookie_reader.write().unwrap() =
+            Some(crate::youtube_session::fixture_login());
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "failed");
+        assert_eq!(r.ytdlp_calls(), 2);
     }
 
     #[test]

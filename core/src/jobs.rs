@@ -256,7 +256,7 @@ impl Core {
                 return;
             }
         };
-        let spec = JobSpec {
+        let mut spec = JobSpec {
             entry_id: entry.id.clone(),
             video_id: entry.video_id.clone(),
             selector: plan.selector,
@@ -269,59 +269,79 @@ impl Core {
                 .name
                 .clone()
                 .zip(tools.js_runtime.path.clone()),
-            cookie_file: cookies.as_ref().map(|jar| jar.path().to_owned()),
+            session: cookies
+                .as_ref()
+                .map(|jar| crate::ytdlp::MediaSession::Jar(jar.path().to_owned())),
         };
         let mut done: Option<(Option<u32>, String)> = None;
         let mut last_write = Instant::now() - Duration::from_secs(1);
         let mut expected_known: Option<u64> = None;
-        let result = runner.run(
-            &spec,
-            &mut |event| match event {
-                Event::Info {
-                    format_id,
-                    height,
-                    ext,
+        let mut on_event = |event| match event {
+            Event::Info {
+                format_id,
+                height,
+                ext,
+                expected_bytes,
+            } => {
+                let path = out_dir.join(format!("{}.{ext}", entry.id));
+                expected_known = expected_bytes.or(expected_known);
+                // A single format (no "a+b") is written front to back and can be played while it grows.
+                let progressive = !format_id.contains('+');
+                let _ = self.video.set_file(
+                    &entry.id,
+                    &path.display().to_string(),
+                    &ext,
                     expected_bytes,
-                } => {
-                    let path = out_dir.join(format!("{}.{ext}", entry.id));
-                    expected_known = expected_bytes.or(expected_known);
-                    // A single format (no "a+b") is written front to back and can be played while it grows.
-                    let progressive = !format_id.contains('+');
-                    let _ = self.video.set_file(
-                        &entry.id,
-                        &path.display().to_string(),
-                        &ext,
-                        expected_bytes,
-                        height,
-                        progressive,
-                    );
-                }
-                Event::Progress {
-                    downloaded,
-                    total,
-                    estimate,
-                    speed,
-                } => {
-                    if last_write.elapsed() < Duration::from_millis(400) {
-                        return;
-                    }
-                    last_write = Instant::now();
-                    let denominator = total.or(estimate).or(expected_known);
-                    let fraction = denominator
-                        .filter(|d| *d > 0)
-                        .map_or(0.0, |d| (downloaded as f64 / d as f64).min(0.999));
-                    let _ = self
-                        .video
-                        .set_progress(&entry.id, downloaded, total, fraction, speed);
-                }
-                Event::Done {
                     height,
-                    ext: _,
-                    path,
-                } => done = Some((height, path)),
-            },
-            &job.cancel,
-        );
+                    progressive,
+                );
+            }
+            Event::Progress {
+                downloaded,
+                total,
+                estimate,
+                speed,
+            } => {
+                if last_write.elapsed() < Duration::from_millis(400) {
+                    return;
+                }
+                last_write = Instant::now();
+                let denominator = total.or(estimate).or(expected_known);
+                let fraction = denominator
+                    .filter(|d| *d > 0)
+                    .map_or(0.0, |d| (downloaded as f64 / d as f64).min(0.999));
+                let _ = self
+                    .video
+                    .set_progress(&entry.id, downloaded, total, fraction, speed);
+            }
+            Event::Done {
+                height,
+                ext: _,
+                path,
+            } => done = Some((height, path)),
+        };
+        let mut result = runner.run(&spec, &mut on_event, &job.cancel);
+        if let Err(message) = &result {
+            if entry.origin == "manual" && !job.cancel.load(Ordering::SeqCst) {
+                if let Some(auth) = self.youtube_retry(&entry.video_id, message) {
+                    if job.cancel.load(Ordering::SeqCst) || self.is_offline() {
+                        result = Err("canceled".into());
+                    } else {
+                        self.log_event(
+                            "info",
+                            "download.account_retry",
+                            serde_json::json!({"entry_id":id}),
+                        );
+                        self.remove_partial(&out_dir, id);
+                        spec.session = Some(auth.session.clone());
+                        result = runner.run(&spec, &mut on_event, &job.cancel).map_err(|e| {
+                            if e == "canceled" {e}
+                            else { "The signed-in download failed. Check your YouTube account in Muninn.".into() }
+                        });
+                    }
+                }
+            }
+        }
         let now = self.now();
         match result {
             Ok(()) => {
@@ -1080,6 +1100,48 @@ mod tests {
     }
 
     #[test]
+    fn restricted_manual_download_retries_once_and_discards_the_session() {
+        struct Gate(std::sync::Mutex<Vec<Option<PathBuf>>>);
+        impl Runner for Gate {
+            fn run(
+                &self,
+                spec: &JobSpec,
+                _: &mut dyn FnMut(Event),
+                _: &AtomicBool,
+            ) -> std::result::Result<(), String> {
+                let path = match &spec.session {
+                    None => None,
+                    Some(crate::ytdlp::MediaSession::Jar(path)) => {
+                        assert!(path.is_file());
+                        Some(path.clone())
+                    }
+                    _ => panic!("wrong login"),
+                };
+                self.0.lock().unwrap().push(path);
+                Err("ERROR: age-restricted".into())
+            }
+        }
+        let runner = Arc::new(Gate(Default::default()));
+        let (_d, core) = test_core(Some(runner.clone()), None);
+        *core.youtube_cookie_reader.write().unwrap() =
+            Some(crate::youtube_session::fixture_login());
+        queue(&core, "aaaaaaaaaaa", "360");
+        wait_until(&core, "restricted download", || {
+            core.video
+                .get_entry("aaaaaaaaaaa.360")
+                .unwrap()
+                .unwrap()
+                .status
+                == STATUS_FAILED
+                && core.running_count() == 0
+        });
+        let calls = runner.0.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].is_none());
+        assert!(!calls[1].as_ref().unwrap().exists());
+    }
+
+    #[test]
     fn queued_download_is_anonymous_even_with_a_signed_in_feed() {
         struct AuthRunner(AtomicBool);
         impl Runner for AuthRunner {
@@ -1089,7 +1151,7 @@ mod tests {
                 _: &mut dyn FnMut(Event),
                 _: &AtomicBool,
             ) -> std::result::Result<(), String> {
-                assert!(spec.cookie_file.is_none());
+                assert!(spec.session.is_none());
                 assert!(!crate::ytdlp::build_args(spec)
                     .iter()
                     .any(|a| a.starts_with("--cookies")));

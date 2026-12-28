@@ -11,7 +11,7 @@ from yarl import URL
 
 sys.path.append("/opt/muninn-preview")
 from tabs import Tabs
-from signin import signin
+from signin import PROFILE, signin
 from social import Social
 
 SOCKET = Path("/socket/muninn.sock")
@@ -69,9 +69,10 @@ async def gateway(request):
     if path in ("/api/social/youtube/home","/api/social/youtube/subscriptions") and request.method == "POST":
         try:
             data = await request.json()
-            if not isinstance(data, dict) or set(data) != {"depth"}:
+            if (not isinstance(data, dict) or "depth" not in data or set(data) - {"depth", "refresh"}
+                    or not isinstance(data.get("refresh", False), bool)):
                 raise ValueError()
-            result = await app["tabs"].personal_feed(path.rsplit("/",1)[1],data["depth"])
+            result = await app["tabs"].personal_feed(path.rsplit("/",1)[1], data["depth"], data.get("refresh", False))
             return web.json_response(result, headers=PRIVATE)
         except (ValueError,TypeError):
             raise web.HTTPBadRequest() from None
@@ -170,7 +171,9 @@ async def gateway(request):
 async def lifetime(app):
     # Stock muninn-service prints a local token on stdout. Never log it.
     child = await asyncio.create_subprocess_exec("muninn-service", "--port", "47872",
-        stdout=asyncio.subprocess.DEVNULL, env={k: v for k, v in os.environ.items() if k != "TAILNET_LOGIN"})
+        stdout=asyncio.subprocess.DEVNULL,
+        env={**{k: v for k, v in os.environ.items() if k != "TAILNET_LOGIN"},
+             "MUNINN_YOUTUBE_PROFILE": str(PROFILE)})
 
     async def monitor():
         await child.wait()

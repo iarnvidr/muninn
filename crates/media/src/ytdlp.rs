@@ -479,6 +479,24 @@ pub fn plan_format_source(
 // --- command line and progress protocol -----------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub enum MediaSession {
+    Jar(PathBuf),
+    MuninnChromium(PathBuf),
+}
+
+impl MediaSession {
+    pub fn args(&self) -> [String; 2] {
+        match self {
+            Self::Jar(path) => ["--cookies".into(), path.display().to_string()],
+            Self::MuninnChromium(path) => [
+                "--cookies-from-browser".into(),
+                format!("chromium:{}", path.display()),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct JobSpec {
     pub entry_id: String,
     pub video_id: String,
@@ -488,7 +506,7 @@ pub struct JobSpec {
     pub limit_rate_kbps: Option<u32>,
     pub ffmpeg_dir: Option<PathBuf>,
     pub js_runtime: Option<(String, String)>,
-    pub cookie_file: Option<PathBuf>,
+    pub session: Option<MediaSession>,
 }
 
 pub fn request_context_args_if(
@@ -547,8 +565,8 @@ fn build_args_with_context(spec: &JobSpec, request_context: bool) -> Vec<String>
             "web",
         ));
     }
-    if let Some(path) = &spec.cookie_file {
-        a.extend(["--cookies".into(), path.display().to_string()]);
+    if let Some(session) = &spec.session {
+        a.extend(session.args());
     }
     if spec.video_id.starts_with("tt_") && spec.entry_id.ends_with(".audio") {
         a.extend([
@@ -925,7 +943,9 @@ mod tests {
             limit_rate_kbps: Some(500),
             ffmpeg_dir: Some(PathBuf::from("/opt/homebrew/bin")),
             js_runtime: Some(("deno".into(), "/opt/homebrew/bin/deno".into())),
-            cookie_file: Some(PathBuf::from("/private/session/cookies.txt")),
+            session: Some(MediaSession::Jar(PathBuf::from(
+                "/private/session/cookies.txt",
+            ))),
         };
         let a = build_args_with_context(&spec, false);
         let joined = a.join(" ");
@@ -963,7 +983,7 @@ mod tests {
             limit_rate_kbps: None,
             ffmpeg_dir: None,
             js_runtime: None,
-            cookie_file: None,
+            session: None,
         };
         let legacy = vec![
             "--ignore-config", "--no-playlist", "--no-part", "--no-mtime", "--no-warnings",
@@ -988,7 +1008,7 @@ mod tests {
             limit_rate_kbps: None,
             ffmpeg_dir: None,
             js_runtime: None,
-            cookie_file: None,
+            session: None,
         };
         let legacy = build_args_with_context(&spec, false);
         let args = build_args_with_context(&spec, true);
@@ -1020,7 +1040,7 @@ mod tests {
             limit_rate_kbps: None,
             ffmpeg_dir: None,
             js_runtime: Some(("deno".into(), "/bin/deno".into())),
-            cookie_file: Some(PathBuf::from("/private/jar")),
+            session: Some(MediaSession::Jar(PathBuf::from("/private/jar"))),
         };
         let args = build_args_with_context(&spec, false);
         assert_eq!(args.windows(2).filter(|p| p[0] == "--cookies").count(), 1);
@@ -1032,7 +1052,17 @@ mod tests {
             .windows(2)
             .any(|p| p == ["--js-runtimes", "deno:/bin/deno"]));
         assert!(args.contains(&"--ignore-config".into()));
-        spec.cookie_file = None;
+        spec.session = Some(MediaSession::MuninnChromium(PathBuf::from(
+            "/private/muninn/tailnet-browser",
+        )));
+        let login = build_args(&spec);
+        assert!(login.windows(2).any(|p| p
+            == [
+                "--cookies-from-browser",
+                "chromium:/private/muninn/tailnet-browser"
+            ]));
+        assert!(!login.iter().any(|a| a == "--cookies"));
+        spec.session = None;
         let args = build_args_with_context(&spec, false);
         assert!(!args.iter().any(|a| a == "--cookies"));
     }

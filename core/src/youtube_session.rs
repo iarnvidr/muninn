@@ -143,7 +143,93 @@ impl Drop for CookieFile {
     }
 }
 
+/// Keep a native helper's temporary file alive only for its own retry.
+pub(crate) struct MediaRetry {
+    pub session: crate::ytdlp::MediaSession,
+    _jar: Option<CookieFile>,
+}
+
+// The broader diagnostic categories also include regional blocks and bot
+// checks. Neither is permission to switch a public request to the account.
+fn account_required(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&[
+        "not a bot",
+        "captcha",
+        "automated",
+        "too many requests",
+        "http error 429",
+        "your country",
+        "your region",
+        "geo-restrict",
+        "geo restrict",
+        "has been removed",
+        "deleted video",
+        "video is no longer available",
+        "not available in this country",
+    ]) {
+        return false;
+    }
+    has(&[
+        "confirm your age",
+        "verify your age",
+        "age restricted",
+        "age-restricted",
+        "inappropriate for some users",
+        "members only",
+        "members-only",
+        "join this channel",
+        "private video",
+        "login required",
+        "sign in to watch",
+        "sign in to view",
+        "sign in to access",
+        "log in to watch",
+        "requires authentication",
+        "must be logged in",
+        "requires a paid membership",
+    ])
+}
+
 impl Core {
+    pub(crate) fn youtube_retry(&self, id: &str, message: &str) -> Option<MediaRetry> {
+        use crate::ytdlp::MediaSession;
+        if id.starts_with("tt_")
+            || !crate::util::valid_video_id(id)
+            || !account_required(message)
+            || self.is_offline()
+        {
+            return None;
+        }
+        let reader = self.youtube_cookie_reader.read().ok()?.clone();
+        if let Some(reader) = reader {
+            let now = self.now() / 1000;
+            let mut rows = reader().ok()?;
+            rows.retain(|c| !matches!(c.expires, Some(t) if t > 0 && t <= now));
+            if !youtube_login_present(&rows) {
+                return None;
+            }
+            let text: String = rows.iter().filter_map(cookie_line).collect();
+            let jar = write_cookie_file(&text).ok()??;
+            return Some(MediaRetry {
+                session: MediaSession::Jar(jar.path().to_owned()),
+                _jar: Some(jar),
+            });
+        }
+        // Only the PWA launcher sets this to its own dedicated YouTube profile.
+        // Never consult the user's default Chrome profile or either social account.
+        let profile = PathBuf::from(std::env::var_os("MUNINN_YOUTUBE_PROFILE")?);
+        if !profile.is_absolute() || profile.file_name()? != "tailnet-browser" || !profile.is_dir()
+        {
+            return None;
+        }
+        Some(MediaRetry {
+            session: MediaSession::MuninnChromium(profile),
+            _jar: None,
+        })
+    }
+
     /// The TikTok session lives in a different private browser jar. Never hand
     /// TikTok cookies to a YouTube download (or vice versa). This path is set by
     /// the server launcher and is deliberately absent from public APIs.
@@ -247,6 +333,21 @@ fn write_cookie_file(text: &str) -> Result<Option<CookieFile>> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_login() -> CookieReader {
+    std::sync::Arc::new(|| {
+        Ok(vec![YoutubeCookie {
+            domain: ".youtube.com".into(),
+            name: "SID".into(),
+            path: "/".into(),
+            value: "fixture-only".into(),
+            expires: None,
+            secure: true,
+            http_only: true,
+        }])
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn cookie(domain: &str) -> YoutubeCookie {
@@ -297,6 +398,33 @@ mod tests {
             cookie_header_for(&[c], "http://example.com/", 10).as_deref(),
             Some("SID=synthetic-secret")
         );
+    }
+
+    #[test]
+    fn account_retry_only_for_account_gates() {
+        for reason in [
+            "Sign in to confirm your age",
+            "Age-restricted",
+            "members-only",
+            "Private video. Sign in if you have access",
+            "Login required",
+        ] {
+            assert!(account_required(reason), "{reason}");
+        }
+        for reason in [
+            "Sign in to confirm you're not a bot",
+            "HTTP Error 403",
+            "not available in your country",
+            "timed out",
+            "format unavailable",
+            "captcha",
+            "HTTP Error 429",
+            "Video unavailable",
+            "Private video has been removed",
+            "Please sign in to confirm you’re not a bot. Use --cookies",
+        ] {
+            assert!(!account_required(reason), "{reason}");
+        }
     }
 
     #[test]

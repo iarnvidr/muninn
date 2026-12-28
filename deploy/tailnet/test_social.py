@@ -119,6 +119,18 @@ class Library(unittest.IsolatedAsyncioTestCase):
         self.s.db.close()
         self.tmp.cleanup()
 
+    async def test_library_revision_skips_unchanged_rows(self):
+        path = "/api/social/instagram"
+        snapshot = await (await self.client.get(path)).json()
+        poll = {"revision": snapshot["revision"]}
+        same = await (await self.client.post(path+"/library",json=poll)).json()
+        self.assertNotIn("posts", same)
+        self.assertEqual(same["revision"], poll["revision"])
+        await self.client.post(path+"/add",json={"url":"https://instagram.com/p/Abc_123"})
+        changed = await (await self.client.post(path+"/library",json=poll)).json()
+        self.assertEqual(len(changed["posts"]), 1)
+        self.assertNotEqual(changed["revision"], poll["revision"])
+
     async def test_links_and_tags_survive_restart(self):
         url = "https://www.instagram.com/reel/Abc_123/?share=xxx"
         for link in (url, "https://instagram.com/p/Abc_123"):

@@ -567,9 +567,25 @@ class Social:
         def reply(data, status=200):
             return web.json_response(data, status=status, headers=headers)
 
-        if read and not action:
-            rows = []
+        if (read and not action) or (request.method == "POST" and action == "library"):
             version = self.db.execute("PRAGMA data_version").fetchone()[0]
+            revision = f"{self.epoch}-{self.db.total_changes}-{version}"
+            a = self.account(platform)
+            busy = any(p == platform for p, _ in self.pending) or self.login == platform
+            info = dict(revision=revision, busy=busy, connected=bool(a["connected"]),
+                status="Sign-in window open" if self.login == platform else
+                       "Updating library…" if busy else a["status"],
+                signin="https://"+request.app["host"]+"/"+platform+"/signin")
+            if action == "library":
+                try:
+                    body = await request.json()
+                except (ValueError,TypeError):
+                    raise web.HTTPBadRequest() from None
+                if not isinstance(body,dict) or not isinstance(body.get("revision"),str):
+                    raise web.HTTPBadRequest()
+                if body["revision"] == revision:
+                    return reply(info)
+            rows = []
             exports = {}
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_exports'").fetchone():
                 for item in self.db.execute("""SELECT e.post_id,e.status,e.name,e.url FROM inbox_exports e
@@ -589,13 +605,9 @@ class Social:
                 post["labels"] = [k for k in ("saved","liked","links") if post.pop(k)]
                 post["files"] = json.loads(post["files"])
                 rows.append(post)
-            a = self.account(platform)
-            busy = any(p == platform for p, _ in self.pending) or self.login == platform
-            return reply(dict(posts=rows, revision=f"{self.epoch}-{self.db.total_changes}-{version}",
-                busy=busy, connected=bool(a["connected"]),
-                status="Sign-in window open" if self.login == platform else
-                       "Updating library…" if busy else a["status"],
-                signin="https://"+request.app["host"]+"/"+platform+"/signin"))
+            response = reply(dict(posts=rows, **info))
+            response.enable_compression()
+            return response
         if request.method != "POST":
             raise web.HTTPNotFound()
         try:

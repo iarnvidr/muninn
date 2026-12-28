@@ -21,7 +21,7 @@
   async function refreshFeed(kind){
     if(!personal({kind}))throw Error('Only Home and Subscriptions use the server account.');
     const requested_at=Date.now();
-    const data=await M.api('POST','/api/social/youtube/'+kind,{depth:0});
+    const data=await M.api('POST','/api/social/youtube/'+kind,{depth:0,refresh:true});
     if(!data.items?.length || data.youtube?.state!=='present')throw Error('No signed-in feed available.');
     await M.api('POST','/api/ingest/feed',{kind,items:data.items,
       source_url:'https://www.youtube.com/'+(kind==='home'?'':'feed/subscriptions')});

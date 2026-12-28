@@ -33,10 +33,9 @@
     detail: h('p', { class: 'pv-ov-detail' }),
     bigPlay: h('button', { type: 'button', class: 'pv-bigplay', 'aria-label': 'Play' }),
     retry: h('button', { type: 'button', class: 'primary', text: 'Retry' }),
-    ext: h('button', { type: 'button', text: 'Open on youtube.com' }),
   };
   ov.bigPlay.append(icon('play'));
-  ov.actions = h('div', { class: 'pv-ov-actions' }, ov.retry, ov.ext);
+  ov.actions = h('div', { class: 'pv-ov-actions' }, ov.retry);
   ov.el = h('div', { class: 'pv-overlay', hidden: true }, ov.spinner, ov.text, ov.detail, ov.bigPlay, ov.actions);
 
   const ctl = {
@@ -278,10 +277,8 @@
     setText(ov.text, text);
     setHidden(ov.detail, mode !== 'error');
     setText(ov.detail, detail);
-    const restricted = ['auth_restricted','geo_age'].includes(failure?.reason);
-    setText(ov.ext, restricted ? 'Open in YouTube to sign in' : 'Open on youtube.com');
-    if(restricted)setText(ov.detail, detail + ' Muninn stays signed out. You can try this video in your browser with your YouTube account.');
-    setHidden(ov.retry, !!failure && !failure.retryable);
+    setHidden(ov.retry, !!failure && !failure.retryable &&
+      !['auth_restricted','geo_age'].includes(failure.reason));
     setHidden(ov.bigPlay, mode !== 'play');
     setHidden(ov.actions, mode !== 'error');
   }
@@ -924,7 +921,6 @@
   ctl.seek.addEventListener('input', () => { setText(ctl.time, `${L.fmtClock(Number(ctl.seek.value))} / ${displayDuration() > 0 ? L.fmtClock(displayDuration()) : '--:--'}`); });
   ctl.seek.addEventListener('change', () => { commitSeek(Number(ctl.seek.value), Number(ctl.seek.value) === originalDuration(cur)); dragging = false; });
   ov.retry.addEventListener('click', () => retry());
-  ov.ext.addEventListener('click', () => { if (cur) M.invoke('open_external', { url: 'https://www.youtube.com/watch?v=' + cur.videoId }).catch((e) => M.flash('error', M.errText(e))); });
 
   document.addEventListener('fullscreenchange', () => { updateControls(); M.scheduleLayout(); });
 
