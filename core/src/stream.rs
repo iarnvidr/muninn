@@ -56,6 +56,7 @@ pub struct Source {
     pub cookies: Option<Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
     /// Set when the first media byte has been handed to ffmpeg.
     pub first_byte: Option<Arc<AtomicBool>>,
+    pub initial: Option<InitialRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -103,6 +104,7 @@ struct WebStartError {
 
 #[derive(Default)]
 pub struct Streams {
+    pub(crate) resolver: crate::resolver::Resolver,
     /// Why starting a stream failed, per video, for the watch view.
     pub errors: Mutex<HashMap<String, StartError>>,
     web_errors: Mutex<HashMap<String, WebStartError>>,
@@ -604,6 +606,49 @@ fn with_headers(mut req: ureq::Request, headers: &[(String, String)]) -> ureq::R
     req
 }
 
+// FFmpeg opens the inputs sequentially. Start the audio and video requests
+// together and pass each live response to its first reader, without buffering
+// a second copy of the media. A seek or a second reader uses the normal path.
+#[derive(Clone)]
+pub struct InitialRange(Arc<Mutex<Option<std::sync::mpsc::Receiver<ureq::Response>>>>);
+
+impl InitialRange {
+    fn open(source: &ResolvedStream, len: u64) -> Option<Self> {
+        let (send, receive) = std::sync::mpsc::channel();
+        let url = source.url.clone();
+        let headers = source.headers.clone();
+        let end = len.min(CHUNK).checked_sub(1)?;
+        std::thread::Builder::new()
+            .name("muninn-media-open".into())
+            .spawn(move || {
+                if let Ok((resp, _)) = fetch_range(
+                    &url,
+                    &headers,
+                    &format!("bytes=0-{end}"),
+                    5,
+                    None,
+                    true,
+                    Duration::from_secs(30),
+                ) {
+                    let _ = send.send(resp);
+                }
+            })
+            .ok()?;
+        Some(Self(Arc::new(Mutex::new(Some(receive)))))
+    }
+
+    fn from_response(resp: ureq::Response) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        let _ = send.send(resp);
+        Self(Arc::new(Mutex::new(Some(receive))))
+    }
+
+    fn take(&self) -> Option<ureq::Response> {
+        let receiver = self.0.lock().ok()?.take()?;
+        receiver.recv().ok()
+    }
+}
+
 /// A length-probe failure and whether trying the same URL again can help.
 #[derive(Debug, Clone)]
 pub struct ProbeError {
@@ -627,6 +672,16 @@ pub fn probe_len_detail_with_cookies(
     cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
     now_seconds: i64,
 ) -> std::result::Result<u64, ProbeError> {
+    probe_range(url, headers, cookies, now_seconds, false).map(|(len, _)| len)
+}
+
+fn probe_range(
+    url: &str,
+    headers: &[(String, String)],
+    cookies: Option<&[crate::youtube_session::YoutubeCookie]>,
+    now_seconds: i64,
+    keep_body: bool,
+) -> std::result::Result<(u64, Option<InitialRange>), ProbeError> {
     let sent_jar_cookie = std::cell::Cell::new(false);
     let provider = |hop: &str| {
         let header = cookies.and_then(|cookies| {
@@ -637,34 +692,47 @@ pub fn probe_len_detail_with_cookies(
         }
         header
     };
-    let resp = get_following_redirects(url, headers, "bytes=0-0", 5, Some(&provider))
-        .map(|(response, _)| response)
-        .map_err(|e| {
-            let transient = match &e {
-                ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
-                ureq::Error::Transport(t) => !matches!(
-                    t.kind(),
-                    ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
-                ),
-            };
-            let status = match &e {
-                ureq::Error::Status(code, _) => Some(*code),
-                ureq::Error::Transport(_) => None,
-            };
-            let redirect_note = match &e {
-                ureq::Error::Status(_, response) if response.get_url() != url => {
-                    format!(" (redirected from {})", url)
-                }
-                _ => String::new(),
-            };
-            ProbeError {
-                message: format!("probing stream length: {e}{redirect_note}"),
-                transient,
-                status,
-                sent_jar_cookie: sent_jar_cookie.get(),
+    let resp = if keep_body {
+        fetch_range(
+            url,
+            headers,
+            &format!("bytes=0-{}", CHUNK - 1),
+            5,
+            Some(&provider),
+            true,
+            Duration::from_secs(30),
+        )
+    } else {
+        get_following_redirects(url, headers, "bytes=0-0", 5, Some(&provider))
+    }
+    .map(|(response, _)| response)
+    .map_err(|e| {
+        let transient = match &e {
+            ureq::Error::Status(code, _) => *code >= 500 || matches!(*code, 408 | 425 | 429),
+            ureq::Error::Transport(t) => !matches!(
+                t.kind(),
+                ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme
+            ),
+        };
+        let status = match &e {
+            ureq::Error::Status(code, _) => Some(*code),
+            ureq::Error::Transport(_) => None,
+        };
+        let redirect_note = match &e {
+            ureq::Error::Status(_, response) if response.get_url() != url => {
+                format!(" (redirected from {})", url)
             }
-        })?;
-    resp.header("content-range")
+            _ => String::new(),
+        };
+        ProbeError {
+            message: format!("probing stream length: {e}{redirect_note}"),
+            transient,
+            status,
+            sent_jar_cookie: sent_jar_cookie.get(),
+        }
+    })?;
+    let len = resp
+        .header("content-range")
         .and_then(|v| v.rsplit('/').next())
         .and_then(|t| t.trim().parse().ok())
         .ok_or_else(|| ProbeError {
@@ -672,7 +740,8 @@ pub fn probe_len_detail_with_cookies(
             transient: false,
             status: None,
             sent_jar_cookie: sent_jar_cookie.get(),
-        })
+        })?;
+    Ok((len, keep_body.then(|| InitialRange::from_response(resp))))
 }
 
 fn system_now_seconds() -> i64 {
@@ -709,17 +778,23 @@ pub fn pump_range(
     while pos <= end {
         let chunk_end = pos.saturating_add(CHUNK - 1).min(end);
         let range = format!("bytes={pos}-{chunk_end}");
-        let resp = match fetch_range(
-            &source.url,
-            &source.headers,
-            &range,
-            5,
-            Some(&cookie_provider),
-            true,
-            Duration::from_secs(30),
-        )
-        .map(|(response, _)| response)
-        {
+        let initial = if pos == 0 && chunk_end + 1 == source.len.min(CHUNK) {
+            source.initial.as_ref().and_then(InitialRange::take)
+        } else {
+            None
+        };
+        let resp = match initial.map(Ok).unwrap_or_else(|| {
+            fetch_range(
+                &source.url,
+                &source.headers,
+                &range,
+                5,
+                Some(&cookie_provider),
+                true,
+                Duration::from_secs(30),
+            )
+            .map(|(response, _)| response)
+        }) {
             Ok(r) => r,
             Err(e) => {
                 failures += 1;
@@ -1617,7 +1692,46 @@ impl Core {
         cancel: &AtomicBool,
         tuning: &StreamTuning,
     ) -> std::result::Result<Resolved, Failure> {
-        let first = self.resolve_streams(None, job, selector, cancel, tuning);
+        let anonymous = !job.video_id.starts_with("tt_")
+            && !self.is_offline()
+            && !self.video.settings().ytdlp_request_context
+            && std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() != Ok("1");
+        let started = Instant::now();
+        let reply = anonymous
+            .then(|| {
+                self.streams.resolver.resolve(
+                    &self.tools(),
+                    selector,
+                    &job.video_id,
+                    cancel,
+                    tuning.resolve_timeout,
+                )
+            })
+            .flatten();
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Failure::cancelled());
+        }
+        let first = if let Some(json) = reply {
+            self.stream_event(
+                "info",
+                "source.resolver",
+                job,
+                json!({"elapsed_ms":started.elapsed().as_millis() as u64}),
+            );
+            if let Some(message) = json["error"].as_str() {
+                Err(Failure::from_text(message, FailureReason::HelperExit))
+            } else {
+                parse_resolved(&json)
+                    .map_err(|e| Failure::from_text(e.to_string(), FailureReason::Unknown))
+            }
+        } else if started.elapsed() >= tuning.resolve_timeout {
+            return Err(Failure::new(
+                FailureReason::ResolveTimeout,
+                "yt-dlp took too long to resolve the video",
+            ));
+        } else {
+            self.resolve_streams(None, job, selector, cancel, tuning)
+        };
         match first {
             Err(f)
                 if matches!(
@@ -1650,17 +1764,20 @@ impl Core {
             Option<Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
         )>,
         cookie_snapshot: Option<&Arc<Vec<crate::youtube_session::YoutubeCookie>>>,
-    ) -> std::result::Result<u64, Failure> {
+    ) -> std::result::Result<(u64, Option<InitialRange>), Failure> {
         let mut current = st.clone();
         let mut last = None;
         for n in 1..=tuning.probe_attempts.max(1) {
-            match probe_len_detail_with_cookies(
+            match probe_range(
                 &current.url,
                 &current.headers,
                 cookie_snapshot.map(|v| v.as_slice()),
                 self.now().div_euclid(1000),
+                cookie_snapshot.is_none()
+                    && !job.video_id.starts_with("tt_")
+                    && current.url.starts_with("https://"),
             ) {
-                Ok(len) => return Ok(len),
+                Ok(result) => return Ok(result),
                 Err(e) if is_stale_probe_url(&e) => {
                     self.record_probe_403(
                         job,
@@ -1708,7 +1825,7 @@ impl Core {
                             .map(|cookies| cookies.as_slice()),
                         self.now().div_euclid(1000),
                     ) {
-                        Ok(len) => return Ok(len),
+                        Ok(len) => return Ok((len, None)),
                         Err(e) => {
                             if is_stale_probe_url(&e) {
                                 self.record_probe_403(
@@ -1923,8 +2040,8 @@ impl Core {
         let mut inputs = Vec::new();
         let mut refreshed_streams = None;
         for (i, st) in resolved.streams.iter().enumerate() {
-            let len = match st.len {
-                Some(l) => l,
+            let (len, initial) = match st.len {
+                Some(l) => (l, None),
                 None => match self.probe_with_retry(
                     job,
                     st,
@@ -1953,6 +2070,17 @@ impl Core {
                     })
                 })
                 .unwrap_or(st);
+            let initial = if retry.is_none()
+                && resolved.cookie_snapshot.is_none()
+                && refreshed_streams.is_none()
+                && !job.video_id.starts_with("tt_")
+                && source.url.starts_with("https://")
+                && source.len.is_some()
+            {
+                InitialRange::open(source, len)
+            } else {
+                initial
+            };
             let key = format!("{}-{}/{}", job.video_id, variant, i);
             self.streams
                 .sources
@@ -1969,6 +2097,7 @@ impl Core {
                             .and_then(|(_, cookies)| cookies.clone())
                             .or_else(|| resolved.cookie_snapshot.clone()),
                         first_byte: Some(seen_bytes.clone()),
+                        initial,
                     },
                 );
             inputs.push(format!(
@@ -2542,6 +2671,52 @@ mod tests {
     }
 
     #[test]
+    fn first_range_is_consumed_once_for_known_and_probed_lengths() {
+        use std::io::Write;
+        for known in [false, true] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/video", server.local_addr().unwrap());
+            let sender = std::thread::spawn(move || {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut head = String::new();
+                let mut reader = BufReader::new(&socket);
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut head).unwrap() > 0);
+                }
+                let end = if known { 5 } else { CHUNK - 1 };
+                assert!(head
+                    .to_lowercase()
+                    .contains(&format!("range: bytes=0-{end}")));
+                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef").unwrap();
+            });
+            let (len, initial) = if known {
+                let resolved =
+                    parse_resolved(&json!({"url":url,"filesize":6,"protocol":"http"})).unwrap();
+                (6, InitialRange::open(&resolved.streams[0], 6))
+            } else {
+                probe_range(&url, &[], None, 0, true).unwrap()
+            };
+            let source = Source {
+                url,
+                headers: vec![],
+                len,
+                cookies: None,
+                first_byte: None,
+                initial,
+            };
+            sender.join().unwrap();
+            let mut received = Vec::new();
+            pump_range(&source.clone(), 0, len - 1, &mut |chunk| {
+                received.extend(chunk);
+                true
+            })
+            .unwrap();
+            assert_eq!(received, b"abcdef");
+            assert!(source.initial.as_ref().unwrap().take().is_none());
+        }
+    }
+
+    #[test]
     fn resumes_after_separate_short_reads_and_rejects_replayed_ranges() {
         use std::io::{Read, Write};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2551,6 +2726,7 @@ mod tests {
             len: 6,
             cookies: None,
             first_byte: None,
+            initial: None,
         };
         let sender = std::thread::spawn(move || {
             for n in 0..=6 {
@@ -2618,6 +2794,7 @@ mod tests {
             len: data.len() as u64,
             cookies: None,
             first_byte: None,
+            initial: None,
         };
         let mut got = Vec::new();
         pump_range(&source, 10, data.len() as u64 - 1, &mut |b| {
@@ -3236,6 +3413,7 @@ esac
             len: 1000,
             cookies: None,
             first_byte: None,
+            initial: None,
         };
         let mut bytes = Vec::new();
         pump_range(&source, 0, 0, &mut |chunk| {

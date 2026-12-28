@@ -40,6 +40,7 @@ pub use muninn_policy::rules;
 mod service_ops;
 mod stall_join;
 pub use muninn_domain::settings;
+mod resolver;
 pub mod stream;
 pub use muninn_media::stream_diag;
 pub use muninn_navigation as tabs;

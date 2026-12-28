@@ -1618,6 +1618,7 @@ mod tests {
             len: 6,
             cookies: None,
             first_byte: None,
+            initial: None,
         };
         h.core
             .streams

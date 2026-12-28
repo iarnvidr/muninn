@@ -58,6 +58,13 @@ impl Core {
             .name("muninn-tools".into())
             .spawn(move || {
                 core.run_setup_once();
+                if !core.is_offline() {
+                    let settings = core.video.settings();
+                    let selector = crate::stream::selector_for(settings.watch_height, false);
+                    core.streams
+                        .resolver
+                        .warm(&core.tools(), &selector, &core.shutdown);
+                }
                 while !core.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                     for _ in 0..360 {
                         if core.shutdown.load(std::sync::atomic::Ordering::SeqCst) {

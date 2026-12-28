@@ -333,6 +333,7 @@ impl Core {
         for job in running {
             job.cancel.store(true, Ordering::SeqCst);
         }
+        self.streams.resolver.stop();
     }
 
     fn spawn_workers(self: Arc<Self>) {
