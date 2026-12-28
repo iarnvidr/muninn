@@ -175,3 +175,18 @@ docker compose down
 ```
 
 The service uses a single shared owner session. Open tabs reset on restart. The server library and browser profile persist. The server starts signed out and declines optional YouTube cookies when offered in English or Danish. If signed-out Home has no recommendations, it shows a labeled recent capture. Native Mac updates and diagnostic export remain desktop-only. After upgrading from a previous build, reload the page or reopen the PWA.
+
+### YouTube startup and helper updates
+
+A new PWA watch tab includes its tab list in the open response. Explicit background opens queue the same preparation job as desktop. Watch status accepts `wait=1` during startup and waits up to about 600 ms for the first playable buffer. Cached files and ongoing playback keep the normal status path.
+
+The server uses the yt-dlp package in its base image. The Mac ships a standalone helper and checks its private copy for updates daily. To opt in to faster starts on a Mac with Python and uv, create a private environment under Muninn's application data directory.
+
+```sh
+cd "$HOME/Library/Application Support/io.github.iarnvidr.muninn/bin"
+uv venv --no-project --python 3.13 yt-dlp-runtime
+uv pip install --only-binary=:all: --python yt-dlp-runtime/bin/python "yt-dlp[default]==$(./yt-dlp --version)"
+ln -s "$(command -v uv)" yt-dlp-runtime/bin/uv
+```
+
+Restart Muninn after setup. The uv link opts into updating that environment after a successful managed helper update check. Version mismatches, missing packages or a broken environment fall back to the standalone helper. Removing the link disables synchronization. Move the environment out of the bin directory while the app is closed to revert to standalone playback.

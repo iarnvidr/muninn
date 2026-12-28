@@ -1497,6 +1497,11 @@ impl Core {
             crate::ytdlp::REQUEST_CONTEXT_USER_AGENT,
             "web",
         ));
+        // parse_resolved only accepts byte-range HTTP media. Avoid fetching
+        // unused playlist variants on the normal anonymous YouTube path.
+        if !request_context && login.is_none() && !video_id.starts_with("tt_") {
+            args.extend(["--extractor-args".into(), "youtube:skip=hls,dash".into()]);
+        }
         if let Some(jar) = &cookies {
             args.extend(jar.args());
         } else if let Some(session) = login {

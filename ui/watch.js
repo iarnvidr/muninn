@@ -1819,10 +1819,17 @@
     updateOverlay();
   }
 
+  function waitingForStream(c) {
+    const pb = c.status?.playback;
+    return !M.isMock && !c.sourceSet && !c.localEntry && !c.windowOwnershipLost &&
+      pb?.kind === 'hls' && !pb.local && !pb.ready && !c.error &&
+      ['resolving', 'starting', 'caching'].includes(pb.phase);
+  }
   function pollLoop(c) {
     if (c !== cur) return;
     clearTimeout(c.pollTimer);
     const selection = c.sourceGeneration || 0;
+    const wait = waitingForStream(c);
     const timer = c.pollTimer = setTimeout(async () => {
       const current = () => c === cur && !c.localPreparing && (c.sourceGeneration || 0) === selection && c.pollTimer === timer;
       if (!current()) return;
@@ -1834,7 +1841,7 @@
         if (metadataOnly) c.metadataPollAttempts = (c.metadataPollAttempts || 0) + 1; // count attempts, not successes
         try {
           const commentsRevision = c.commentsRevision;
-          const st = await M.api('GET', '/api/watch/' + c.videoId);
+          const st = await M.api('GET', '/api/watch/' + c.videoId + (wait ? '?wait=1' : ''));
           if (!current()) return;
           if ((c.commentsStatusRecheck || c.commentsStatusUnresolved) && (!st || typeof st.comments_failed !== 'boolean' ||
               (st.video_id != null && st.video_id !== c.videoId))) throw new Error('Invalid comments status');
@@ -1893,7 +1900,7 @@
       if (!metadataOnly && c.windowMismatchSince != null && Date.now() - c.windowMismatchSince >= 4000) loseWindowOwnership(c);
       if (needsWatchPoll(c)) pollLoop(c);
       else c.pollTimer = null;
-    }, c.pollDelayMs || 700);
+    }, wait ? 80 : (c.pollDelayMs || 700));
   }
 
   async function completedPlaybackForRetry(c, entryId) {
@@ -1947,6 +1954,10 @@
       }
       applyMetadataStatus(c, st, commentsRevision);
       applyStatus(c, { playback: st.playback, completion_policy: st.completion_policy });
+      // Overlap loading the player with stream resolution on non-native browsers.
+      if (current() && waitingForStream(c) && !video.canPlayType?.('application/vnd.apple.mpegurl')) {
+        loadHlsJs().catch(() => {}); // Attachment retries on demand.
+      }
       if (current() && needsWatchPoll(c)) pollLoop(c);
     } catch (e) {
       if (!current()) return;

@@ -249,6 +249,9 @@ pub fn update_ytdlp(bin_dir: &Path) -> Result<String> {
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if out.status.success() {
+        if let Some(message) = sync_runtime(bin_dir) {
+            text.push_str(message);
+        }
         Ok(text)
     } else {
         Err(Error::other(format!("yt-dlp -U failed: {}", text.trim())))
@@ -347,14 +350,124 @@ pub struct ToolsStatus {
     pub notes: Vec<String>,
 }
 
+// Only configured installations have a private venv and an explicit uv link.
+// Run in the existing update task. A missing wheel never blocks the managed binary.
+fn sync_runtime(bin_dir: &Path) -> Option<&'static str> {
+    let runtime = bin_dir.join("yt-dlp-runtime");
+    let uv = runtime.join("bin/uv");
+    if !runtime.join("pyvenv.cfg").is_file() || !is_executable(&uv) {
+        return None;
+    }
+    let managed = ytdlp_path(bin_dir);
+    let version = managed_version(bin_dir, &managed)?;
+    if playback_binary(bin_dir, &managed, &version) != managed
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    let updated = Command::new(uv)
+        .args([
+            "--no-config",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "--python",
+        ])
+        .arg(runtime.join("bin/python"))
+        .arg(format!("yt-dlp[default]=={version}"))
+        .env("UV_HTTP_RETRIES", "1")
+        .env("UV_HTTP_TIMEOUT", "15")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success());
+    Some(if updated {
+        "\nUpdated playback runtime."
+    } else {
+        "\nPlayback runtime update unavailable. Using standalone yt-dlp."
+    })
+}
+
+// A standalone macOS version probe can take several seconds. Cache only the
+// version, keyed by the actual installed bytes so updates invalidate it.
+fn managed_version(bin_dir: &Path, bin: &Path) -> Option<String> {
+    let runtime = bin_dir.join("yt-dlp-runtime");
+    if bin != ytdlp_path(bin_dir) || !runtime.is_dir() || !is_executable(bin) {
+        return first_line_of(bin, "--version");
+    }
+    let mut hash = Sha256::new();
+    if std::fs::File::open(bin)
+        .and_then(|mut file| {
+            let mut chunk = [0; 32768];
+            loop {
+                let n = file.read(&mut chunk)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                hash.update(&chunk[..n]);
+            }
+        })
+        .is_err()
+    {
+        return first_line_of(bin, "--version");
+    }
+    let digest = hex(&hash.finalize());
+    let cache = runtime.join("managed-version");
+    if let Ok(saved) = std::fs::read_to_string(&cache) {
+        if let Some((key, version)) = saved.split_once(' ') {
+            if key == digest && !version.is_empty() {
+                return Some(version.to_owned());
+            }
+        }
+    }
+    let version = first_line_of(bin, "--version")?;
+    let _ = std::fs::write(cache, format!("{digest} {version}"));
+    Some(version)
+}
+
+// The macOS standalone executable unpacks its Python runtime on every invocation.
+// Keep it as the update authority and select an optional, already unpacked copy
+// only while both installations agree. Probe once at tool detection, never per tab.
+fn playback_binary(bin_dir: &Path, installed: &Path, version: &str) -> PathBuf {
+    let runtime = bin_dir.join("yt-dlp-runtime/bin/yt-dlp");
+    if installed == ytdlp_path(bin_dir)
+        && is_executable(&runtime)
+        && first_line_of(&runtime, "--version").as_deref() == Some(version)
+    {
+        return runtime;
+    }
+    installed.to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn unpacked_runtime_must_match_managed_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let managed = ytdlp_path(root);
+    let fast = root.join("yt-dlp-runtime/bin/yt-dlp");
+    assert_eq!(playback_binary(root, &managed, "1"), managed);
+    std::fs::create_dir_all(fast.parent().unwrap()).unwrap();
+    std::fs::write(&fast, "#!/bin/sh\necho 1\n").unwrap();
+    std::fs::set_permissions(&fast, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::copy(&fast, &managed).unwrap();
+    assert_eq!(managed_version(root, &managed).as_deref(), Some("1"));
+    std::fs::write(&managed, "#!/bin/sh\necho 2\n").unwrap();
+    assert_eq!(managed_version(root, &managed).as_deref(), Some("2"));
+    assert_eq!(playback_binary(root, &managed, "1"), fast);
+    assert_eq!(playback_binary(root, &managed, "2"), managed);
+    let system = root.join("system/yt-dlp");
+    assert_eq!(playback_binary(root, &system, "1"), system);
+}
+
 impl ToolsStatus {
     pub fn detect(bin_dir: &Path, dirs: &[PathBuf]) -> ToolsStatus {
         let found = find_ytdlp(bin_dir, dirs);
         let ytdlp = if let Some(bin) = found {
-            match first_line_of(&bin, "--version") {
+            match managed_version(bin_dir, &bin) {
                 Some(v) => YtDlpStatus {
                     installed: true,
-                    path: Some(bin.display().to_string()),
+                    path: Some(playback_binary(bin_dir, &bin, &v).display().to_string()),
                     version: Some(v),
                     error: None,
                 },

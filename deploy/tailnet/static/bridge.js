@@ -30,7 +30,7 @@
     if (!response.ok) throw Error('Muninn server could not complete this action.');
     return response.json();
   }
-  let current;
+  let current, openedState;
   let session = {state:'unknown',active:false};
   lib.youtubeSessionLabel = value => value?.active ? 'YouTube sign-in is open on the server.' :
     value?.state === 'present' ? 'Signed in on the server. Home and Subscriptions use this session.' :
@@ -75,8 +75,18 @@
         view.hidden = !args.visible;
         if (args.visible) showBrowse();
         return;
+      case 'tab_new': {
+        // The shared UI calls tabs_state immediately after opening a tab.
+        // Consume this response once so Play needn't wait for another round trip.
+        const result = await call(name,{...args,include_state:true});
+        if (!result?.state) return result;
+        openedState = result.state;
+        return result.id;
+      }
       case 'tabs_state': {
-        const state = await call(name,args);
+        const snapshot = openedState;
+        openedState = null;
+        const state = snapshot || await call(name,args);
         if (state.youtube) {
           if (state.youtube.epoch !== session.epoch) pages.clear();
           const changed = state.youtube.state !== session.state || state.youtube.active !== session.active;
@@ -93,7 +103,10 @@
       case 'youtube_session_status': return call('youtube_session_status');
       case 'signin_popup': return signIn();
       default:
-        if (name.startsWith('tab_')) return call(name,args);
+        if (name.startsWith('tab_')) {
+          openedState = null;
+          return call(name,args);
+        }
         throw Error('Available in the Mac app only.');
     }
   }};

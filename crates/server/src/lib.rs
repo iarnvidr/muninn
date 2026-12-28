@@ -255,6 +255,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/api/ingest/comments", post(ingest_comments))
         .route("/api/ingest/tab", post(ingest_tab))
         .route("/api/ingest/playback", post(ingest_playback))
+        .route("/api/ingest/prepare-watch", post(prepare_background_watch))
         // Extension helpers
         .route("/api/status", get(status))
         .route("/api/logs", get(logs).post(client_log))
@@ -1055,7 +1056,38 @@ async fn watch_open(
     Ok(Json(out))
 }
 
-async fn watch_status(State(core): S, Path(id): Path<String>) -> ApiResult {
+async fn prepare_background_watch(State(core): S, Json(request): Json<WatchRequest>) -> ApiResult {
+    let out = tokio::task::spawn_blocking(move || {
+        EmbeddedBackend::new(core).prepare_background(&request)
+    })
+    .await
+    .map_err(|e| Error::other(e.to_string()))??;
+    Ok(Json(out))
+}
+
+async fn watch_status(
+    State(core): S,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    // During startup, return as soon as the worker publishes playable segments.
+    // Wait only on in-memory progress, never hold a lock across an await and
+    // rebuild the full status (including library metadata) just once per request.
+    if q.get("wait").is_some_and(|v| v == "1") {
+        if let Some(job) = core.stream_job(&id) {
+            for _ in 0..15 {
+                let pending = {
+                    let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.first_segment_ms.is_none()
+                        && matches!(st.phase.as_str(), "resolving" | "starting" | "caching")
+                };
+                if !pending {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        }
+    }
     Ok(Json(EmbeddedBackend::new(core).watch_status(&id)?))
 }
 

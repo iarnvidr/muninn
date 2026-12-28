@@ -103,6 +103,8 @@ class Tabs:
         self.updating = {}
         self.feed_cache = {}  # Only two first pages. Never persist or share across logins.
         self.history = {}
+        self.reported = {}
+        self.next_badges = 0
         self.driver = self.context = None
         self.lock = asyncio.Lock()
         self.refresh_lock = asyncio.Lock()
@@ -113,8 +115,6 @@ class Tabs:
 
     async def start(self, port, core):
         self.core = core
-        self.reported = {}
-        self.next_badges = 0
         await trust_proxy()
         self.driver = await async_playwright().start()
         self.port = port
@@ -309,6 +309,13 @@ class Tabs:
         if not background or not self.active:
             self.active = ident
         await self.go(ident, url)
+        video = self.tabs[ident].get("video_id")
+        if background and video:
+            # Queue the same low-priority preparation as desktop. A failed
+            # warmup must not prevent opening the tab normally on activation.
+            with suppress(Exception):
+                async with asyncio.timeout(1):
+                    await self.core("/api/ingest/prepare-watch", {"video_id": video})
         return ident
 
     def record(self, ident, url, push=True):
@@ -564,7 +571,10 @@ class Tabs:
             if name == "tabs_state":
                 return await self.state()
             if name == "tab_new":
-                return await self.new(destination(args.get("url", "")))
+                opened = await self.new(destination(args.get("url", "")))
+                if args.get("include_state"):
+                    return {"id": opened, "state": await self.state()}
+                return opened
             ident = args.get("id")
             if type(ident) is not int or ident not in self.tabs:
                 raise ValueError("Unknown tab")

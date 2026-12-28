@@ -70,7 +70,14 @@ impl Core {
         if let Some(r) = &self.runner {
             return Some(r.clone());
         }
-        let bin = crate::ytdlp::find_ytdlp(&self.paths.bin_dir, &self.tool_dirs)?;
+        let bin = self
+            .tools()
+            .ytdlp
+            .path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| crate::ytdlp::find_ytdlp(&self.paths.bin_dir, &self.tool_dirs))?;
         Some(Arc::new(YtDlpRunner { bin }) as Arc<dyn Runner>)
     }
 

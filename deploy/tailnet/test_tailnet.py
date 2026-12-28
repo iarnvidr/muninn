@@ -107,6 +107,32 @@ class TabTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_open_with_state_returns_playable_tab_in_one_call(self):
+        t = Tabs()
+        t.core = AsyncMock(return_value=[])
+        home = await t.command("tab_new", {"url": HOME})
+        self.assertIsInstance(home, int)
+        r = await t.command("tab_new", {"url": HOME + "watch?v=jNQXAC9IVRw", "include_state": True})
+        self.assertEqual(r["id"], r["state"]["active"])
+        self.assertEqual(r["state"]["tabs"][-1]["face"], "watch")
+        self.assertEqual(r["state"]["tabs"][-1]["video_id"], "jNQXAC9IVRw")
+
+    async def test_only_new_background_videos_prepare_once(self):
+        t = Tabs()
+        t.core = AsyncMock()
+        home = await t.new(HOME)
+        args = dict(id=home, video_id="jNQXAC9IVRw", background=True)
+        video = await t.command("tab_open_video", args)
+        self.assertNotEqual(video, home)
+        self.assertEqual(await t.command("tab_open_video", args), video)
+        self.assertEqual(t.active, home)
+        t.core.assert_awaited_once_with("/api/ingest/prepare-watch", {"video_id": args["video_id"]})
+        t.core.side_effect = TimeoutError
+        another = await t.command("tab_open_video", dict(args, video_id="aaaaaaaaaaa"))
+        self.assertEqual(t.tabs[another]["video_id"], "aaaaaaaaaaa")
+        self.assertEqual(t.active, home)
+
+
     async def test_only_canonical_account_feeds_reuse_the_login(self):
         t = Tabs()
         t.context = AsyncMock()
