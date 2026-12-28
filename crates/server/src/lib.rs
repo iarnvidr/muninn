@@ -256,6 +256,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/api/ingest/tab", post(ingest_tab))
         .route("/api/ingest/playback", post(ingest_playback))
         .route("/api/ingest/prepare-watch", post(prepare_background_watch))
+        .route("/api/ingest/tab-media", post(tab_media))
         // Extension helpers
         .route("/api/status", get(status))
         .route("/api/logs", get(logs).post(client_log))
@@ -1054,6 +1055,16 @@ async fn watch_open(
     .await
     .map_err(|e| Error::other(e.to_string()))??;
     Ok(Json(out))
+}
+
+// Internal shell endpoint. A badge refresh only needs rows for open tabs.
+async fn tab_media(State(core): S, Json(ids): Json<Vec<String>>) -> ApiResult {
+    if ids.len() > 24 || ids.iter().any(|id| !muninn_core::util::valid_video_id(id)) {
+        return Err(Error::bad("invalid tab video list").into());
+    }
+    let mut titles = HashMap::new();
+    let media = core.tab_media_with_titles(&ids, &mut titles)?;
+    Ok(Json(json!({"media": media, "titles": titles})))
 }
 
 async fn prepare_background_watch(State(core): S, Json(request): Json<WatchRequest>) -> ApiResult {
@@ -1922,6 +1933,28 @@ mod tests {
             )
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn tab_media_scopes_badges_to_valid_open_videos() {
+        let h = harness();
+        let uri = "/api/ingest/tab-media";
+        let (s, v) = h
+            .json("POST", uri, r#"["aaaaaaaaaaa","aaaaaaaaaaa"]"#)
+            .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["media"]["aaaaaaaaaaa"]["state"], "missing");
+        assert_eq!(v["media"].as_object().unwrap().len(), 1);
+        assert_eq!(v["titles"], json!({}));
+        assert_eq!(
+            h.json("POST", uri, r#"["bad"]"#).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let oversized = json!(vec!["aaaaaaaaaaa"; 25]).to_string();
+        assert_eq!(
+            h.json("POST", uri, &oversized).await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

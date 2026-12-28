@@ -194,6 +194,14 @@ impl Core {
     /// counts as cached when the actual media file exists and is non-empty.
     /// The download status changes independently from the tab list revision.
     pub fn tab_media_caches(&self, video_ids: &[String]) -> Result<HashMap<String, TabMediaCache>> {
+        self.tab_media_with_titles(video_ids, &mut HashMap::new())
+    }
+
+    pub fn tab_media_with_titles(
+        &self,
+        video_ids: &[String],
+        titles: &mut HashMap<String, String>,
+    ) -> Result<HashMap<String, TabMediaCache>> {
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         for id in video_ids {
@@ -207,6 +215,11 @@ impl Core {
             .map(|id| (id.clone(), TabMediaCache::missing()))
             .collect();
         for row in rows {
+            if let Some(title) = row.title.as_ref().filter(|s| !s.is_empty()) {
+                titles
+                    .entry(row.video_id.clone())
+                    .or_insert_with(|| title.clone());
+            }
             if let Some(candidate) = TabMediaCache::entry(&row) {
                 let current = statuses
                     .entry(row.video_id)

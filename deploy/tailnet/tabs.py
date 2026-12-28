@@ -536,22 +536,23 @@ class Tabs:
         watched = [t for t in self.tabs.values() if t.get("video_id")]
         if not watched:
             return
-        entries = await self.core("/api/entries")
-        rank = {"complete": 4, "downloading": 3, "queued": 2, "failed": 1}
-        for tab in watched:
-            rows = (e for e in entries if e.get("video_id") == tab["video_id"])
-            best = max(rows, key=lambda e: rank.get(e.get("status"), 0), default={})
-            status = best.get("status", "missing")
-            tab["media_cache"] = {"state": "cached" if status == "complete" else status,
-                                  "variant": best.get("variant"),
-                                  "progress_percent": int((best.get("progress") or 0) * 100)}
-            if best.get("title"):
-                tab["title"] = best["title"]
+        ids = list(dict.fromkeys(t["video_id"] for t in watched))
+        # Badges are optional. Never let a slow lookup hold the shell lock
+        # indefinitely or make the whole tab list unavailable.
+        with suppress(Exception):
+            async with asyncio.timeout(0.35):
+                info = await self.core("/api/ingest/tab-media", ids)
+            for tab in watched:
+                video = tab["video_id"]
+                tab["media_cache"] = info["media"].get(video)
+                if title := info["titles"].get(video):
+                    tab["title"] = title
 
-    async def state(self):
+    async def state(self, *, badges=True):
         for ident, tab in self.tabs.items():
             await self.report(ident, "open" if tab["live"] else "hidden")
-        await self.update_badges()
+        if badges:
+            await self.update_badges()
         return dict(rev=self.rev, active=self.active or None, warm_tabs=4, tabs=list(self.tabs.values()),
                     youtube=self.session_status())
 
@@ -573,7 +574,7 @@ class Tabs:
             if name == "tab_new":
                 opened = await self.new(destination(args.get("url", "")))
                 if args.get("include_state"):
-                    return {"id": opened, "state": await self.state()}
+                    return {"id": opened, "state": await self.state(badges=False)}
                 return opened
             ident = args.get("id")
             if type(ident) is not int or ident not in self.tabs:

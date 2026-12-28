@@ -152,8 +152,14 @@
     const init = { method, headers };
     if (body !== undefined) { headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
     if (opts.keepalive) init.keepalive = true;
+    if (opts.signal) init.signal = opts.signal;
+    if (opts.priority) init.priority = opts.priority;
     let res;
-    try { res = await fetch(path, init); } catch (e) { setOffline(true); throw new ApiError('Muninn service not reachable', 0); }
+    try { res = await fetch(path, init); } catch (e) {
+      if (opts.signal?.aborted) throw e;
+      setOffline(true);
+      throw new ApiError('Muninn service not reachable', 0);
+    }
     setOffline(false);
     let data = null;
     const text = await res.text();
@@ -277,12 +283,16 @@
   M.activeTab = activeTab;
 
   let tabPollTimer = null, tabPolling = false, lastHandoffRev = 0, lastMediaFingerprint = '', lastTitleFingerprint = '';
+  let tabRead = 0;
   async function pollTabs() {
     if (tabPolling) return;
     tabPolling = true;
+    const generation = ++tabRead;
     clearTimeout(tabPollTimer);
     try {
       const s = await invoke('tabs_state');
+      // An explicit open/activate can complete while an older read is in flight.
+      if (generation !== tabRead) return;
       const mediaFingerprint = s ? L.tabMediaFingerprint(s.tabs) : '';
       const titleFingerprint = JSON.stringify((s?.tabs || []).map(t => [t.id, t.title, t.saved_title, t.channel, t.channel_title]));
       if (s && s.rev !== M.tabs.rev) {
@@ -311,8 +321,9 @@
         tabTitles.hydrate(M.tabs.list);
       }
     } catch (e) { /* the shell is starting or gone; keep trying */ }
+    if (generation !== tabRead) return;
     tabPolling = false;
-    tabPollTimer = setTimeout(pollTabs, document.hidden ? 2000 : 500);
+    tabPollTimer = setTimeout(pollTabs, document.hidden ? 2500 : (activeTab()?.face === 'watch' ? 1200 : 500));
   }
   function refreshTabs() { clearTimeout(tabPollTimer); tabPolling = false; return pollTabs(); }
   M.refreshTabs = refreshTabs;

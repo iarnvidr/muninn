@@ -117,6 +117,17 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r["state"]["tabs"][-1]["face"], "watch")
         self.assertEqual(r["state"]["tabs"][-1]["video_id"], "jNQXAC9IVRw")
 
+        self.assertTrue(all(call.args[0] == "/api/ingest/tab" for call in t.core.await_args_list))
+        t.core.reset_mock()
+        t.core.return_value = {"media": {"jNQXAC9IVRw": {"state": "queued"}}, "titles": {"jNQXAC9IVRw": "Title"}}
+        state = await t.command("tabs_state", {})
+        t.core.assert_awaited_once_with("/api/ingest/tab-media", ["jNQXAC9IVRw"])
+        self.assertEqual(state["tabs"][-1]["media_cache"]["state"], "queued")
+        self.assertEqual(state["tabs"][-1]["title"], "Title")
+        t.next_badges = 0
+        t.core.side_effect = TimeoutError
+        self.assertEqual((await t.command("tabs_state", {}))["active"], r["id"])
+
     async def test_only_new_background_videos_prepare_once(self):
         t = Tabs()
         t.core = AsyncMock()

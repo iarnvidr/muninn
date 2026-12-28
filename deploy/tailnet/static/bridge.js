@@ -25,12 +25,13 @@
 
   async function call(name, args) {
     const response = await fetch('/shell', {method:'POST', cache:'no-store',
+      signal:name === 'tabs_state' ? AbortSignal.timeout?.(4000) : undefined,
       headers:{'Content-Type':'application/json',Authorization:'Bearer tailnet'},
       body:JSON.stringify({name,args})});
     if (!response.ok) throw Error('Muninn server could not complete this action.');
     return response.json();
   }
-  let current, openedState;
+  let current, openedState, tabRead = 0;
   let session = {state:'unknown',active:false};
   lib.youtubeSessionLabel = value => value?.active ? 'YouTube sign-in is open on the server.' :
     value?.state === 'present' ? 'Signed in on the server. Home and Subscriptions use this session.' :
@@ -84,9 +85,11 @@
         return result.id;
       }
       case 'tabs_state': {
+        const generation = ++tabRead;
         const snapshot = openedState;
         openedState = null;
         const state = snapshot || await call(name,args);
+        if (generation !== tabRead) return null;
         if (state.youtube) {
           if (state.youtube.epoch !== session.epoch) pages.clear();
           const changed = state.youtube.state !== session.state || state.youtube.active !== session.active;

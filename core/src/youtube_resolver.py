@@ -1,4 +1,5 @@
 """Anonymous, pipe-only YouTube resolver. Runs inside Muninn's yt-dlp Python environment."""
+from contextlib import redirect_stdout
 import json
 import re
 import sys
@@ -8,8 +9,12 @@ from yt_dlp.utils import DownloadError
 from yt_dlp.version import __version__
 
 
+# Reserve stdout for the line protocol even if a plugin prints diagnostics.
+replies = sys.stdout
+
+
 def send(data):
-    print(json.dumps(data, separators=(",", ":"), allow_nan=False), flush=True)
+    print(json.dumps(data, separators=(",", ":"), allow_nan=False), file=replies, flush=True)
 
 
 def resolve(ydl, video_id):
@@ -42,4 +47,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with redirect_stdout(sys.stderr):
+        main()

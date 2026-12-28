@@ -604,6 +604,27 @@
     M.api('GET', '/api/entries/' + encodeURIComponent(entryId)).then(finish, () => finish());
   }
 
+  // A short video may finish caching while its playlist or player script
+  // is still loading. Only replace a stalled first frame of the same copy.
+  function recoverHlsStartup(c) {
+    if (!c || c.kind !== 'hls' || c.started || !ownsAttachment(c, c.attachment)
+        || c.localEntry || c.windowOwnershipLost || c.manualSeek || c.exactResume
+        || c.recoveryError || c.error || c.playIntent === false || video.seeking
+        || video.currentTime > 0 || c.resumePending || c.resumeTarget > 0) return;
+    if (!c.mediaError && !video.error && (video.readyState >= 2 || c.needsClick
+        || Date.now() - c.attachment.openedAt < 2200)) return;
+    const pb = c.status?.playback;
+    if (!pb?.ready || pb.kind !== 'file' || pb.state !== 'cached' || !c.playbackEntry
+        || pb.entry_id !== c.playbackEntry || pb.url_path !== '/media/' + c.playbackEntry
+        || !L.mediaUrl(pb, M.origin, M.token)) return;
+    advanceSourceGeneration(c);
+    detachSource(c);
+    c.mediaError = null;
+    c.resumeDone = false;
+    setSource(c, {playback: pb});
+    restartWatchPoll(c);
+  }
+
   function attachCompletedCopyForSeek(c, pending, pb = c.status?.playback, decodeError = false) {
     if (pb && ownsAttachment(c, c.attachment) && !c.error && !c.recoveryError && !c.mediaError && (decodeError || !video.error)
         && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
@@ -873,7 +894,7 @@
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.openingWatch=false;
     c.windowMismatchSince = null; c.windowOwnershipLost = false; c.metadataPollAttempts = 0;
     advanceSourceGeneration(c);
-    clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
+    cancelWatchPoll(c);clearTimeout(c.seekTimer);c.seekTarget=null;
     if (replay && c.recoveryPosition == null) c.playIntent = true;
     else if (attached && !c.recoveryError && !c.exactResume) c.playIntent = video.ended ? c.playIntent !== false : !video.paused;
     detachSource(c);
@@ -1379,8 +1400,7 @@
     c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
-    clearTimeout(c.pollTimer);
-    c.pollTimer = null;
+    cancelWatchPoll(c);
     try {
       await awaitLocalStop(entryId);
       if(c!==cur||c.sourceGeneration!==selection)return;
@@ -1605,7 +1625,7 @@
       && !!pb.entry_id && pb.url_path === '/media/' + pb.entry_id;
     rememberDuration(c, pb);
     c.lastProgressPosition=video.currentTime||0;c.lastProgressAt=Date.now();c.stallReported=false;
-    const attachment = c.attachment = { media: video, url, window: pb.local ? c.acceptedWindow : null };
+    const attachment = c.attachment = { media: video, url, openedAt: Date.now(), window: pb.local ? c.acceptedWindow : null };
     c.sourceInstance = String(++attachmentSequence);
     c.stateEvents = {};
     c.sourceSet = true;
@@ -1819,6 +1839,35 @@
     updateOverlay();
   }
 
+  function cancelWatchPoll(c) {
+    clearTimeout(c.pollTimer);
+    c.pollTimer = null;
+    c.statusRead?.abort();
+    c.statusRead = null;
+  }
+
+  // The service waits up to 600ms for playable media. A stalled status read
+  // must not strand the player behind that request. Only retry GETs.
+  async function readWatchStatus(c, wait) {
+    const path = '/api/watch/' + c.videoId;
+    if (!wait || typeof AbortController === 'undefined') return M.api('GET', path);
+    const controller = new AbortController();
+    c.statusRead = controller;
+    const timeout = setTimeout(() => controller.abort(), c.readTimeouts ? 4500 : 1800);
+    try {
+      const status = await M.api('GET', path + '?wait=1', undefined, {signal: controller.signal, priority:'high'});
+      if (!status?.playback) throw new Error('Missing playback status');
+      c.readTimeouts = 0;
+      return status;
+    } catch (e) {
+      if (controller.signal.aborted && c.statusRead === controller) c.readTimeouts = (c.readTimeouts || 0) + 1;
+      throw e;
+    } finally {
+      clearTimeout(timeout);
+      if (c.statusRead === controller) c.statusRead = null;
+    }
+  }
+
   function waitingForStream(c) {
     const pb = c.status?.playback;
     return !M.isMock && !c.sourceSet && !c.localEntry && !c.windowOwnershipLost &&
@@ -1827,9 +1876,10 @@
   }
   function pollLoop(c) {
     if (c !== cur) return;
-    clearTimeout(c.pollTimer);
+    cancelWatchPoll(c);
     const selection = c.sourceGeneration || 0;
     const wait = waitingForStream(c);
+    const fastPoll = wait && c.pollDelayMs !== 2000;
     const timer = c.pollTimer = setTimeout(async () => {
       const current = () => c === cur && !c.localPreparing && (c.sourceGeneration || 0) === selection && c.pollTimer === timer;
       if (!current()) return;
@@ -1841,7 +1891,7 @@
         if (metadataOnly) c.metadataPollAttempts = (c.metadataPollAttempts || 0) + 1; // count attempts, not successes
         try {
           const commentsRevision = c.commentsRevision;
-          const st = await M.api('GET', '/api/watch/' + c.videoId + (wait ? '?wait=1' : ''));
+          const st = await readWatchStatus(c, wait);
           if (!current()) return;
           if ((c.commentsStatusRecheck || c.commentsStatusUnresolved) && (!st || typeof st.comments_failed !== 'boolean' ||
               (st.video_id != null && st.video_id !== c.videoId))) throw new Error('Invalid comments status');
@@ -1893,14 +1943,14 @@
               if (!c.commentsRetryAction) commentFailure(c, 'status', { reason: 'status_unavailable' });
             }
           }
-          c.pollDelayMs = 2000;
+          c.pollDelayMs = wait && c.readTimeouts === 1 ? 80 : 2000;
         }
       }
       // A transport failure after a mismatch does not give ownership back.
       if (!metadataOnly && c.windowMismatchSince != null && Date.now() - c.windowMismatchSince >= 4000) loseWindowOwnership(c);
       if (needsWatchPoll(c)) pollLoop(c);
       else c.pollTimer = null;
-    }, wait ? 80 : (c.pollDelayMs || 700));
+    }, fastPoll ? 80 : (c.pollDelayMs || 700));
   }
 
   async function completedPlaybackForRetry(c, entryId) {
@@ -1939,7 +1989,7 @@
         }
       }
       const commentsRevision = c.commentsRevision;
-      const st = await M.api('POST', '/api/watch/' + c.videoId + '?client=' + prepareClient + '&seq=' + seq);
+      const st = await M.api('POST', '/api/watch/' + c.videoId + '?client=' + prepareClient + '&seq=' + seq, undefined, {priority:'high'});
       if (!current()) {
         if (st.playback?.local) stopLocalPlayback(st.playback.entry_id, st.playback.generation);
         return;
@@ -2245,8 +2295,7 @@
     if (c === cur && !c.openingWatch && !c.localPreparing && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
   }
   function restartWatchPoll(c) {
-    clearTimeout(c.pollTimer);
-    c.pollTimer = null;
+    cancelWatchPoll(c);
     pollKick(c);
   }
 
@@ -2570,7 +2619,7 @@
     updateOverlay();
     updateControls();
     clearInterval(uiTimer);
-    uiTimer = setInterval(updateControls, 500);
+    uiTimer = setInterval(() => { recoverHlsStartup(cur); updateControls(); }, 500);
     if(c.videoId){fetchDetail(c);startWatch(c);}
     else {setText(W.title,'Loading playlist…');setText(W.commentsHead,'Playlist');setHidden(W.commentsMore,true);}
     loadQueue(c);
@@ -2591,7 +2640,7 @@
     syncTabPlaybackState();
     exitPip(); updateNowPlaying(); root.classList.remove('in-background');
     if(M.page || M.tabs.list.find(tab=>tab.id===M.tabs.active)?.face!=='watch')root.hidden=true;
-    clearTimeout(c.pollTimer);
+    cancelWatchPoll(c);
     clearInterval(uiTimer); uiTimer = null;
     if (fsEl()) { try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (e) { /* ignore */ } }
     player.classList.remove('expanded');
