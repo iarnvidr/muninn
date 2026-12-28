@@ -88,7 +88,9 @@ Build the owner's Mac client with `MUNINN_SERVER_YOUTUBE=1` and the private
 same Home and Subscriptions as the PWA. **Sign in on server** opens the same
 server Chrome profile. The native YouTube view, searches, channels and comments
 stay signed out. The first page of each personalized feed is reused for up to
-90 seconds. Explicit refresh and account changes invalidate those results.
+90 seconds. For up to 30 minutes it can also appear immediately while the
+server refreshes it in the background. Explicit refresh bypasses the cache
+and account changes clear it.
 
 Playback and manual downloads start anonymously. An explicit age, private video
 or membership restriction permits one retry for that video in Muninn. The PWA

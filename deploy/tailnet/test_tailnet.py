@@ -1,6 +1,7 @@
 """Run in the deployed image with the same browser policy as the server."""
 from types import SimpleNamespace
 import unittest
+import time
 from unittest.mock import AsyncMock
 
 from aiohttp import web
@@ -179,7 +180,7 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t.capture.await_count, 2)
         await t.personal_feed("home", 1)
         self.assertEqual(t.capture.await_count, 3)
-        t.feed_cache["home"] = (0, t.feed_cache["home"][1])
+        t.feed_cache["home"] = (time.monotonic()-1900, t.feed_cache["home"][1])
         await t.cards(tab, 0)
         self.assertEqual(t.capture.await_count, 4)
         t.signing_in = True
@@ -190,6 +191,23 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
         t.capture.return_value = dict(items=[], failed=True)
         await t.cards(tab, 0)
         self.assertFalse(t.feed_cache)
+
+    async def test_old_feed_returns_immediately_and_refreshes_once(self):
+        t = Tabs()
+        t.session = "present"
+        t.context = AsyncMock()
+        t.capture = AsyncMock(return_value=dict(items=["new"]))
+        t.feed_cache["home"] = (time.monotonic()-100, dict(items=["old"]))
+        async with t.browse_lock:
+            for _ in range(2):
+                reply = await t.personal_feed("home", 0)
+                self.assertEqual(reply["items"], ["old"])
+                self.assertTrue(reply["cached"])
+            task = t.updating["home"]
+        await task
+        t.capture.assert_awaited_once()
+        self.assertEqual((await t.personal_feed("home", 0))["items"], ["new"])
+        self.assertFalse(t.updating)
 
     async def test_background_refresh_does_not_need_a_mac(self):
         t = Tabs()

@@ -122,6 +122,13 @@ class Library(unittest.IsolatedAsyncioTestCase):
     async def test_library_revision_skips_unchanged_rows(self):
         path = "/api/social/instagram"
         snapshot = await (await self.client.get(path)).json()
+        self.assertIn("instagram", self.s.library_cache)
+        again = await self.client.get(path)
+        self.assertEqual(again.headers["Content-Encoding"], "gzip")
+        self.assertEqual(await again.json(), snapshot)
+        plain = await self.client.get(path, headers={"Accept-Encoding":"identity"})
+        self.assertNotIn("Content-Encoding", plain.headers)
+        self.assertEqual(await plain.json(), snapshot)
         poll = {"revision": snapshot["revision"]}
         same = await (await self.client.post(path+"/library",json=poll)).json()
         self.assertNotIn("posts", same)

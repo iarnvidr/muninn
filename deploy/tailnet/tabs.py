@@ -100,6 +100,7 @@ class Tabs:
         self.rev = self.active = self.last = 0
         self.tabs = {}
         self.snapshots = {}
+        self.updating = {}
         self.feed_cache = {}  # Only two first pages. Never persist or share across logins.
         self.history = {}
         self.driver = self.context = None
@@ -226,6 +227,10 @@ class Tabs:
             await route.abort()
 
     async def close(self):
+        tasks = list(self.updating.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         for ident in list(getattr(self, "reported", {})):
             with suppress(Exception):  # The service may have already stopped.
                 await self.report(ident, "closed")
@@ -403,9 +408,28 @@ class Tabs:
         if self.session != "present" or self.signing_in or self.context is None:
             return None
         entry = self.feed_cache.get(kind)
-        if entry and time.monotonic() - entry[0] < 90:
+        if not entry or time.monotonic() - entry[0] >= 1800:
+            return None
+        if time.monotonic() - entry[0] < 90:
             return dict(entry[1])
-        return None
+        if kind not in self.updating:
+            self.updating[kind] = asyncio.create_task(self.revalidate(kind, entry))
+        return dict(entry[1], cached=True)
+
+    async def revalidate(self, kind, entry):
+        try:
+            async with self.browse_lock:
+                # A login, manual refresh or timer may have overtaken us.
+                if (self.feed_cache.get(kind) is not entry or self.signing_in
+                        or self.session != "present" or self.context is None):
+                    return
+                result = await self.cards(dict(kind=kind, url=PERSONAL_FEEDS[kind]), 0, force=True)
+                if result.get("items") and not result.get("failed"):
+                    self.invalidate_tabs(kind)
+        except Exception as exc:
+            print("YouTube feed refresh unavailable", type(exc).__name__, flush=True)
+        finally:
+            self.updating.pop(kind, None)
 
     async def cards(self, tab, depth, force=False):
         kind = tab["kind"]
@@ -415,7 +439,8 @@ class Tabs:
             old = self.recent(kind)
             if old:
                 return old
-        self.feed_cache.pop(kind, None)
+        if self.session != "present":
+            self.feed_cache.pop(kind, None)
         value = await self.capture(tab, depth)
         if self.session == "present" and value.get("items") and not value.get("failed"):
             self.feed_cache[kind] = (time.monotonic(), dict(value))

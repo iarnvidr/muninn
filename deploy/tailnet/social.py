@@ -1,5 +1,6 @@
 """Owner-only social archive. Profiles, expiring URLs and files stay on the server."""
 import asyncio
+import gzip
 from contextlib import asynccontextmanager, suppress
 import hashlib
 import json
@@ -450,6 +451,7 @@ class Social:
         self.pending = set()
         self.sources = {}  # Short-lived provider URLs never enter the catalog.
         self.epoch = time.time_ns()
+        self.library_cache = {}
 
     def profile(self, platform):
         return self.root / ("browser-" + platform)
@@ -585,6 +587,15 @@ class Social:
                     raise web.HTTPBadRequest()
                 if body["revision"] == revision:
                     return reply(info)
+            # Keep one compressed representation per provider. The revision
+            # covers this connection as well as OCR and other external writes.
+            compress = "gzip" in (x.strip().lower() for x in request.headers.get("Accept-Encoding", "").split(","))
+            def packed(body):
+                return web.Response(body=body, content_type="application/json",
+                    headers={**headers, "Content-Encoding":"gzip", "Vary":"Accept-Encoding"})
+            cached = self.library_cache.get(platform)
+            if compress and cached and cached[0] == info:
+                return packed(cached[1])
             rows = []
             exports = {}
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inbox_exports'").fetchone():
@@ -606,7 +617,10 @@ class Social:
                 post["files"] = json.loads(post["files"])
                 rows.append(post)
             response = reply(dict(posts=rows, **info))
-            response.enable_compression()
+            if compress:
+                body = await asyncio.to_thread(gzip.compress, response.body, compresslevel=2)
+                self.library_cache[platform] = (info, body)
+                return packed(body)
             return response
         if request.method != "POST":
             raise web.HTTPNotFound()
