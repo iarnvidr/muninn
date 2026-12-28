@@ -7,6 +7,7 @@ import re
 import sys
 
 from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, UnixConnector, web
+from aiohttp.web_response import ContentCoding
 from yarl import URL
 
 sys.path.append("/opt/muninn-preview")
@@ -55,8 +56,18 @@ def authorize(request, host, owner):
         raise web.HTTPBadRequest()
 
 
-def local_file(name, mime):
-    return web.Response(body=(STATIC / name).read_bytes(), content_type=mime, headers=PRIVATE)
+def asset_response(request, body, headers):
+    # Only public build assets. Leave account data and seekable media untouched.
+    response = web.Response(body=body, headers=headers, zlib_executor_size=32768)
+    response.headers["Vary"] = "Accept-Encoding"
+    encodings = request.headers.get("Accept-Encoding", "").lower().split(",")
+    if request.method == "GET" and any(item.strip() == "gzip" for item in encodings):
+        response.enable_compression(force=ContentCoding.gzip)
+    return response
+
+
+def local_file(request, name, mime):
+    return asset_response(request, (STATIC / name).read_bytes(), {**PRIVATE, "Content-Type": mime})
 
 
 async def gateway(request):
@@ -87,7 +98,7 @@ async def gateway(request):
         raise web.HTTPFound("/ui/")
     if read and path in ("/ui/bridge.js", "/ui/bridge.css", "/ui/mobile.css",
                          "/ui/mobile.js", "/ui/manifest.webmanifest"):
-        return local_file(path[4:], {".js": "application/javascript", ".css": "text/css",
+        return local_file(request, path[4:], {".js": "application/javascript", ".css": "text/css",
                                       ".webmanifest": "application/manifest+json"}[Path(path).suffix])
     if read and path == "/ui/sw.js":
         body = (STATIC / "sw.js").read_text().replace("__BUILD__", app["build"])
@@ -155,6 +166,9 @@ async def gateway(request):
                                     b'<script src="/ui/mobile.js"></script>'
                                     b'<script src="/ui/app.js">')
             return web.Response(body=body, status=upstream.status, headers=copied)
+        if (request.method == "GET" and upstream.status == 200 and "Range" not in request.headers
+                and ASSET.fullmatch(path) and path.endswith((".js", ".css"))):
+            return asset_response(request, await upstream.read(), copied)
         if "Content-Length" in upstream.headers:
             copied["Content-Length"] = upstream.headers["Content-Length"]
         response = web.StreamResponse(status=upstream.status, headers=copied)

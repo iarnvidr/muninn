@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from aiohttp import web
 from multidict import CIMultiDict
 
-from tailnet import API, HLS, authorize
+from tailnet import API, HLS, asset_response, authorize
 from signin import check_origin
 from tabs import Tabs, HOME, feed_request, destination, matches, videos
 
@@ -19,6 +19,17 @@ class AccessTests(unittest.TestCase):
     def check(self, headers, method="GET", path="/ui/"):
         request = SimpleNamespace(headers=CIMultiDict(headers), method=method, raw_path=path, path=path)
         authorize(request, self.host, self.owner)
+
+    def test_static_compression(self):
+        for method, accept, compressed in [
+                ("GET", "br, gzip, deflate", True), ("GET", "GZip", True),
+                ("GET", "gzip;q=0, identity", False), ("GET", "", False),
+                ("HEAD", "gzip", False)]:
+            req = SimpleNamespace(method=method, headers={"Accept-Encoding": accept})
+            response = asset_response(req, b"test", {"Cache-Control": "private, no-store"})
+            self.assertEqual(response.compression, compressed)
+            self.assertEqual(response.headers["Vary"], "Accept-Encoding")
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
 
     def test_owner(self):
         headers = [("Host", "localhost"), ("Tailscale-User-Login", self.owner)]
