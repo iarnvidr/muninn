@@ -178,7 +178,9 @@ The service uses a single shared owner session. Open tabs reset on restart. The 
 
 ### YouTube startup and helper updates
 
-A new PWA watch tab includes its tab list in the open response. Explicit background opens queue the same preparation job as desktop. Watch status accepts `wait=1` during startup and waits up to about 600 ms for the first playable buffer. Cached files and ongoing playback keep the normal status path.
+A new PWA watch tab includes its tab list in the open response. Explicit background opens queue the same preparation job as desktop. Watch status accepts `wait=1` during startup and waits up to 1.25 seconds for a notification that playback is ready or the job has finished. Cached files and ongoing playback keep the normal status path.
+
+The persistent anonymous resolver checks one of yt-dlp's default clients first. If it cannot return playable tracks, Muninn runs the full anonymous lookup before considering an account retry. Signed-in playback retries, explicit request context settings and downloads keep their usual selection rules.
 
 The server uses the yt-dlp package in its base image. The Mac ships a standalone helper and checks its private copy for updates daily. To opt in to faster starts on a Mac with Python and uv, create a private environment under Muninn's application data directory.
 

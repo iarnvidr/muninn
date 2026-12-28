@@ -1846,7 +1846,7 @@
     c.statusRead = null;
   }
 
-  // The service waits up to 600ms for playable media. A stalled status read
+  // The service waits up to 1250ms for playable media. A stalled status read
   // must not strand the player behind that request. Only retry GETs.
   async function readWatchStatus(c, wait) {
     const path = '/api/watch/' + c.videoId;
@@ -1880,6 +1880,10 @@
     const selection = c.sourceGeneration || 0;
     const wait = waitingForStream(c);
     const fastPoll = wait && c.pollDelayMs !== 2000;
+    // Register the first readiness request immediately. Later reads retain
+    // a short delay, including when connected to an older service.
+    const firstRead = fastPoll && !c.waitStarted;
+    if (firstRead) c.waitStarted = true;
     const timer = c.pollTimer = setTimeout(async () => {
       const current = () => c === cur && !c.localPreparing && (c.sourceGeneration || 0) === selection && c.pollTimer === timer;
       if (!current()) return;
@@ -1950,7 +1954,7 @@
       if (!metadataOnly && c.windowMismatchSince != null && Date.now() - c.windowMismatchSince >= 4000) loseWindowOwnership(c);
       if (needsWatchPoll(c)) pollLoop(c);
       else c.pollTimer = null;
-    }, fastPoll ? 80 : (c.pollDelayMs || 700));
+    }, firstRead ? 0 : fastPoll ? 80 : (c.pollDelayMs || 700));
   }
 
   async function completedPlaybackForRetry(c, entryId) {

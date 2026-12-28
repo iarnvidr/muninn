@@ -104,6 +104,7 @@ struct WebStartError {
 
 #[derive(Default)]
 pub struct Streams {
+    startup_changed: tokio::sync::Notify,
     pub(crate) resolver: crate::resolver::Resolver,
     /// Why starting a stream failed, per video, for the watch view.
     pub errors: Mutex<HashMap<String, StartError>>,
@@ -876,6 +877,36 @@ impl Core {
             .cloned()
     }
 
+    /// Wake all viewers on first playable media or a terminal transition.
+    /// Create the listener before checking state so publication cannot race us.
+    pub async fn wait_for_stream_start(&self, video_id: &str) {
+        let until = tokio::time::Instant::now() + Duration::from_millis(1250);
+        loop {
+            let changed = self.streams.startup_changed.notified();
+            let Some(job) = self.stream_job(video_id) else {
+                return;
+            };
+            {
+                let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.first_segment_ms.is_some()
+                    || !matches!(state.phase.as_str(), "resolving" | "starting" | "caching")
+                {
+                    return;
+                }
+            }
+            if tokio::time::timeout_at(until, changed).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn publish_first_segment(&self, job: &StreamJob) {
+        let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.first_segment_ms.get_or_insert_with(|| self.now());
+        drop(state);
+        self.streams.startup_changed.notify_waiters();
+    }
+
     fn tuning(&self) -> StreamTuning {
         *self
             .streams
@@ -1478,6 +1509,8 @@ impl Core {
         s.reason = Some(reason.as_str().into());
         s.retryable = reason.retryable();
         s.phase = "failed".into();
+        drop(s);
+        self.streams.startup_changed.notify_waiters();
     }
 
     /// A deliberate stop (another source, preemption, shutdown, the user): not a failure.
@@ -1525,6 +1558,8 @@ impl Core {
         s.reason = Some(FailureReason::Cancelled.as_str().into());
         s.retryable = true;
         s.phase = "canceled".into();
+        drop(s);
+        self.streams.startup_changed.notify_waiters();
     }
 
     fn resolve_streams(
@@ -1692,7 +1727,12 @@ impl Core {
         cancel: &AtomicBool,
         tuning: &StreamTuning,
     ) -> std::result::Result<Resolved, Failure> {
-        let anonymous = !job.video_id.starts_with("tt_")
+        let (attempt, audio_only) = {
+            let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.attempt, state.audio_only)
+        };
+        let anonymous = attempt == 1
+            && !job.video_id.starts_with("tt_")
             && !self.is_offline()
             && !self.video.settings().ytdlp_request_context
             && std::env::var("MUNINN_YTDLP_REQUEST_CONTEXT").as_deref() != Ok("1");
@@ -1718,11 +1758,20 @@ impl Core {
                 job,
                 json!({"elapsed_ms":started.elapsed().as_millis() as u64}),
             );
-            if let Some(message) = json["error"].as_str() {
-                Err(Failure::from_text(message, FailureReason::HelperExit))
-            } else {
-                parse_resolved(&json)
-                    .map_err(|e| Failure::from_text(e.to_string(), FailureReason::Unknown))
+            // One client's limited format set or login prompt need not apply to
+            // the video. Confirm failures anonymously before any account retry.
+            match parse_resolved(&json) {
+                Ok(resolved)
+                    if !resolved.is_live
+                        && resolved.streams.iter().any(|s| s.has_audio)
+                        && (audio_only || resolved.streams.iter().any(|s| s.has_video)) =>
+                {
+                    Ok(resolved)
+                }
+                _ => {
+                    self.stream_event("info", "source.resolver_fallback", job, json!({}));
+                    self.resolve_streams(None, job, selector, cancel, tuning)
+                }
             }
         } else if started.elapsed() >= tuning.resolve_timeout {
             return Err(Failure::new(
@@ -2194,7 +2243,12 @@ impl Core {
                     break None;
                 }
             }
-            let segments = playlist_progress(&job.hls_dir).0;
+            // Only inspect the growing playlist until the player has its buffer.
+            let segments = if logged_segment {
+                0
+            } else {
+                playlist_progress(&job.hls_dir).0
+            };
             if !logged_first_bytes && (seen_bytes.load(Ordering::SeqCst) || segments >= 1) {
                 logged_first_bytes = true;
                 self.stream_event(
@@ -2206,18 +2260,13 @@ impl Core {
             }
             if segments >= 2 && !logged_segment {
                 logged_segment = true;
+                self.publish_first_segment(job);
                 self.stream_event(
                     "info",
                     "first_segment",
                     job,
                     json!({"since_helper_ms":launched.elapsed().as_millis() as u64}),
                 );
-            }
-            {
-                let mut s = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                if s.first_segment_ms.is_none() && segments >= 2 {
-                    s.first_segment_ms = Some(self.now());
-                }
             }
             if running.cancel.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
                 canceled = true;
@@ -2231,7 +2280,7 @@ impl Core {
                 let _ = child.wait();
                 break None;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(if logged_segment { 50 } else { 15 }));
         };
         let _ = progress_thread.join();
         let tail = err_thread.join().unwrap_or_default();
@@ -2248,6 +2297,7 @@ impl Core {
             );
         }
         if segments >= 2 && !logged_segment && !canceled {
+            self.publish_first_segment(job);
             self.stream_event(
                 "info",
                 "first_segment",
@@ -2330,6 +2380,8 @@ impl Core {
                 let mut s = job.state.lock().unwrap_or_else(|e| e.into_inner());
                 s.phase = "done".into();
                 s.progress = 1.0;
+                drop(s);
+                self.streams.startup_changed.notify_waiters();
                 Outcome::Done
             }
             other => {
@@ -3083,6 +3135,77 @@ mod tests {
         wait_terminal(&job);
         assert_eq!(phase(&job), "done", "{}", r.log_text());
         assert!(!r.log_text().contains("fixture-session"));
+    }
+
+    #[tokio::test]
+    async fn startup_notifies_every_waiter_without_waiting_for_completion() {
+        let r = rig("exit 1", FFMPEG_OK, None);
+        let job = Arc::new(StreamJob {
+            video_id: ID.into(),
+            state: Mutex::new(StreamState {
+                phase: "caching".into(),
+                ..Default::default()
+            }),
+            hls_dir: r.bin.path().to_path_buf(),
+        });
+        r.core
+            .streams
+            .jobs
+            .lock()
+            .unwrap()
+            .insert(ID.into(), job.clone());
+        let readers = async {
+            tokio::join!(
+                r.core.wait_for_stream_start(ID),
+                r.core.wait_for_stream_start(ID)
+            );
+        };
+        let publish = async {
+            tokio::task::yield_now().await;
+            r.core.publish_first_segment(&job);
+        };
+        tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::join!(readers, publish);
+            r.core.wait_for_stream_start(ID).await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(phase(&job), "caching");
+    }
+
+    #[test]
+    fn single_client_failure_uses_full_anonymous_lookup_before_login() {
+        let r = rig(&ytdlp_json("http://127.0.0.1:9/v", true), FFMPEG_OK, None);
+        *r.core.youtube_cookie_reader.write().unwrap() =
+            Some(crate::youtube_session::fixture_login());
+        let runtime = r.bin.path().join("yt-dlp-runtime/bin");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::copy(r.bin.path().join("yt-dlp"), runtime.join("yt-dlp")).unwrap();
+        script(
+            &runtime,
+            "python",
+            r#"
+case "$*" in *"player_client=visionos"*) ;; *) exit 1 ;; esac
+echo '{"version":"2025.01.01"}'
+while read id; do
+    printf '{"id":"%s","error":"Sign in to confirm your age"}\n' "$id"
+done
+"#,
+        );
+        r.core.tools.write().unwrap().ytdlp.path =
+            Some(runtime.join("yt-dlp").display().to_string());
+        let job = r.core.start_stream(ID, false).unwrap();
+        wait_terminal(&job);
+        assert_eq!(phase(&job), "done", "{}", r.log_text());
+        assert_eq!(r.events("source.resolver_fallback").len(), 1);
+        assert!(r.events("source.account_retry").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(runtime.join("yt-dlp.calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 
     #[test]

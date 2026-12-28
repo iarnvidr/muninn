@@ -1081,23 +1081,8 @@ async fn watch_status(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    // During startup, return as soon as the worker publishes playable segments.
-    // Wait only on in-memory progress, never hold a lock across an await and
-    // rebuild the full status (including library metadata) just once per request.
     if q.get("wait").is_some_and(|v| v == "1") {
-        if let Some(job) = core.stream_job(&id) {
-            for _ in 0..15 {
-                let pending = {
-                    let st = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.first_segment_ms.is_none()
-                        && matches!(st.phase.as_str(), "resolving" | "starting" | "caching")
-                };
-                if !pending {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-            }
-        }
+        core.wait_for_stream_start(&id).await;
     }
     Ok(Json(EmbeddedBackend::new(core).watch_status(&id)?))
 }

@@ -51,7 +51,9 @@ impl Worker {
             "-f",
             selector,
             "--extractor-args",
-            "youtube:skip=hls,dash",
+            // Ask one of yt-dlp's normal clients for direct media first. The
+            // full anonymous CLI remains the authority for failures and retries.
+            "youtube:player_client=visionos;skip=hls,dash,translated_subs",
         ]);
         if let Some(dir) = tools.ffmpeg_dir() {
             cmd.arg("--ffmpeg-location").arg(dir);
