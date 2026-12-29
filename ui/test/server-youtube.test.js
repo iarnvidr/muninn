@@ -10,6 +10,7 @@ function client(connected){
   let adapter, focus;
   const root={querySelector:()=>({})};
   const element=()=>({children:[],style:{},addEventListener(){},setAttribute(){},prepend(){},replaceChildren(){}});
+  const switcher=element();
   const M={
     boot:{local_cards:true,server_youtube:connected},
     settings:{youtube_cards:true},
@@ -28,13 +29,67 @@ function client(connected){
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../desktop-cards.js'),'utf8'),{
     window:{Muninn:M,addEventListener(type,fn){if(type==='focus')focus=fn;}},
-    document:{getElementById:element,createElement:element},URL,setTimeout
+    document:{getElementById:id=>id==='renderer'?switcher:element(),createElement:element},URL,setTimeout
   });
-  return {M,calls,focus:()=>focus(),open(kind){
-    M.desktopCards.display({kind,id:1,state:'live',face:'yt',url:'https://www.youtube.com/'+kind},true);
+  return {M,calls,switcher,focus:()=>focus(),open(kind,extra={}){
+    M.desktopCards.display({kind,id:1,state:'live',face:'yt',url:'https://www.youtube.com/'+kind,...extra},true);
     return adapter;
   }};
 }
+
+test('channels always show Muninn cards while other tabs retain their native preference',async()=>{
+  for(const connected of [true,false]){
+    const {M,switcher,open}=client(connected);
+    M.settings.youtube_cards=false;
+    const display=kind=>M.desktopCards.display({kind,id:2,state:'live',face:'yt',url:'https://www.youtube.com/'+kind},true);
+    assert.equal(display('home'),false);
+    assert.equal(switcher.hidden,false);
+    assert.equal(display('channel'),true);
+    assert.equal(switcher.hidden,true);
+    const data=await open('channel').capture({id:'channel'});
+    assert.equal(data.items.length,1);
+    assert.equal(display('search'),false);
+    assert.equal(switcher.hidden,false);
+    assert.equal(M.settings.youtube_cards,false);
+    assert.equal(display('channel'),true);
+    assert.equal(M.desktopCards.display(null,false),false);
+    M.boot.local_cards=false;
+    assert.equal(display('channel'),false,'PWA keeps its existing card renderer');
+  }
+});
+
+test('public channel tabs page through the local catalogue without a browser or server session',async()=>{
+  const {M,open,calls}=client(true);
+  M.settings.youtube_cards=false;
+  const tab={url:'https://www.youtube.com/@creator/videos',uploads_ref:'@creator',id:1};
+  const path='/api/channels/%40creator/videos?source=uploads&offset=';
+  M.api=async(method,route)=>{
+    calls.push([method,route]);
+    return {items:[{channel:'Creator',video_id:'jNQXAC9IVRw'}],next_offset:calls.length===1?25:null};
+  };
+  const page=open('channel',tab);
+  const first=await page.capture({id:1});
+  assert.equal(first.channel,'Creator');
+  assert.equal(first.more,true);
+  assert.equal((await page.capture({id:1,more:true})).more,false);
+  M.desktopCards.invalidate(tab);
+  await open('channel',tab).capture({id:1});
+  assert.deepEqual(calls,[['GET',path+'0'],['GET',path+'25'],['GET',path+'0&refresh=1']]);
+});
+
+test('a late channel capture fills the grid when the hidden view has no rendered cards',async()=>{
+  const {M,open}=client(true);
+  M.settings.youtube_cards=false;
+  M.invoke=async()=>null;
+  let lookups=0;
+  M.api=async(method,path)=>{
+    if(path==='/api/feeds/42')return {items:[{video_id:'jNQXAC9IVRw'}]};
+    return ++lookups===1 ? [] : [{kind:'channel',count:1,id:42,source_url:'https://www.youtube.com/channel?cbrd=1'}];
+  };
+  const data=await open('channel').capture({id:1});
+  assert.equal(data.items.length,1);
+  assert.equal(data.failed,false);
+});
 
 test('connected desktop asks for server cards and never posts a local feed',async()=>{
   const {calls,open}=client(true);

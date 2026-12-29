@@ -135,6 +135,7 @@ struct TabView {
     title: String,
     saved_title: Option<String>,
     channel: Option<String>,
+    uploads_ref: Option<String>,
     url: String,
     face: Face,
     video_id: Option<String>,
@@ -294,9 +295,13 @@ impl Shell {
             .iter()
             .map(|t| {
                 let (_, query) = t.kind();
+                let uploads_ref = Self::uploads_ref(t);
+                let catalogue = uploads_ref.is_some() && inner.active == Some(t.id);
                 let state = if t.face() == Face::Watch {
                     // The watch player has no browser webview; it is not a hibernated tab.
                     "watch"
+                } else if catalogue {
+                    "live"
                 } else if t.restoring {
                     "restoring"
                 } else if !t.live {
@@ -336,6 +341,7 @@ impl Shell {
                         .map(str::to_owned),
                     saved_title: (t.face() == Face::Watch && !t.title.trim().is_empty())
                         .then(|| t.title.trim().to_owned()),
+                    uploads_ref,
                     url: t.shown_url(),
                     face: t.face(),
                     video_id: t.video_id.clone(),
@@ -346,7 +352,7 @@ impl Shell {
                     } else {
                         None
                     },
-                    live: t.live && !t.restoring,
+                    live: catalogue || (t.live && !t.restoring),
                     kind: t.kind_str(),
                     query,
                     can_back: t.can_back(),
@@ -554,7 +560,7 @@ impl Shell {
                 return;
             };
             tab.last_active_ms = now_ms();
-            let need = tab.face() == Face::Yt && !tab.live;
+            let need = tab.face() == Face::Yt && !tab.live && Self::uploads_ref(tab).is_none();
             if need {
                 tab.restoring = tab.scroll_y > 0.0 || !tab.title.is_empty();
                 tab.loading = true;
@@ -999,7 +1005,7 @@ impl Shell {
             return false;
         }
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
-        let bounce = {
+        let (bounce, entered_channel) = {
             let mut inner = self.lock();
             if inner.view_instances.get(&tab_id) != Some(&instance) {
                 return false;
@@ -1054,11 +1060,11 @@ impl Shell {
                 inner.load_attempts.remove(&tab_id);
                 inner.early_loads.remove(&tab_id);
                 self.persist(&tab, "hidden");
-                Some(keep)
+                (Some(keep), false)
             } else {
                 inner.confirmed_urls.insert(tab_id, url.to_string());
                 self.persist(&tab, "open");
-                None
+                (None, moved && tab.kind_str() == "channel")
             }
         };
         if let Some(keep) = bounce {
@@ -1067,6 +1073,11 @@ impl Shell {
             }
             self.activate(keep);
             return false;
+        }
+        // A YouTube SPA transition can change the renderer without a load
+        // event. Hide the source as soon as the document reports the move.
+        if entered_channel {
+            self.sync_native();
         }
         true
     }
@@ -1323,6 +1334,19 @@ impl Shell {
         self.sync_native();
     }
 
+    fn uploads_ref(tab: &Tab) -> Option<String> {
+        if tab.face() != Face::Yt || tab.kind_str() != "channel" {
+            return None;
+        }
+        muninn_core::channel_catalog::uploads_reference(&tab.yt_url)
+    }
+
+    // The chrome's visibility request may still belong to the previous tab.
+    // Channel source views must stay hidden even before the next UI poll.
+    fn native_surface(tab: &Tab) -> bool {
+        tab.face() == Face::Yt && tab.kind_str() != "channel"
+    }
+
     /// Shows the active tab's web view over the content area, hides all others.
     pub fn sync_native(self: &Arc<Self>) {
         let online = !self.core.is_offline();
@@ -1340,7 +1364,7 @@ impl Shell {
                         online
                             && !inner.pending_navigation.contains_key(&t.id)
                             && inner.active == Some(t.id)
-                            && t.face() == Face::Yt
+                            && Self::native_surface(t)
                             && !t.restoring
                             && inner.native_visible,
                     ))
@@ -1389,11 +1413,12 @@ impl Shell {
     pub(crate) fn card_view_active(&self, id: u64) -> bool {
         let inner = self.lock();
         inner.active == Some(id)
-            && !inner.native_visible
-            && inner
-                .tabs
-                .iter()
-                .any(|t| t.id == id && t.live && t.face() == Face::Yt)
+            && inner.tabs.iter().any(|t| {
+                t.id == id
+                    && t.live
+                    && t.face() == Face::Yt
+                    && (!inner.native_visible || !Self::native_surface(t))
+            })
     }
 
     pub(crate) fn native_view(&self, id: u64) -> Option<tauri::Webview> {
@@ -1421,7 +1446,12 @@ impl Shell {
     }
 
     fn create_view_at(self: &Arc<Self>, id: u64, target: Option<(String, Url)>) {
-        if self.core.is_offline() {
+        let catalogue = self
+            .lock()
+            .tabs
+            .iter()
+            .any(|t| t.id == id && Self::uploads_ref(t).is_some());
+        if catalogue || self.core.is_offline() {
             let mut inner = self.lock();
             if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) {
                 tab.restoring = false;
@@ -1910,6 +1940,28 @@ pub fn build_chrome(shell: &Arc<Shell>) -> Result<(), Box<dyn std::error::Error>
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn channel_documents_are_sources_even_when_the_previous_tab_was_native() {
+        for path in [
+            "channel/UCabcdefghijklmnopqrstuv",
+            "channel/UCabcdefghijklmnopqrstuv/videos?cbrd=1",
+            "@creator",
+            "@creator/videos",
+            "user/creator",
+            "c/creator",
+        ] {
+            let url = format!("https://www.youtube.com/{path}");
+            let tab = Tab::new(7, Loc::Yt(url), 0);
+            assert!(!Shell::native_surface(&tab), "{path}");
+        }
+        let mut tab = Tab::new(7, Loc::Yt(HOME_URL.into()), 0);
+        assert!(Shell::native_surface(&tab));
+        tab.go_yt("https://www.youtube.com/@creator/videos");
+        assert!(!Shell::native_surface(&tab));
+        tab.go_yt("https://www.youtube.com/results?search_query=creator");
+        assert!(Shell::native_surface(&tab));
+    }
 
     #[test]
     fn replacement_revokes_admission_even_for_the_same_url() {

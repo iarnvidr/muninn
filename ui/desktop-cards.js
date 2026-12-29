@@ -61,10 +61,23 @@
     return hit ? M.api('GET','/api/feeds/'+hit.id) : null;
   }
 
-  function adapter(tab, key) {
+  function adapter(tab, key, refresh) {
     const seen=new Set();
-    let depth=0;
+    let depth=0,offset=0;
     return async ({id,more})=>{
+      if(tab.kind==='channel' && tab.uploads_ref){
+        const path='/api/channels/'+encodeURIComponent(tab.uploads_ref)+'/videos?source=uploads&offset=';
+        try {
+          const result=await M.api('GET',path+(more?offset:0)+(!more&&refresh?'&refresh=1':''));
+          offset=result.next_offset;
+          return {...result,channel:result.items?.[0]?.channel || tab.uploads_ref,more:offset!=null};
+        } catch(error) {
+          if(more)throw error;
+          const saved=await localCapture(tab).catch(()=>null);
+          if(!saved?.items?.length)throw error;
+          return {items:saved.items,channel:tab.title || tab.uploads_ref,cached:true,more:false};
+        }
+      }
       if(personal(tab)){
         const result=await M.api('POST','/api/social/youtube/'+tab.kind,{depth:more?Math.min(depth+1,3):0});
         if(view.hidden || key!==lastKey)throw Error('Tab changed');
@@ -88,7 +101,7 @@
         }
       };
       const snapshot=more ? null : await localCapture(tab).catch(()=>null);
-      const cached=!!snapshot?.items?.length;
+      let cached=!!snapshot?.items?.length;
       if(cached)add(snapshot.items);
       let current=false,channel;
       const deadline=Date.now()+9000;
@@ -101,9 +114,11 @@
           if(tab.kind==='channel')channel=doc.channel;
           add(doc.items);
         }
-        if(more && attempt===2) {
+        // A hidden source view can receive the proxy capture before WebKit
+        // lays out the grid. The first lookup often predates that response.
+        if((more && attempt===2) || (!more && !items.length && tab.kind==='channel' && attempt%2===1)) {
           const next=await localCapture(tab).catch(()=>null);
-          if(next?.items)add(next.items);
+          if(next?.items?.length){add(next.items);cached=true;}
         }
         if(items.length && (!more || attempt>0))break;
         await pause(450);
@@ -135,13 +150,16 @@
     }
     btn.hidden=true;
   }
+  let refreshTab;
   M.desktopCards={
     layout(height){if(view)view.style.top=height+'px';},
     display(tab, native) {
       const offered=!!(M.boot?.local_cards && native && tab?.face==='yt' && kinds.has(tab.kind));
-      switcher.hidden=!offered;
-      const active=!!(offered && M.settings?.youtube_cards);
-      if(offered)for(const button of switcher.children){
+      // Channel tabs always use Muninn, independently of the preference for ordinary browsing.
+      const channel=offered && tab.kind==='channel';
+      switcher.hidden=!offered || channel;
+      const active=!!(offered && (channel || M.settings?.youtube_cards));
+      if(!switcher.hidden)for(const button of switcher.children){
         button.setAttribute('aria-pressed',String((button.dataset.renderer==='cards')===active));
       }
       if(!active){
@@ -162,15 +180,16 @@
         serverFeed=personal(tab);
         session={state:serverFeed?'unknown':'absent'};
         page=M.makeBrowseCards(tab,{
-          capture:adapter(tab,key), signIn:serverFeed ? signIn : null, updateAccount:account,
+          capture:adapter(tab,key,refreshTab===tab.id), signIn:serverFeed ? signIn : null, updateAccount:account,
           session:()=>session
         });
+        refreshTab=undefined;
         view.replaceChildren(page.root);
         view.scrollTop=0;
       }
       wasLoading=tab.state==='loading';
       return true;
     },
-    invalidate(){lastKey=null;}
+    invalidate(tab){lastKey=null;refreshTab=tab?.id;}
   };
 })();

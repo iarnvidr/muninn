@@ -651,7 +651,7 @@
     if (name === 'tab_reload' && tab.face === 'watch') { render(); if (M.watch) M.watch.retry(); return; }
     render();
     if (name === 'tab_back' || name === 'tab_forward') M.watch?.prepareBackground();
-    if(name==='tab_reload')M.desktopCards?.invalidate();
+    if(name==='tab_reload')M.desktopCards?.invalidate(tab);
     cmd(name, { id: tab.id });
   }
   $('#nav-back').addEventListener('click', () => navAction('tab_back'));
