@@ -372,7 +372,8 @@
         waiting=true;failed=false;
         status.textContent=posts.length?'Loading more…':'Opening '+liveName+'…';
         try{
-          const data=await M.api('POST',endpoint(platform)+'/feed',{reset});
+          const data=await M.api('POST',endpoint(platform)+'/feed',{reset},
+            {signal:AbortSignal.timeout?.(45000)});
           if(!open()) return;
           const batch=data.posts.filter(item=>!posts.some(old=>old.id===item.id));
           if(!batch.length) throw Error('No new posts.');
@@ -382,7 +383,8 @@
           if(active<0 && visible()) activate(0);
         }catch(e){
           failed=true;
-          status.replaceChildren(el('span','',e.message),button('Retry',()=>morePosts(true)));
+          const message=e.name==='TimeoutError'?'Feed timed out. Try again.':e.message;
+          status.replaceChildren(el('span','',message),button('Retry',()=>morePosts(true)));
         }finally{waiting=false;}
       }
       function activate(i,index=0) {

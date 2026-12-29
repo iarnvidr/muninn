@@ -742,6 +742,53 @@
     return { label: qLabel(cached.variant) + ' ' + pct(cached.progress) + '%', cls: 'partial', progress: cached.progress || 0 };
   }
 
+  // YouTube gives cards a localized relative age, usually rounded down to
+  // whole units. Do not feed a bare number (old captures can contain a view
+  // count here) into Date.parse or pretend the capture time is the upload.
+  const ageUnits = [
+    ['second',1,/^(?:s|sec|secs|seconds?|sek|sekunder?)$/],
+    ['minute',60,/^(?:m|min|mins|minutes?|minut(?:ter)?)$/],
+    ['hour',3600,/^(?:h|hr|hrs|hours?|t|timer?)$/],
+    ['day',86400,/^(?:d|days?|dage?)$/],
+    ['week',604800,/^(?:w|wk|wks|weeks?|uger?)$/],
+    ['month',2592000,/^(?:mo|mos|months?|md|mdr|måneder|måned)$/],
+    ['year',31536000,/^(?:y|yr|yrs|years?|år)$/],
+  ];
+  function uploadAge(value, now=Date.now()) {
+    const raw=String(value || '').trim();
+    const text=raw.toLowerCase().replace(/\s+/g,' ');
+    if(!text)return null;
+    if(/^(just now|lige nu)$/.test(text))return {seconds:0,label:'Just now'};
+    if(/^(yesterday|i går)$/.test(text))return {seconds:86400,label:'Yesterday'};
+    const match=text.match(/(?:^|\s)(\d+|an?|en|et)\s*([a-zæøå]+)\.?(?: (?:ago|siden))?$/);
+    if(match){
+      const unit=ageUnits.find(u=>u[2].test(match[2]));
+      if(unit){
+        const n=/^\d+$/.test(match[1])?Number(match[1]):1;
+        if(Number.isSafeInteger(n))return {seconds:n*unit[1],label:n+' '+unit[0]+(n===1?'':'s')+' ago'};
+      }
+    }
+    if(/^\d{4}-\d\d-\d\d(?:T|$)/.test(raw)){
+      const date=Date.parse(raw);
+      if(Number.isFinite(date) && date<=now){
+        const seconds=(now-date)/1000;
+        const [name,size]=ageUnits.slice().reverse().find(unit=>seconds>=unit[1]) || ageUnits[0];
+        const n=Math.floor(seconds/size);
+        return {seconds,label:n?n+' '+name+(n===1?'':'s')+' ago':'Just now'};
+      }
+    }
+    return null;
+  }
+  function ageSelection(cards, range, order) {
+    const selected=cards.filter(({age})=>!range || (age && (range==='older'
+      ? age.seconds>=31536000 : age.seconds<Number(range)*86400)));
+    if(order==='new' || order==='old')selected.sort((a,b)=>{
+      if(!a.age || !b.age)return Number(!a.age)-Number(!b.age);
+      return (a.age.seconds-b.age.seconds)*(order==='new'?1:-1);
+    });
+    return selected;
+  }
+
   function itemView(it) {
     return {
       videoId: it.video_id,
@@ -1177,7 +1224,7 @@
   return {
     playbackStallSample,
     observedAccountState, youtubeSessionLabel, settingsReadiness,
-    fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
+    fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, uploadAge, ageSelection, pct, qLabel, fraction, asArray,
     chooseView, tabTitle, tabTitleBackfill, addressText, channelUrl, extractVideoId, feedProvenance, feedCapturedAt, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
     SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, manualSeekReadiness, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,

@@ -1074,6 +1074,7 @@
   }
 
   M.pages = {
+    ...M.pages,
     library: Object.assign({ title: 'Library' }, wrap(libraryPage)),
     feeds: Object.assign({ title: 'Feeds' }, wrap(feedsPage)),
     rules: Object.assign({ title: 'Rules' }, wrap(rulesPage)),

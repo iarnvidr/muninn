@@ -1,6 +1,6 @@
 // Cache only the desktop shell. Account windows, owner data and playback stay online.
 const cacheName = 'muninn-desktop-__BUILD__';
-const shell = new Set(['', 'style.css', 'social.css','social.js', 'bridge.css', 'mobile.css', 'raven.png', 'icon-192.png','icon-512.png',
+const shell = new Set(['', 'style.css', 'bridge.css', 'mobile.css', 'raven.png', 'icon-192.png','icon-512.png',
   'manifest.webmanifest', ...['lib','bridge','mobile','app','queue','comments','watch','updates','pages',
   'feed-graph','browse-custom','browse-cards','desktop-cards','organize','channels','search','boot'].map(f=>f+'.js')].map(f=>'/ui/'+f));
 self.addEventListener('install', event => event.waitUntil((async () => {
@@ -15,5 +15,11 @@ self.addEventListener('activate', event => event.waitUntil((async () => {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   if (event.request.method === 'GET' && url.origin === self.location.origin && shell.has(url.pathname) && !url.search)
-    event.respondWith(fetch(event.request).catch(()=>caches.match(event.request)));
+    event.respondWith((async()=>{
+      const response=await fetch(event.request).catch(()=>null);
+      if(response && response.status<500)return response;
+      // Only fixed shell files can use an offline copy. Login redirects
+      // and authorization failures must still reach the browser.
+      return await caches.match(event.request) || response || Response.error();
+    })());
 });

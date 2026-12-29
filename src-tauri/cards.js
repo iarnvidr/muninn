@@ -12,7 +12,9 @@
     if (!title) continue;
     const by = card.querySelector('#channel-name a,a[href^="/@"],a[href^="/channel/"]');
     const channel_id = by?.getAttribute('href')?.match(/^\/channel\/(UC[\w-]{22})/)?.[1];
-    items.push({video_id:id,title:title.slice(0,300),channel:by?.textContent?.trim().slice(0,160) || '',channel_id});
+    const published_text = Array.from(card.querySelectorAll('#metadata-line span,.yt-content-metadata-view-model__metadata-text'))
+      .map(n=>n.textContent.trim()).find(s=>s.length<=100 && /\b(?:ago|siden)$/i.test(s));
+    items.push({video_id:id,title:title.slice(0,300),channel:by?.textContent?.trim().slice(0,160) || '',channel_id,published_text});
     seen.add(id);
     if (items.length >= 400) break;
   }

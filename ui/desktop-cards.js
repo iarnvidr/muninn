@@ -73,7 +73,12 @@
       const items=[];
       const add=rows=>{
         for(const row of rows||[]){
-          if(!/^[\w-]{11}$/.test(row.video_id) || seen.has(row.video_id))continue;
+          if(!/^[\w-]{11}$/.test(row.video_id))continue;
+          if(seen.has(row.video_id)){
+            const existing=items.find(item=>item.video_id===row.video_id);
+            if(existing && !existing.published_text && row.published_text)existing.published_text=row.published_text;
+            continue;
+          }
           seen.add(row.video_id);
           items.push(row);
         }

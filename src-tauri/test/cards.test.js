@@ -12,6 +12,7 @@ function page(url, more, ids) {
     href:'https://www.youtube.com/watch?v='+id,
     closest:()=>null,
     querySelector:()=>null,
+    querySelectorAll:()=>[],
     getAttribute:name=>name==='title'?'Title':null
   }));
   const result=vm.runInNewContext(source+'('+more+')',{

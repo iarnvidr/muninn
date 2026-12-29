@@ -2,6 +2,26 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const L = require('../lib.js');
+test('upload age handles Danish and English cards without interpreting a view count as a date', () => {
+  for (const [raw,seconds] of [
+    ['3 uger siden',1814400],['for 2 timer siden',7200],['1 md. siden',2592000],
+    ['1 år siden',31536000],['4 dage siden',345600],['5 min. siden',300],
+    ['Streamed 4 hours ago',14400],['an hour ago',3600],['2 weeks ago',1209600],
+    ['2026-12-27',86400]
+  ]) assert.equal(L.uploadAge(raw,Date.parse('2026-12-28')).seconds,seconds,raw);
+  for(const raw of [null,'','1.047','3,8 mio.','LIVE','272','1K views'])
+    assert.equal(L.uploadAge(raw),null);
+});
+test('age filters keep the original order available and unknown dates last in both sorts',()=>{
+  const rows=['3 days ago','2 years ago',null,'1 hour ago','3 days ago'].map((value,id)=>({id,age:L.uploadAge(value)}));
+  const ids=(range,sort)=>L.ageSelection(rows,range,sort).map(x=>x.id);
+  assert.deepEqual(ids('','new'),[3,0,4,1,2]);
+  assert.deepEqual(ids('','old'),[1,0,4,3,2]);
+  assert.deepEqual(ids('7','new'),[3,0,4]);
+  assert.deepEqual(ids('1','default'),[3]);
+  assert.deepEqual(ids('older','default'),[1]);
+  assert.deepEqual(ids('','default'),[0,1,2,3,4]);
+});
 test('playlist-only watch tab enters player view without a video id', () => {
   assert.equal(L.chooseView(null, { face: 'watch', video_id: null, playlist: { list_id: 'PLtest' }, live: false }), 'watch');
   assert.equal(L.chooseView(null, { face: 'watch', video_id: null, playlist: null, live: true }), 'native');

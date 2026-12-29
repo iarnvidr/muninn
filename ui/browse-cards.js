@@ -54,20 +54,58 @@
     const status = node('p','muted');
     status.setAttribute('role','status');
     const heading = node('div','browse-native-section-head');
-    heading.append(title,status);
+    const options=node('div','yt-options');
+    function selector(name, choices) {
+      const select=node('select');
+      select.setAttribute('aria-label',name);
+      select.title=name;
+      for(const [key,text] of choices)select.add(new Option(text,key));
+      select.onchange=present;
+      options.append(select);
+      return select;
+    }
+    const range=selector('Upload age',[
+      ['','Any age'],['1','Past 24 hours'],['7','Past week'],['30','Past month'],
+      ['365','Past year'],['older','1 year or older']
+    ]);
+    const order=selector('Sort videos',[
+      ['default','YouTube order'],['new','Newest first'],['old','Oldest first']
+    ]);
+    heading.append(title,status,options);
     const grid = node('div','browse-native-grid');
     const more = action('Show more',()=>load(true),'yt-more');
     more.hidden = true;
-    root.append(header,filters,heading,grid,more);
+    const empty=node('p','muted yt-empty','No matching uploads in these results. Try a wider age range or load more.');
+    empty.hidden=true;
+    root.append(header,filters,heading,grid,empty,more);
     updateAccount(root);
 
     const seen = new Set();
+    const cards=[];
+    let source='';
+    function present(){
+      if(!cards.length)return;
+      const selected=lib.ageSelection(cards,range.value,order.value);
+      grid.replaceChildren(...selected.map(entry=>entry.item));
+      empty.hidden=selected.length!==0;
+      const count=range.value ? selected.length+' of '+cards.length : cards.length;
+      status.textContent=source+count+(count===1?' video':' videos');
+    }
     function append(items) {
       for (const row of items) {
         const vid = row.video_id;
         if (!/^[\w-]{11}$/.test(vid) || seen.has(vid)) continue;
         seen.add(vid);
         const card = M.videoCard({...row,thumb_url:'/thumb/'+vid}, v=>M.openVideo(v.video_id));
+        const age=lib.uploadAge(row.published_text);
+        const meta=card.querySelector('.vmeta');
+        if(age && meta){
+          const stamp=node('span','yt-age',age.label);
+          stamp.title='Uploaded '+row.published_text;
+          meta.replaceChildren(stamp);
+          if(row.view_text)meta.append(' · '+row.view_text);
+          card.setAttribute('aria-label',card.getAttribute('aria-label')+', '+age.label);
+        }
         const img = card.querySelector('img');
         if (img) {
           img.loading = 'lazy';
@@ -93,7 +131,7 @@
           item.append(by);
         }
         window.MuninnMobile?.addActions(item,row);
-        grid.append(item);
+        cards.push({item,age});
       }
     }
     async function recent() {
@@ -106,7 +144,8 @@
       append(snapshot.items || []);
       if (seen.size) {
         title.textContent = hit.kind === 'search' && hit.query ? 'Recent search · '+hit.query : 'Recently captured';
-        status.textContent = lib.relTime(hit.captured_at);
+        source='Captured '+lib.relTime(hit.captured_at)+' · ';
+        present();
       }
     }
     async function load(extend) {
@@ -119,9 +158,9 @@
         append(data.items);
         more.hidden = !data.more;
         if (seen.size) {
-          const source = data.server ? 'Muninn server · ' :
+          source = data.server ? 'Muninn server · ' :
             data.cached ? 'Saved capture · ' : '';
-          status.textContent = source + seen.size + ' videos';
+          present();
         } else {
           status.textContent = data.failed ? 'Unable to load YouTube. Use Reload to retry.' :
             tab.kind === 'subscriptions' ? (session().state === 'present' ?

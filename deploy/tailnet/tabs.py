@@ -56,12 +56,14 @@ def videos(items, limit=80):
         if not isinstance(vid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
             continue
         if vid not in result:
+            if len(result) >= limit:
+                continue
             data = {field: row.get(field) for field in (
                 "title", "channel", "channel_id", "published_text", "view_text",
                 "duration_seconds", "position_seconds", "cached")}
             result[vid] = dict(data, video_id=vid, thumb_url="/thumb/" + vid)
-        if len(result) == limit:
-            break
+        elif not result[vid]["published_text"] and row.get("published_text"):
+            result[vid]["published_text"] = row["published_text"]
     return list(result.values())
 
 
@@ -387,7 +389,10 @@ class Tabs:
                     const title = (label?.textContent || link.title || link.textContent).trim();
                     if (!title) continue;
                     const author = card.querySelector('ytd-channel-name,a[href^="/@"],a[href^="/channel/"]');
+                    const age = Array.from(card.querySelectorAll('#metadata-line span,.yt-content-metadata-view-model__metadata-text'))
+                        .map(n=>n.textContent.trim()).find(s=>s.length<=100 && / (?:ago|siden)$/i.test(s));
                     out.push({video_id:id,title:title.slice(0,300),
+                        published_text:age || null,
                         channel:author?.textContent.trim().slice(0,160) || ''});
                     seen.add(id);
                     if (out.length === 80) break;

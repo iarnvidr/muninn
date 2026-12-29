@@ -36,8 +36,10 @@
     M.token = (boot && boot.token) || fromHash || stored;
     M.boot = boot;
     if (!M.token) M.flash('error', 'No access token. Open Muninn from the app.', 60000);
-    await M.start();
-    if (window.MuninnMobile) {
+    // The Social viewer has its own data source. Mount it while the initial
+    // YouTube tab-state request is in flight, even if that service is slow.
+    const started = M.start();
+    if (window.MuninnMobile || M.token==='tailnet') {
       const params = new URLSearchParams(location.search);
       const shared = params.get('share_url') || params.get('share_text') || '';
       const match = shared.match(/https:\/\/(?:[a-z0-9-]+\.)*(instagram|tiktok)\.com\/[^\s]+/i);
@@ -59,5 +61,6 @@
         }
       } else if (shared) M.flash('info','Share an Instagram or TikTok link to the social library.');
     }
+    await started;
   })();
 })();

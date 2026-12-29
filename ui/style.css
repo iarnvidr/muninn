@@ -309,7 +309,16 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 #youtube-browse .h2 { overflow-wrap:anywhere; }
 #youtube-browse .yt-account { margin-left:auto; color:var(--accent); }
 #youtube-browse .browse-native-filters { flex-wrap:wrap; }
-#youtube-browse .browse-native-section-head { gap:12px; align-items:baseline; flex-wrap:wrap; }
+#youtube-browse .browse-native-section-head { gap:8px 14px; align-items:center; flex-wrap:wrap; justify-content:flex-start; }
+.yt-options { display:flex; align-items:center; gap:8px; margin-left:auto; min-width:0; }
+.yt-options select { min-width:0; min-height:34px; padding:5px 10px; font-size:13px; border-radius:9px; }
+.yt-result .yt-age { color:var(--text); }
+#youtube-browse .yt-empty { padding-block:16px; }
+@media (max-width:600px) {
+  .yt-options { flex-basis:100%; }
+  .yt-options select { flex:1 1 0; min-height:44px; padding-inline:6px; font-size:14px; }
+  #youtube-browse .browse-native-section-head .muted { margin-left:auto; }
+}
 .yt-query { display:flex; flex:1 1 270px; gap:8px; max-width:620px; }
 .yt-query input { min-width:0; flex:1; padding:8px 14px; border-radius:18px; }
 .yt-query button { border-radius:18px; padding:6px 18px; }

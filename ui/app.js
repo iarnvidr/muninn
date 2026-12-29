@@ -631,12 +631,12 @@
 
   function navAction(name) {
     const tab = activeTab();
-    if (!tab) return;
     if(M.page){
       if(name==='tab_reload'){M.pages[mountedPage]?.unmount();mountedPage=null;views.internal.replaceChildren();renderView();}
-      else if(name==='tab_back')M.activateTab(tab.id);
+      else if(name==='tab_back' && tab)M.activateTab(tab.id);
       return;
     }
+    if (!tab) return;
     if(tab.face==='watch'&&name==='tab_back'){
       const previous=M.watchReturns?.get(tab.id);
       if(previous?.page){M.watch.prepareBackground();M.page=previous.page;render();return;}
@@ -664,7 +664,7 @@
     setAttr($('#nav-back'),'title',backTitle);setAttr($('#nav-back'),'aria-label',backTitle);
     $('#nav-forward').hidden=!browsing;
     $('#nav-forward').disabled = !tab || !tab.can_forward;
-    $('#nav-reload').disabled = !tab;
+    $('#nav-reload').disabled = !tab && !M.page;
     const reloadTitle=browsing?'Reload (Cmd+R)':player?'Restart playback':'Refresh '+(M.pages[M.page]?.title||'page');
     setAttr($('#nav-reload'),'title',reloadTitle);setAttr($('#nav-reload'),'aria-label',reloadTitle);
     addr.disabled = false;
@@ -890,7 +890,15 @@
         const p = M.pages[M.page];
         views.internal.replaceChildren();
         views.internal.scrollTop = 0;
-        if (p) { p.mount(views.internal); mountedPage = M.page; fillIcons(views.internal); }
+        try {
+          if (!p) throw Error('Page module unavailable');
+          p.mount(views.internal); mountedPage = M.page; fillIcons(views.internal);
+        } catch (error) {
+          console.error('Could not open Muninn page', M.page, error);
+          views.internal.replaceChildren(h('div',{class:'empty-box',role:'alert'},
+            h('p',{text:'This page could not load.'}),
+            h('button',{class:'primary',text:'Reload Muninn',onclick:()=>location.reload()})));
+        }
       }
     }
     if (view === 'restore') syncRestore(tab); else resetRestore();

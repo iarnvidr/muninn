@@ -4,7 +4,13 @@
 //! invalidating the core and its independent policy, capture and storage tests.
 
 pub const INDEX_HTML: &str = include_str!("../../../ui/index.html");
-pub const APP_JS: &str = include_str!("../../../ui/app.js");
+// Register Social alongside the shell. A dropped or stale social.js request
+// must not leave the sidebar with a destination it cannot render.
+pub const APP_JS: &str = concat!(
+    include_str!("../../../ui/app.js"),
+    "\n;\n",
+    include_str!("../../../ui/social.js")
+);
 pub const LIB_JS: &str = include_str!("../../../ui/lib.js");
 pub const QUEUE_JS: &str = include_str!("../../../ui/queue.js");
 pub const COMMENTS_JS: &str = include_str!("../../../ui/comments.js");
@@ -24,7 +30,11 @@ pub const BOOT_JS: &str = include_str!("../../../ui/boot.js");
 pub const MOCK_JS: &str = include_str!("../../../ui/mock.js");
 /// hls.js, loaded on demand and only where the webview has no native HLS.
 pub const HLS_JS: &str = include_str!("../../../ui/hls.min.js");
-pub const STYLE_CSS: &str = include_str!("../../../ui/style.css");
+pub const STYLE_CSS: &str = concat!(
+    include_str!("../../../ui/style.css"),
+    "\n",
+    include_str!("../../../ui/social.css")
+);
 pub const RAVEN_PNG: &[u8] = include_bytes!("../../../ui/raven.png");
 
 const JS: &str = "text/javascript; charset=utf-8";
@@ -51,7 +61,10 @@ pub fn asset(name: &str) -> Option<(&'static str, &'static str)> {
         "vendor/CYTOSCAPE-LICENSE" => Some(("text/plain; charset=utf-8", CYTOSCAPE_LICENSE)),
         "pages.js" => Some((JS, PAGES_JS)),
         "social.js" => Some((JS, include_str!("../../../ui/social.js"))),
-        "social.css" => Some(("text/css; charset=utf-8", include_str!("../../../ui/social.css"))),
+        "social.css" => Some((
+            "text/css; charset=utf-8",
+            include_str!("../../../ui/social.css"),
+        )),
         "browse-custom.js" => Some((JS, BROWSE_CUSTOM_JS)),
         "browse-cards.js" => Some((JS, include_str!("../../../ui/browse-cards.js"))),
         "desktop-cards.js" => Some((JS, include_str!("../../../ui/desktop-cards.js"))),
@@ -82,6 +95,14 @@ pub fn asset(name: &str) -> Option<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn social_is_part_of_the_main_shell() {
+        assert!(APP_JS.contains("M.pages.social="));
+        assert!(STYLE_CSS.contains(".social-workspace"));
+        assert!(!INDEX_HTML.contains("/ui/social.js"));
+        assert!(!INDEX_HTML.contains("/ui/social.css"));
+    }
 
     #[test]
     fn every_file_the_page_loads_is_embedded() {
