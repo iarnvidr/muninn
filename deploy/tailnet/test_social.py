@@ -1,5 +1,6 @@
 """Network-free regressions for shared social library, using synthetic data."""
 from contextlib import asynccontextmanager
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -17,6 +18,34 @@ from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
+    async def test_reload_shares_opening_feed_and_reuses_only_live_sources(self):
+        from social import LiveFeed
+        path = "/api/social/instagram/feed"
+        feed = self.s.live["instagram"] = LiveFeed("instagram", None)
+        event = asyncio.Event()
+        started = asyncio.Event()
+        async def batch(reset):
+            self.assertTrue(reset)
+            started.set()
+            await event.wait()
+            feed.sources["a"*32] = {}
+            return [{"id":"a"*32}]
+        feed.next = AsyncMock(side_effect=batch)
+        async def open_feed():
+            return await self.client.post(path, json={"reset":True})
+        first = asyncio.create_task(open_feed())
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(open_feed())
+        await asyncio.sleep(.02)
+        event.set()
+        for result in await asyncio.gather(first, second, open_feed()):
+            self.assertEqual(result.status, 200)
+            self.assertEqual((await result.json())["posts"][0]["id"], "a"*32)
+        feed.next.assert_awaited_once_with(True)
+        feed.sources.clear()
+        self.assertEqual((await open_feed()).status, 200)
+        self.assertEqual(feed.next.await_count, 2)
+
     async def test_only_saved_feed_posts_get_archive_links(self):
         path = "/api/social/instagram"
         added = await (await self.client.post(path+"/add",json={"url":"https://instagram.com/p/Abc_123"})).json()

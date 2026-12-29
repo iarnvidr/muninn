@@ -446,6 +446,7 @@ class Social:
         self.db = create_db(root)
         self.login = None
         self.live = {}
+        self.opening = {}
         self.locks = {p: asyncio.Lock() for p in PROVIDERS}
         self.queue = asyncio.Queue()
         self.pending = set()
@@ -478,9 +479,10 @@ class Social:
         return self
 
     async def __aexit__(self, *exc):
-        for task in self.tasks:
+        tasks = [*self.tasks, *self.opening.values()]
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         for platform in list(self.live):
             await self.end_feed(platform)
         self.db.close()
@@ -500,15 +502,20 @@ class Social:
 
     async def recommendations(self, platform, reset):
         async with self.locks[platform]:
+            if self.login == platform:
+                return []
             try:
                 async with asyncio.timeout(39):
                     feed = await self.live_feed(platform)
                     try:
-                        return await feed.next(reset)
+                        posts = await feed.next(reset)
                     except ValueError:
                         if reset:
                             raise
-                        return await feed.next(True)
+                        posts = await feed.next(True)
+                    if reset and posts:
+                        feed.first_batch = (time.monotonic(), posts)
+                    return posts
             except Exception as exc:
                 # Keep previous playable posts if just the next page failed.
                 print("Recommendations unavailable", platform, type(exc).__name__, flush=True)
@@ -516,6 +523,23 @@ class Social:
                 if feed and (not feed.sources or not feed.ctx.browser or not feed.ctx.browser.is_connected()):
                     await self.end_feed(platform)
                 return []
+
+    async def open_recommendations(self, platform):
+        # A reload can disconnect the first client while Chromium is starting.
+        # Share that work and keep the result only while its media is still live.
+        feed = self.live.get(platform)
+        batch = getattr(feed, "first_batch", None)
+        if batch and time.monotonic() - batch[0] < 30 and all(
+                item["id"] in feed.sources for item in batch[1]):
+            return batch[1]
+        task = self.opening.get(platform)
+        if task is None:
+            if self.locks[platform].locked():
+                return None
+            task = asyncio.create_task(self.recommendations(platform, True))
+            self.opening[platform] = task
+            task.add_done_callback(lambda _: self.opening.pop(platform, None))
+        return await asyncio.shield(task)
 
     async def timer(self):
         while True:
@@ -667,9 +691,16 @@ class Social:
                     print("Comments unavailable", platform, type(exc).__name__, flush=True)
                     return reply({"error":"Comments unavailable."},502)
             if action == "feed":
-                if self.login == platform or self.locks[platform].locked():
+                if self.login == platform:
+                    return reply({"error":"Sign-in in progress."},409)
+                if data.get("reset") is True:
+                    posts = await self.open_recommendations(platform)
+                elif self.locks[platform].locked() or platform in self.opening:
+                    posts = None
+                else:
+                    posts = await self.recommendations(platform, False)
+                if posts is None:
                     return reply({"error":"Library busy. Try again shortly."},409)
-                posts = await self.recommendations(platform, data.get("reset") is True)
                 if not posts:
                     return reply({"error":"No more posts returned. Retry or check sign-in."},503)
                 # Only durable archive IDs can be shared as Muninn links.
@@ -677,9 +708,7 @@ class Social:
                 marks = ",".join("?" for _ in ids)
                 stored = {r[0] for r in self.db.execute(
                     f"SELECT id FROM posts WHERE platform=? AND id IN ({marks})", [platform, *ids])}
-                for post in posts:
-                    post["saved"] = post["id"] in stored
-                return reply({"posts":posts})
+                return reply({"posts":[dict(post, saved=post["id"] in stored) for post in posts]})
             if action == "add":
                 url = await self.resolve(platform, data["url"])
                 feed = self.live.get(platform)

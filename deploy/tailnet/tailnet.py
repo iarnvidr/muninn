@@ -165,6 +165,10 @@ async def gateway(request):
                 body = body.replace(b'<script src="/ui/app.js">', b'<script src="/ui/bridge.js"></script>'
                                     b'<script src="/ui/mobile.js"></script>'
                                     b'<script src="/ui/app.js">')
+                # Keep the JS and CSS on the same release even when an older
+                # service worker is serving a cached shell during an upgrade.
+                body = re.sub(rb'((?:src|href)="/ui/[a-zA-Z0-9._/-]+\.(?:js|css))"',
+                              lambda match: match[1] + b'?v=' + app["build"].encode() + b'"', body)
             return web.Response(body=body, status=upstream.status, headers=copied)
         if (request.method == "GET" and upstream.status == 200 and "Range" not in request.headers
                 and ASSET.fullmatch(path) and path.endswith((".js", ".css"))):

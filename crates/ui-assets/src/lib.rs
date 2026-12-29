@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn social_is_part_of_the_main_shell() {
         assert!(APP_JS.contains("M.pages.social="));
-        assert!(STYLE_CSS.contains(".social-workspace"));
+        assert!(STYLE_CSS.contains(".mn-provider-workspace"));
         assert!(!INDEX_HTML.contains("/ui/social.js"));
         assert!(!INDEX_HTML.contains("/ui/social.css"));
     }

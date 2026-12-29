@@ -70,7 +70,7 @@
     M.socialPost=null;
     const root=el('section','social');
     const libraryPane=el('div','social-library');
-    const panes={instagram:el('div','social-feed'),tiktok:el('div','social-feed'),library:libraryPane};
+    const panes={instagram:el('div','mn-provider-feed'),tiktok:el('div','mn-provider-feed'),library:libraryPane};
     const grid = el('div','social-grid');
     const message = el('p','social-status');
     message.setAttribute('role','status');
@@ -268,7 +268,7 @@
     }
     let playing, host, filtered=[], selected;
     const feeds=new Map();
-    const tabs=el('div','social-tabs');
+    const tabs=el('div','mn-provider-tabs');
     function select(mode) {
       if(!Object.hasOwn(panes,mode))return;
       if(selected===mode)return;
@@ -614,7 +614,7 @@
       mount(container,mode){
         host=container;
         if(!standaloneLibrary){
-          host.classList.add('social-workspace');
+          host.classList.add('mn-provider-workspace');
           tabs.setAttribute('role','tablist');
           tabs.setAttribute('aria-label','Social');
           for(const [key,pane] of Object.entries(panes)){
@@ -690,7 +690,7 @@
         closed=true;clearTimeout(timer);window.removeEventListener('focus',focus);
         discussion?.close();
         for(const feed of feeds.values())feed.dispose();
-        playing?.close();viewer.close();host.classList.remove('social-workspace');
+        playing?.close();viewer.close();host.classList.remove('mn-provider-workspace');
         tabs.remove();
         for(const pane of Object.values(panes))pane.remove();
       }

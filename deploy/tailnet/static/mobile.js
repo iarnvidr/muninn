@@ -222,7 +222,7 @@
     function remember() {
       if (restoring || M.tabs.rev < 0 || !M.tabs.active) return;
       const state = history.state, item = {section:M.page, tabId:M.tabs.active};
-      const mode = M.pages[M.page]?.showFeed && $('.social-tabs [aria-selected=true]')?.dataset.mode;
+      const mode = M.pages[M.page]?.showFeed && $('.mn-provider-tabs [aria-selected=true]')?.dataset.mode;
       if (!compact.matches && !mode) return;
       if (mode) item.socialMode=mode;
       if (state?.section === item.section && state.tabId === item.tabId && state.socialMode===item.socialMode) return;
