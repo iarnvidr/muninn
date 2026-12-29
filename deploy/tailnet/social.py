@@ -311,6 +311,8 @@ class LiveFeed:
         self.page = None
         self.first_batch = None
         self.served_at = None
+        self.started = set()
+        self.preview = None
         self.origin = "https://www."+platform+".com/"
 
     def note(self, response):
@@ -351,6 +353,7 @@ class LiveFeed:
                 if len(self.sources) > 160:
                     oldest = next(iter(self.sources))
                     del self.sources[oldest], self.details[oldest], self.urls[oldest]
+                    self.started.discard(oldest)
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
         return posts
@@ -360,14 +363,6 @@ class LiveFeed:
         if not self.page or self.page.is_closed():
             self.page = await self.ctx.new_page()
             self.page.on("response", self.note)
-            # This page only supplies recommendation JSON. Leave scripts and
-            # styles intact, but skip images, fonts and duplicate video bytes.
-            async def skip_media(route):
-                if route.request.resource_type in {"image", "font", "media"}:
-                    await route.abort()
-                else:
-                    await route.continue_()
-            await self.page.route("**/*", skip_media)
             await self.page.add_init_script("""document.addEventListener('play',e=>{
                 if(e.target.tagName==='VIDEO'){ e.target.muted=true; e.target.pause(); }
             },true)""")
@@ -420,6 +415,40 @@ class LiveFeed:
         finally:
             await response.dispose()
 
+    def available(self, now):
+        if not self.first_batch or now-self.first_batch[0] >= 300:
+            return []
+        posts = self.first_batch[1]
+        # A quick page reload should restore the opening batch. On a later
+        # visit continue with clips that have never been requested.
+        if self.served_at is not None and now-self.served_at >= 30:
+            posts = [p for p in posts if p["id"] not in self.started]
+        return [p for p in posts if p["id"] in self.sources]
+
+    def prepare(self, post):
+        source = self.sources.get(post["id"], {}).get("0.mp4")
+        if not source or (self.preview and self.preview[0] == source):
+            return
+        if self.preview and not self.preview[1].done():
+            return
+
+        async def prefix():
+            try:
+                body, size, mime = await self.chunk(source, 0, 262143)
+                return body[:262144], size, mime
+            except Exception:
+                return None  # The real request can retry via the ordinary range path.
+
+        self.preview = (source, asyncio.create_task(prefix()))
+
+    async def first_range(self, source, start, end):
+        if start < 262144 and self.preview and self.preview[0] == source:
+            result = await asyncio.shield(self.preview[1])
+            if result and start < len(result[0]):
+                body, size, mime = result
+                return body[start:end+1], size, mime
+        return await self.chunk(source, start, min(end, start+262143))
+
     async def stream(self, request, source, headers):
         raw = request.headers.get("Range")
         match = re.fullmatch(r"bytes=(\d{1,15})-(\d{0,15})", raw or "bytes=0-")
@@ -430,7 +459,8 @@ class LiveFeed:
             raise web.HTTPRequestRangeNotSatisfiable()
         async with asyncio.timeout(25):
             # Send the first bytes without waiting for a full 2 MiB range.
-            data, size, mime = await self.chunk(source, start, min(end, start+262143))
+            self.last = time.monotonic()
+            data, size, mime = await self.first_range(source, start, end)
         last = min(size-1,end)
         h = dict(headers, **{"Accept-Ranges":"bytes","Content-Length":str(last-start+1)})
         if raw:
@@ -502,6 +532,9 @@ class Social:
     async def end_feed(self, platform):
         feed = self.live.pop(platform, None)
         if feed:
+            if feed.preview:
+                feed.preview[1].cancel()
+                await asyncio.gather(feed.preview[1], return_exceptions=True)
             with suppress(Exception):
                 await feed.browser.__aexit__(None, None, None)
 
@@ -525,9 +558,11 @@ class Social:
                         if reset:
                             raise
                         posts = await feed.next(True)
-                    if reset and posts:
+                    if posts:
                         feed.first_batch = (time.monotonic(), posts)
-                        feed.served_at = None
+                        feed.served_at = None if reset else time.monotonic()
+                        if reset:
+                            feed.prepare(posts[0])
                     return posts
             except Exception as exc:
                 # Keep previous playable posts if just the next page failed.
@@ -553,8 +588,13 @@ class Social:
                     or now-self.last_warm.get(platform, -300) < 60):
                 continue
             feed = self.live.get(platform)
-            if feed and (feed.first_batch or now-feed.last < 60):
-                continue
+            if feed:
+                if now-feed.last < 60:
+                    continue
+                remaining = feed.available(now)
+                if remaining:
+                    feed.prepare(remaining[0])
+                    continue
             self.last_warm[platform] = now
             self.begin_open(platform)
 
@@ -562,14 +602,15 @@ class Social:
         # A reload can disconnect the first client while Chromium is starting.
         # Share that work and keep the result only while its media is still live.
         feed = self.live.get(platform)
-        batch = getattr(feed, "first_batch", None)
         now = time.monotonic()
-        if batch and now-batch[0] < 300 and (feed.served_at is None or now-feed.served_at < 30) and all(
-                item["id"] in feed.sources for item in batch[1]):
+        available = feed.available(now) if feed else []
+        if available:
             feed.last = now
-            if feed.served_at is None:
+            if feed.served_at is None or now-feed.served_at >= 30:
+                feed.first_batch = (feed.first_batch[0], available)
                 feed.served_at = now
-            return batch[1]
+                feed.prepare(available[0])
+            return available
         task = self.opening.get(platform)
         if task is None:
             if self.locks[platform].locked():
@@ -605,6 +646,8 @@ class Social:
                 source = feed.sources.get(stream[1],{}).get(stream[2])
                 if source:
                     try:
+                        if request.method == "GET":
+                            feed.started.add(stream[1])
                         return await feed.stream(request,source,headers)
                     except (web.HTTPException,ConnectionError):
                         raise

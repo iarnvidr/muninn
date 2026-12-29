@@ -46,8 +46,40 @@ class Library(unittest.IsolatedAsyncioTestCase):
         await self.s.open_recommendations("instagram")
         feed.next.assert_awaited_once_with(True)
         feed.served_at -= 31
+        feed.started.add("a"*32)
         await self.s.open_recommendations("instagram")
         self.assertEqual(feed.next.await_count, 2)
+
+    async def test_return_continues_unplayed_clips_and_reuses_first_range(self):
+        from social import LiveFeed
+        feed = self.s.live["instagram"] = LiveFeed("instagram", None)
+        posts = [{"id":x*32} for x in "abc"]
+        feed.sources = {p["id"]:{"0.mp4":"https://v.cdninstagram.com/"+p["id"]} for p in posts}
+        feed.next = AsyncMock(return_value=posts)
+        feed.chunk = AsyncMock(return_value=(b"abcd", 10, "video/mp4"))
+        self.assertEqual(await self.s.open_recommendations("instagram"),posts)
+        url = "/api/social/stream/"+posts[0]["id"]+"/0.mp4"
+        for request_range, expected in [("0-1",b"ab"),("1-3",b"bcd")]:
+            r = await self.client.get(url, headers={"Range":"bytes="+request_range})
+            self.assertEqual(r.headers["Content-Range"],"bytes "+request_range+"/10")
+            self.assertEqual(await r.read(),expected)
+        self.assertEqual(feed.chunk.await_count,1)
+        self.assertEqual(await self.s.open_recommendations("instagram"),posts)
+        feed.served_at -= 31
+        self.assertEqual(await self.s.open_recommendations("instagram"),posts[1:])
+        feed.next.assert_awaited_once()
+        feed.first_batch = (feed.first_batch[0]-301, posts)
+        self.assertEqual(feed.available(feed.last), [])
+        await self.s.end_feed("instagram")
+
+    async def test_prepare_failure_retries_requested_range(self):
+        from social import LiveFeed
+        feed = LiveFeed("tiktok", None)
+        feed.sources["a"] = {"0.mp4":"source"}
+        feed.chunk = AsyncMock(side_effect=[ValueError(), (b"xy", 8, "video/mp4")])
+        feed.prepare({"id":"a"})
+        self.assertEqual(await feed.first_range("source", 2, 3), (b"xy", 8, "video/mp4"))
+        feed.chunk.assert_awaited_with("source", 2, 3)
 
     async def test_reload_shares_opening_feed_and_reuses_only_live_sources(self):
         from social import LiveFeed
