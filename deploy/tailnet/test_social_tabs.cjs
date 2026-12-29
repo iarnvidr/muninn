@@ -1,0 +1,58 @@
+// MUNINN_TEST_URL=https://YOUR-HOST:PORT node test_social_tabs.cjs
+// Test tab isolation with deterministic feed pages. The library uses the real service.
+const { chromium, webkit } = require('playwright');
+const assert = require('node:assert/strict');
+
+async function check(engine, mobile) {
+  const browser = await engine.launch();
+  try {
+    const page = await browser.newPage({serviceWorkers:'block', isMobile:mobile, hasTouch:mobile,
+      viewport:mobile ? {width:320,height:680} : {width:1440,height:940}});
+    page.setDefaultTimeout(45000);
+    const calls = [], errors = [];
+    page.on('pageerror', e=>errors.push(e.name));
+    await page.route(/\/api\/social\/(instagram|tiktok)\/feed$/, route=>{
+      const platform = new URL(route.request().url()).pathname.split('/')[3];
+      calls.push(platform);
+      const posts = Array.from({length:7},(_,i)=>({
+        id: (platform==='instagram'?'a':'b').repeat(31)+i, author:platform, caption:platform+' '+i,
+        live:true, files:['0.jpg'], url:'https://www.'+platform+'.com/'
+      }));
+      return route.fulfill({json:{posts}});
+    });
+    await page.route('**/api/social/stream/**',route=>route.fulfill({contentType:'image/svg+xml',
+      body:'<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"/>'}));
+    await page.goto(process.env.MUNINN_TEST_URL+'/ui/',{waitUntil:'domcontentloaded'});
+    await page.waitForFunction(()=>window.Muninn?.tabs?.active);
+    await page.locator(mobile?'.touch-nav [aria-label="Social"]':'#sidebar [data-page=social]').click();
+    const tab = key=>page.locator('.social-tabs [data-mode='+key+']');
+    const caption = page.locator('.social-feed:visible .reel-caption');
+    await caption.waitFor();
+    assert.equal(await caption.textContent(),'instagram 0');
+    assert.deepEqual(calls,['instagram']);
+    assert.ok(await page.locator('.social-tabs').evaluate(n=>n.scrollWidth<=n.clientWidth));
+    await page.locator('.social-feed:visible .reel-track').evaluate(n=>n.scrollTop=n.clientHeight);
+    await page.locator('.social-feed:visible .reel-caption').filter({hasText:'instagram 1'}).waitFor();
+    await tab('tiktok').click();
+    await caption.waitFor();
+    assert.equal(await caption.textContent(),'tiktok 0');
+    await tab('library').click();
+    await page.locator('.social-card').first().waitFor();
+    assert.equal(await page.locator('.social-feed:visible').count(),0);
+    if(mobile) {
+      await page.goBack();
+      await caption.waitFor();
+      assert.equal(await caption.textContent(),'tiktok 0');
+    }
+    await tab('instagram').click();
+    assert.equal(await caption.textContent(),'instagram 1');
+    assert.deepEqual(calls,['instagram','tiktok']);
+    assert.deepEqual(errors,[]);
+    console.log(engine.name(),mobile?'mobile':'desktop','independent feeds and combined library passed');
+  } finally { await browser.close(); }
+}
+
+(async()=>{
+  await check(chromium,false);
+  await check(webkit,true);
+})().catch(err=>{console.error(err.message.slice(0,320));process.exitCode=1;});

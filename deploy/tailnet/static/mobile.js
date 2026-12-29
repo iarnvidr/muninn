@@ -119,8 +119,8 @@
     header.append(back,logo,title,button('Reload','reload',()=>$('#nav-reload').click()),
       button('Search Muninn','search',()=>M.openSearch()),tabList);
     const buttons = new Map();
-    for (const [key,label,icon] of [['browse','Browse','browse'],['instagram','Instagram','instagram'],
-        ['tiktok','TikTok','tiktok'],['player','Player','play'],['library','Library','library'],['more','More','more']]) {
+    for (const [key,label,icon] of [['browse','Browse','browse'],['social','Social','social'],
+        ['player','Player','play'],['library','Library','library'],['more','More','more']]) {
       const btn = button(label,icon,()=>{
         if (key === 'more') return extras();
         if (M.pages[key]?.showFeed) return sidebar(key).click();
@@ -219,15 +219,18 @@
     // navigated between views. Store only local IDs and section names.
     let restoring = false;
     function remember() {
-      if (restoring || !compact.matches || M.tabs.rev < 0 || !M.tabs.active) return;
+      if (restoring || M.tabs.rev < 0 || !M.tabs.active) return;
       const state = history.state, item = {section:M.page, tabId:M.tabs.active};
       const mode = M.pages[M.page]?.showFeed && $('.social-tabs [aria-selected=true]')?.dataset.mode;
+      if (!compact.matches && !mode) return;
       if (mode) item.socialMode=mode;
       if (state?.section === item.section && state.tabId === item.tabId && state.socialMode===item.socialMode) return;
       const url=new URL(location.href);
       if (mode) {
-        url.searchParams.set('library',M.page);
-        if(mode==='feed')url.searchParams.set('feed','1');
+        url.searchParams.set('library',mode==='library'?'social':mode);
+        if(mode==='library')url.searchParams.set('tab','library');
+        else url.searchParams.delete('tab');
+        if(mode!=='library')url.searchParams.set('feed','1');
         else url.searchParams.delete('feed');
       } else if (M.page==='library' && M.librarySection==='social') {
         url.searchParams.set('library','social');
@@ -236,7 +239,8 @@
         url.searchParams.delete('library');
         url.searchParams.delete('feed');
       }
-      if (state?.muninnDepth == null)
+      if (!compact.matches) history.replaceState(history.state,'',url);
+      else if (state?.muninnDepth == null)
         history.replaceState({...item,muninnDepth:0},'',url);
       else history.pushState({...item,muninnDepth:state.muninnDepth+1},'',url);
     }
@@ -249,9 +253,9 @@
         const {tabId,section} = e.state;
         if(e.state.socialMode && M.pages[section]?.showFeed) {
           if(M.page===section) {
-            $('.social-tabs [data-mode="'+(e.state.socialMode==='library'?'library':'feed')+'"]')?.click();
+            M.pages[section].showFeed(e.state.socialMode);
           } else {
-            M.socialStart=e.state.socialMode==='library'?'library':'feed';
+            M.socialStart=e.state.socialMode;
             M.watch?.prepareBackground();
             M.page=section; M.render();
           }

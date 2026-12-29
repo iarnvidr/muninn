@@ -47,8 +47,11 @@
         const saved = params.get('post');
         if (!shared && /^[a-f0-9]{32}$/.test(saved || '')) M.socialPost = saved;
         const feed = section!=='social' && !M.socialPost && !match && params.get('feed')==='1';
-        if (!feed) M.librarySection='social';
-        M.page=feed ? section : 'library';
+        const inline=section==='social' && params.get('tab')==='library';
+        if (inline) M.socialStart='library';
+        else if (feed) M.socialStart=section;
+        else M.librarySection='social';
+        M.page=feed || inline ? 'social' : 'library';
         M.render();
         if (match) {
           const field = document.querySelector('.social input[type=url]');

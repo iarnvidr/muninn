@@ -88,6 +88,7 @@
     close: SVG('<path d="M7 7l10 10M17 7L7 17"/>'),
     browse: SVG('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3.2 3.4 3.2 14.6 0 18M12 3c-3.2 3.4-3.2 14.6 0 18"/>'),
     library: SVG('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5v5l4.5-2.5z"/>'),
+    social: SVG('<rect x="6" y="3" width="12" height="18" rx="3"/><path d="M2 7v10M22 7v10M11 9v6l4-3z"/>'),
     instagram: SVG('<rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4.25"/><circle cx="17.4" cy="6.8" r="1.15" stroke="none" fill="currentColor"/>'),
     tiktok: SVG('<path d="M13.2 2h3.5a5.4 5.4 0 0 0 5.2 5.2v3.5a9 9 0 0 1-5.2-1.6v6.5a6.6 6.6 0 1 1-7.9-6.5v3.6a3.1 3.1 0 1 0 4.4 2.9z"/>',true),
     feeds: SVG('<path d="M4 6h16M4 12h16M4 18h10"/>'),

@@ -30,7 +30,12 @@
 @media (max-width:760px) {
   .social-library { padding:14px var(--edge,14px) 28px; }
   .social-tabs { gap:8px; }
-  #app .social-tabs button { flex:1; min-height:44px; }
+  #app .social-tabs button { flex:1 1 auto; min-height:44px; padding:0 6px; gap:5px; font-size:13px; }
+}
+@media (max-width:360px) {
+  .social-tabs { gap:2px; }
+  #app .social-tabs button { padding:0 3px; }
+  .social-tabs button .ico { display:none; }
   #app .social-tabs button[aria-selected=true]::after { left:20%; right:20%; }
 }
 body:has(.reel-player[open]) { overflow:hidden; }

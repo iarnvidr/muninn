@@ -109,9 +109,10 @@ The server's Chrome profile lives at `/var/lib/muninn/tailnet-browser` inside th
 
 ## Instagram and TikTok
 
-Open **Instagram** or **TikTok** from the desktop sidebar or the phone's bottom bar.
-Each opens its live feed. Switch between **Reels** or **For You** and **Library**
-using the tabs at the top. On phones, YouTube **Feeds** is under **More**.
+Open **Social** from the desktop sidebar or the phone's bottom bar. The
+**Instagram** and **TikTok** tabs have independent feeds and keep their positions
+while you switch. **Library** shows both archives together. On phones, YouTube
+**Feeds** is under **More**.
 Swipe vertically or use the up and
 down keys. Use **Save to library** to queue the selected post for download and
 processing. Scrolling alone does not save posts. **Play library** and individual
@@ -121,7 +122,7 @@ references in memory and closes an idle feed after about five minutes.
 
 Select **Comments** in the feed, library player or post details to read comments and expand replies. Both clients use the YouTube comment renderer. Muninn requests the discussion on demand using the provider's server browser session. Instagram keeps one active discussion page per profile. Reopen Comments after switching devices or after the browser goes idle. Comments are read-only and are not archived with the media.
 
-Open **Instagram → Library** or **TikTok → Library**. Paste an HTTPS post URL and select **Save link**. The server stores a searchable link immediately and queues a download. If the provider restricts a post, its link remains in the library. Sign in, open the post and choose **Download** to retry. The viewer supports images, carousels, video and editable tags. Search also includes any imported transcripts.
+Open **Social → Library**. Paste an HTTPS post URL and select **Save link**. The server stores a searchable link immediately and queues a download. If the provider restricts a post, its link remains in the library. Sign in, open the post and choose **Download** to retry. The viewer supports images, carousels, video and editable tags. Search also includes any imported transcripts.
 
 **Sign in** opens an isolated Chrome profile for that provider on the server. Finish the provider's authentication in that window and choose **Done**. Muninn checks saved and liked feeds and repeats sync every 12 hours after a successful connection. TikTok access depends on its profile layout and account permissions. Sync merges duplicates and retains previously archived posts when they leave a feed. Signing out leaves stored media intact. Each provider has one profile shared by this owner's clients. The server runs one download at a time. Monitor the library volume as the archive grows.
 
@@ -131,7 +132,7 @@ The same pages ship in the Mac app. Build the owner's desktop client with `MUNIN
 
 ### Sharing to the library
 
-The PWA accepts shared Instagram and TikTok URLs on platforms that support installed web share targets. The link opens in the matching library section for confirmation. Direct entry points are `/ui/?library=instagram` and `/ui/?library=tiktok`.
+The PWA accepts shared Instagram and TikTok URLs on platforms that support installed web share targets. The link opens in the combined library section for confirmation. Direct entry points are `/ui/?library=instagram` and `/ui/?library=tiktok`.
 
 An iPhone Shortcut can use **Get Contents of URL** to POST to the private Muninn origin at `/api/ingest`. Supply the header `X-Muninn-Client` with value `shortcut` and a JSON request body with a single field `url` containing the shared URL. Use Tailscale on the owner device. A 202 response acknowledges the link and queues any missing media. The header marks a native client. The Tailscale owner check still applies. Remove the old inbox key and do not send it to Muninn.
 

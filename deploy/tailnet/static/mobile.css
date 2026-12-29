@@ -45,7 +45,6 @@
     background:var(--toolbar); }
   .touch-nav .touch-action { flex:1; flex-direction:column; gap:4px; color:var(--muted);
     min-height:51px; font-size:clamp(10px,2.85vw,11px); font-weight:550; }
-  .touch-nav .touch-action[aria-label="Instagram"] { flex-grow:1.18; }
   .touch-nav .touch-action[aria-current] { color:var(--accent); background:var(--accent-soft); }
   .touch-nav .touch-dots { line-height:21px; }
   .touch-sheet {

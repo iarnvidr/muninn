@@ -64,13 +64,13 @@
     group.append(copyButton('Copy original '+source+' link',post.url,compact && 'Original'));
     return group;
   }
-  function socialPanel(platform) {
-    const label = providers[platform] || 'Instagram & TikTok';
-    let requested = platform ? null : M.socialPost;
-    if(!platform) M.socialPost = null;
-    const root = el('section','social');
+  function socialPanel(standaloneLibrary=false) {
+    const label='Instagram & TikTok';
+    let requested=M.socialPost;
+    M.socialPost=null;
+    const root=el('section','social');
     const libraryPane=el('div','social-library');
-    const feedPane=el('div','social-feed');
+    const panes={instagram:el('div','social-feed'),tiktok:el('div','social-feed'),library:libraryPane};
     const grid = el('div','social-grid');
     const message = el('p','social-status');
     message.setAttribute('role','status');
@@ -266,28 +266,41 @@
       viewer.replaceChildren(card);
       viewer.showModal();
     }
-    const liveName = platform==='instagram' ? 'Reels' : 'For You';
-    let playing, feed, host, filtered=[];
+    let playing, host, filtered=[], selected;
+    const feeds=new Map();
     const tabs=el('div','social-tabs');
     function select(mode) {
-      if(mode==='library'){
-        M.librarySection='social';
-        M.page='library';
-        M.render();
-        return;
+      if(!Object.hasOwn(panes,mode))return;
+      if(selected===mode)return;
+      feeds.get(selected)?.pause();
+      clearTimeout(timer);
+      selected=mode;
+      for(const [key,pane] of Object.entries(panes))pane.hidden=key!==mode;
+      for(const tab of tabs.children){
+        const current=tab.dataset.mode===mode;
+        tab.setAttribute('aria-selected',String(current));
+        tab.tabIndex=current?0:-1;
       }
-      if(!feed)feed=watch();
-      else feed.resume();
-      if(window.MuninnMobile)window.dispatchEvent(new Event('muninn-social-tab'));
+      if(mode==='library'){
+        if(!rows.length)show('Opening your library…');
+        load();
+      }else{
+        lastFeed=mode;
+        if(!feeds.has(mode))feeds.set(mode,watch(null,mode));
+        else feeds.get(mode).resume();
+      }
+      if(!standaloneLibrary && window.MuninnMobile)window.dispatchEvent(new Event('muninn-social-tab'));
     }
-    function watch(start) {
+    function watch(start,platform) {
       const live = !start;
+      const feedPane=panes[platform];
+      const liveName=platform==='instagram'?'Reels':'For You';
       if (!live && playing) return;
       const posts = live ? [] : filtered.slice();
       const dlg = live ? el('section','reel-player reel-inline') : el('dialog','reel-player');
       const open=()=>!closed && (live ? dlg.isConnected : dlg.open);
       const visible=()=>open() && !document.hidden && (!live || !feedPane.hidden);
-      dlg.setAttribute('aria-label',label+' '+(live?liveName:'library'));
+      dlg.setAttribute('aria-label',live?providers[platform]+' '+liveName:label+' library');
       const track=el('div','reel-track'), head=el('div','reel-head');
       const status=el('div','reel-status'), position=el('small');
       status.setAttribute('role','status');
@@ -327,7 +340,7 @@
       }
       let wasPlaying=false;
       function pause(){
-        if(media?.tagName==='VIDEO' && !media.paused)wasPlaying=true;
+        if((media?.tagName==='VIDEO' && !media.paused) || (audio && !audio.paused))wasPlaying=true;
         media?.pause?.();audio?.pause();
       }
       function resume(){
@@ -335,6 +348,7 @@
         if(active<0 && posts.length)activate(0);
         if(active>=0)track.scrollTop=active*track.clientHeight;
         if(wasPlaying && media?.tagName==='VIDEO')media.play().catch(()=>{});
+        if(wasPlaying && audio && sound)audio.play().catch(()=>{});
         wasPlaying=false;
       }
       function visibility(){
@@ -479,6 +493,7 @@
       const url=new URL(location.href);
       url.searchParams.set('library','social');
       url.searchParams.delete('feed');
+      if(!standaloneLibrary)url.searchParams.set('tab','library');
       if(id)url.searchParams.set('post',id);
       else url.searchParams.delete('post');
       history.replaceState(history.state,'',url);
@@ -529,7 +544,7 @@
       more.hidden=matches.length<=limit;
     }
     async function load() {
-      if(platform || closed)return;
+      if(selected!=='library' || closed)return;
       clearTimeout(timer);
       const seq=++serial;
       let changed=false;
@@ -582,33 +597,44 @@
           show('Saved post unavailable in this library.');
         }
       }
-      timer=setTimeout(load,sources.some(s=>s.busy)?3000:errors.length?15000:60000);
+      if(selected==='library')timer=setTimeout(load,sources.some(s=>s.busy)?3000:errors.length?15000:60000);
     }
     async function send(source,action,body) {
       try {
         await M.api('POST',endpoint(source)+'/'+action,body);
-        if(!platform)await load();
+        if(selected==='library')await load();
         return true;
-      }catch(e){if(platform)M.flashError(e);else show(e.message);return false;}
+      }catch(e){if(selected!=='library')M.flashError(e);else show(e.message);return false;}
     }
     function focus(){if(!closed)load();}
     return {
       select,
       mount(container,mode){
         host=container;
-        if(platform){
+        if(!standaloneLibrary){
           host.classList.add('social-workspace');
-          const current=button(liveName,()=>select('feed'));
-          current.prepend(M.icon(platform));
-          current.dataset.mode='feed';
-          current.setAttribute('aria-selected','true');
-          const library=button('Library',()=>select('library'));
-          library.prepend(M.icon('library'));
-          library.dataset.mode='library';
-          tabs.append(current,library);
-          host.append(tabs,feedPane);
-          select(mode);
-          return;
+          tabs.setAttribute('role','tablist');
+          tabs.setAttribute('aria-label','Social');
+          for(const [key,pane] of Object.entries(panes)){
+            const tab=button(providers[key] || 'Library',()=>select(key));
+            tab.prepend(M.icon(key));
+            tab.dataset.mode=key;
+            tab.id='social-tab-'+key;
+            tab.setAttribute('role','tab');
+            pane.id='social-pane-'+key;
+            pane.setAttribute('role','tabpanel');
+            pane.setAttribute('aria-labelledby',tab.id);
+            tab.setAttribute('aria-controls',pane.id);
+            tabs.append(tab);
+          }
+          tabs.onkeydown=e=>{
+            const buttons=Array.from(tabs.children);
+            const i=buttons.indexOf(e.target), n=buttons.length;
+            const next={ArrowLeft:(i+n-1)%n,ArrowRight:(i+1)%n,Home:0,End:n-1}[e.key];
+            if(!Number.isInteger(next))return;
+            e.preventDefault();buttons[next].focus();buttons[next].click();
+          };
+          host.append(tabs,panes.instagram,panes.tiktok);
         }
         const bar=el('div','social-row social-overview');
         bar.append(count,playLibrary);
@@ -644,15 +670,16 @@
         root.append(find,bar,form,accounts,note,message,grid,more,viewer);
         libraryPane.append(root);
         host.append(libraryPane);
-        address(requested);
-        show('Opening your library…');
-        load();
+        if(standaloneLibrary)address(requested);
+        select(standaloneLibrary?'library':mode);
         window.addEventListener('focus',focus);
       },
       unmount(){
-        if(!platform && window.MuninnMobile){
+        if(window.MuninnMobile){
           const url=new URL(location.href);
-          if(url.searchParams.get('library')==='social'){
+          if(url.searchParams.get('library')==='social' || url.searchParams.has('feed')){
+            url.searchParams.delete('feed');
+            url.searchParams.delete('tab');
             url.searchParams.delete('library');
             url.searchParams.delete('post');
             history.replaceState(history.state,'',url);
@@ -660,24 +687,23 @@
         }
         closed=true;clearTimeout(timer);window.removeEventListener('focus',focus);
         discussion?.close();
-        feed?.dispose();playing?.close();viewer.close();host.classList.remove('social-workspace');
-        tabs.remove();feedPane.remove();libraryPane.remove();
+        for(const feed of feeds.values())feed.dispose();
+        playing?.close();viewer.close();host.classList.remove('social-workspace');
+        tabs.remove();
+        for(const pane of Object.values(panes))pane.remove();
       }
     };
   }
-  M.socialLibrary=()=>socialPanel(null);
-  for(const [platform,title] of [['instagram','Instagram'],['tiktok','TikTok']]){
-    let panel;
-    M.pages[platform]={
-      title,
-      mount(host){
-        const mode='feed';
-        M.socialStart=null;
-        panel=socialPanel(platform);
-        panel.mount(host,mode);
-      },
-      showFeed(){panel?.select('feed');},
-      unmount(){panel?.unmount();panel=null;}
-    };
-  }
+  let panel, lastFeed='instagram';
+  M.socialLibrary=()=>socialPanel(true);
+  M.pages.social={
+    title:'Social',
+    mount(host){
+      panel=socialPanel();
+      panel.mount(host,M.socialStart || lastFeed);
+      M.socialStart=null;
+    },
+    showFeed(mode){panel?.select(mode || lastFeed);},
+    unmount(){panel?.unmount();panel=null;}
+  };
 })();
