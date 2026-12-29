@@ -25,6 +25,9 @@
   function socialPanel(platform) {
     const label = platform === 'instagram' ? 'Instagram' : 'TikTok';
     const path = '/api/social/'+platform;
+    // Resolve a saved post only inside this platform's authenticated library.
+    let requested = M.socialPost;
+    M.socialPost = null;
     const root = el('section','social');
     const libraryPane=el('div','social-library');
     const feedPane=el('div','social-feed');
@@ -492,6 +495,22 @@
             category.add(new Option(name+' ('+counts.get(name)+')',name));
           if(counts.has(current)) category.value=current;
           render();
+          if(requested){
+            const post=rows.find(row=>row.id===requested);
+            requested=null;
+            const clearLink=()=>{
+              const url=new URL(location.href);
+              url.searchParams.delete('post');
+              history.replaceState(history.state,'',url);
+            };
+            if(post){
+              viewer.addEventListener('close',clearLink,{once:true});
+              detail(post);
+            }else{
+              clearLink();
+              show('Saved post unavailable in this library.');
+            }
+          }
         }
         timer=setTimeout(load,data.busy?3000:60000);
       }catch(e){if(!closed)show(e.message);}

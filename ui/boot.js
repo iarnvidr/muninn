@@ -44,7 +44,9 @@
       const section = match ? match[1].toLowerCase() : params.get('library');
       if (params.has('share_url') || params.has('share_text')) history.replaceState(history.state,'',location.pathname);
       if (section==='instagram' || section==='tiktok') {
-        M.socialStart = match || params.get('feed')!=='1' ? 'library' : 'feed';
+        const saved = params.get('post');
+        if (!shared && /^[a-f0-9]{32}$/.test(saved || '')) M.socialPost = saved;
+        M.socialStart = M.socialPost || match || params.get('feed')!=='1' ? 'library' : 'feed';
         M.page=section;
         M.render();
         if (match) {
