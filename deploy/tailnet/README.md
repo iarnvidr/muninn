@@ -125,7 +125,9 @@ Open **Instagram → Library** or **TikTok → Library**. Paste an HTTPS post UR
 
 **Sign in** opens an isolated Chrome profile for that provider on the server. Finish the provider's authentication in that window and choose **Done**. Muninn checks saved and liked feeds and repeats sync every 12 hours after a successful connection. TikTok access depends on its profile layout and account permissions. Sync merges duplicates and retains previously archived posts when they leave a feed. Signing out leaves stored media intact. Each provider has one profile shared by this owner's clients. The server runs one download at a time. Monitor the library volume as the archive grows.
 
-The same pages ship in the Mac app. Build the desktop client with `MUNINN_SOCIAL_ORIGIN=https://your-host.your-tailnet.ts.net:8444 cargo build --locked -p muninn --features custom-protocol`, or set that environment variable when starting the executable. Use the root origin with no trailing slash. The Rust service relays only the social library routes to this host and keeps the desktop API token local. Both clients require a tailnet connection for the social archive.
+The same pages ship in the Mac app. Build the owner's desktop client with `MUNINN_SERVER_YOUTUBE=1 MUNINN_SOCIAL_ORIGIN=https://your-host.your-tailnet.ts.net:8444 MUNINN_PUBLIC_ORIGIN=https://your-public-host cargo build --release --locked -p muninn --features custom-protocol`. Use root origins with no trailing slash. The Rust service uses the private origin for the social library and keeps the desktop API token local. The public origin is only used for copied Muninn links. When omitted, links use the configured private origin.
+
+**Library → Instagram & TikTok** combines both providers by save time. Saved, liked and manually added posts live in the social archive outside YouTube playback cleanup. A link of the form `/ui/?library=social&post=<id>` opens the saved post behind the same access controls as the rest of the library. Existing provider-specific links still work.
 
 ### Sharing to the library
 

@@ -672,6 +672,13 @@ class Social:
                 posts = await self.recommendations(platform, data.get("reset") is True)
                 if not posts:
                     return reply({"error":"No more posts returned. Retry or check sign-in."},503)
+                # Only durable archive IDs can be shared as Muninn links.
+                ids = [post["id"] for post in posts]
+                marks = ",".join("?" for _ in ids)
+                stored = {r[0] for r in self.db.execute(
+                    f"SELECT id FROM posts WHERE platform=? AND id IN ({marks})", [platform, *ids])}
+                for post in posts:
+                    post["saved"] = post["id"] in stored
                 return reply({"posts":posts})
             if action == "add":
                 url = await self.resolve(platform, data["url"])

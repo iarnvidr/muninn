@@ -43,11 +43,12 @@
       const match = shared.match(/https:\/\/(?:[a-z0-9-]+\.)*(instagram|tiktok)\.com\/[^\s]+/i);
       const section = match ? match[1].toLowerCase() : params.get('library');
       if (params.has('share_url') || params.has('share_text')) history.replaceState(history.state,'',location.pathname);
-      if (section==='instagram' || section==='tiktok') {
+      if (section==='social' || section==='instagram' || section==='tiktok') {
         const saved = params.get('post');
         if (!shared && /^[a-f0-9]{32}$/.test(saved || '')) M.socialPost = saved;
-        M.socialStart = M.socialPost || match || params.get('feed')!=='1' ? 'library' : 'feed';
-        M.page=section;
+        const feed = section!=='social' && !M.socialPost && !match && params.get('feed')==='1';
+        if (!feed) M.librarySection='social';
+        M.page=feed ? section : 'library';
         M.render();
         if (match) {
           const field = document.querySelector('.social input[type=url]');

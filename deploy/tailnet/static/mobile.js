@@ -229,6 +229,9 @@
         url.searchParams.set('library',M.page);
         if(mode==='feed')url.searchParams.set('feed','1');
         else url.searchParams.delete('feed');
+      } else if (M.page==='library' && M.librarySection==='social') {
+        url.searchParams.set('library','social');
+        url.searchParams.delete('feed');
       } else if (state?.socialMode) {
         url.searchParams.delete('library');
         url.searchParams.delete('feed');

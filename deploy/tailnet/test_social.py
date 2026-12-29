@@ -17,6 +17,13 @@ from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
+    async def test_only_saved_feed_posts_get_archive_links(self):
+        path = "/api/social/instagram"
+        added = await (await self.client.post(path+"/add",json={"url":"https://instagram.com/p/Abc_123"})).json()
+        self.s.recommendations = AsyncMock(return_value=[{"id":added["id"]},{"id":"0"*32}])
+        posts = (await (await self.client.post(path+"/feed",json={})).json())["posts"]
+        self.assertEqual([post["saved"] for post in posts], [True,False])
+
     async def test_reject_desktop_feed_upload(self):
         response = await self.client.post("/api/social/desktop/home",json={"items":[]})
         self.assertEqual(response.status,404)
