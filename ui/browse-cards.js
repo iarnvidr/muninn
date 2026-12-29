@@ -121,11 +121,13 @@
         const channel = card.querySelector('.vchan');
         const item = node('article','yt-result');
         item.append(card);
-        if (channel && row.channel && /^UC[\w-]{22}$/.test(row.channel_id)) {
-          const by = action(row.channel,ev=>{
-            ev.preventDefault(); ev.stopPropagation(); M.openChannel(row.channel_id);
+        const ref = lib.channelUrl(row.channel_id) ? row.channel_id : row.creator_handle;
+        const name = row.channel || row.creator_handle || 'View channel';
+        if (channel && name && lib.channelUrl(ref)) {
+          const by = action(name,ev=>{
+            ev.preventDefault(); ev.stopPropagation(); M.openChannel(ref);
           },'vchan yt-byline');
-          by.title = 'Open '+row.channel;
+          by.title = 'Open '+name+' videos';
           // Keep the channel button outside the video's anchor.
           channel.remove();
           item.append(by);

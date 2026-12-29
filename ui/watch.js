@@ -316,7 +316,10 @@
         c.lastProgressPosition=position;c.lastProgressAt=Date.now();
         if(c.buffering&&!c.awaitingFrame&&video.readyState>=2&&!video.seeking){c.buffering=false;updateOverlay();}
       }
-      else if(!c.manualSeek?.assignedAt&&!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
+      else if (c.kind === 'hls' && Date.now() - c.lastProgressAt >= 2500) {
+        recoverHlsStall(c);
+      }
+      if(!c.manualSeek?.assignedAt&&!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
         c.stallReported=true;
         logPlaybackState(c,'stall');
         if(c.kind==='file'&&!c.localAttempted&&c.playbackEntry&&!seekPlaybackFailed(c)){
@@ -602,6 +605,29 @@
     };
     attachment.fileRecovery = setTimeout(finish, 2000);
     M.api('GET', '/api/entries/' + encodeURIComponent(entryId)).then(finish, () => finish());
+  }
+
+  // WebKit can shrink an HLS timeline to the buffered edge after a pause.
+  // It then emits waiting indefinitely, with neither an error nor an EOF.
+  async function recoverHlsStall(c) {
+    const attachment = c.attachment, entry = c.playbackEntry;
+    const position = video.currentTime, progress = c.lastProgressAt;
+    const stalled = () => ownsAttachment(c, attachment) && c.kind === 'hls'
+      && entry && entry === c.playbackEntry && c.started && (c.buffering || video.readyState < 3)
+      && c.resumeDone && !c.resumeFromFallback && !c.resumePending && !c.exactResume
+      && !c.manualSeek && !c.win && !c.localEntry && !c.endSignal && !c.terminal
+      && !c.error && !c.recoveryError && !c.mediaError && !video.error
+      && !video.paused && !video.ended && !video.seeking && c.playIntent !== false
+      && position > 0 && position === video.currentTime && progress === c.lastProgressAt;
+    if (!stalled() || attachment.checkingCopy || Date.now() < attachment.nextCopyCheck) return;
+    attachment.checkingCopy = true;
+    const playback = await completedPlaybackForRetry(c, entry);
+    attachment.checkingCopy = false;
+    attachment.nextCopyCheck = Date.now() + 3000;
+    if (!playback || ['mkv','webm'].includes(playback.ext) || !stalled()) return;
+    logPlaybackState(c, 'stall', 'resume_cached_file');
+    beginExactResume(c, position);
+    reopenAt(c, playback, position);
   }
 
   // A short video may finish caching while its playlist or player script

@@ -85,11 +85,14 @@ class AccessTests(unittest.TestCase):
 class TabTests(unittest.TestCase):
     def test_dom_can_fill_a_missing_publication_age(self):
         first = {"video_id":"jNQXAC9IVRw","title":"First"}
-        fallback = {**first,"title":"Other","published_text":"2 uger siden"}
+        fallback = {**first,"title":"Other","published_text":"2 uger siden",
+                    "channel":"Birds","creator_handle":"@birds"}
         items = videos([first,{"video_id":"aaaaaaaaaaa"},fallback],1)
         self.assertEqual(len(items),1)
         self.assertEqual(items[0]["published_text"],"2 uger siden")
         self.assertEqual(items[0]["title"],"First")
+        self.assertEqual(items[0]["channel"],"Birds")
+        self.assertEqual(items[0]["creator_handle"],"@birds")
 
     def test_scoped_capture_and_card_projection(self):
         tab = {"kind": "search", "query": "birds"}

@@ -43,6 +43,9 @@
   function matches(tab, doc) {
     if (!doc?.items?.length) return false;
     const url = new URL(tab.url);
+    if (tab.kind === 'channel' && /^UC[\w-]{22}$/.test(doc.owner) && /^\/@[^/]+\/videos\/?$/.test(doc.path))
+      return url.pathname.replace(/\/$/,'') === '/channel/'+doc.owner+'/videos' ||
+        url.pathname.replace(/\/$/,'') === doc.path.replace(/\/$/,'');
     return doc.path.replace(/\/$/,'') === url.pathname.replace(/\/$/,'') &&
       (tab.kind !== 'search' || doc.query === url.searchParams.get('search_query'));
   }
@@ -76,7 +79,8 @@
           if(!/^[\w-]{11}$/.test(row.video_id))continue;
           if(seen.has(row.video_id)){
             const existing=items.find(item=>item.video_id===row.video_id);
-            if(existing && !existing.published_text && row.published_text)existing.published_text=row.published_text;
+            if(existing)for(const field of ['published_text','channel','channel_id','creator_handle'])
+              if(!existing[field] && row[field])existing[field]=row[field];
             continue;
           }
           seen.add(row.video_id);
@@ -86,7 +90,7 @@
       const snapshot=more ? null : await localCapture(tab).catch(()=>null);
       const cached=!!snapshot?.items?.length;
       if(cached)add(snapshot.items);
-      let current=false;
+      let current=false,channel;
       const deadline=Date.now()+9000;
       for(let attempt=0;attempt<10 && Date.now()<deadline;attempt++){
         if(lastKey!==key || view.hidden)throw Error('Tab changed');
@@ -94,6 +98,7 @@
         const doc=cached ? await Promise.race([request,pause(400)]) : await request;
         if(matches(tab,doc)){
           current=true;
+          if(tab.kind==='channel')channel=doc.channel;
           add(doc.items);
         }
         if(more && attempt===2) {
@@ -103,7 +108,7 @@
         if(items.length && (!more || attempt>0))break;
         await pause(450);
       }
-      return {items,cached:cached&&!current,failed:!cached&&!current,
+      return {items,channel,cached:cached&&!current,failed:!cached&&!current,
         more:items.length>0 && seen.size<400};
     };
   }

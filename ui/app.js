@@ -396,7 +396,11 @@
     render();
     await cmd('tab_open_video', { id, video_id: videoId, background: !!background });
   };
-  M.openChannel = (channelId) => { if (channelId) M.newTab(L.channelUrl(channelId)); };
+  M.openChannel = ref => {
+    const url = L.channelUrl(ref);
+    if (url) return M.newTab(url);
+    M.flash('error', 'No YouTube channel link available.');
+  };
 
   /* ---- rendering the tab strip (keyed, so hover/focus survive polls) ---- */
 

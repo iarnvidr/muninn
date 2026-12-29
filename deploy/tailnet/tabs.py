@@ -59,11 +59,13 @@ def videos(items, limit=80):
             if len(result) >= limit:
                 continue
             data = {field: row.get(field) for field in (
-                "title", "channel", "channel_id", "published_text", "view_text",
+                "title", "channel", "channel_id", "creator_handle", "published_text", "view_text",
                 "duration_seconds", "position_seconds", "cached")}
             result[vid] = dict(data, video_id=vid, thumb_url="/thumb/" + vid)
-        elif not result[vid]["published_text"] and row.get("published_text"):
-            result[vid]["published_text"] = row["published_text"]
+        else:
+            for field in ("published_text", "channel", "channel_id", "creator_handle"):
+                if not result[vid][field] and row.get(field):
+                    result[vid][field] = row[field]
     return list(result.values())
 
 
@@ -359,8 +361,6 @@ class Tabs:
         failed = False
         try:
             await self.load_source(page, tab["url"])
-            if tab["kind"] == "channel":
-                channel = (await page.title()).removesuffix(" - YouTube").strip()[:120]
             for step in range(depth + 1):
                 if step:
                     await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
@@ -376,6 +376,8 @@ class Tabs:
                                 polling=60, timeout=0)
             if tab["kind"] in PERSONAL_FEEDS:
                 await self.observe_session(page)
+            if tab["kind"] == "channel":
+                channel = (await page.title()).removesuffix(" - YouTube").strip()[:120]
             # Some channel layouts and continuation pages have no native feed
             # snapshot. Read only the bounded public video link fields in situ.
             rows = await page.evaluate("""() => {
@@ -388,11 +390,17 @@ class Tabs:
                     const label = card.querySelector('#video-title,.yt-lockup-metadata-view-model__title,h3');
                     const title = (label?.textContent || link.title || link.textContent).trim();
                     if (!title) continue;
-                    const author = card.querySelector('ytd-channel-name,a[href^="/@"],a[href^="/channel/"]');
+                    const author = card.querySelector('#channel-name a,.yt-content-metadata-view-model a[href^="/@"]') ||
+                        card.querySelector('a[href^="/@"],a[href^="/channel/"]');
+                    const href = author?.getAttribute('href') || '';
+                    const ref = href.split(/[?#]/)[0].split('/');
+                    const channel_id = ref[1]==='channel' && /^UC[a-zA-Z0-9_-]{22}$/.test(ref[2]) ? ref[2] : null;
+                    let creator_handle;
+                    try { if (href.startsWith('/@')) creator_handle = decodeURIComponent(ref[1]).slice(0,101); } catch {}
                     const age = Array.from(card.querySelectorAll('#metadata-line span,.yt-content-metadata-view-model__metadata-text'))
                         .map(n=>n.textContent.trim()).find(s=>s.length<=100 && / (?:ago|siden)$/i.test(s));
                     out.push({video_id:id,title:title.slice(0,300),
-                        published_text:age || null,
+                        published_text:age || null,channel_id,creator_handle,
                         channel:author?.textContent.trim().slice(0,160) || ''});
                     seen.add(id);
                     if (out.length === 80) break;

@@ -300,7 +300,11 @@ test('address text and tab titles', () => {
   assert.equal(L.tabTitle({ face: 'yt', url: 'https://www.youtube.com/feed' }), 'youtube.com');
   assert.equal(L.tabTitle({ face: 'watch' }), 'Title not loaded yet');
   assert.equal(L.tabTitle({}), 'New tab');
-  assert.equal(L.channelUrl('UC123'), 'https://www.youtube.com/channel/UC123');
+  const id='UCabcdefghijklmnopqrstuv';
+  assert.equal(L.channelUrl(id), 'https://www.youtube.com/channel/'+id+'/videos');
+  assert.equal(L.channelUrl('@Øster'), 'https://www.youtube.com/@%C3%98ster/videos');
+  for (const invalid of ['UC123', '@bad/other', '@bad?x', 'https://example.com', null])
+    assert.equal(L.channelUrl(invalid), null);
 });
 
 test('extractVideoId', () => {

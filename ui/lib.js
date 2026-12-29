@@ -166,7 +166,13 @@
     return tab.url || '';
   }
 
-  function channelUrl(channelId) { return 'https://www.youtube.com/channel/' + encodeURIComponent(channelId); }
+  function channelUrl(ref) {
+    if (typeof ref !== 'string') return null;
+    if (/^UC[\w-]{22}$/.test(ref)) return 'https://www.youtube.com/channel/' + ref + '/videos';
+    if (/^@[\p{L}\p{M}\p{N}._·-]{1,100}$/u.test(ref))
+      return 'https://www.youtube.com/@' + encodeURIComponent(ref.slice(1)) + '/videos';
+    return null;
+  }
 
   function extractVideoId(s) {
     s = (s || '').trim();

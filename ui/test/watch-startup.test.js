@@ -79,3 +79,42 @@ test('only a stalled first frame can fall back to the same completed copy', () =
   ctx.recoverHlsStartup(c);
   assert.deepEqual(actions,['advance','detach','file','poll']);
 });
+
+test('waiting at a truncated HLS edge resumes the exact position on the completed entry', async () => {
+  const actions=[];
+  const video={currentTime:382.40577,duration:382.5,readyState:2};
+  const c={kind:'hls',started:true,resumeDone:true,attachment:{},playbackEntry:'video.720',
+    videoId:'video',lastProgressAt:1,buffering:true};
+  let release, requests=0;
+  const entry={id:c.playbackEntry,video_id:c.videoId,status:'complete',media_url:'/media/video.720',ext:'mp4'};
+  const ctx=functions('watch.js',['recoverHlsStall','completedPlaybackForRetry','filePlayback','isCompletedEntry'],{
+    video,setTimeout,clearTimeout,ownsAttachment:(state,a)=>state.attachment===a,
+    M:{api:()=>{requests++;return new Promise(resolve=>{release=resolve;});}},L:{mediaUrl:()=>true},
+    logPlaybackState(){},beginExactResume(state,pos){actions.push(pos);},
+    reopenAt(state,pb,pos){actions.push([pb.entry_id,pb.kind,pos]);state.kind=pb.kind;}
+  });
+  for (const change of [{manualSeek:{}},{win:{}},{resumeDone:false},{localEntry:'local'},{endSignal:{}},{playIntent:false}])
+    await ctx.recoverHlsStall({...c,...change});
+  assert.equal(requests,0);
+  for (const change of [{status:'partial'},{id:'other'},{video_id:'other'},{streamable:false}]) {
+    const pending=ctx.recoverHlsStall({...c,attachment:{}});
+    release({...entry,...change});
+    await pending;
+  }
+  for (const interrupt of [()=>{video.paused=true;},()=>{c.lastProgressAt++;},()=>{c.attachment={};}]) {
+    c.attachment={};
+    const pending=ctx.recoverHlsStall(c);
+    interrupt();
+    release(entry);
+    await pending;
+    video.paused=false;
+  }
+  assert.deepEqual(actions,[]);
+  c.attachment={};
+  const pending=ctx.recoverHlsStall(c);
+  await ctx.recoverHlsStall(c);
+  assert.equal(requests,8);
+  release(entry);
+  await pending;
+  assert.deepEqual(actions,[video.currentTime,['video.720','file',video.currentTime]]);
+});

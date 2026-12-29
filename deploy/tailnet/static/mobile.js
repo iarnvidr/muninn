@@ -82,7 +82,8 @@
     openSheet(row.title || 'Video');
     option('Play video','play',()=>M.openVideo(row.video_id));
     option('Open in background','tabs',()=>M.openVideo(row.video_id,true));
-    if (/^UC[\w-]{22}$/.test(row.channel_id)) option('Open channel','channel',()=>M.openChannel(row.channel_id));
+    const ref = window.MuninnLib.channelUrl(row.channel_id) ? row.channel_id : row.creator_handle;
+    if (window.MuninnLib.channelUrl(ref)) option('Open channel','channel',()=>M.openChannel(ref));
     option('Save to Library','download',async()=>{
       await M.api('POST','/api/cache',{video_id:row.video_id,title:row.title,
         channel:row.channel,quality:'480',protect:true});
