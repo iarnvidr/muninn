@@ -74,6 +74,10 @@ async def gateway(request):
     app = request.app
     authorize(request, app["host"], app["owner"])
     path = request.path
+    # The authenticated public edge omits Fetch-Dest. Ignore service worker
+    # precache requests when the browser supplies the header directly.
+    if path == "/ui/" and request.method == "GET" and request.headers.get("Sec-Fetch-Dest") in (None, "document"):
+        app["social"].warm_feeds()
     if path == "/api/social/youtube/session" and request.method == "GET":
         status = await app["tabs"].command("youtube_session_status", {})
         return web.json_response(dict(status, signin="https://"+app["host"]+"/youtube/signin"), headers=PRIVATE)
@@ -220,6 +224,7 @@ async def lifetime(app):
                     return await response.json()
 
             try:
+                tabs.http = http
                 await tabs.start(port, core)
                 app.update(token=token, tabs=tabs, http=http)
                 async with Social(Path.home() / "social", tabs.driver, http) as social:

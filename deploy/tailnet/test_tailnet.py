@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import unittest
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from multidict import CIMultiDict
@@ -129,6 +129,32 @@ class TabTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_localized_recommendations_require_matching_owner_duration_and_cover(self):
+        t = Tabs()
+        t.http = object()
+        row = dict(video_id="aaaaaaaaaaa", title="144 mennesker", channel_id="local",
+                   creator_handle="@Example_da", published_text="1 hour ago")
+        original = dict(id="bbbbbbbbbbb", uploader_id="@Example", channel_id="original",
+                        title="144 people", duration=1235, channel="Example")
+        details = dict(id=row["video_id"], title=row["title"], uploader_id=row["creator_handle"],
+                       channel_id="local", duration=1235, description="https://youtube.com/@Example")
+        cover = bytes(range(192))*9
+        for change in (dict(duration=1234),dict(uploader_id="@Example2"),{}):
+            t.originals.clear()
+            with patch("tabs.public_metadata", AsyncMock(side_effect=[[details],[dict(original,**change)]])), \
+                    patch("tabs.cover_sample", AsyncMock(side_effect=[cover,cover[::-1]])):
+                self.assertEqual((await t.prefer_originals([row]))[0]["video_id"],row["video_id"])
+        t.originals.clear()
+        with patch("tabs.public_metadata", AsyncMock(side_effect=[[details],[original]])) as lookup, \
+                patch("tabs.cover_sample", AsyncMock(return_value=cover)):
+            result = await t.prefer_originals([row,dict(video_id=original["id"])])
+            self.assertEqual(len(result),1)
+            self.assertEqual(result[0]["title"],"144 people")
+            self.assertEqual(result[0]["thumb_url"],"/thumb/bbbbbbbbbbb")
+            self.assertIsNone(result[0]["published_text"])
+            await t.prefer_originals([row,dict(video_id="ccccccccccc",creator_handle="@Danish")])
+            self.assertEqual(lookup.await_count,2)
+
     async def test_open_with_state_returns_playable_tab_in_one_call(self):
         t = Tabs()
         t.core = AsyncMock(return_value=[])
@@ -189,6 +215,8 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
 
     def test_feed_profile_rejects_player_search_and_history(self):
         self.assertTrue(feed_request(HOME, "document", True))
+        self.assertTrue(feed_request(HOME+"?hl=en", "document", True))
+        self.assertFalse(feed_request(HOME+"?hl=en&v=jNQXAC9IVRw", "document", True))
         self.assertTrue(feed_request(HOME + "feed/subscriptions", "document", True))
         self.assertTrue(feed_request(HOME + "youtubei/v1/browse?prettyPrint=false", "fetch", False))
         for path in ("watch?v=jNQXAC9IVRw", "feed/history", "@channel", "results?search_query=x",

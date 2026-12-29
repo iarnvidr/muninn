@@ -7,6 +7,7 @@ use std::time::Duration;
 fn allowed(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
+        ["warm"] => *method == Method::POST,
         ["instagram" | "tiktok"] => *method == Method::GET,
         ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments" | "library"] => {
             *method == Method::POST
@@ -147,6 +148,8 @@ mod tests {
     fn only_known_operations_and_assets() {
         assert!(allowed(&Method::POST, "instagram/add"));
         assert!(allowed(&Method::POST, "instagram/feed"));
+        assert!(allowed(&Method::POST, "warm"));
+        assert!(!allowed(&Method::GET, "warm"));
         assert!(allowed(&Method::POST, "instagram/library"));
         assert!(allowed(&Method::POST, "tiktok/library"));
         assert!(!allowed(&Method::POST, "youtube/library"));

@@ -39,6 +39,17 @@
     // The Social viewer has its own data source. Mount it while the initial
     // YouTube tab-state request is in flight, even if that service is slow.
     const started = M.start();
+    if (boot?.social_origin || M.token==='tailnet') {
+      let warmedAt = 0;
+      const warmFeeds = () => {
+        if (document.hidden || M.offline || M.settings?.offline_mode || Date.now()-warmedAt < 60000) return;
+        warmedAt = Date.now();
+        M.api('POST','/api/social/warm',{}).catch(()=>{});
+      };
+      document.addEventListener('visibilitychange',warmFeeds);
+      document.querySelector('#sidebar [data-page=social]')?.addEventListener('pointerenter',warmFeeds);
+      started.then(warmFeeds,()=>{});
+    }
     if (window.MuninnMobile || M.token==='tailnet') {
       const params = new URLSearchParams(location.search);
       const shared = params.get('share_url') || params.get('share_text') || '';

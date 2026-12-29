@@ -1,5 +1,6 @@
 """Server-side counterpart of the desktop shell's tab and webview commands."""
 import asyncio
+import json
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import re
@@ -12,13 +13,96 @@ from signin import PROFILE, chrome_path
 
 HOME = "https://www.youtube.com/"
 PERSONAL_FEEDS = {"home": HOME, "subscriptions": HOME + "feed/subscriptions"}
+ENGLISH_FEEDS = {url + "?hl=en" for url in PERSONAL_FEEDS.values()}
+
+# Some compact cards omit the creator handle. Only use a known channel ID
+# as a hint to look up its public owner, never as proof of a matching video.
+LOCALIZED_CHANNELS = {"UCse0ltYHBzY8EZrUOMj0lUA": "@TheInfographicsShow_da"}
+
+
+async def tool_bytes(*args, data=None):
+    child = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        output, _ = await child.communicate(data)
+        if child.returncode:
+            raise ValueError("metadata unavailable")
+        return output
+    finally:
+        if child.returncode is None:
+            with suppress(ProcessLookupError):
+                child.kill()
+            await child.wait()
+
+
+async def public_metadata(path, listing=False):
+    # Independent of the account browser. Never send profile cookies to
+    # watch pages or download media as part of matching a recommendation.
+    flags = (["--flat-playlist", "--playlist-end", "40", "--extractor-args",
+              "youtubetab:approximate_date"] if listing else ["--ignore-no-formats-error"])
+    fields = "id,channel_id,uploader_id,channel,title,duration,view_count,timestamp"
+    if not listing:
+        fields += ",description"
+    raw = await tool_bytes("yt-dlp", "--ignore-config", "--skip-download", "--no-warnings",
+                           *flags, "--print", "%(.{" + fields + "})j", HOME + path)
+    return [json.loads(line) for line in raw.splitlines() if line]
+
+
+async def cover_sample(http, vid):
+    if not isinstance(vid, str) or not re.fullmatch(r"[\w-]{11}", vid, re.ASCII):
+        raise ValueError("invalid thumbnail")
+    async with http.get("https://i.ytimg.com/vi/"+vid+"/mqdefault.jpg", allow_redirects=False) as r:
+        if r.status != 200 or r.content_type != "image/jpeg" or not 0 < (r.content_length or 0) <= 524288:
+            raise ValueError("thumbnail unavailable")
+        image = await r.read()
+    return await tool_bytes("ffmpeg", "-v", "error", "-threads", "1", "-i", "pipe:0",
+                            "-vf", "scale=32:18", "-frames:v", "1", "-pix_fmt", "rgb24",
+                            "-f", "rawvideo", "pipe:1", data=image)
+
+
+def matching_art(a, b):
+    # Translated overlays change some pixels. Require the underlying artwork
+    # to agree and reject blank/placeholder images.
+    return (len(a) == len(b) == 1728 and max(a)-min(a) > 60 and max(b)-min(b) > 60
+            and sum(abs(x-y) for x, y in zip(a, b))/len(a) < 14)
+
+
+async def original_upload(http, row, handle):
+    vid = row["video_id"]
+    source, = await public_metadata("watch?v="+vid+"&hl=en")
+    owner = handle[:-3]
+    if (source.get("id") != vid or source.get("channel_id") != row.get("channel_id")
+            or source.get("uploader_id", "").lower() != handle.lower()
+            or not re.search(r"youtube\.com/"+re.escape(owner)+r"(?![\w.-])",
+                             source.get("description") or "", re.I)
+            or not source.get("duration")):
+        return None
+    # Numbers usually survive translation. Otherwise try the recent uploads.
+    number = re.search(r"\b\d{2,}\b", source.get("title") or "")
+    path = "/search?query="+number[0]+"&hl=en" if number else "/videos?hl=en"
+    listing = await public_metadata(owner+path, True)
+    candidates = [v for v in listing if v.get("uploader_id", "").lower() == owner.lower()
+                  and v.get("channel_id") and v["channel_id"] != source.get("channel_id")
+                  and v.get("duration") == source["duration"] and v.get("title") and v.get("id") != vid]
+    if len(candidates) != 1:
+        return None
+    item = candidates[0]
+    a, b = await asyncio.gather(cover_sample(http, vid), cover_sample(http, item["id"]))
+    if not matching_art(a, b):
+        return None
+    stamp = item.get("timestamp")
+    views = item.get("view_count")
+    return dict(video_id=item["id"], channel_id=item["channel_id"], channel=item.get("channel"),
+                creator_handle=item["uploader_id"], title=item["title"], duration_seconds=item["duration"],
+                published_text=time.strftime("%Y-%m-%d", time.gmtime(stamp)) if stamp else None,
+                view_text=f"{views:,} views" if isinstance(views, int) else None)
 
 
 def feed_request(url, resource_type, navigation):
     # The persistent profile only serves the two canonical feed documents,
     # their static assets and browse continuations. No player or watch history.
     if navigation:
-        return url in PERSONAL_FEEDS.values()
+        return url in PERSONAL_FEEDS.values() or url in ENGLISH_FEEDS
     p = urlsplit(url)
     return (resource_type in {"script", "stylesheet"} or
             (p.hostname == "www.youtube.com" and p.path == "/youtubei/v1/browse"))
@@ -106,6 +190,8 @@ class Tabs:
         self.snapshots = {}
         self.updating = {}
         self.feed_cache = {}  # Only two first pages. Never persist or share across logins.
+        self.originals = {}
+        self.http = None
         self.history = {}
         self.reported = {}
         self.next_badges = 0
@@ -131,7 +217,7 @@ class Tabs:
         self.context = await self.driver.chromium.launch_persistent_context(
             str(PROFILE), executable_path=chrome_path(), headless=True, chromium_sandbox=True,
             proxy={"server": f"http://127.0.0.1:{self.port}", "bypass": "<-loopback>"},
-            service_workers="block",
+            service_workers="block", locale="en-US",
             accept_downloads=False, args=["--disable-quic", "--mute-audio",
                                           "--disable-background-networking", "--disable-extensions"])
         await self.context.route("**/*", self.feed_route)
@@ -212,7 +298,7 @@ class Tabs:
         # Browser.new_page owns a fresh, isolated context. Closing the page
         # drops its storage too. Never fall back to the persistent profile.
         page = await self.context.browser.new_page(
-            service_workers="block", accept_downloads=False,
+            service_workers="block", accept_downloads=False, locale="en-US",
             proxy={"server": f"http://127.0.0.1:{self.port}", "bypass": "<-loopback>"})
         try:
             await page.add_init_script(path="/static/youtube-consent.js")
@@ -247,6 +333,8 @@ class Tabs:
                 await self.driver.stop()
 
     async def load_source(self, page, url):
+        if url in PERSONAL_FEEDS.values():
+            url += "?hl=en"
         response = await page.goto(url, wait_until="domcontentloaded", timeout=16000)
         if not response or response.status >= 400:
             raise ValueError("YouTube unavailable")
@@ -351,6 +439,34 @@ class Tabs:
         self.record(ident, destination(url), push)
         self.snapshots.pop(ident, None)
 
+    async def prefer_originals(self, items):
+        # Only recommendations. An explicit search, subscription or link
+        # must still lead to the upload the user selected.
+        remaining = 2
+        async def resolve(row):
+            nonlocal remaining
+            handle = LOCALIZED_CHANNELS.get(row.get("channel_id")) or row.get("creator_handle")
+            if not self.http or not isinstance(handle, str) or not re.fullmatch(r"@[\w.-]{2,80}_da", handle, re.ASCII | re.I):
+                return row
+            vid = row["video_id"]
+            hit = self.originals.get(vid)
+            if hit and hit[0] > time.monotonic():
+                return hit[1] or row
+            if not remaining:
+                return row
+            remaining -= 1
+            try:
+                async with asyncio.timeout(7):
+                    replacement = await original_upload(self.http, row, handle)
+            except Exception:
+                return row
+            if len(self.originals) >= 256:
+                self.originals.pop(next(iter(self.originals)))
+            self.originals[vid] = (time.monotonic() + (21600 if replacement else 600), replacement)
+            return replacement or row
+        result = await asyncio.gather(*(resolve(row) for row in items))
+        return videos(result)
+
     async def capture(self, tab, depth):
         # A browser is a source worker only. The Rust proxy ingests provider
         # responses. Return structured cards, never browser documents or events.
@@ -422,6 +538,8 @@ class Tabs:
             detail = await self.core("/api/feeds/" + str(match["id"]))
             rows = detail.get("items", []) + rows
         items = videos(rows)
+        if tab["kind"] == "home":
+            items = await self.prefer_originals(items)
         return dict(items=items, cached=cached, channel=channel,
                     failed=failed, more=bool(items and len(items) < 80 and depth < 3))
 

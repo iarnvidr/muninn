@@ -18,6 +18,37 @@ from cutover import reconcile
 
 
 class Library(unittest.IsolatedAsyncioTestCase):
+    async def test_warm_only_connected_accounts_and_join_inflight_open(self):
+        from social import LiveFeed
+        self.s.db.execute("UPDATE accounts SET connected=1 WHERE platform='instagram'")
+        feed = LiveFeed("instagram", None)
+        async def open_browser(platform):
+            self.s.live[platform] = feed
+            return feed
+        self.s.live_feed = AsyncMock(side_effect=open_browser)
+        gate = asyncio.Event()
+        async def batch(reset):
+            await gate.wait()
+            feed.sources["a"*32] = {}
+            return [{"id":"a"*32}]
+        feed.next = AsyncMock(side_effect=batch)
+        response = await self.client.post("/api/social/warm", json={})
+        self.assertEqual(response.status, 200)
+        self.s.warm_feeds()
+        self.assertEqual(list(self.s.opening), ["instagram"])
+        join = asyncio.create_task(self.s.open_recommendations("instagram"))
+        await asyncio.sleep(0)
+        gate.set()
+        self.assertEqual((await join)[0]["id"], "a"*32)
+        feed.next.assert_awaited_once_with(True)
+        feed.first_batch = (feed.first_batch[0]-200, feed.first_batch[1])
+        feed.served_at = None
+        await self.s.open_recommendations("instagram")
+        feed.next.assert_awaited_once_with(True)
+        feed.served_at -= 31
+        await self.s.open_recommendations("instagram")
+        self.assertEqual(feed.next.await_count, 2)
+
     async def test_reload_shares_opening_feed_and_reuses_only_live_sources(self):
         from social import LiveFeed
         path = "/api/social/instagram/feed"

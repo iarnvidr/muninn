@@ -309,6 +309,8 @@ class LiveFeed:
         self.discussion = None
         self.last = time.monotonic()
         self.page = None
+        self.first_batch = None
+        self.served_at = None
         self.origin = "https://www."+platform+".com/"
 
     def note(self, response):
@@ -358,6 +360,14 @@ class LiveFeed:
         if not self.page or self.page.is_closed():
             self.page = await self.ctx.new_page()
             self.page.on("response", self.note)
+            # This page only supplies recommendation JSON. Leave scripts and
+            # styles intact, but skip images, fonts and duplicate video bytes.
+            async def skip_media(route):
+                if route.request.resource_type in {"image", "font", "media"}:
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await self.page.route("**/*", skip_media)
             await self.page.add_init_script("""document.addEventListener('play',e=>{
                 if(e.target.tagName==='VIDEO'){ e.target.muted=true; e.target.pause(); }
             },true)""")
@@ -419,7 +429,8 @@ class LiveFeed:
         if end < start or start >= LIMIT:
             raise web.HTTPRequestRangeNotSatisfiable()
         async with asyncio.timeout(25):
-            data, size, mime = await self.chunk(source, start, end)
+            # Send the first bytes without waiting for a full 2 MiB range.
+            data, size, mime = await self.chunk(source, start, min(end, start+262143))
         last = min(size-1,end)
         h = dict(headers, **{"Accept-Ranges":"bytes","Content-Length":str(last-start+1)})
         if raw:
@@ -447,6 +458,7 @@ class Social:
         self.login = None
         self.live = {}
         self.opening = {}
+        self.last_warm = {}
         self.locks = {p: asyncio.Lock() for p in PROVIDERS}
         self.queue = asyncio.Queue()
         self.pending = set()
@@ -515,6 +527,7 @@ class Social:
                         posts = await feed.next(True)
                     if reset and posts:
                         feed.first_batch = (time.monotonic(), posts)
+                        feed.served_at = None
                     return posts
             except Exception as exc:
                 # Keep previous playable posts if just the next page failed.
@@ -524,22 +537,49 @@ class Social:
                     await self.end_feed(platform)
                 return []
 
+    def begin_open(self, platform):
+        task = asyncio.create_task(self.recommendations(platform, True))
+        self.opening[platform] = task
+        task.add_done_callback(lambda _: self.opening.pop(platform, None))
+        return task
+
+    def warm_feeds(self):
+        # Only on foreground app activity. No periodic fetches while idle,
+        # no writes to the archive and no interference with an active feed.
+        now = time.monotonic()
+        for platform in PROVIDERS:
+            if (self.login == platform or platform in self.opening or self.locks[platform].locked()
+                    or not self.account(platform)["connected"]
+                    or now-self.last_warm.get(platform, -300) < 60):
+                continue
+            feed = self.live.get(platform)
+            if feed and (feed.first_batch or now-feed.last < 60):
+                continue
+            self.last_warm[platform] = now
+            self.begin_open(platform)
+
     async def open_recommendations(self, platform):
         # A reload can disconnect the first client while Chromium is starting.
         # Share that work and keep the result only while its media is still live.
         feed = self.live.get(platform)
         batch = getattr(feed, "first_batch", None)
-        if batch and time.monotonic() - batch[0] < 30 and all(
+        now = time.monotonic()
+        if batch and now-batch[0] < 300 and (feed.served_at is None or now-feed.served_at < 30) and all(
                 item["id"] in feed.sources for item in batch[1]):
+            feed.last = now
+            if feed.served_at is None:
+                feed.served_at = now
             return batch[1]
         task = self.opening.get(platform)
         if task is None:
             if self.locks[platform].locked():
                 return None
-            task = asyncio.create_task(self.recommendations(platform, True))
-            self.opening[platform] = task
-            task.add_done_callback(lambda _: self.opening.pop(platform, None))
-        return await asyncio.shield(task)
+            task = self.begin_open(platform)
+        posts = await asyncio.shield(task)
+        feed = self.live.get(platform)
+        if feed and posts and feed.served_at is None:
+            feed.served_at = time.monotonic()
+        return posts
 
     async def timer(self):
         while True:
@@ -555,6 +595,9 @@ class Social:
 
     async def handle(self, request, headers):
         path = request.path.removeprefix("/api/social/")
+        if path == "warm" and request.method == "POST":
+            self.warm_feeds()
+            return web.json_response({"ok": True}, headers=headers)
         read = request.method in ("GET", "HEAD")
         stream = re.fullmatch(r"stream/([a-f0-9]{32})/(\d{1,2}\.(?:mp4|jpg))",path)
         if read and stream:
