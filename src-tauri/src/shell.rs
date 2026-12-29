@@ -25,7 +25,11 @@ pub const MAIN: &str = "main";
 pub const CHROME: &str = "chrome";
 /// A clean, current Safari user agent: no Tauri/app token (Google refuses embedded browsers).
 pub const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
-const INJECT_JS: &str = include_str!("../inject.js");
+const INJECT_JS: &str = concat!(
+    include_str!("../youtube-consent.js"),
+    "\n",
+    include_str!("../inject.js")
+);
 /// WKWebsiteDataStore identifier of the YouTube/Google store (macOS 14+): login lives here.
 #[cfg(target_os = "macos")]
 const YT_STORE: [u8; 16] = *b"muninn-yt-store1";

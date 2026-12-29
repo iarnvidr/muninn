@@ -19,6 +19,7 @@ cp deploy/tailnet/social.py deploy/tailnet/test_social.py deploy/tailnet/import_
 cp deploy/tailnet/worker.py deploy/tailnet/Dockerfile.analysis deploy/tailnet/test_worker.py "$out/"
 cp deploy/tailnet/cutover.py "$out/"
 cp -R deploy/tailnet/static "$out/"
+cp src-tauri/youtube-consent.js "$out/static/"
 cp deploy/tailnet/compose.public.yml "$out/"
 cp -R deploy/tailnet/edge "$out/"
 mkdir "$out/src"

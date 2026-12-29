@@ -211,6 +211,7 @@ class Tabs:
             service_workers="block", accept_downloads=False,
             proxy={"server": f"http://127.0.0.1:{self.port}", "bypass": "<-loopback>"})
         try:
+            await page.add_init_script(path="/static/youtube-consent.js")
             await page.route("**/*", self.route)
             await page.route_web_socket("**/*", lambda ws: ws.close())
             return page

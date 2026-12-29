@@ -168,6 +168,9 @@ class BrowseTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(page, t.context.browser.new_page.return_value)
         self.assertEqual(t.context.new_page.await_count, 2)
         self.assertEqual(t.context.browser.new_page.await_count, 4)
+        t.context.new_page.return_value.add_init_script.assert_not_awaited()
+        self.assertEqual(page.add_init_script.await_count, 4)
+        page.add_init_script.assert_awaited_with(path="/static/youtube-consent.js")
         t.context.browser.new_page.side_effect = RuntimeError("anonymous context failed")
         with self.assertRaises(RuntimeError):
             await t.source_page("channel", HOME + "@test")
