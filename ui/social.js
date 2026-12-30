@@ -504,10 +504,20 @@
     }
     const row=el('tr','social-card-row');
     const add=(...nodes)=>{const cell=el('td');cell.append(...nodes);row.append(cell);};
-    add(img);
-    add(button(title,showPost,'ell strong'),el('div','ell muted',sub));
+    const cover=button('',showPost,'thumb-box sm');
+    cover.setAttribute('aria-label','Open '+title);
+    cover.append(M.icon(post.platform));
+    if(poster)cover.append(img);
+    const name=button(title,showPost,'link ell strong');
+    name.title=title;
+    const meta=el('div','ell line2',sub);
+    meta.title=sub;
+    add(cover);
+    add(name,meta);
     add(status);add('—');add('Permanent');
-    add(button('Open',showPost,'small'),links(post,true));
+    const actions=el('div','rowbtns');
+    actions.append(button('Open',showPost,'small'),links(post,true));
+    add(actions);
     return row;
   };
   async function attachShort(node,id,signal,detach){

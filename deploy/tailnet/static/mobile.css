@@ -145,13 +145,6 @@
   #app .library-card-actions { max-width:calc(100vw - 54px); }
   #app .library-videos .meters { display:flex; overflow:auto; gap:10px; }
   #app .library-videos .meter { flex:0 0 78%; }
-  #app table.lib,#app table.lib :is(tbody,tr,td) { display:block; min-width:0; width:auto; }
-  #app table.lib thead { display:none; }
-  #app table.lib tr { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); padding:12px; border-bottom:1px solid var(--border); }
-  #app table.lib td { padding:6px; border:none; grid-column:span 2; overflow-wrap:anywhere; }
-  #app table.lib td:nth-child(2) { grid-column:span 4; }
-  #app table.lib td:last-child,#app table.lib td[colspan] { grid-column:1/-1; }
-  #app table.lib .rowbtns { display:flex; justify-content:flex-start; flex-wrap:wrap; }
   #app .split { display:grid; grid-template-columns:minmax(0,1fr); gap:18px; }
   #app .split > * { min-width:0; }
   #app .side-box { max-height:none; gap:8px; }
