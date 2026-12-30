@@ -116,6 +116,17 @@ class Library(unittest.IsolatedAsyncioTestCase):
         posts = (await (await self.client.post(path+"/feed",json={})).json())["posts"]
         self.assertEqual([post["saved"] for post in posts], [True,False])
 
+    async def test_post_deep_link_is_read_only_and_preserves_archive(self):
+        source="/api/social/instagram"
+        added=await (await self.client.post(source+"/add",json={"url":"https://instagram.com/p/Abc_123"})).json()
+        before=await (await self.client.get(source)).json()
+        post=await self.client.get("/api/social/post/"+added["id"])
+        self.assertEqual(post.status,200)
+        self.assertEqual(await post.json(),before["posts"][0])
+        self.assertEqual((await self.client.get("/api/social/post/"+"0"*32)).status,404)
+        self.assertEqual((await self.client.post("/api/social/post/"+added["id"],json={})).status,404)
+        self.assertEqual((await (await self.client.get(source)).json())["revision"],before["revision"])
+
     async def test_reject_desktop_feed_upload(self):
         response = await self.client.post("/api/social/desktop/home",json={"items":[]})
         self.assertEqual(response.status,404)

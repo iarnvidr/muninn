@@ -223,24 +223,27 @@
       if (restoring || M.tabs.rev < 0 || !M.tabs.active) return;
       const state = history.state, item = {section:M.page, tabId:M.tabs.active};
       const mode = M.pages[M.page]?.showFeed && $('.mn-provider-tabs [aria-selected=true]')?.dataset.mode;
-      if (!compact.matches && !mode) return;
+      const player=!M.page && M.activeTab()?.face==='watch' ? M.activeTab() : null;
       if (mode) item.socialMode=mode;
       if (state?.section === item.section && state.tabId === item.tabId && state.socialMode===item.socialMode) return;
       const url=new URL(location.href);
+      for (const key of ['post','video','feed','library','tab']) url.searchParams.delete(key);
+      if(player?.post)url.searchParams.set('post',player.post.id);
+      else if(player?.video_id)url.searchParams.set('video',player.video_id);
       if (mode) {
         url.searchParams.set('library',mode==='library'?'social':mode);
         if(mode==='library')url.searchParams.set('tab','library');
         else url.searchParams.delete('tab');
         if(mode!=='library')url.searchParams.set('feed','1');
         else url.searchParams.delete('feed');
-      } else if (M.page==='library' && M.librarySection==='social') {
+      } else if (M.page==='library') {
         url.searchParams.set('library','social');
         url.searchParams.delete('feed');
       } else if (state?.socialMode) {
         url.searchParams.delete('library');
         url.searchParams.delete('feed');
       }
-      if (!compact.matches) history.replaceState(history.state,'',url);
+      if (!compact.matches) history.replaceState({...history.state,...item},'',url);
       else if (state?.muninnDepth == null)
         history.replaceState({...item,muninnDepth:0},'',url);
       else history.pushState({...item,muninnDepth:state.muninnDepth+1},'',url);
@@ -269,8 +272,8 @@
       } finally { restoring=false; sync(); }
     });
     function sync() {
-      if (!compact.matches) return;
       remember();
+      if (!compact.matches) return;
       const key = $('#sidebar [aria-current=page][data-page]')?.dataset.page;
       const page = M.page;
       const watch = !page && M.activeTab()?.face === 'watch';

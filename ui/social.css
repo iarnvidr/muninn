@@ -1,3 +1,72 @@
+/* Shared library and single-post player */
+.post-player { width:min(100%,1080px); margin-inline:auto; }
+.post-player article { display:grid; gap:12px; grid-template-columns:minmax(0,1fr); padding-bottom:40px; }
+.post-player p { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; line-height:1.55; }
+.post-player summary,.library-rules summary { cursor:pointer; padding-block:10px; font-weight:600; }
+.post-player .social-frame :is(video,img) { width:100%; max-height:72dvh; display:block; object-fit:contain; }
+.post-player .social-frame.portrait { justify-self:center; width:fit-content; max-width:100%; }
+.post-player .social-frame.portrait video { height:74dvh; width:auto; max-width:100%; }
+.post-player audio { max-width:100%; }
+.library-sources { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; }
+.library-sources>form { flex:1 1 320px; }
+.library-sources>form input { flex:1; min-width:100px; }
+.library-sources .social-status:empty { display:none; }
+.library-rules { margin:6px 0 14px; border-bottom:1px solid var(--border); }
+.library-rules>div { display:grid; gap:18px; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); }
+.library-rules p { font-size:13px; color:var(--muted); line-height:1.55; }
+.library-videos .filters .chips { flex-basis:100%; min-width:0; }
+.library-cards .social-tile { display:grid; grid-template-columns:minmax(0,1fr); height:auto; border:0; text-align:left; background:none; padding:0; gap:6px; white-space:normal; }
+.library-cards .social-tile .social-cover { aspect-ratio:16/9; width:100%; }
+.library-cards .social-cover img.row-thumb { width:100%; height:100%; object-fit:cover; }
+.library-cards.search-results .social-card { max-width:510px; }
+.library-video-card .social-links { margin-top:6px; }
+.social-card-row button.ell { display:block; max-width:100%; text-align:left; }
+.social-card-row .social-links,.lib .social-links { flex-wrap:wrap; }
+#menu-layout { max-width:100%; }
+/* The shell keeps the same controls and focus order for every arrangement. */
+@media (min-width:761px) and (min-height:541px), (min-width:761px) and (pointer:fine) {
+  #app[data-menu-layout=top-top] {
+    grid-template-columns:minmax(0,1fr);
+    grid-template-rows:44px 34px 38px minmax(0,1fr);
+    grid-template-areas:"side" "tabs" "toolbar" "content";
+  }
+  #app[data-menu-layout=joined-top] {
+    grid-template-columns:auto minmax(0,1fr);
+    grid-template-rows:44px 38px minmax(0,1fr);
+    grid-template-areas:"side tabs" "toolbar toolbar" "content content";
+  }
+  #app[data-menu-layout=top-side] {
+    grid-template-columns:var(--tabs-w) 6px minmax(0,1fr);
+    grid-template-rows:44px 38px minmax(0,1fr);
+    grid-template-areas:"side side side" "tabs tabhandle toolbar" "tabs tabhandle content";
+  }
+  #app[data-menu-layout=joined-side] {
+    grid-template-columns:var(--tabs-w) 6px minmax(0,1fr);
+    grid-template-rows:38px minmax(0, min(44vh,370px)) minmax(0,1fr);
+    grid-template-areas:"side tabhandle toolbar" "side tabhandle content" "tabs tabhandle content";
+  }
+  #app[data-menu-layout=joined-side] #sidebar { border-bottom:1px solid var(--border); padding-block:4px; }
+  #app[data-menu-layout=joined-side] .tabrow { background:var(--side); }
+  #app[data-menu-layout=joined-side] #sidebar .muninn-brand { min-height:36px; margin:0; padding:4px; }
+  #app[data-menu-layout=joined-side] .side-item { height:32px; min-height:32px; }
+  #app[data-menu-layout=joined-side] :is(.sidebar-note,.nav-caption,#side-toggle) { display:none; }
+  #app[data-menu-layout=joined-side] .side-label { display:inline; }
+  #app[data-workspace=top] #sidebar { flex-direction:row; align-items:center; padding:2px 6px; border-bottom:1px solid var(--border); }
+  #app[data-workspace=top] #sidebar .side-nav { flex-direction:row; align-items:center; overflow:auto hidden; padding:0; margin:0; height:100%; scrollbar-width:none; }
+  #app[data-workspace=top] #sidebar :is(.nav-caption,.sidebar-note,.muninn-brand-copy) { display:none; }
+  #app[data-workspace=top] #sidebar .muninn-brand { margin:0; padding:2px 6px; min-height:0; border:0; }
+  #app[data-workspace=top] #sidebar .brand-raven { height:30px; width:24px; }
+  #app[data-workspace=top] #sidebar .side-item { padding:0 8px; height:34px; min-height:34px; margin:0; gap:6px; }
+  #app[data-workspace=top] #sidebar .side-item::before { inset:auto 8px 0; width:auto; height:2px; }
+  #app[data-workspace=top] #side-toggle .side-label { display:none; }
+  #app[data-workspace=top] #sidebar .now-playing:not([hidden]) { flex-direction:row; flex:none; height:36px; max-width:190px; margin:0; padding:0; overflow:hidden; }
+  #app[data-menu-layout=joined-top] #sidebar { max-width:57vw; background:var(--chrome); }
+  #app[data-menu-layout=joined-top] .tabrow { height:44px; padding-top:5px; }
+  #app[data-menu-layout=joined-top] #sidebar .side-item { padding:0 6px; }
+}
+@media (min-width:761px) and (max-width:1320px) {
+  #app[data-menu-layout=joined-top] #sidebar .side-label { display:none; }
+}
 /* Social library */
 #app #view-internal.mn-provider-workspace {
   display:grid; grid-template-rows:auto minmax(0,1fr); grid-template-columns:minmax(0,1fr);

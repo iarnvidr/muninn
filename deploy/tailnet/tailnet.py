@@ -81,6 +81,22 @@ async def gateway(request):
     if path == "/api/social/youtube/session" and request.method == "GET":
         status = await app["tabs"].command("youtube_session_status", {})
         return web.json_response(dict(status, signin="https://"+app["host"]+"/youtube/signin"), headers=PRIVATE)
+    if path == "/api/social/youtube/feed" and request.method == "POST":
+        try:
+            data = await request.json()
+            seen = data.get("seen", []) if isinstance(data, dict) else None
+            if not isinstance(seen, list) or len(seen)>100 or not all(
+                    isinstance(v,str) and re.fullmatch(r"[a-zA-Z0-9_-]{11}",v) for v in seen):
+                raise ValueError()
+        except (ValueError,TypeError):
+            raise web.HTTPBadRequest() from None
+        try:
+            posts = await app["tabs"].shorts(set(seen))
+            if posts:
+                return web.json_response({"posts":posts}, headers=PRIVATE)
+        except Exception as exc:
+            print("Shorts unavailable", type(exc).__name__, flush=True)
+        return web.json_response({"error":"No more Shorts available. Try again."},headers=PRIVATE,status=503)
     if path in ("/api/social/youtube/home","/api/social/youtube/subscriptions") and request.method == "POST":
         try:
             data = await request.json()

@@ -153,6 +153,7 @@
     cacheBtn('Cache audio', () => cacheQuality('audio')),
     W.save);
 
+  const playerLinks=h('div',{class:'player-links'});
   root.replaceChildren(
     h('div', { class: 'watch-grid' },
       h('div', { class: 'watch-main' },
@@ -160,6 +161,7 @@
         player,
         h('div', { class: 'player-notes' }, notes.notice, notes.engine, notes.stream),
         W.title,
+        playerLinks,
         h('div', { class: 'w-line' }, W.channel, W.views),
         W.metaNote,
         h('div', { class: 'w-descbox' }, W.desc, W.descToggle),
@@ -2634,6 +2636,7 @@
   function advanceQueue(direction, ended){const c=cur,q=c&&c.queue;if(!c||!q)return false;const i=window.MuninnQueue.next(q.items,q.index,direction);if(i==null){notice(ended?'End of available playlist items':'No more available playlist items');return false;}selectQueue(i);return true;}
 
   function begin(tab) {
+    playerLinks.replaceChildren(...(tab.video_id && M.mediaLinks ? [M.mediaLinks(tab.video_id)] : []));
     const c = {
       key: tab.id + ':' + tab.video_id, tabId: tab.id, videoId: tab.video_id || null, playlistOnly: !tab.video_id, gen: ++gen,
       status: null, openingWatch: !!tab.video_id, detail: null, detailAt: 0, detailFailed: false, error: null, mediaError: null,
@@ -2710,6 +2713,7 @@
 
   let appliedPipMode=null;
   M.watch = {
+    loadHlsJs,
     playingTab, errorTab, mediaStateChanged,
     sync(tab) {
       if (cur && !M.tabs.list.some((t) => t.id === cur.tabId)) leave();

@@ -1084,6 +1084,42 @@
   function isActiveEntry(e) { return e.status === 'queued' || e.status === 'downloading'; }
 
   /** All search words must match; prefer titles over channels and identifiers. */
+  function mediaLink(value, origins = []) {
+    let url;
+    try { url = new URL(value); } catch { return null; }
+    if (url.username || url.password) return null;
+    const id = /^[\w-]{11}$/;
+    if (origins.includes(url.origin) && /^\/ui\/?$/.test(url.pathname)) {
+      const post = url.searchParams.get('post'), video = url.searchParams.get('video');
+      if (/^[0-9a-f]{32}$/.test(post || '')) return {post};
+      if (id.test(video || '')) return {video};
+    }
+    if (url.protocol !== 'https:' || url.port) return null;
+    const host = url.hostname.replace(/^(www|m)\./,'');
+    const path = url.pathname;
+    if (['youtube.com','youtu.be','music.youtube.com'].includes(host)) {
+      const video = host === 'youtu.be' ? path.slice(1).replace(/\/$/,'') :
+        path === '/watch' ? url.searchParams.get('v') : path.match(/^\/(?:shorts|embed|live)\/([\w-]{11})\/?$/)?.[1];
+      if (id.test(video || '')) return {video};
+    }
+    if (host === 'instagram.com' && /^\/(?:[^/]+\/)?(?:p|reels?|tv)\/[\w-]{4,64}\/?$/.test(path))
+      return {platform:'instagram',url:url.href};
+    if ((host === 'tiktok.com' && /^\/(?:@[\w.-]+\/(?:video|photo)\/\d{10,24}|t\/[\w-]+)\/?$/.test(path)) ||
+        (/^v[mt]\.tiktok\.com$/.test(host) && /^\/[\w-]+\/?$/.test(path)))
+      return {platform:'tiktok',url:url.href};
+    return null;
+  }
+
+  function socialEntry(post) {
+    const key = post.platform + ':' + post.id;
+    const title = post.caption || post.author || post.url;
+    return { id:key, video_id:key, title, channel:post.author, created_at:post.created*1000,
+      size_bytes:post.size_bytes || 0, protected:true, state:'protected', post,
+      status:post.state==='pending'?'queued':post.files.length?'complete':post.error?'failed':'link',
+      searchable:[post.tags,post.transcript,post.ocr,post.category,post.subcategory,post.url,
+        post.mealie?.name,post.mealie && 'Mealie '+post.mealie.status].join(' ').toLowerCase() };
+  }
+
   function librarySearchScore(e, text) {
     const query = String(text || '').trim().toLowerCase();
     if (!query) return 0;
@@ -1094,6 +1130,7 @@
       if (title.includes(word)) score += 8;
       else if (channel.includes(word)) score += 4;
       else if (identifiers.toLowerCase().includes(word)) score += 1;
+      else if (e.searchable?.includes(word)) score += 1;
       else return -1;
     }
     return score;
@@ -1113,6 +1150,10 @@
   }
 
   function entryMatches(e, filter, text) {
+    if (filter === 'saved' || filter === 'liked' || filter === 'links')
+      return !!e.post?.labels.includes(filter) && librarySearchScore(e,text)>=0;
+    if (e.post && ['complete','link','failed'].includes(filter))
+      return e.status===filter && librarySearchScore(e,text)>=0;
     if (filter === 'active' && !isActiveEntry(e)) return false;
     if (filter === 'failed' && e.status !== 'failed') return false;
     if (['speculative', 'partial', 'complete', 'protected', 'link'].includes(filter) && e.state !== filter) return false;
@@ -1238,6 +1279,6 @@
     statusBanner, roundRect, sameRect,
     TRIGGERS, QUALITIES, splitList, ruleToModel, newRuleModel, rulesSnapshot, rulesValidate,
     SETTINGS_FIELDS, developerMode, pageAllowed, resolvePage, sidebarPages, exportOutcome, settingToInput, settingsPatch, gbStr,
-    isActiveEntry, entryMatches, librarySearchScore, libraryVideos, libraryCounts, diskMeters,
+    isActiveEntry, entryMatches, librarySearchScore, libraryVideos, libraryCounts, diskMeters, mediaLink, socialEntry,
   };
 });

@@ -621,6 +621,58 @@ class Tabs:
                 print("YouTube account refresh unavailable",type(exc).__name__,flush=True)
             await asyncio.sleep(1800)
 
+    async def shorts(self, seen):
+        # Use a disposable anonymous browser context, even with a signed-in Home.
+        async with asyncio.timeout(35), self.browse_lock:
+            if self.signing_in:
+                return []
+            if self.context is None:
+                await self.open_worker()
+            url = HOME+"shorts"
+            page = await self.source_page("shorts", url)
+            found = {}
+            try:
+                await self.load_source(page, url)
+                for step in range(10):
+                    if step == 4 and len(found)<4:
+                        # Anonymous visitors sometimes get an empty Shorts page.
+                        # Use only explicit Shorts links from public discovery.
+                        await self.load_source(page, HOME+"results?search_query=%23shorts&hl=en")
+                    await page.wait_for_timeout(650)
+                    rows = await page.evaluate(r"""() => {
+                        const out = [];
+                        for(const a of document.querySelectorAll('a[href^="/shorts/"]'))
+                            out.push([a.pathname.split('/')[2],a.title || a.innerText || a.ariaLabel]);
+                        const add = obj => {
+                            if (!obj || typeof obj !== 'object') return;
+                            const id=obj.reelWatchEndpoint?.videoId;
+                            if (id) out.push([id,null]);
+                            for(const v of Object.values(obj)) add(v);
+                        };
+                        add(window.ytInitialData);
+                        for(const reel of document.querySelectorAll('ytd-reel-video-renderer, ytm-reel-item-renderer')){
+                            const id=reel.data?.videoId || reel.getAttribute('video-id');
+                            if (id) out.push([id,reel.querySelector('h2')?.innerText]);
+                        }
+                        if(location.pathname.startsWith('/shorts/'))
+                            out.push([location.pathname.split('/')[2],document.title]);
+                        return out.slice(0,200);
+                    }""")
+                    for vid, title in rows:
+                        if (isinstance(vid,str) and re.fullmatch(r"[a-zA-Z0-9_-]{11}",vid)
+                                and vid not in seen and vid not in found):
+                            found[vid] = dict(id=vid, files=["0.mp4"], live=True,
+                                url=HOME+"shorts/"+vid, caption=str(title or "YouTube Short")[:300])
+                    if len(found)>=12:
+                        break
+                    if step<4:
+                        await page.keyboard.press("ArrowDown")
+                    else:
+                        await page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+                return list(found.values())[:24]
+            finally:
+                await page.close()
+
     async def browse(self, args):
         ident, navigation = args["id"], args["navigation"]
         async with self.browse_lock:

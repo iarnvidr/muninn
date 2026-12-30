@@ -8,6 +8,10 @@ fn allowed(method: &Method, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         ["warm"] => *method == Method::POST,
+        ["post", id] => {
+            *method == Method::GET && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        ["youtube", "feed"] => *method == Method::POST,
         ["instagram" | "tiktok"] => *method == Method::GET,
         ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments" | "library"] => {
             *method == Method::POST
@@ -149,6 +153,11 @@ mod tests {
         assert!(allowed(&Method::POST, "instagram/add"));
         assert!(allowed(&Method::POST, "instagram/feed"));
         assert!(allowed(&Method::POST, "warm"));
+        let post = format!("post/{}", "a".repeat(32));
+        assert!(allowed(&Method::GET, &post));
+        assert!(!allowed(&Method::POST, &post));
+        assert!(!allowed(&Method::GET, "post/../instagram"));
+        assert!(allowed(&Method::POST, "youtube/feed"));
         assert!(!allowed(&Method::GET, "warm"));
         assert!(allowed(&Method::POST, "instagram/library"));
         assert!(allowed(&Method::POST, "tiktok/library"));

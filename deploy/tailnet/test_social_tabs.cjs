@@ -11,7 +11,7 @@ async function check(engine, mobile) {
     page.setDefaultTimeout(45000);
     const calls = [], errors = [];
     page.on('pageerror', e=>errors.push(e.name));
-    await page.route(/\/api\/social\/(instagram|tiktok)\/feed$/, route=>{
+    await page.route(/\/api\/social\/(instagram|tiktok|youtube)\/feed$/, route=>{
       const platform = new URL(route.request().url()).pathname.split('/')[3];
       calls.push(platform);
       const posts = Array.from({length:7},(_,i)=>({
@@ -41,6 +41,8 @@ async function check(engine, mobile) {
     await caption.waitFor();
     assert.equal(await caption.textContent(),'tiktok 0');
     await tab('library').click();
+    await page.locator('.library-modes [data-mode=browse]').click();
+    await page.locator('select[aria-label="Filter by platform"]').selectOption('instagram');
     await page.locator('.social-card').first().waitFor();
     assert.equal(await page.locator('.mn-provider-feed:visible').count(),0);
     if(mobile) {
@@ -50,7 +52,10 @@ async function check(engine, mobile) {
     }
     await tab('instagram').click();
     assert.equal(await caption.textContent(),'instagram 1');
-    assert.deepEqual(calls,['instagram','tiktok']);
+    await tab('youtube').click();
+    await caption.waitFor();
+    assert.equal(await caption.textContent(),'youtube 0');
+    assert.deepEqual(calls,['instagram','tiktok','youtube']);
     assert.deepEqual(errors,[]);
     console.log(engine.name(),mobile?'mobile':'desktop','independent feeds and combined library passed');
   } finally { await browser.close(); }

@@ -45,7 +45,8 @@ test('a stale response cannot reactivate the previous tab or start a second poll
   let finish, renders=0, timers=0;
   const old = new Promise(resolve=>{finish=resolve});
   const fresh = {rev:2,active:2,tabs:[{id:2,face:'watch'}]};
-  const ctx = functions('app.js',['pollTabs'],{
+  const ctx = functions('app.js',['mergedTabs','pollTabs'],{
+    postTabs:new Map(),
     tabPolling:false,tabRead:0,tabPollTimer:null,clearTimeout(){},setTimeout(){timers++;},
     M:{tabs:{rev:0}},L:{tabMediaFingerprint:()=>''},document:{hidden:false},
     lastHandoffRev:0,lastMediaFingerprint:'',lastTitleFingerprint:'',activeTab:()=>fresh.tabs[0],
@@ -60,6 +61,17 @@ test('a stale response cannot reactivate the previous tab or start a second poll
   assert.equal(ctx.M.tabs.active,2);
   assert.equal(renders,1);
   assert.equal(timers,1);
+  const post={id:-1,post:{id:'a'.repeat(32)},face:'watch'};
+  ctx.postTabs.set(post.id,post);
+  ctx.M.tabs.active=post.id;
+  ctx.invoke=async()=>({...fresh,rev:3});
+  await ctx.pollTabs();
+  assert.equal(ctx.M.tabs.active,post.id);
+  assert.equal(ctx.M.tabs.list.at(-1),post);
+  ctx.invoke=async()=>({...fresh,rev:4,handoff_rev:1});
+  await ctx.pollTabs();
+  assert.equal(ctx.M.tabs.active,2);
+  assert.equal(ctx.M.tabs.list.at(-1),post);
 });
 
 test('only a stalled first frame can fall back to the same completed copy', () => {

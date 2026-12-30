@@ -53,24 +53,22 @@
     if (window.MuninnMobile || M.token==='tailnet') {
       const params = new URLSearchParams(location.search);
       const shared = params.get('share_url') || params.get('share_text') || '';
-      const match = shared.match(/https:\/\/(?:[a-z0-9-]+\.)*(instagram|tiktok)\.com\/[^\s]+/i);
-      const section = match ? match[1].toLowerCase() : params.get('library');
+      const link = shared.match(/https:\/\/[^\s]+/i)?.[0];
+      const section = params.get('library');
       if (params.has('share_url') || params.has('share_text')) history.replaceState(history.state,'',location.pathname);
-      if (section==='social' || section==='instagram' || section==='tiktok') {
-        const saved = params.get('post');
-        if (!shared && /^[a-f0-9]{32}$/.test(saved || '')) M.socialPost = saved;
-        const feed = section!=='social' && !M.socialPost && !match && params.get('feed')==='1';
+      if (shared || params.has('video') || params.has('post')) {
+        const target = shared ? link : location.href;
+        await started;
+        if (!target || !await M.openMediaLink(target)) M.flash('info','Unsupported media link.');
+      } else if (['social','instagram','tiktok','youtube'].includes(section)) {
+        const feed = section!=='social' && params.get('feed')==='1';
         const inline=section==='social' && params.get('tab')==='library';
         if (inline) M.socialStart='library';
         else if (feed) M.socialStart=section;
-        else M.librarySection='social';
+        else M.librarySection='videos';
         M.page=feed || inline ? 'social' : 'library';
         M.render();
-        if (match) {
-          const field = document.querySelector('.social input[type=url]');
-          if (field) field.value=match[0];
-        }
-      } else if (shared) M.flash('info','Share an Instagram or TikTok link to the social library.');
+      }
     }
     await started;
   })();

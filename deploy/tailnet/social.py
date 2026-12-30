@@ -640,6 +640,12 @@ class Social:
             self.warm_feeds()
             return web.json_response({"ok": True}, headers=headers)
         read = request.method in ("GET", "HEAD")
+        lookup = re.fullmatch(r"post/([a-f0-9]{32})", path)
+        if read and lookup:
+            row = self.db.execute("SELECT platform FROM posts WHERE id=?", (lookup[1],)).fetchone()
+            if not row:
+                raise web.HTTPNotFound(text="Saved post not found.")
+            path = row["platform"]
         stream = re.fullmatch(r"stream/([a-f0-9]{32})/(\d{1,2}\.(?:mp4|jpg))",path)
         if read and stream:
             for feed in list(self.live.values()):
@@ -704,7 +710,7 @@ class Social:
                 return web.Response(body=body, content_type="application/json",
                     headers={**headers, "Content-Encoding":"gzip", "Vary":"Accept-Encoding"})
             cached = self.library_cache.get(platform)
-            if compress and cached and cached[0] == info:
+            if not lookup and compress and cached and cached[0] == info:
                 return packed(cached[1])
             rows = []
             exports = {}
@@ -718,13 +724,20 @@ class Social:
                 query = """SELECT p.*,a.transcript AS speech,a.speech_state,a.ocr,a.ocr_state,
                     a.category,a.subcategory,a.audio,a.classifier FROM posts p
                     LEFT JOIN analysis a ON p.id=a.post_id WHERE p.platform=? ORDER BY p.created DESC"""
-            for r in self.db.execute(query, (platform,)):
+            args = (platform,)
+            if lookup:
+                alias = "p.id" if analyzed else "id"
+                query = query.split(" ORDER BY")[0] + " AND " + alias + "=?"
+                args += (lookup[1],)
+            for r in self.db.execute(query, args):
                 post = dict(r)
                 if post["id"] in exports:
                     post["mealie"] = exports[post["id"]]
                 post["transcript"] = post.pop("speech",None) or post["transcript"]
                 post["labels"] = [k for k in ("saved","liked","links") if post.pop(k)]
                 post["files"] = json.loads(post["files"])
+                if lookup:
+                    return reply(post)
                 rows.append(post)
             response = reply(dict(posts=rows, **info))
             if compress:

@@ -18,6 +18,26 @@
     settings: {},
   };
   M.tabIndicator = 'icons';
+  M.workspaceEdge='side';
+  M.joinMenus=false;
+  try {
+    const saved=JSON.parse(localStorage.getItem('muninn.workspace'));
+    if(saved?.edge==='top') M.workspaceEdge='top';
+    M.joinMenus=saved?.joined===true;
+  } catch {}
+  M.menuLayout=()=>{
+    const edge=M.settings.tab_layout==='vertical'?'side':'top';
+    return M.workspaceEdge===edge && M.joinMenus?'joined-'+edge:M.workspaceEdge+'-'+edge;
+  };
+  M.setMenuLayout=async value=>{
+    const [menu,tabs]=value.split('-');
+    const layout=tabs==='side'?'vertical':'horizontal';
+    if(layout!==M.settings.tab_layout)await M.setTabLayout(layout);
+    M.workspaceEdge=menu==='joined'?tabs:menu;
+    M.joinMenus=menu==='joined';
+    try {localStorage.setItem('muninn.workspace',JSON.stringify({edge:M.workspaceEdge,joined:M.joinMenus}));} catch {}
+    M.applyAppearance();
+  };
   try { if (localStorage.getItem('muninn.tab-indicator') === 'color') M.tabIndicator = 'color'; } catch (_) {}
   M.setTabIndicator = mode => {
     M.tabIndicator = mode === 'color' ? 'color' : 'icons';
@@ -32,6 +52,12 @@
     const tab_layout=M.settings.tab_layout === 'vertical' ? 'vertical' : 'horizontal';
     const app=document.getElementById('app'), strip=document.getElementById('tabstrip'), toggle=document.getElementById('tab-layout');
     if(app) { app.dataset.tabsLayout=tab_layout; app.dataset.tabIndicator=M.tabIndicator; }
+    if(app){
+      app.dataset.workspace=M.workspaceEdge;
+      app.dataset.menuLayout=M.menuLayout();
+      const field=document.getElementById('menu-layout');
+      if(field)field.value=app.dataset.menuLayout;
+    }
     M.syncTabsResizer?.();
     strip?.setAttribute('aria-orientation',tab_layout==='vertical'?'vertical':'horizontal');
     if(toggle) {
@@ -282,6 +308,25 @@
 
   function activeTab() { return M.tabs.list.find((t) => t.id === M.tabs.active) || null; }
   M.activeTab = activeTab;
+  // Negative ids belong to this window. Native commands only accept server tab ids.
+  const postTabs = new Map();
+  let nextPostTab = -1;
+  function mergedTabs(tabs) {
+    return [...(tabs || []), ...postTabs.values()];
+  }
+  M.openPost = post => {
+    const previous = {page:M.page, tab:M.tabs.active};
+    let tab = [...postTabs.values()].find(t => t.post.id === post.id);
+    if (!tab) {
+      tab = {id:nextPostTab--, face:'watch', state:'live', post, url:post.url,
+        title:post.caption?.trim().slice(0,100) || post.author || post.platform};
+      postTabs.set(tab.id, tab);
+      M.tabs.list.push(tab);
+    } else tab.post = post;
+    M.watchReturns ??= new Map();
+    if (previous.page || previous.tab !== tab.id) M.watchReturns.set(tab.id,previous);
+    return M.activateTab(tab.id);
+  };
 
   let tabPollTimer = null, tabPolling = false, lastHandoffRev = 0, lastMediaFingerprint = '', lastTitleFingerprint = '';
   let tabRead = 0;
@@ -299,13 +344,15 @@
       if (s && s.rev !== M.tabs.rev) {
         if ((s.handoff_rev || 0) > lastHandoffRev) {
           lastHandoffRev = s.handoff_rev;
+          if (postTabs.has(M.tabs.active)) M.tabs.active=null;
           M.watch?.prepareBackground(s.active);
           M.page = null;
         }
         M.tabs.rev = s.rev;
-        M.tabs.active = s.active == null ? null : s.active;
+        if (!postTabs.has(M.tabs.active))
+          M.tabs.active = s.active == null ? null : s.active;
         M.tabs.warm = s.warm_tabs || M.tabs.warm;
-        M.tabs.list = s.tabs || [];
+        M.tabs.list = mergedTabs(s.tabs);
         lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
         render();
@@ -315,7 +362,7 @@
         // Refresh just the tab badges, without resetting the active player.
         lastTitleFingerprint = titleFingerprint;
         lastMediaFingerprint = mediaFingerprint;
-        M.tabs.list = s.tabs || [];
+        M.tabs.list = mergedTabs(s.tabs);
         renderTabs();
         M.watch?.mediaStateChanged?.(M.tabs.list);
       } else if (s) {
@@ -337,6 +384,7 @@
   M.activateTab = async function (id) {
     M.watch?.prepareBackground(id);
     M.page = null;
+    if (postTabs.has(id)) { M.tabs.active=id; render(); return; }
     if (id !== M.tabs.active) { M.tabs.active = id; render(); await cmd('tab_activate', { id }); }
     else render();
   };
@@ -354,13 +402,17 @@
       }
       M.tabs.active = successor ?? null;
     }
+    const local = postTabs.delete(id);
+    M.watchReturns?.delete(id);
     M.tabs.list = list;
     render();
-    await cmd('tab_close', { id, successor });
+    if (!local) await cmd('tab_close', { id, successor:postTabs.has(successor)?undefined:successor });
+    else if (successor != null && !postTabs.has(successor)) await cmd('tab_activate',{id:successor});
   };
   M.newTab = async function (url) {
     M.watch?.prepareBackground();
     M.page = null;
+    if (postTabs.has(M.tabs.active)) M.tabs.active = null;
     const args = url ? { url } : {};
     const id = await cmd('tab_new', args);
     render();
@@ -377,6 +429,8 @@
   M.go = async function (input) {
     input = String(input || '').trim();
     if (!input) return;
+    if (await M.openMediaLink?.(input)) return;
+    if (postTabs.has(M.tabs.active)) return M.newTab(input);
     M.page = null;
     let tab = activeTab();
     let id = tab && tab.id;
@@ -389,6 +443,11 @@
   /** Local cards preserve the browsing tab and open a dedicated player tab. */
   M.openVideo = async function (videoId, background) {
     if (!videoId) return;
+    if (background && activeTab()?.post) {
+      const parent=M.tabs.list.find(t=>!t.post);
+      if (parent) return cmd('tab_open_video',{id:parent.id,video_id:videoId,background:true});
+      background=false;
+    }
     if (!background) {const previous={page:M.page,tab:M.tabs.active};const id=await M.newTab('https://www.youtube.com/watch?v='+encodeURIComponent(videoId));M.watchReturns=M.watchReturns||new Map();if(!M.watchReturns.has(id))M.watchReturns.set(id,previous);renderToolbar();return id;}
     let tab = activeTab();
     let id = tab && tab.id;
@@ -453,7 +512,7 @@
     } });
     close.append(icon('close'));
     const el = h('div', { class: 'tab', 'data-id': id, oncontextmenu: (ev) => { ev.preventDefault(); M.hibernateTab(id); } }, main, zzz, close);
-    M.dragTab(el,id); M.dropTabs(el,()=>M.tabGroup(id),()=>String(id));
+    if (!postTabs.has(id)) { M.dragTab(el,id); M.dropTabs(el,()=>M.tabGroup(id),()=>String(id)); }
     return { id, el, main, lead, title, state, media, zzz, close, leadKind: '' };
   }
 
@@ -644,10 +703,12 @@
     if(tab.face==='watch'&&name==='tab_back'){
       const previous=M.watchReturns?.get(tab.id);
       if(previous?.page){M.watch.prepareBackground();M.page=previous.page;render();return;}
+      if(tab.post && M.tabs.list.some(t=>t.id===previous?.tab)) return M.activateTab(previous.tab);
       const browse=M.tabs.list.find(t=>t.id===(previous?.tab||M.lastBrowseTab)&&t.face!=='watch')||M.tabs.list.find(t=>t.face!=='watch');
       if(browse)M.activateTab(browse.id);else M.newTab();return;
     }
     M.page = null;
+    if (name === 'tab_reload' && tab.post) { M.postPlayer?.restart(); return; }
     if (name === 'tab_reload' && tab.face === 'watch') { render(); if (M.watch) M.watch.retry(); return; }
     render();
     if (name === 'tab_back' || name === 'tab_forward') M.watch?.prepareBackground();
@@ -712,7 +773,7 @@
       return;
     }
     if(p==='player') {
-      const tab=M.tabs.list.find(t=>t.id===M.watch?.state()?.tabId) || M.tabs.list.find(t=>t.face==='watch');
+      const tab=(activeTab()?.face==='watch' && activeTab()) || M.tabs.list.find(t=>t.id===M.watch?.state()?.tabId) || M.tabs.list.find(t=>t.face==='watch');
       if(tab) M.activateTab(tab.id); else M.flash('info','Open a video from Library or YouTube to start playing.');
       return;
     }
@@ -790,7 +851,7 @@
   const tabRow = $('.tabrow');
   const app = $('#app');
   const minTabsWidth = 144;
-  const maxTabsWidth = () => Math.max(minTabsWidth, Math.min(480, app.clientWidth - $('#sidebar').offsetWidth - 200));
+  const maxTabsWidth = () => Math.max(minTabsWidth, Math.min(480, app.clientWidth - (app.dataset.menuLayout==='side-side'?$('#sidebar').offsetWidth:0) - 200));
   const clampTabsWidth = value => Math.round(Math.max(minTabsWidth, Math.min(maxTabsWidth(), value)));
   let preferredTabsWidth = null, tabsDrag = null;
   try { const width = Number(localStorage.getItem(tabsWidthKey)); if (Number.isFinite(width) && width > 0) preferredTabsWidth = width; } catch (_) {}
@@ -876,6 +937,7 @@
   function renderView() {
     const tab = activeTab();
     let view = L.chooseView(M.page, tab);
+    if (!M.page && tab?.post) view='post';
     if(M.settings?.offline_mode && view==='native')view='restore';
     if(M.desktopCards?.display(tab,view==='native'))view='cards';
     renderFeatured();
@@ -906,6 +968,8 @@
       }
     }
     if (view === 'restore') syncRestore(tab); else resetRestore();
+    M.postPlayer?.sync(view==='post' ? tab : null, views.internal);
+    if (view==='post') setHidden(views.internal,false);
     if (view === 'native') setNativeVisible(true);
     if (view !== lastView) { lastView = view; scheduleLayout(); }
   }

@@ -53,11 +53,12 @@
     let instance = null,host=null;
     const content = h('div', { class: 'library-section' });
     const nav = h('div', { class: 'library-nav', role: 'group', 'aria-label': 'Library sections' });
-    const sections = [['videos','Videos'],['social','Instagram & TikTok'],['collections','Collections & tags'],['tabs','Tab groups'],['channels','Channels'],['cleanup','Playback & cleanup']];
+    const sections = [['videos','All media'],['collections','Collections & tags'],['tabs','Tab groups'],['channels','Channels'],['cleanup','Playback & cleanup']];
     function select(key) {
+      if(key==='social')key='videos';
       instance?.unmount(); content.replaceChildren(); M.librarySection = key;
       for (const button of nav.children) button.setAttribute('aria-pressed', String(button.dataset.section === key));
-      instance = key === 'social' ? M.socialLibrary() : key === 'videos' ? videosPage() : key === 'channels' ? M.channelsPanel() : key === 'cleanup' ? M.cleanupPanel() : M.organizationPanel(key);
+      instance = key === 'videos' ? videosPage() : key === 'channels' ? M.channelsPanel() : key === 'cleanup' ? M.cleanupPanel() : M.organizationPanel(key);
       instance.mount(content);
     }
     for (const [key,label] of sections) nav.append(h('button', { text:label,'data-section':key,onclick:()=>select(key) }));
@@ -67,9 +68,10 @@
     };
   }
 
+  M.videosPage=videosPage;
   function videosPage() {
-    let savedMode = 'manage';
-    try { savedMode = localStorage.getItem('muninn.library-mode') === 'browse' ? 'browse' : 'manage'; } catch (e) { /* storage may be disabled */ }
+    let savedMode = 'browse';
+    try { if(localStorage.getItem('muninn.library-mode')==='manage')savedMode='manage'; } catch (e) { /* storage may be disabled */ }
     const S = { entries: [], filter: 'all', text: '', mode: savedMode, limit: 36, rows: new Map(), cards: new Map() };
     const root = h('div', { class: 'library-videos' });
     const modes = h('div', { class: 'library-modes', role: 'group', 'aria-label': 'Library view' });
@@ -81,6 +83,31 @@
       } }, icon(glyph), label));
     }
     const changed = () => { S.limit = 36; renderRows(); };
+    const platform=h('select',{'aria-label':'Filter by platform',onchange:changed},
+      ...[['','All platforms'],['youtube','YouTube'],['instagram','Instagram'],['tiktok','TikTok']].map(([value,text])=>h('option',{value,text})));
+    const category=h('select',{'aria-label':'Filter by category',onchange:changed},h('option',{value:'',text:'All categories'}));
+    let socialEntries=[];
+    const social=M.socialLibrary(posts=>{
+      socialEntries=posts;
+      const current=category.value;
+      const names=[...new Set(posts.map(e=>e.post.category).filter(Boolean))].sort();
+      category.replaceChildren(new Option('All categories',''),...names.map(n=>new Option(n,n)));
+      if(names.includes(current))category.value=current;
+      renderRows();
+    });
+    const cleanup=h('p',{text:'Loading the current cleanup policy…'});
+    const rules=h('details',{class:'library-rules'},
+      h('summary',{text:'Saving, cleanup & analysis rules'}),
+      h('div',null,
+        h('section',null,h('strong',{text:'YouTube & Shorts'}),
+          h('p',{text:'The first enabled matching rule controls automatic downloads. Keep protects a copy from automatic removal. Saved links alone contain no media.'}),
+          cleanup,h('p',{text:'Age and disk limits can remove unprotected media earlier. Storage meters cover YouTube only. See Rules and Playback & cleanup for settings.'})),
+        h('section',null,h('strong',{text:'Instagram & TikTok'}),
+          h('p',{text:'Opening a source link or saving from a feed adds the post to the archive. Connected accounts sync saved and liked posts every 12 hours. Scrolling alone saves nothing.'}),
+          h('p',{text:'Archived posts stay permanently, even after an unlike. YouTube cleanup and disk limits do not apply.'})),
+        h('section',null,h('strong',{text:'Transcription, OCR & classification'}),
+          h('p',{text:'The server analyzes downloaded Instagram and TikTok posts. It transcribes available speech, reads text from images and sampled frames, then uses that text and the caption to classify each post.'}),
+          h('p',{text:'Imported transcripts and categories are reused. Failed speech and OCR jobs retry automatically. This processing does not run on YouTube or Shorts.'}))));
     const collection = h('select', { 'aria-label': 'Filter collection', onchange: changed }, h('option', { value: '', text: 'All collections' }));
     const tag = h('select', { 'aria-label': 'Filter tag', onchange: changed }, h('option', { value: '', text: 'All tags' }));
     const sort = h('select', { 'aria-label': 'Sort library', onchange: changed },
@@ -95,7 +122,7 @@
       meters.append(h('div', { class: 'meter', 'data-key': key }, h('div', { class: 'meter-top' }, m.label, m.text), m.bar, m.hint));
     }
     const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter by state' });
-    const chipDefs = [['all', 'All'], ['link', 'Links'], ['speculative', 'Speculative'], ['partial', 'Partial'], ['complete', 'Complete'], ['protected', 'Saved'], ['active', 'Active'], ['failed', 'Failed']];
+    const chipDefs = [['all', 'All'], ['protected', 'Kept'], ['saved','Saved on platform'], ['liked','Liked'], ['links','Added by link'], ['link', 'Link only'], ['speculative', 'Speculative'], ['partial', 'Partial'], ['complete', 'Complete'], ['active', 'Active'], ['failed', 'Failed']];
     const chipEls = {};
     for (const [k, label] of chipDefs) {
       const count = h('span', { class: 'count', text: '0' });
@@ -178,6 +205,12 @@
       return r;
     }
     function updateRow(r, e) {
+      if(e.video_id && e.video_id!==r.entry?.video_id){
+        const links=M.mediaLinks(e.video_id,true);
+        if(r.links)r.links.replaceWith(links);
+        else (r.browse?r.tr:r.tr.children[1]).append(links);
+        r.links=links;
+      }
       r.entry = e;
       const names = Object.keys(M.organization.collections);
       const memberships = names.filter((name) => M.organization.collections[name].includes(e.video_id));
@@ -279,34 +312,49 @@
       const browsing = S.mode === 'browse';
       root.classList.toggle('is-browsing', browsing);
       for (const b of modes.children) b.setAttribute('aria-pressed', String(b.dataset.mode === S.mode));
-      search.placeholder = browsing ? 'Search your library' : 'Filter by title, channel or video ID';
+      search.placeholder = 'Search titles, creators, tags, speech or screen text';
       setHidden(meters, browsing);
       setHidden(tableWrap, browsing);
       setHidden(cards, !browsing);
       setHidden(results, !browsing);
       setHidden(more, true);
       cards.classList.toggle('search-results', !!S.text);
-      const counts = L.libraryCounts(S.entries);
-      if (browsing) for (const [key] of chipDefs) counts[key] = L.libraryVideos(S.entries.filter(e => L.entryMatches(e, key, ''))).length;
-      for (const [k, e] of Object.entries(chipEls)) setText(e.count, counts[k]);
-      const matched = S.entries.filter((e) => L.entryMatches(e, S.filter, S.text) && (!collection.value || M.organization.collections[collection.value]?.includes(e.video_id)) && (!tag.value || M.organization.tags[tag.value]?.includes(e.video_id)));
+      const pool=[...S.entries,...socialEntries].filter(e=>
+        (!platform.value || (e.post?.platform || 'youtube')===platform.value) &&
+        (!category.value || e.post?.category===category.value) &&
+        (!collection.value || M.organization.collections[collection.value]?.includes(e.video_id)) &&
+        (!tag.value || (e.post?e.post.tags.split(',').map(t=>t.trim()).includes(tag.value):M.organization.tags[tag.value]?.includes(e.video_id))) &&
+        (!S.text || L.librarySearchScore(e,S.text)>=0));
+      for (const [k, e] of Object.entries(chipEls)) {
+        const hits=pool.filter(item=>L.entryMatches(item,k,''));
+        setText(e.count, browsing?new Set(hits.map(item=>item.video_id||item.id)).size:hits.length);
+      }
+      const matched = pool.filter(e=>L.entryMatches(e,S.filter,''));
       const shown = browsing ? L.libraryVideos(matched) : matched;
       shown.sort((a, b) => sort.value === 'relevance' && S.text ? L.librarySearchScore(b, S.text) - L.librarySearchScore(a, S.text) : sort.value === 'title' ? (a.title || '').localeCompare(b.title || '') : sort.value === 'channel' ? (a.channel || '').localeCompare(b.channel || '') : sort.value === 'size' ? b.size_bytes - a.size_bytes : sort.value === 'watched' ? L.fraction(b.position_seconds, b.duration_seconds) - L.fraction(a.position_seconds, a.duration_seconds) : b.created_at - a.created_at);
       setText(results, S.text ? `${shown.length} video${shown.length === 1 ? '' : 's'} for “${S.text}”` : `${shown.length} video${shown.length === 1 ? '' : 's'} in your library`);
       const map = browsing ? S.cards : S.rows, parent = browsing ? cards : body;
-      const visible = browsing ? shown.slice(0, S.limit) : shown;
-      setHidden(more, !browsing || visible.length >= shown.length);
+      const visible = shown.slice(0, S.limit);
+      setHidden(more, visible.length >= shown.length);
       const keep = new Set();
       visible.forEach((e, i) => {
         const key = browsing ? e.video_id || e.id : e.id;
         keep.add(key);
         let r = map.get(key);
-        if (!r) { r = buildRow(browsing); map.set(key, r); }
-        updateRow(r, e);
+        if (e.post) {
+          if(r?.post!==e.post){
+            r?.tr.remove();
+            r={post:e.post,tr:M.postCard(e.post,browsing)};
+            map.set(key,r);
+          }
+        } else {
+          if (!r) { r = buildRow(browsing); map.set(key, r); }
+          updateRow(r, e);
+        }
         if (parent.children[i] !== r.tr) parent.insertBefore(r.tr, parent.children[i] || null);
       });
       for (const [id, r] of map) if (!keep.has(id)) { r.tr.remove(); map.delete(id); }
-      setText(empty, S.entries.length ? 'No videos match. Try another search or change your filters.' : 'Your library is empty. Videos you watch, import or save appear here.');
+      setText(empty, S.entries.length || socialEntries.length ? 'No matches. Try another search or change your filters.' : 'Videos you watch, import or save appear here.');
       setHidden(empty, shown.length > 0);
       setHidden(table, shown.length === 0);
     }
@@ -321,7 +369,7 @@
     }
     async function fetchAll() {
       await M.refreshOrganization();
-      const tags = Object.keys(M.organization.tags || {});
+      const tags = [...new Set([...Object.keys(M.organization.tags || {}), ...socialEntries.flatMap(e=>e.post.tags.split(',').map(t=>t.trim()).filter(Boolean))])].sort();
       if (tag.dataset.names !== JSON.stringify(tags)) {
         const value = tag.value; tag.dataset.names = JSON.stringify(tags);
         tag.replaceChildren(h('option', { value: '', text: 'All tags' }), ...tags.map((name) => h('option', { value: name, text: '#' + name })));
@@ -341,14 +389,18 @@
 
     return {
       mount(el) {
-        root.append(h('div', { class: 'library-viewbar' }, searchForm, modes), meters,
-          h('div', { class: 'filters' }, chips, collection, tag, sort), results, cards, more, tableWrap, empty);
+        root.append(h('div', { class: 'library-viewbar' }, searchForm, modes));
+        social.mount(root);
+        root.append(rules,meters,h('div', { class: 'filters' }, platform,category,collection,tag,sort,chips), results, cards, tableWrap, more, empty);
+        M.api('GET','/api/automation').then(a=>{
+          cleanup.textContent=a.cleanup_completed?'Played copies become eligible for removal '+a.cleanup_delay_seconds/3600+' hours after reaching '+a.completion_percent+'% watched.':'Automatic removal after playback is off.';
+        }).catch(()=>{cleanup.textContent='Current playback cleanup settings unavailable.';});
         el.append(root);
         renderRows();
         pol = poller(fetchAll, () => (S.entries.some(L.isActiveEntry) ? 2000 : 8000));
         pol.kick();
       },
-      unmount() { if (pol) pol.stop(); },
+      unmount() { social.unmount(); if (pol) pol.stop(); },
     };
   }
 
@@ -906,9 +958,25 @@
         const indicator = h('select', { id: 'tab-indicator', onchange: ev => M.setTabIndicator(ev.target.value) },
           h('option', { value: 'icons', text: 'Icons' }), h('option', { value: 'color', text: 'Color only' }));
         indicator.value = M.tabIndicator;
+        const layout=h('select',{id:'menu-layout',onchange:async()=>{
+          layout.disabled=true;
+          try{await M.setMenuLayout(layout.value);}
+          catch(e){layout.value=M.menuLayout();M.flashError(e);}
+          finally{layout.disabled=false;}
+        }},...[
+          ['side-top','Workspace on the side · Tabs on top'],
+          ['top-side','Workspace on top · Tabs on the side'],
+          ['top-top','Separate rows on top'],
+          ['side-side','Separate columns on the side'],
+          ['joined-top','Combined bar on top'],
+          ['joined-side','Combined sidebar']
+        ].map(([value,text])=>h('option',{value,text})));
+        layout.value=M.menuLayout();
         const legend = [['ready', 'Ready / downloaded'], ['missing', 'Not downloaded'],
           ['downloading', 'Downloading'], ['playing', 'Playing'], ['failed', 'Error']];
         el.append(pageHead('Settings', 'Limits, freshness and browsing behaviour.'),
+          h('section',{class:'card'},h('label',{for:'menu-layout',text:'Workspace & tabs'}),layout,
+            h('p',{class:'muted',text:'Choose where to show the workspace menu and open tabs. Compact screens use the touch navigation and tab switcher.'})),
           h('section', { class: 'card' }, h('label', { for: 'tab-indicator', text: 'Tab state indicator' }), indicator,
             h('ul', { class: 'tab-indicator-legend', 'aria-label': 'Color legend' },
               legend.map(([state, text]) => h('li', { class: 'tab-indicator-' + state, text })))), form,
