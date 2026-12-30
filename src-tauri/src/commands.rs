@@ -134,7 +134,12 @@ pub async fn tab_cards(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn tabs_state(shell: Sh<'_>) -> Result<Value, String> {
-    Ok(shell.tabs_state())
+    let mut state = shell.tabs_state();
+    let links = shell.take_player_links();
+    if !links.is_empty() {
+        state["player_links"] = json!(links);
+    }
+    Ok(state)
 }
 
 #[tauri::command(rename_all = "snake_case")]

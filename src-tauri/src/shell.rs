@@ -108,6 +108,7 @@ pub struct Inner {
     pub native_visible: bool,
     /// Last outside-open revision, retained until the chrome has observed it.
     pub handoff_rev: u64,
+    player_links: Vec<String>,
     document_serial: u64,
     documents: HashMap<u64, (u64, u64)>,
     pending_navigation: HashMap<u64, u64>,
@@ -277,6 +278,10 @@ impl Shell {
     }
 
     // --- state for the chrome -----------------------------------------------------------------
+
+    pub fn take_player_links(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().player_links)
+    }
 
     pub fn tabs_state(&self) -> Value {
         let settings = self.core.video.settings();
@@ -545,6 +550,10 @@ impl Shell {
     /// The chrome may still show Library/Settings, or may not have loaded yet.
     /// Retain the focus request in polled state instead of a one-shot JS event.
     pub fn open_from_link(self: &Arc<Self>, target: &Url) {
+        if crate::deep_link::is_player_link(target) {
+            self.lock().player_links.push(target.as_str().to_owned());
+            return;
+        }
         let id = self.new_tab(Some(target.as_str()));
         let mut inner = self.lock();
         Self::bump(&mut inner);

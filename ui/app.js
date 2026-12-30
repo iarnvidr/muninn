@@ -337,6 +337,14 @@
     clearTimeout(tabPollTimer);
     try {
       const s = await invoke('tabs_state');
+      // Desktop app links are consumed by this read, even if a newer poll wins.
+      if(s?.player_links?.length) {
+        void (async()=>{
+          for(const url of s.player_links) {
+            if(!await M.openMediaLink(url))M.flash('info','Unsupported media link.');
+          }
+        })().catch(M.flashError);
+      }
       // An explicit open/activate can complete while an older read is in flight.
       if (generation !== tabRead) return;
       const mediaFingerprint = s ? L.tabMediaFingerprint(s.tabs) : '';
