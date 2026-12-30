@@ -24,6 +24,9 @@ test('unified results preserve identities, labels, full-text matches and retenti
   const item=L.socialEntry(post);
   assert.equal(item.created_at,123000);
   assert.equal(item.post,post);
+  assert.ok(!L.entryMatches(item,'kept',''));
+  assert.ok(L.entryMatches(L.socialEntry({...post,kept:true}),'kept','creator'));
+  assert.ok(L.entryMatches({state:'protected'},'kept',''));
   assert.equal(L.libraryVideos([item,{video_id:id},L.socialEntry({...post,platform:'instagram'})]).length,3);
   for(const key of ['liked','links','protected','complete','all'])
     assert.ok(L.entryMatches(item,key,'creator speech screen food cooking'));

@@ -104,6 +104,7 @@ def create_db(root):
           caption TEXT DEFAULT '', transcript TEXT DEFAULT '', tags TEXT DEFAULT '',
           saved INTEGER DEFAULT 0, liked INTEGER DEFAULT 0, links INTEGER DEFAULT 0,
           files TEXT DEFAULT '[]', poster TEXT DEFAULT '', state TEXT DEFAULT 'link', error TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS kept_posts (post_id TEXT PRIMARY KEY REFERENCES posts(id));
         CREATE TABLE IF NOT EXISTS accounts (platform TEXT PRIMARY KEY, connected INTEGER DEFAULT 0,
           last REAL DEFAULT 0, status TEXT DEFAULT '');
     """)
@@ -490,6 +491,7 @@ class Social:
         self.opening = {}
         self.last_warm = {}
         self.locks = {p: asyncio.Lock() for p in PROVIDERS}
+        self.comment_locks = {p: asyncio.Lock() for p in PROVIDERS}
         self.queue = asyncio.Queue()
         self.pending = set()
         self.sources = {}  # Short-lived provider URLs never enter the catalog.
@@ -719,18 +721,22 @@ class Social:
                         JOIN posts p ON e.post_id=p.id WHERE p.platform=? AND e.consumer='mealie'""",(platform,)):
                     exports[item["post_id"]] = dict(item)
             analyzed = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis'").fetchone()
-            query = "SELECT * FROM posts WHERE platform=? ORDER BY created DESC"
+            columns = "p.*, k.post_id IS NOT NULL AS kept"
+            source = "posts p LEFT JOIN kept_posts k ON k.post_id=p.id"
             if analyzed:
-                query = """SELECT p.*,a.transcript AS speech,a.speech_state,a.ocr,a.ocr_state,
-                    a.category,a.subcategory,a.audio,a.classifier FROM posts p
-                    LEFT JOIN analysis a ON p.id=a.post_id WHERE p.platform=? ORDER BY p.created DESC"""
+                columns += """,a.transcript AS speech,a.speech_state,a.ocr,a.ocr_state,
+                    a.category,a.subcategory,a.audio,a.classifier"""
+                source += " LEFT JOIN analysis a ON p.id=a.post_id"
+            query = f"SELECT {columns} FROM {source} WHERE p.platform=?"
             args = (platform,)
             if lookup:
-                alias = "p.id" if analyzed else "id"
-                query = query.split(" ORDER BY")[0] + " AND " + alias + "=?"
+                query += " AND p.id=?"
                 args += (lookup[1],)
+            else:
+                query += " ORDER BY p.created DESC"
             for r in self.db.execute(query, args):
                 post = dict(r)
+                post["kept"] = bool(post["kept"])
                 if post["id"] in exports:
                     post["mealie"] = exports[post["id"]]
                 post["transcript"] = post.pop("speech",None) or post["transcript"]
@@ -765,25 +771,33 @@ class Social:
                         return reply({"error":"Post expired."},410)
                     url = row["url"]
                 try:
-                    async with asyncio.timeout(34), self.locks[platform]:
-                        if self.login == platform:
-                            return reply({"error":"Sign-in in progress."},409)
-                        if platform == "instagram":
-                            feed = await self.live_feed(platform)
-                            feed.last = time.monotonic()
+                    async with asyncio.timeout(34), self.comment_locks[platform]:
+                        # Serialize discussion cursors, but release the provider lock before
+                        # reading the separate Instagram page or the TikTok request API.
+                        async with self.locks[platform]:
+                            if self.login == platform:
+                                return reply({"error":"Sign-in in progress."},409)
+                            if request.transport is None or request.transport.is_closing():
+                                raise ConnectionResetError()
                             url = canonical(platform,url)
-                            discussion = feed.discussion
-                            if not parent and not cursor:
-                                if discussion:
-                                    await discussion.page.close()
-                                discussion = feed.discussion = InstagramDiscussion(await feed.ctx.new_page(),url)
-                            if not discussion or discussion.url != url:
-                                return reply({"error":"Discussion expired."},410)
+                            feed = self.live.get(platform)
+                            if platform == "instagram":
+                                feed = await self.live_feed(platform)
+                                discussion = feed.discussion
+                                if not parent and not cursor:
+                                    if discussion:
+                                        await discussion.page.close()
+                                    discussion = feed.discussion = InstagramDiscussion(await feed.ctx.new_page(),url)
+                                if not discussion or discussion.url != url:
+                                    return reply({"error":"Discussion expired."},410)
+                            elif not feed:
+                                # A temporary profile must remain exclusively owned until closed.
+                                async with self.browser(platform) as ctx:
+                                    return reply(await self.tiktok_comments(ctx,url,parent,cursor))
+                            feed.last = time.monotonic()
+                        if platform == "instagram":
                             return reply(await discussion.read(parent,cursor))
-                        if platform in self.live:
-                            self.live[platform].last = time.monotonic()
-                        async with self.browser(platform) as ctx:
-                            return reply(await self.tiktok_comments(ctx,canonical(platform,url),parent,cursor))
+                        return reply(await self.tiktok_comments(feed.ctx,url,parent,cursor))
                 except PermissionError:
                     return reply({"error":"Check sign-in."},403)
                 except Exception as exc:
@@ -830,6 +844,12 @@ class Social:
                 raise ValueError()
             if action == "retry":
                 self.schedule(platform, ident)
+            elif action == "keep" and isinstance(data.get("kept"), bool):
+                with self.db:
+                    if data["kept"]:
+                        self.db.execute("INSERT OR IGNORE INTO kept_posts(post_id) VALUES(?)", (ident,))
+                    else:
+                        self.db.execute("DELETE FROM kept_posts WHERE post_id=?", (ident,))
             elif action == "edit" and isinstance(data.get("tags"), str):
                 with self.db:
                     self.db.execute("UPDATE posts SET tags=? WHERE id=?", (data["tags"].strip()[:250], ident))

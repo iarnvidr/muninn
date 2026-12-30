@@ -113,7 +113,7 @@
           cleanup,h('p',{text:'Age and disk limits can remove unprotected media earlier. Storage meters cover YouTube only. See Rules and Playback & cleanup for settings.'})),
         h('section',null,h('strong',{text:'Instagram & TikTok'}),
           h('p',{text:'Opening a source link or saving from a feed adds the post to the archive. Connected accounts sync saved and liked posts every 12 hours. Scrolling alone saves nothing.'}),
-          h('p',{text:'Archived posts stay permanently, even after an unlike. YouTube cleanup and disk limits do not apply.'})),
+          h('p',{text:'Archived posts stay permanently, even after an unlike. YouTube cleanup and disk limits do not apply. Keep adds a post to the Kept filter. Removing the mark leaves the archive intact.'})),
         h('section',null,h('strong',{text:'Transcription, OCR & classification'}),
           h('p',{text:'The server analyzes downloaded Instagram and TikTok posts. It transcribes available speech, reads text from images and sampled frames, then uses that text and the caption to classify each post.'}),
           h('p',{text:'Imported transcripts and categories are reused. Failed speech and OCR jobs retry automatically. This processing does not run on YouTube or Shorts.'}))));
@@ -131,7 +131,7 @@
       meters.append(h('div', { class: 'meter', 'data-key': key }, h('div', { class: 'meter-top' }, m.label, m.text), m.bar, m.hint));
     }
     const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter by state' });
-    const chipDefs = [['all', 'All'], ['protected', 'Kept'], ['saved','Saved on platform'], ['liked','Liked'], ['links','Added by link'], ['link', 'Link only'], ['speculative', 'Speculative'], ['partial', 'Partial'], ['complete', 'Complete'], ['active', 'Active'], ['failed', 'Failed']];
+    const chipDefs = [['all', 'All'], ['kept', 'Kept'], ['saved','Saved on platform'], ['liked','Liked'], ['links','Added by link'], ['link', 'Link only'], ['speculative', 'Speculative'], ['partial', 'Partial'], ['complete', 'Complete'], ['active', 'Active'], ['failed', 'Failed']];
     const chipEls = {};
     for (const [k, label] of chipDefs) {
       const count = h('span', { class: 'count', text: '0' });

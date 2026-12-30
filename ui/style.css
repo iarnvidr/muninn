@@ -505,6 +505,18 @@ input[type="range"].pc-vol::-moz-range-thumb { width: 12px; height: 12px; border
 .cache-btn { min-width: 98px; padding: 5px 8px; }
 .cache-btn.save { min-width: 124px; }
 .comments-sec { margin-top: 18px; }
+@container (min-width:740px) {
+  #view-watch.portrait:not(.theatre) .watch-grid { grid-template-columns:minmax(0,1fr); }
+  #view-watch.portrait:not(.theatre) .watch-main {
+    display:grid; grid-template-columns:minmax(0,1fr) clamp(290px,34%,400px); column-gap:16px;
+  }
+  #view-watch.portrait:not(.theatre) .watch-main > * { grid-column:1; min-width:0; }
+  #view-watch.portrait:not(.theatre) .watch-main > .comments-sec {
+    grid-column:2; grid-row:1 / span 10; align-self:start; position:sticky; top:0;
+    max-height:max(260px,100dvh - 208px); overflow:auto; overscroll-behavior:contain;
+    margin:0; padding:14px; border:1px solid var(--border); border-radius:12px;
+  }
+}
 .comments { margin-top: 8px; }
 .comment { padding: 9px 0; border-bottom: 1px solid var(--border); }
 .comment.reply { margin-left: 22px; }

@@ -10,6 +10,7 @@ async function check(engine, mobile) {
       viewport:mobile ? {width:320,height:680} : {width:1440,height:940}});
     page.setDefaultTimeout(45000);
     const calls = [], errors = [];
+    await page.route('**/api/social/*/comments',route=>route.fulfill({json:{comments:[]}}));
     page.on('pageerror', e=>errors.push(e.name));
     await page.route(/\/api\/social\/(instagram|tiktok|youtube)\/feed$/, route=>{
       const platform = new URL(route.request().url()).pathname.split('/')[3];

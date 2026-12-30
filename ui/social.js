@@ -93,19 +93,88 @@
     return button('Comments'+count,()=>openComments(post),'social-comments-button');
   }
   function openComments(post) {
-    const label=providers[post.platform];
     if(discussion?.open)return;
     const sheet=discussion=el('dialog','social-comments');
+    const request=new AbortController();
+    sheet.onclose=()=>{request.abort();sheet.remove();if(discussion===sheet)discussion=null;};
+    sheet.onclick=e=>{if(e.target===sheet)sheet.close();};
+    document.body.append(sheet);
+    renderComments(post,sheet,request.signal);
+    sheet.showModal();
+  }
+  // Measure the actual workspace. The two navigation bars can independently take space.
+  function sideDiscussion(host) {
+    let post, panel, request, timer;
+    function clear(){
+      clearTimeout(timer);
+      request?.abort();
+      panel?.remove();
+      panel=null;
+      host.classList.remove('has-discussion');
+    }
+    function layout(){
+      if(!post || host.clientWidth<740 || !host.isConnected){
+        if(panel)clear();
+        return;
+      }
+      if(panel)return;
+      discussion?.close();
+      host.classList.add('has-discussion');
+      panel=el('aside','social-comments');
+      panel.setAttribute('aria-label','Comments');
+      panel.append(el('div','social-row','Comments'));
+      host.append(panel);
+      request=new AbortController();
+      // Don't start provider requests for every clip that scrolls past.
+      timer=setTimeout(()=>renderComments(post,panel,request.signal),350);
+    }
+    // Changing columns can change the host height. Keep layout writes outside
+    // ResizeObserver delivery so WebKit doesn't drop other resize notifications.
+    let frame;
+    const observer=new ResizeObserver(()=>{
+      cancelAnimationFrame(frame);
+      frame=requestAnimationFrame(layout);
+    });
+    observer.observe(host);
+    return {
+      show(next){if(post!==next){clear();post=next;}layout();},
+      dispose(){observer.disconnect();cancelAnimationFrame(frame);clear();post=null;}
+    };
+  }
+  async function shortComments(id,parent,cursor,signal){
+    const path='/api/video/'+id;
+    const call=(method,url)=>M.api(method,url,undefined,{signal});
+    if(parent){
+      const page=await call('POST',path+'/comments/'+encodeURIComponent(parent)+'/replies'+(cursor?'?more=1':''));
+      return {comments:(page.comments||[]).map(M.L.commentView),cursor:page.has_more};
+    }
+    let more;
+    if(cursor)more=(await call('POST',path+'/comments/more')).has_more;
+    else {
+      // attachShort starts metadata collection. Read that work without starting another watch.
+      for(let attempt=0;;attempt++){
+        const status=await call('GET','/api/watch/'+id);
+        if(status.comments_failed || status.meta_state==='error' || attempt>=15)throw Error('Comments unavailable');
+        if(!status.comments_loading && status.meta_state==='ready')break;
+        await new Promise(resolve=>setTimeout(resolve,800));
+        if(signal.aborted)throw signal.reason;
+      }
+    }
+    const detail=await call('GET',path);
+    const comments=(detail.comments?.comments||[]).filter(c=>!c.is_reply).map(M.L.commentView);
+    return {comments,total:detail.comments?.total,cursor:more??detail.has_more_comments};
+  }
+  function renderComments(post,sheet,signal) {
+    const shorts=post.platform==='youtube';
+    const label=shorts?'YouTube':providers[post.platform];
     sheet.setAttribute('aria-label',label+' comments');
     const header=el('div','social-row');
     const title=el('strong','','Comments');
-    header.append(title,button('Close',()=>sheet.close()));
+    header.append(title);
+    if(sheet.tagName==='DIALOG')header.append(button('Close',()=>sheet.close()));
     const body=el('div','social-discussion');
-    sheet.append(header,body);
-    sheet.onclose=()=>{sheet.remove();if(discussion===sheet)discussion=null;};
-    sheet.onclick=e=>{if(e.target===sheet)sheet.close();};
-    document.body.append(sheet);
-    sheet.showModal();
+    body.tabIndex=0;
+    sheet.replaceChildren(header,body);
     function thread(container,parent) {
       const list=el('div'), status=el('div','muted'), more=button('',load);
       const seen=new Set();
@@ -116,13 +185,15 @@
         more.hidden=true;
         status.textContent=parent?'Loading replies…':'Loading comments…';
         try {
-          const result=await M.api('POST',endpoint(post.platform)+'/comments',{id:post.id,parent,cursor});
-          if(!sheet.open)return;
+          const result=shorts ? await shortComments(post.id,parent,cursor,signal) :
+            await M.api('POST',endpoint(post.platform)+'/comments',{id:post.id,parent,cursor},{signal});
+          if(signal.aborted || !sheet.isConnected)return;
           if(!parent && Number.isSafeInteger(result.total))title.textContent='Comments · '+result.total.toLocaleString();
           for(const item of result.comments){
-            if(seen.has(item.id))continue;
-            seen.add(item.id);
-            const time=item.created?new Date(item.created*1000).toLocaleDateString():'';
+            const key=item.id || JSON.stringify([item.author,item.time,item.text]);
+            if(seen.has(key))continue;
+            seen.add(key);
+            const time=item.created?new Date(item.created*1000).toLocaleDateString():item.time||'';
             const article=window.MuninnComments.render({...item,time});
             if(!parent && item.replies){
               const nested=el('div','social-replies');
@@ -144,7 +215,7 @@
           more.textContent=parent?'Load more replies':'Load more comments';
           status.textContent=seen.size || cursor?'':parent?'No replies available.':'No comments yet.';
         } catch(e) {
-          if(!sheet.open)return;
+          if(signal.aborted || !sheet.isConnected)return;
           status.textContent=e.status===409?'Library busy. Try again shortly.':
             e.status===410?'This post has expired. Reopen the feed to refresh it.':
             e.status===403?'Check your '+label+' sign-in in Library.':
@@ -157,30 +228,56 @@
     }
     thread(body,null);
   }
-  function detail(tab,viewer,refresh) {
+  function detail(session,refresh) {
+    const {tab,viewer,comments}=session;
     const post=tab.post;
       const label=providers[post.platform];
       viewer.setAttribute('aria-label',label+' post');
       const card = el('article');
       const head = el('div','social-row');
-      head.append(el('strong','',post.author || label),el('span','muted',label));
+      const keep=button('',async()=>{
+        keep.disabled=true;
+        const kept=!post.kept;
+        if(await send(post.platform,'keep',{id:post.id,kept})){
+          post.kept=kept;
+          updateKeep();
+          M.flash('info',kept?'Kept in Library':'Keep mark removed. Post remains in Library.');
+        }
+        keep.disabled=false;
+      },'post-keep');
+      function updateKeep(){
+        keep.classList.toggle('primary',!post.kept);
+        keep.setAttribute('aria-pressed',String(!!post.kept));
+        keep.textContent=post.kept?'Kept in library':'Keep';
+        keep.title=post.kept?'Remove Keep mark and leave the post in Library':'Show this post under Kept in Library';
+      }
+      updateKeep();
+      head.append(el('strong','',post.author || label),el('span','muted',label),keep,commentsButton(post));
       const frame = el('div','social-frame');
       const slides = el('div','social-row');
       function slide(index) {
+        session.stopMedia();
+        frame.classList.remove('portrait');
+        tab.slide=index;
         const file = post.files[index];
         const video = file.endsWith('.mp4');
         const media = el(video ? 'video' : 'img');
         if(video) {
-          media.controls=true;media.playsInline=true;media.preload='auto';
+          media.playsInline=true;media.preload='auto';
+          session.controls=new AbortController();
+          frame.append(M.postVideo(media,session.controls.signal));
+          media.onerror=()=>{if(media.isConnected)M.flash('error','Video unavailable. Try Refresh media.');};
           media.onloadedmetadata=()=>{
             frame.classList.toggle('portrait',media.videoHeight>media.videoWidth);
             if(tab.seconds && tab.seconds<media.duration)media.currentTime=tab.seconds;
           };
           media.ontimeupdate=()=>{tab.seconds=media.currentTime;};
         }
-        else media.alt=post.caption || label+' photo';
+        else {
+          media.alt=post.caption || label+' photo';
+          frame.append(media);
+        }
         media.src=asset(post,file);
-        frame.replaceChildren(media);
         if(video)media.play().catch(()=>{});
         if(post.files.length>1) {
           const move = delta => slide((index+delta+post.files.length)%post.files.length);
@@ -188,10 +285,17 @@
           slides.replaceChildren(button('Previous slide',()=>step(-1)),el('span','',(index+1)+' / '+post.files.length),button('Next slide',()=>step(1)));
         }
       }
-      if(post.files.length){slide(0);card.append(frame,slides);}
+      session.stopMedia=()=>{
+        session.controls?.abort();
+        const previous=frame.querySelector('video');
+        if(previous){previous.pause();previous.removeAttribute('src');previous.load();}
+        frame.replaceChildren();
+      };
+      if(post.files.length){slide(post.files[tab.slide]?tab.slide:0);card.append(frame,slides);}
       else card.append(el('p','',post.state==='pending'?'Preparing video…':'Media unavailable.'));
-      card.append(head,links(post));
-      card.append(commentsButton(post));
+      card.append(head);
+      if(post.caption)card.append(el('h1','w-title',post.caption));
+      card.append(links(post,true));
       if(post.audio){
         const audio = el('audio');
         audio.controls=true;
@@ -212,7 +316,6 @@
           }));
         }
       }
-      card.append(el('p','',post.caption));
       if(post.transcript){
         const transcript=el('details');
         transcript.append(el('summary','','Transcript'),el('p','',post.transcript));
@@ -251,6 +354,7 @@
       }));
       card.append(edit,tools);
       viewer.replaceChildren(card);
+      comments.show(post);
   }
 
   let current;
@@ -259,6 +363,8 @@
       if(current?.tab===tab || (!tab&&!current))return;
       if(current){
         clearTimeout(current.timer);
+        current.comments.dispose();
+        current.stopMedia?.();
         current.viewer.querySelectorAll('video,audio').forEach(n=>{n.pause();n.removeAttribute('src');n.load();});
         current.viewer.remove();
         discussion?.close();
@@ -266,7 +372,7 @@
       }
       if(!tab)return;
       const viewer=el('section','post-player');
-      const session=current={tab,viewer};
+      const session=current={tab,viewer,comments:sideDiscussion(viewer)};
       host.replaceChildren(viewer);
       host.scrollTop=0;
       const refresh=async()=>{
@@ -274,21 +380,26 @@
         try{
           const post=await M.api('GET','/api/social/post/'+tab.post.id);
           if(current!==session)return;
+          session.stopMedia?.();
+          session.comments.show(null);
           tab.post=post;tab.url=post.url;
           tab.title=post.caption?.trim().slice(0,100)||post.author||providers[post.platform];
           M.refreshTabAppearance();
           if(post.state==='pending'){
             viewer.replaceChildren(el('p','muted','Preparing video…'));
             session.timer=setTimeout(refresh,1500);
-          }else detail(tab,viewer,refresh);
+          }else detail(session,refresh);
         }catch(e){
-          if(current===session)viewer.replaceChildren(el('p','',e.message),button('Retry',refresh));
+          if(current===session){
+            session.stopMedia?.();session.comments.show(null);
+            viewer.replaceChildren(el('p','',e.message),button('Retry',refresh));
+          }
         }
       };
       if(tab.post.state==='pending'){
         viewer.append(el('p','muted','Preparing video…'));
         refresh();
-      }else detail(tab,viewer,refresh);
+      }else detail(session,refresh);
     },
     restart(){
       const node=current?.viewer.querySelector('video');
@@ -376,7 +487,7 @@
     const img=poster?M.thumbImg(null,'row-thumb'):el('span','',label);
     if(poster){img.loading='lazy';img.src=asset(post,poster);}
     const title=post.caption || post.author || post.url;
-    const sub=[label,post.author,...new Set([...post.labels,...topics(post),...post.tags.split(', ').filter(Boolean)])].filter(Boolean).join(' · ');
+    const sub=[label,post.author,post.kept?'Kept':'',...new Set([...post.labels,...topics(post),...post.tags.split(', ').filter(Boolean)])].filter(Boolean).join(' · ');
     const status=post.state==='pending'?'Queued':post.files.length>1?post.files.length+' slides':
       post.files.length?post.files[0].endsWith('.mp4')?'Video':'Photo':post.error?'Retry':'Link';
     if(browse){
@@ -475,6 +586,7 @@
       }
       dlg.append(track,head,arrows,status);
       feedPane.append(dlg);
+      const comments=sideDiscussion(feedPane);
       function stop(){
         controller?.abort();detach?.();detach=null;
         for(const n of [media,audio]) if(n){
@@ -505,7 +617,7 @@
         document.removeEventListener('visibilitychange',visibility);
         document.removeEventListener('keydown',keys);
         cancelAnimationFrame(frame);
-        stop();dlg.remove();
+        comments.dispose();stop();dlg.remove();
       }
       function placeholders(batch) {
         for(const post of batch) track.append(el('section','reel-slide'));
@@ -588,7 +700,8 @@
           else if(post.saved)await M.openMediaLink(playerLink('post',post.id));
           else await M.openMediaLink(post.url);
         }));
-        if(!shorts)tools.append(commentsButton(post));
+        tools.append(commentsButton(post));
+        comments.show(post);
         {
           const save=button('Save to library',async()=>{
             save.disabled=true;
@@ -628,7 +741,7 @@
         });
       };
       function keys(e){
-        if(!visible() || discussion?.open || e.defaultPrevented || e.target.closest('input,textarea,select') ||
+        if(!visible() || discussion?.open || e.defaultPrevented || e.target.closest('input,textarea,select,.social-comments') ||
            (document.querySelector('dialog[open]')))return;
         if(['ArrowDown','ArrowUp','PageDown','PageUp'].includes(e.key)){
           e.preventDefault();e.stopPropagation();move(e.key.endsWith('Down')?1:-1);

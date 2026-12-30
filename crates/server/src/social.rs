@@ -13,7 +13,7 @@ fn allowed(method: &Method, path: &str) -> bool {
         }
         ["youtube", "feed"] => *method == Method::POST,
         ["instagram" | "tiktok"] => *method == Method::GET,
-        ["instagram" | "tiktok", "add" | "sync" | "edit" | "retry" | "feed" | "comments" | "library"] => {
+        ["instagram" | "tiktok", "add" | "sync" | "edit" | "keep" | "retry" | "feed" | "comments" | "library"] => {
             *method == Method::POST
         }
         ["youtube", "session"] => *method == Method::GET,
@@ -160,6 +160,10 @@ mod tests {
         assert!(allowed(&Method::POST, "youtube/feed"));
         assert!(!allowed(&Method::GET, "warm"));
         assert!(allowed(&Method::POST, "instagram/library"));
+        assert!(allowed(&Method::POST, "instagram/keep"));
+        assert!(allowed(&Method::POST, "tiktok/keep"));
+        assert!(!allowed(&Method::GET, "tiktok/keep"));
+        assert!(!allowed(&Method::POST, "youtube/keep"));
         assert!(allowed(&Method::POST, "tiktok/library"));
         assert!(!allowed(&Method::POST, "youtube/library"));
         for platform in ["instagram", "tiktok"] {

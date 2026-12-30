@@ -1152,6 +1152,8 @@
   }
 
   function entryMatches(e, filter, text) {
+    if (filter === 'kept')
+      return (e.post ? !!e.post.kept : e.state === 'protected') && librarySearchScore(e,text)>=0;
     if (filter === 'saved' || filter === 'liked' || filter === 'links')
       return !!e.post?.labels.includes(filter) && librarySearchScore(e,text)>=0;
     if (e.post && ['complete','link','failed'].includes(filter))

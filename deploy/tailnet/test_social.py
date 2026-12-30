@@ -127,6 +127,21 @@ class Library(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post("/api/social/post/"+added["id"],json={})).status,404)
         self.assertEqual((await (await self.client.get(source)).json())["revision"],before["revision"])
 
+    async def test_keep_is_independent_of_archive_and_platform_labels(self):
+        source="/api/social/instagram"
+        added=await (await self.client.post(source+"/add",json={"url":"https://instagram.com/p/Abc_123"})).json()
+        original=await (await self.client.get(source)).json()
+        data={"id":added["id"],"kept":True}
+        self.assertEqual((await self.client.post("/api/social/tiktok/keep",json=data)).status,400)
+        self.assertEqual((await self.client.post(source+"/keep",json=dict(data,kept=1))).status,400)
+        for kept in (True, True, False):
+            self.assertEqual((await self.client.post(source+"/keep",json=dict(data,kept=kept))).status,200)
+            post=await (await self.client.get("/api/social/post/"+added["id"])).json()
+            self.assertEqual(post,dict(original["posts"][0],kept=kept))
+            library=await (await self.client.get(source)).json()
+            self.assertNotEqual(library["revision"],original["revision"])
+            self.assertEqual(library["posts"],[post])
+
     async def test_reject_desktop_feed_upload(self):
         response = await self.client.post("/api/social/desktop/home",json={"items":[]})
         self.assertEqual(response.status,404)
@@ -167,9 +182,14 @@ class Library(unittest.IsolatedAsyncioTestCase):
         async def browser(platform):
             yield None
         self.s.browser = browser
-        self.s.tiktok_comments = AsyncMock(return_value=dict(comments=[],total=0,cursor=None))
+        feed.ctx = object()
+        async def comments(ctx, *args):
+            self.assertEqual(self.s.locks["tiktok"].locked(),ctx is None)
+            self.assertTrue(self.s.comment_locks["tiktok"].locked())
+            return dict(comments=[],total=0,cursor=None)
+        self.s.tiktok_comments = AsyncMock(side_effect=comments)
         self.assertEqual((await self.client.post(url,json=query)).status,200)
-        self.s.tiktok_comments.assert_awaited_once_with(None,post["url"],None,None)
+        self.s.tiktok_comments.assert_awaited_once_with(feed.ctx,post["url"],None,None)
         self.s.live.clear()
         self.assertEqual((await self.client.post(url,json=query)).status,410)
         await self.client.post("/api/social/tiktok/add",json=dict(url=post["url"]))

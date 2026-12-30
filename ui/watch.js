@@ -38,24 +38,31 @@
   ov.actions = h('div', { class: 'pv-ov-actions' }, ov.retry);
   ov.el = h('div', { class: 'pv-overlay', hidden: true }, ov.spinner, ov.text, ov.detail, ov.bigPlay, ov.actions);
 
-  const ctl = {
-    play: h('button', { type: 'button', class: 'pc-btn', title: 'Play (space)', 'aria-label': 'Play' }),
-    time: h('span', { class: 'pc-time', text: '0:00 / --:--' }),
-    avail: h('span', { class: 'pc-avail' }),
-    played: h('span', { class: 'pc-played' }),
-    seek: h('input', { type: 'range', class: 'pc-seek-input', min: '0', max: '1', step: 'any', value: '0', 'aria-label': 'Seek', disabled: true }),
-    mute: h('button', { type: 'button', class: 'pc-btn', title: 'Mute (m)', 'aria-label': 'Mute' }),
-    vol: h('input', { type: 'range', class: 'pc-vol', min: '0', max: '1', step: '0.05', value: '1', 'aria-label': 'Volume' }),
-    speed: h('select', { class: 'pc-speed', 'aria-label': 'Playback speed', title: 'Playback speed' },
-      [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4].map((s) => h('option', { value: String(s), text: s + 'x' }))),
-    fs: h('button', { type: 'button', class: 'pc-btn', title: 'Fullscreen (f)', 'aria-label': 'Fullscreen' }),
-  };
-  ctl.play.append(icon('play'));
-  ctl.mute.append(icon('volume'));
-  ctl.fs.append(icon('fullscreen'));
-  ctl.cleanupPoint = h('span', { id: 'player-cleanup-point', class: 'pc-cleanup-point', role: 'img', hidden: true });
-  ctl.seekWrap = h('div', { class: 'pc-seek' }, h('span', { class: 'pc-track' }, ctl.avail, ctl.played), ctl.cleanupPoint, ctl.seek);
-  ctl.bar = h('div', { class: 'pc-bar' }, ctl.play, ctl.time, ctl.seekWrap, ctl.mute, ctl.vol, ctl.speed, ctl.fs);
+  function playerControls(withCleanup=false) {
+    const ctl = {
+      play: h('button', { type: 'button', class: 'pc-btn', title: 'Play (space)', 'aria-label': 'Play' }),
+      time: h('span', { class: 'pc-time', text: '0:00 / --:--' }),
+      avail: h('span', { class: 'pc-avail' }),
+      played: h('span', { class: 'pc-played' }),
+      seek: h('input', { type: 'range', class: 'pc-seek-input', min: '0', max: '1', step: 'any', value: '0', 'aria-label': 'Seek', disabled: true }),
+      mute: h('button', { type: 'button', class: 'pc-btn', title: 'Mute (m)', 'aria-label': 'Mute' }),
+      vol: h('input', { type: 'range', class: 'pc-vol', min: '0', max: '1', step: '0.05', value: '1', 'aria-label': 'Volume' }),
+      speed: h('select', { class: 'pc-speed', 'aria-label': 'Playback speed', title: 'Playback speed' },
+        [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4].map((s) => h('option', { value: String(s), text: s + 'x' }))),
+      fs: h('button', { type: 'button', class: 'pc-btn', title: 'Fullscreen (f)', 'aria-label': 'Fullscreen' }),
+    };
+    ctl.play.append(icon('play'));
+    ctl.mute.append(icon('volume'));
+    ctl.fs.append(icon('fullscreen'));
+    ctl.seekWrap = h('div', { class: 'pc-seek' }, h('span', { class: 'pc-track' }, ctl.avail, ctl.played), ctl.seek);
+    if(withCleanup){
+      ctl.cleanupPoint = h('span', { id: 'player-cleanup-point', class: 'pc-cleanup-point', role: 'img', hidden: true });
+      ctl.seekWrap.insertBefore(ctl.cleanupPoint,ctl.seek);
+    }
+    ctl.bar = h('div', { class: 'pc-bar' });
+    return ctl;
+  }
+  const ctl = playerControls(true);
 
   const keepPrompt = {
     text: h('p', { class: 'pv-keep-text', role: 'status', 'aria-live': 'polite' }),
@@ -74,9 +81,12 @@
   const loop=actionIcon('Loop video','loop');loop.setAttribute('aria-pressed','false');
   const pip=actionIcon('Picture in picture','pip');
   const theatre=actionIcon('Theatre mode','theatre');theatre.setAttribute('aria-pressed','false');
-  ctl.bar.replaceChildren(ctl.seekWrap,h('div',{class:'pc-control-row'},
-    h('div',{class:'pc-controls-main'},ctl.play,actionIcon('Back 10 seconds','skipBack',()=>seekBy(-10)),actionIcon('Forward 10 seconds','skipForward',()=>seekBy(10)),ctl.mute,ctl.vol,ctl.time),
-    h('div',{class:'pc-controls-options'},sourceChoice,ctl.speed,fit,loop,pip,theatre,ctl.fs)));
+  function assembleControls(c,skip,options){
+    c.bar.replaceChildren(c.seekWrap,h('div',{class:'pc-control-row'},
+      h('div',{class:'pc-controls-main'},c.play,actionIcon('Back 10 seconds','skipBack',()=>skip(-10)),actionIcon('Forward 10 seconds','skipForward',()=>skip(10)),c.mute,c.vol,c.time),
+      h('div',{class:'pc-controls-options'},...options,c.fs)));
+  }
+  assembleControls(ctl,seekBy,[sourceChoice,ctl.speed,fit,loop,pip,theatre]);
   const notes = {
     notice: h('span', { class: 'pn-notice', role: 'status', 'aria-live': 'polite' }),
     engine: h('span', { class: 'pn-engine', title: 'Playback engine' }),
@@ -200,6 +210,89 @@
   ctl.vol.value = String(prefs.volume);
   ctl.speed.value = String(prefs.speed);
   function savePref(k, v) { try { localStorage.setItem('muninn.' + k, String(v)); } catch (e) { /* ignore */ } }
+
+  // Archived posts are plain media files. Share the watch controls and shortcuts,
+  // without attaching the YouTube stream, cache policy or playback reporter.
+  M.postVideo = (media, signal) => {
+    const c=playerControls();
+    media.className='pv-video';
+    media.setAttribute('aria-label','Video');
+    media.volume=prefs.volume;
+    media.muted=prefs.muted;
+    media.defaultPlaybackRate=media.playbackRate=prefs.speed;
+    c.speed.value=String(prefs.speed);
+    const stage=h('div',{class:'pv-stage'},media);
+    const wrap=h('div',{class:'player',tabindex:'-1'},stage,c.bar);
+    const skip=delta=>{
+      if(Number.isFinite(media.duration))media.currentTime=Math.max(0,Math.min(media.duration,media.currentTime+delta));
+    };
+    const play=()=>media.paused?media.play().catch(M.flashError):media.pause();
+    const repeat=actionIcon('Loop video','loop',()=>{
+      media.loop=!media.loop;
+      setAttr(repeat,'aria-pressed',String(media.loop));
+    });
+    const picture=actionIcon('Picture in picture','pip',async()=>{
+      try{
+        if(document.pictureInPictureElement)await document.exitPictureInPicture();
+        else await media.requestPictureInPicture();
+      }catch(e){M.flashError(e);}
+    });
+    picture.hidden=!document.pictureInPictureEnabled || !media.requestPictureInPicture;
+    c.fs.onclick=async()=>{
+      try{
+        if(document.fullscreenElement)await document.exitFullscreen();
+        else if(wrap.requestFullscreen && document.fullscreenEnabled)await wrap.requestFullscreen();
+        else media.webkitEnterFullscreen();
+      }catch(e){M.flashError(e);}
+    };
+    c.fs.hidden=!document.fullscreenEnabled && !media.webkitEnterFullscreen;
+    assembleControls(c,skip,[c.speed,repeat,picture]);
+    media.onclick=c.play.onclick=play;
+    c.mute.onclick=()=>{media.muted=!media.muted;};
+    c.vol.oninput=()=>{media.volume=Number(c.vol.value);media.muted=false;};
+    c.speed.onchange=()=>{media.playbackRate=Number(c.speed.value);};
+    c.seek.oninput=()=>{media.currentTime=Number(c.seek.value);};
+    function progress(){
+      const duration=Number.isFinite(media.duration)?media.duration:0;
+      c.seek.disabled=!duration;
+      c.seek.max=duration||1;
+      c.seek.value=media.currentTime;
+      c.played.style.width=(duration?100*media.currentTime/duration:0)+'%';
+      c.avail.style.width=(duration&&media.buffered.length?100*media.buffered.end(media.buffered.length-1)/duration:0)+'%';
+      setText(c.time,L.fmtClock(media.currentTime)+' / '+(duration?L.fmtClock(duration):'--:--'));
+    }
+    function update(){
+      const muted=media.muted || !media.volume;
+      c.vol.value=media.muted?0:media.volume;
+      c.play.replaceChildren(icon(media.paused?'play':'pause'));
+      c.mute.replaceChildren(icon(muted?'mute':'volume'));
+      for(const [btn,label] of [[c.play,media.paused?'Play':'Pause'],[c.mute,muted?'Unmute':'Mute']]){
+        btn.title=label;setAttr(btn,'aria-label',label);
+      }
+    }
+    for(const event of ['timeupdate','durationchange','progress'])media.addEventListener(event,progress,{signal});
+    for(const event of ['play','pause','volumechange'])media.addEventListener(event,update,{signal});
+    window.addEventListener('keydown',ev=>{
+      if(ev.defaultPrevented || ev.isComposing || !wrap.isConnected || document.querySelector('dialog[open]'))return;
+      const t=ev.target||{};
+      if(t.closest?.('.social-comments'))return;
+      const act=L.playerKeyAction(ev,{tag:t.tagName,type:t.type,editable:t.isContentEditable});
+      if(act==='toggle')play();
+      else if(act==='mute')c.mute.click();
+      else if(act==='fullscreen' && !c.fs.hidden)c.fs.click();
+      else if(act==='pip' && !picture.hidden)picture.click();
+      else if(act?.seek)skip(act.seek);
+      else if(act?.percent!=null)skip(media.duration*act.percent/100-media.currentTime);
+      else if(act==='start')skip(-media.currentTime);
+      else if(act==='end')skip(media.duration);
+      else if(act?.volume){media.volume=Math.max(0,Math.min(1,media.volume+act.volume/100));media.muted=false;}
+      else if(act?.speed){c.speed.selectedIndex=Math.max(0,Math.min(c.speed.options.length-1,c.speed.selectedIndex+act.speed));c.speed.onchange();}
+      else return;
+      ev.preventDefault();
+    },{signal});
+    progress();update();
+    return wrap;
+  };
 
   /* ------------------------------------------------------------------ small helpers */
 
@@ -975,7 +1068,7 @@
 
   // Player keyboard shortcuts: only while the watch view is up and no dialog is open.
   window.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || !cur || cur.background || document.querySelector('dialog[open]') || ev.isComposing) return;
+    if (ev.defaultPrevented || !cur || cur.background || document.querySelector('dialog[open]') || ev.isComposing || ev.target?.closest?.('.comments-sec')) return;
     const t = ev.target || {};
     const act = L.playerKeyAction(ev, { tag: t.tagName, type: t.type, editable: !!t.isContentEditable, tabControl: !!t.closest?.('#tabstrip button.tab-main') });
     if (!act) return;
@@ -1341,6 +1434,7 @@
   onVideo('durationchange', updateControls);
   onVideo('volumechange', updateControls);
   onVideo('loadedmetadata', () => {
+    root.classList.toggle('portrait', video.videoHeight>video.videoWidth);
     video.playbackRate = prefs.speed;
     maybeResume();
     updateControls();
@@ -2554,6 +2648,7 @@
     notice('');
     ctl.seek.value = '0';
     setHidden(keepPrompt.el, true); setHidden(ctl.cleanupPoint, true);
+    root.classList.remove('portrait');
     root.scrollTop = 0;
   }
 
