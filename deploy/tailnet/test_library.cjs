@@ -11,9 +11,11 @@ async function check(engine,base,mobile){
     page.on('pageerror',err=>errors.push(err.name));
     await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async url=>window.copied=url}}));
     await page.goto(base+'/ui/?library=social',{waitUntil:'domcontentloaded'});
+    await page.locator('.library-modes [data-mode=browse]').click();
+    await page.locator('[aria-label="Filter by platform"]').selectOption('instagram');
     await page.locator('.social-card').first().waitFor();
     assert.ok(await page.evaluate(()=>{
-      const library=document.querySelector('.social');
+      const library=document.querySelector('.library-videos');
       return library.scrollWidth<=library.clientWidth && !document.querySelector('.social-status').innerText;
     }));
     let url;
@@ -25,18 +27,18 @@ async function check(engine,base,mobile){
       assert.ok(new URL(original).hostname.endsWith(platform+'.com'));
       await card.locator('[aria-label="Copy Muninn link"]').click();
       url=await page.evaluate(()=>window.copied);
-      assert.ok(url.startsWith(base+'/ui/?library=social&post=') && /^[0-9a-f]{32}$/.test(new URL(url).searchParams.get('post')));
+      assert.ok(url.startsWith(base+'/ui/?post=') && /^[0-9a-f]{32}$/.test(new URL(url).searchParams.get('post')));
       await card.locator('.social-tile').click();
-      await page.locator('dialog.reel-player[open] video').waitFor();
+      await page.locator('.post-player video').waitFor();
       assert.ok(page.url()===url);
-      await page.locator('dialog.reel-player[open] .reel-head button').first().click();
+      await page.locator(mobile?'.touch-nav [aria-label="Library"]':'#sidebar [data-page=library]').click();
       await page.waitForFunction(()=>!location.search.includes('post='));
       console.log(platform,'links and player passed');
     }
     assert.deepEqual(errors,[]);
     await page.goto(url,{waitUntil:'domcontentloaded'});
-    await page.locator('dialog.reel-player[open] video').waitFor();
-    assert.ok(await page.evaluate(()=>document.querySelector('dialog.reel-player video').src.includes('/file/'+new URLSearchParams(location.search).get('post')+'/')));
+    await page.locator('.post-player video').waitFor();
+    assert.ok(await page.evaluate(()=>document.querySelector('.post-player video').src.includes('/file/'+new URLSearchParams(location.search).get('post')+'/')));
     console.log(engine.name(),'deep link passed');
   }finally{await browser.close()}
 }

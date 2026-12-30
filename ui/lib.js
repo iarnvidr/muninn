@@ -1085,6 +1085,8 @@
 
   /** All search words must match; prefer titles over channels and identifiers. */
   function mediaLink(value, origins = []) {
+    if (/^(?:(?:www|m|vm|vt)\.)?(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com)\//i.test(value))
+      value='https://'+value;
     let url;
     try { url = new URL(value); } catch { return null; }
     if (url.username || url.password) return null;

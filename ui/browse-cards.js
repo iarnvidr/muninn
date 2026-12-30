@@ -29,11 +29,12 @@
     const search = node('button','primary','Search');
     search.type = 'submit';
     form.append(query,search);
-    form.addEventListener('submit', event => {
+    form.addEventListener('submit', async event => {
       event.preventDefault();
       const q = query.value.trim();
       if (!q) return;
       query.blur();
+      if (await M.openMediaLink?.(q)) return;
       if (/^(?:https?:\/\/)?(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)\//i.test(q)) {
         M.go(q.replace(/^http:/i,'https:'));
       } else M.go('https://www.youtube.com/results?search_query=' + encodeURIComponent(q));

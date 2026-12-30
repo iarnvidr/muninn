@@ -688,7 +688,7 @@
     if (!v) return;
     addrDirty = false;
     addr.blur();
-    if (/^(https?:\/\/|(?:www\.|m\.)?youtube\.com\/|youtu\.be\/)/i.test(v)) M.go(v);
+    if (/^(https?:\/\/|(?:www\.|m\.)?youtube\.com\/|youtu\.be\/)/i.test(v) || L.mediaLink(v)) M.go(v);
     else M.openSearch(v);
   });
 

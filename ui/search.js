@@ -236,7 +236,7 @@
         clearTimeout(timer);S.query=input.value;
         const query=S.query.trim();
         if(!query)return;
-        if(/^(https?:\/\/|(?:www\.|m\.)?youtube\.com\/|youtu\.be\/)/i.test(query)){M.go(query).catch(M.flashError);return;}
+        if(/^(https?:\/\/|(?:www\.|m\.)?youtube\.com\/|youtu\.be\/)/i.test(query)||M.L.mediaLink(query)){M.go(query).catch(M.flashError);return;}
         if(M.offline||M.settings.offline_mode){draw();return;}
         const revision=++onlineRevision;
         const category=S.onlineType;
