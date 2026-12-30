@@ -423,16 +423,14 @@
 
   function socialPanel(){
     const label='Social';
-    let selected,host,library,closed=false;
-    const libraryPane=el('div','social-library');
-    const panes={instagram:el('div','mn-provider-feed'),tiktok:el('div','mn-provider-feed'),youtube:el('div','mn-provider-feed'),library:libraryPane};
+    let selected,host,closed=false;
+    const panes={instagram:el('div','mn-provider-feed'),tiktok:el('div','mn-provider-feed'),youtube:el('div','mn-provider-feed')};
     const feeds=new Map();
     const tabs=el('div','mn-provider-tabs');
     function select(mode) {
       if(!Object.hasOwn(panes,mode))return;
       if(selected===mode)return;
       feeds.get(selected)?.pause();
-      library?.unmount();library=null;libraryPane.replaceChildren();
       selected=mode;
       for(const [key,pane] of Object.entries(panes))pane.hidden=key!==mode;
       for(const tab of tabs.children){
@@ -440,14 +438,9 @@
         tab.setAttribute('aria-selected',String(current));
         tab.tabIndex=current?0:-1;
       }
-      if(mode==='library'){
-        library=M.videosPage();
-        library.mount(libraryPane);
-      }else{
-        lastFeed=mode;
-        if(!feeds.has(mode))feeds.set(mode,watch(mode));
-        else feeds.get(mode).resume();
-      }
+      lastFeed=mode;
+      if(!feeds.has(mode))feeds.set(mode,watch(mode));
+      else feeds.get(mode).resume();
       if(window.MuninnMobile)window.dispatchEvent(new Event('muninn-social-tab'));
     }
     function watch(platform) {
@@ -653,7 +646,7 @@
           tabs.setAttribute('role','tablist');
           tabs.setAttribute('aria-label','Social');
           for(const [key,pane] of Object.entries(panes)){
-            const tab=button(key==='youtube'?'YouTube Shorts':providers[key] || 'Library',()=>select(key));
+            const tab=button(key==='youtube'?'YouTube Shorts':providers[key],()=>select(key));
             tab.prepend(M.icon(key==='youtube'?'play':key));
             tab.dataset.mode=key;
             tab.id='social-tab-'+key;
@@ -671,7 +664,7 @@
             if(!Number.isInteger(next))return;
             e.preventDefault();buttons[next].focus();buttons[next].click();
           };
-          host.append(tabs,panes.instagram,panes.tiktok,panes.youtube,libraryPane);
+          host.append(tabs,...Object.values(panes));
         select(mode);
       },
       unmount(){
@@ -685,7 +678,7 @@
             history.replaceState(history.state,'',url);
           }
         }
-        closed=true;library?.unmount();
+        closed=true;
         discussion?.close();
         for(const feed of feeds.values())feed.dispose();
         host.classList.remove('mn-provider-workspace');

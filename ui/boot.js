@@ -55,18 +55,21 @@
       const shared = params.get('share_url') || params.get('share_text') || '';
       const link = shared.match(/https:\/\/[^\s]+/i)?.[0];
       const section = params.get('library');
+      const providers=['instagram','tiktok','youtube'];
+      const feed=params.get('feed')==='1'?section:params.get('feed');
       if (params.has('share_url') || params.has('share_text')) history.replaceState(history.state,'',location.pathname);
       if (shared || params.has('video') || params.has('post')) {
         const target = shared ? link : location.href;
         await started;
         if (!target || !await M.openMediaLink(target)) M.flash('info','Unsupported media link.');
-      } else if (['social','instagram','tiktok','youtube'].includes(section)) {
-        const feed = section!=='social' && params.get('feed')==='1';
-        const inline=section==='social' && params.get('tab')==='library';
-        if (inline) M.socialStart='library';
-        else if (feed) M.socialStart=section;
-        else M.librarySection='videos';
-        M.page=feed || inline ? 'social' : 'library';
+      } else if (providers.includes(feed)) {
+        M.socialStart=feed;
+        M.page='social';
+        M.render();
+      } else if (['all','social',...providers].includes(section)) {
+        // Old Social library bookmarks open the same workspace as Library.
+        M.librarySection='videos';
+        M.page='library';
         M.render();
       }
     }

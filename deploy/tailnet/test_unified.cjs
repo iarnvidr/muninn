@@ -20,8 +20,10 @@ async function check(engine,mobile) {
     if(!mobile){
       await page.locator('#sidebar [data-page=settings]').click();
       for(const value of ['top-side','side-side','joined-side','top-top','joined-top','side-top']){
-        await page.locator('#menu-layout').selectOption(value);
+        await page.locator('#menu-layout [data-layout="'+value+'"]').click();
         await page.locator('#app[data-menu-layout="'+value+'"]').waitFor();
+        await page.locator('#menu-layout:not([aria-busy]) [data-layout="'+value+'"][aria-pressed=true]').waitFor();
+        assert.equal(await page.locator('#menu-layout [aria-pressed=true]').count(),1);
         const sizes=await page.evaluate(()=>['#sidebar','.tabrow','#content'].map(selector=>{
           const r=document.querySelector(selector).getBoundingClientRect();
           return [r.left,r.top,r.width,r.height];
@@ -33,13 +35,26 @@ async function check(engine,mobile) {
         if(value==='joined-top')assert.equal(nav[1],tabs[1]);
         if(value==='joined-side')assert.equal(nav[0],tabs[0]);
       }
-      console.log('Six menu layouts passed');
+      await page.locator('.workspace-picker').getByRole('button',{name:'Undo'}).click();
+      await page.locator('#app[data-menu-layout="joined-top"]').waitFor();
+      await page.locator('#menu-layout [data-layout=side-top]').press('Enter');
+      await page.locator('#app[data-menu-layout="side-top"]').waitFor();
+      console.log('Six menu layouts, undo and keyboard selection passed');
     }
     await page.locator(mobile?'.touch-nav [aria-label="Library"]':'#sidebar [data-page=library]').click();
     await page.locator('.library-modes [data-mode=browse]').click();
-    const filter=page.locator('select[aria-label="Filter by platform"]');
+    const filter=key=>page.locator('.library-platforms [data-platform='+key+']');
+    assert.equal(await filter('all').getAttribute('aria-pressed'),'true');
+    await page.waitForFunction(()=>[...document.querySelectorAll('.library-platforms .count')].every(n=>Number(n.textContent.replace(/\D/g,''))>0));
+    const counts=await page.locator('.library-platforms .count').evaluateAll(nodes=>nodes.map(n=>Number(n.textContent.replace(/\D/g,''))));
+    assert.equal(counts[0],counts[1]+counts[2]+counts[3]);
+    await filter('instagram').click();
+    await filter('tiktok').click();
+    assert.equal(await page.locator('.library-platforms [aria-pressed=true]').count(),2);
+    assert.equal(await page.locator('.library-video-card').count(),0);
     for(const platform of ['youtube','instagram','tiktok']){
-      await filter.selectOption(platform);
+      await filter('all').click();
+      await filter(platform).click();
       await page.locator(platform==='youtube'?'.library-video-card':'.social-card').first().waitFor();
       assert.equal(await page.locator(platform==='youtube'?'.social-card':'.library-video-card').count(),0);
     }

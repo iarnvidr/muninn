@@ -128,7 +128,7 @@ Open **Social → Library**. Paste an HTTPS post URL and select **Save link**. T
 
 The same pages ship in the Mac app. Build the owner's desktop client with `MUNINN_SERVER_YOUTUBE=1 MUNINN_SOCIAL_ORIGIN=https://your-host.your-tailnet.ts.net:8444 MUNINN_PUBLIC_ORIGIN=https://your-public-host cargo build --release --locked -p muninn --features custom-protocol`. Use root origins with no trailing slash. The Rust service uses the private origin for the social library and keeps the desktop API token local. The public origin is only used for copied Muninn links. When omitted, links use the configured private origin.
 
-**Library → Instagram & TikTok** combines both providers by save time. Saved, liked and manually added posts live in the social archive outside YouTube playback cleanup. A link of the form `/ui/?library=social&post=<id>` opens the saved post behind the same access controls as the rest of the library. Existing provider-specific links still work.
+**Library → All media** (`/ui/?library=all`) combines YouTube, Instagram and TikTok. Select any combination of sources to narrow the results. Saved, liked and manually added social posts remain outside YouTube playback cleanup. Links such as `/ui/?post=<id>` and `/ui/?video=<id>` open one player tab. Older library and feed bookmarks still work. **Social** contains the three independent scrolling feeds.
 
 ### Sharing to the library
 

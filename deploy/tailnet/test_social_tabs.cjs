@@ -40,22 +40,24 @@ async function check(engine, mobile) {
     await tab('tiktok').click();
     await caption.waitFor();
     assert.equal(await caption.textContent(),'tiktok 0');
-    await tab('library').click();
-    await page.locator('.library-modes [data-mode=browse]').click();
-    await page.locator('select[aria-label="Filter by platform"]').selectOption('instagram');
-    await page.locator('.social-card').first().waitFor();
-    assert.equal(await page.locator('.mn-provider-feed:visible').count(),0);
-    if(mobile) {
-      await page.goBack();
-      await caption.waitFor();
-      assert.equal(await caption.textContent(),'tiktok 0');
-    }
+    assert.equal(await tab('library').count(),0);
+    assert.equal(await tabs.getByRole('tab').count(),3);
     await tab('instagram').click();
     assert.equal(await caption.textContent(),'instagram 1');
     await tab('youtube').click();
     await caption.waitFor();
     assert.equal(await caption.textContent(),'youtube 0');
     assert.deepEqual(calls,['instagram','tiktok','youtube']);
+    await page.locator(mobile?'.touch-nav [aria-label="Library"]':'#sidebar [data-page=library]').click();
+    await page.locator('.library-modes [data-mode=browse]').click();
+    await page.locator('.library-platforms [data-platform=instagram]').click();
+    await page.locator('.social-card').first().waitFor();
+    assert.equal(await page.locator('.mn-provider-feed:visible').count(),0);
+    if(mobile) {
+      await page.goBack();
+      await caption.waitFor();
+      assert.equal(await caption.textContent(),'youtube 0');
+    }
     assert.deepEqual(errors,[]);
     console.log(engine.name(),mobile?'mobile':'desktop','independent feeds and combined library passed');
   } finally { await browser.close(); }

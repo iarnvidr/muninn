@@ -55,8 +55,9 @@
     if(app){
       app.dataset.workspace=M.workspaceEdge;
       app.dataset.menuLayout=M.menuLayout();
-      const field=document.getElementById('menu-layout');
-      if(field)field.value=app.dataset.menuLayout;
+      for(const button of document.querySelectorAll('#menu-layout [data-layout]')){
+        button.setAttribute('aria-pressed',String(button.dataset.layout===app.dataset.menuLayout));
+      }
     }
     M.syncTabsResizer?.();
     strip?.setAttribute('aria-orientation',tab_layout==='vertical'?'vertical':'horizontal');

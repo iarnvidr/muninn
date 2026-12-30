@@ -10,9 +10,11 @@ async function check(engine,base,mobile){
     const errors=[];
     page.on('pageerror',err=>errors.push(err.name));
     await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async url=>window.copied=url}}));
-    await page.goto(base+'/ui/?library=social',{waitUntil:'domcontentloaded'});
+    await page.goto(base+'/ui/?library=social&tab=library',{waitUntil:'domcontentloaded'});
     await page.locator('.library-modes [data-mode=browse]').click();
-    await page.locator('[aria-label="Filter by platform"]').selectOption('instagram');
+    await page.locator('#sidebar [data-page=library][aria-current=page]').waitFor({state:'attached'});
+    assert.equal(await page.locator('.mn-provider-tabs').count(),0);
+    await page.locator('.library-platforms [data-platform=instagram]').click();
     await page.locator('.social-card').first().waitFor();
     assert.ok(await page.evaluate(()=>{
       const library=document.querySelector('.library-videos');
@@ -20,7 +22,8 @@ async function check(engine,base,mobile){
     }));
     let url;
     for(const platform of ['instagram','tiktok']){
-      await page.locator('[aria-label="Filter by platform"]').selectOption(platform);
+      await page.locator('.library-platforms [data-platform=all]').click();
+      await page.locator('.library-platforms [data-platform='+platform+']').click();
       const card=page.locator('.social-card').filter({has:page.locator('.social-cover small',{hasText:'Video'})}).first();
       await card.locator('[aria-label^="Copy original"]').click();
       const original=await page.evaluate(()=>window.copied);

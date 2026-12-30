@@ -68,7 +68,6 @@
     };
   }
 
-  M.videosPage=videosPage;
   function videosPage() {
     let savedMode = 'browse';
     try { if(localStorage.getItem('muninn.library-mode')==='manage')savedMode='manage'; } catch (e) { /* storage may be disabled */ }
@@ -83,8 +82,18 @@
       } }, icon(glyph), label));
     }
     const changed = () => { S.limit = 36; renderRows(); };
-    const platform=h('select',{'aria-label':'Filter by platform',onchange:changed},
-      ...[['','All platforms'],['youtube','YouTube'],['instagram','Instagram'],['tiktok','TikTok']].map(([value,text])=>h('option',{value,text})));
+    const platforms=new Set();
+    const providers=[['all','All sources','library'],['youtube','YouTube','play'],['instagram','Instagram','instagram'],['tiktok','TikTok','tiktok']];
+    const platformBar=h('div',{class:'library-platforms',role:'group','aria-label':'Filter by platform'},
+      ...providers.map(([key,name,glyph])=>h('button',{type:'button','data-platform':key,
+        onclick:()=>{
+          if(key==='all')platforms.clear();
+          else if(platforms.has(key))platforms.delete(key);
+          else platforms.add(key);
+          if(platforms.size===providers.length-1)platforms.clear();
+          changed();
+        }},icon(glyph),name,h('span',{class:'count'}))),
+      h('small',{class:'muted',text:'Select one or more sources'}));
     const category=h('select',{'aria-label':'Filter by category',onchange:changed},h('option',{value:'',text:'All categories'}));
     let socialEntries=[];
     const social=M.socialLibrary(posts=>{
@@ -244,7 +253,7 @@
         setAttr(r.watchedBar, 'title', Math.round(progress * 100) + '% played');
       }
       const watched=e.position_seconds && e.duration_seconds ? Math.min(100,Math.round(e.position_seconds/e.duration_seconds*100))+'% played' : '';
-      setText(r.sub, [e.channel, watched, r.browse && e.copy_count > 1 ? e.copy_count + ' copies' : ''].filter(Boolean).join(' · '));
+      setText(r.sub, ['YouTube', e.channel, watched, r.browse && e.copy_count > 1 ? e.copy_count + ' copies' : ''].filter(Boolean).join(' · '));
       setText(r.q, L.qLabel(e.variant));
       setHidden(r.q, e.state==='link');
       setCls(r.q, 'badge ' + (e.variant === 'audio' ? 'audio' : 'q'));
@@ -319,12 +328,27 @@
       setHidden(results, !browsing);
       setHidden(more, true);
       cards.classList.toggle('search-results', !!S.text);
-      const pool=[...S.entries,...socialEntries].filter(e=>
-        (!platform.value || (e.post?.platform || 'youtube')===platform.value) &&
+      const candidates=[...S.entries,...socialEntries].filter(e=>
         (!category.value || e.post?.category===category.value) &&
         (!collection.value || M.organization.collections[collection.value]?.includes(e.video_id)) &&
         (!tag.value || (e.post?e.post.tags.split(',').map(t=>t.trim()).includes(tag.value):M.organization.tags[tag.value]?.includes(e.video_id))) &&
         (!S.text || L.librarySearchScore(e,S.text)>=0));
+      const source=e=>e.post?.platform || 'youtube';
+      const counts={all:0,youtube:0,instagram:0,tiktok:0};
+      const counted=new Set();
+      for(const entry of candidates){
+        if(!L.entryMatches(entry,S.filter,''))continue;
+        const key=entry.video_id || entry.id;
+        if(browsing && counted.has(key))continue;
+        counted.add(key);
+        counts.all++;counts[source(entry)]++;
+      }
+      for(const button of platformBar.querySelectorAll('button')){
+        const key=button.dataset.platform;
+        button.setAttribute('aria-pressed',String(key==='all'?platforms.size===0:platforms.has(key)));
+        setText(button.querySelector('.count'),counts[key].toLocaleString());
+      }
+      const pool=platforms.size?candidates.filter(e=>platforms.has(source(e))):candidates;
       for (const [k, e] of Object.entries(chipEls)) {
         const hits=pool.filter(item=>L.entryMatches(item,k,''));
         setText(e.count, browsing?new Set(hits.map(item=>item.video_id||item.id)).size:hits.length);
@@ -332,7 +356,7 @@
       const matched = pool.filter(e=>L.entryMatches(e,S.filter,''));
       const shown = browsing ? L.libraryVideos(matched) : matched;
       shown.sort((a, b) => sort.value === 'relevance' && S.text ? L.librarySearchScore(b, S.text) - L.librarySearchScore(a, S.text) : sort.value === 'title' ? (a.title || '').localeCompare(b.title || '') : sort.value === 'channel' ? (a.channel || '').localeCompare(b.channel || '') : sort.value === 'size' ? b.size_bytes - a.size_bytes : sort.value === 'watched' ? L.fraction(b.position_seconds, b.duration_seconds) - L.fraction(a.position_seconds, a.duration_seconds) : b.created_at - a.created_at);
-      setText(results, S.text ? `${shown.length} video${shown.length === 1 ? '' : 's'} for “${S.text}”` : `${shown.length} video${shown.length === 1 ? '' : 's'} in your library`);
+      setText(results, shown.length.toLocaleString()+(shown.length===1?' item':' items')+(S.text?' for “'+S.text+'”':' in your library'));
       const map = browsing ? S.cards : S.rows, parent = browsing ? cards : body;
       const visible = shown.slice(0, S.limit);
       setHidden(more, visible.length >= shown.length);
@@ -389,9 +413,9 @@
 
     return {
       mount(el) {
-        root.append(h('div', { class: 'library-viewbar' }, searchForm, modes));
+        root.append(platformBar,h('div', { class: 'library-viewbar' }, searchForm, modes));
         social.mount(root);
-        root.append(rules,meters,h('div', { class: 'filters' }, platform,category,collection,tag,sort,chips), results, cards, tableWrap, more, empty);
+        root.append(rules,meters,h('div', { class: 'filters' }, category,collection,tag,sort,chips), results, cards, tableWrap, more, empty);
         M.api('GET','/api/automation').then(a=>{
           cleanup.textContent=a.cleanup_completed?'Played copies become eligible for removal '+a.cleanup_delay_seconds/3600+' hours after reaching '+a.completion_percent+'% watched.':'Automatic removal after playback is off.';
         }).catch(()=>{cleanup.textContent='Current playback cleanup settings unavailable.';});
@@ -710,6 +734,59 @@
 
   /* ================================================================== Settings */
 
+  function workspacePicker() {
+    const options=[
+      ['side-top','Sidebar','Tabs on top'],
+      ['top-side','Top menu','Tabs on the side'],
+      ['top-top','Two rows','Both on top'],
+      ['side-side','Two columns','Both on the side'],
+      ['joined-top','One top bar','Menu and tabs in a row'],
+      ['joined-side','One sidebar','Menu above tabs']
+    ];
+    const picker=h('div',{id:'menu-layout',role:'group','aria-labelledby':'workspace-heading'});
+    const status=h('span',{class:'muted',role:'status'});
+    const undo=h('button',{type:'button',class:'small',text:'Undo',hidden:true,onclick:()=>apply(previous,true)});
+    let previous=null,busy=false;
+    function highlight(value){
+      for(const b of picker.children)b.setAttribute('aria-pressed',String(b.dataset.layout===value));
+    }
+    async function apply(value,isUndo=false){
+      if(busy || !value || value===M.menuLayout())return;
+      const before=M.menuLayout();
+      busy=true;
+      picker.setAttribute('aria-busy','true');
+      highlight(value);
+      setText(status,'Applying…');
+      try{
+        await M.setMenuLayout(value);
+        previous=isUndo?null:before;
+        setHidden(undo,!previous);
+        setText(status,isUndo?'Previous layout restored':'Layout saved');
+      }catch(error){
+        setText(status,'Could not save this layout');
+        M.flashError(error);
+      }finally{
+        busy=false;
+        picker.removeAttribute('aria-busy');
+        highlight(M.menuLayout());
+      }
+    }
+    for(const [key,name,hint] of options){
+      const block=part=>h('span',{class:'diagram-'+part},h('i'),h('i'),h('i'));
+      const diagram=h('span',{class:'layout-diagram','aria-hidden':'true'},block('menu'),block('tabs'),block('content'));
+      picker.append(h('button',{type:'button','data-layout':key,onclick:()=>apply(key)},
+        diagram,h('span',{class:'layout-name'},name),h('span',{class:'layout-hint'},hint)));
+    }
+    highlight(M.menuLayout());
+    return h('section',{class:'card workspace-picker'},
+      h('div',{class:'layout-heading'},
+        h('h2',{id:'workspace-heading',text:'Workspace & tabs'}),status,undo),
+      h('div',{class:'layout-key'},
+        h('span',{class:'key-menu',text:'Workspace menu'}),h('span',{class:'key-tabs',text:'Open tabs'})),
+      picker,
+      h('p',{class:'muted compact-layout-note',text:'On small screens, top menus move navigation above the content. Tabs stay in the tab switcher.'}));
+  }
+
   function settingsPage() {
     const S = { orig:null, inputs:{}, saving:false, revision:0, timer:null };
     const form=h('form',{class:'settings-form',autocomplete:'off'});
@@ -958,25 +1035,10 @@
         const indicator = h('select', { id: 'tab-indicator', onchange: ev => M.setTabIndicator(ev.target.value) },
           h('option', { value: 'icons', text: 'Icons' }), h('option', { value: 'color', text: 'Color only' }));
         indicator.value = M.tabIndicator;
-        const layout=h('select',{id:'menu-layout',onchange:async()=>{
-          layout.disabled=true;
-          try{await M.setMenuLayout(layout.value);}
-          catch(e){layout.value=M.menuLayout();M.flashError(e);}
-          finally{layout.disabled=false;}
-        }},...[
-          ['side-top','Workspace on the side · Tabs on top'],
-          ['top-side','Workspace on top · Tabs on the side'],
-          ['top-top','Separate rows on top'],
-          ['side-side','Separate columns on the side'],
-          ['joined-top','Combined bar on top'],
-          ['joined-side','Combined sidebar']
-        ].map(([value,text])=>h('option',{value,text})));
-        layout.value=M.menuLayout();
         const legend = [['ready', 'Ready / downloaded'], ['missing', 'Not downloaded'],
           ['downloading', 'Downloading'], ['playing', 'Playing'], ['failed', 'Error']];
         el.append(pageHead('Settings', 'Limits, freshness and browsing behaviour.'),
-          h('section',{class:'card'},h('label',{for:'menu-layout',text:'Workspace & tabs'}),layout,
-            h('p',{class:'muted',text:'Choose where to show the workspace menu and open tabs. Compact screens use the touch navigation and tab switcher.'})),
+          workspacePicker(),
           h('section', { class: 'card' }, h('label', { for: 'tab-indicator', text: 'Tab state indicator' }), indicator,
             h('ul', { class: 'tab-indicator-legend', 'aria-label': 'Color legend' },
               legend.map(([state, text]) => h('li', { class: 'tab-indicator-' + state, text })))), form,

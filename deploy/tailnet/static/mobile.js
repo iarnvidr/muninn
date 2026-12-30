@@ -221,7 +221,7 @@
     let restoring = false;
     function remember() {
       if (restoring || M.tabs.rev < 0 || !M.tabs.active) return;
-      const state = history.state, item = {section:M.page, tabId:M.tabs.active};
+      const state = history.state, item = {section:M.page, tabId:M.tabs.active, socialMode:undefined};
       const mode = M.pages[M.page]?.showFeed && $('.mn-provider-tabs [aria-selected=true]')?.dataset.mode;
       const player=!M.page && M.activeTab()?.face==='watch' ? M.activeTab() : null;
       if (mode) item.socialMode=mode;
@@ -230,19 +230,8 @@
       for (const key of ['post','video','feed','library','tab']) url.searchParams.delete(key);
       if(player?.post)url.searchParams.set('post',player.post.id);
       else if(player?.video_id)url.searchParams.set('video',player.video_id);
-      if (mode) {
-        url.searchParams.set('library',mode==='library'?'social':mode);
-        if(mode==='library')url.searchParams.set('tab','library');
-        else url.searchParams.delete('tab');
-        if(mode!=='library')url.searchParams.set('feed','1');
-        else url.searchParams.delete('feed');
-      } else if (M.page==='library') {
-        url.searchParams.set('library','social');
-        url.searchParams.delete('feed');
-      } else if (state?.socialMode) {
-        url.searchParams.delete('library');
-        url.searchParams.delete('feed');
-      }
+      if (mode) url.searchParams.set('feed',mode);
+      else if (M.page==='library') url.searchParams.set('library','all');
       if (!compact.matches) history.replaceState({...history.state,...item},'',url);
       else if (state?.muninnDepth == null)
         history.replaceState({...item,muninnDepth:0},'',url);
@@ -254,7 +243,8 @@
       restoring = true;
       try {
         sheet.close();
-        const {tabId,section} = e.state;
+        const {tabId} = e.state;
+        const section=e.state.socialMode==='library'?'library':e.state.section;
         if(e.state.socialMode && M.pages[section]?.showFeed) {
           if(M.page===section) {
             M.pages[section].showFeed(e.state.socialMode);
