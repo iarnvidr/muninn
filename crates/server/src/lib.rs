@@ -248,7 +248,10 @@ async fn audit(State(core): S, req: Request, next: Next) -> Response {
 
 pub fn router(core: Arc<Core>) -> Router {
     let protected = Router::new()
-        .route("/api/social/{*path}", get(social::relay).post(social::relay))
+        .route(
+            "/api/social/{*path}",
+            get(social::relay).post(social::relay),
+        )
         // Ingest
         .route("/api/ingest/feed", post(ingest_feed))
         .route("/api/ingest/video", post(ingest_video))

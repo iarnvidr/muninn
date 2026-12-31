@@ -399,7 +399,7 @@ class Library(unittest.IsolatedAsyncioTestCase):
         final = dict(rows=[dict(id="item",platform="instagram",url="https://instagram.com/p/Abcdef",
                                video_id="v",category="favorites",digest="")],
                      exports=[dict(id="e",video_id="v",consumer="mealie",status="drafted",
-                                   external_url="https://recipes.ginnungagaps.xyz/g/home/r/bread",recipe_name="Bread")],
+                                   external_url="https://recipes.example.com/g/home/r/bread",recipe_name="Bread")],
                      categories=[],subcategories=[])
         self.assertFalse(reconcile(final,self.root,False,True)["applied"])
         for _ in range(2):

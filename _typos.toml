@@ -17,5 +17,8 @@ Unparseable = "Unparseable"
 cose = "cose"
 eles = "eles"
 caf = "caf"
+# Danish UI words: consent button label and relative-age units.
+alle = "alle"
+minut = "minut"
 
 [default]

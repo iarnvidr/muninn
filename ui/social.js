@@ -309,7 +309,7 @@
       if(post.mealie){
         const recipe=post.mealie;
         card.append(el('small','muted',recipe.status==='drafted'?'Mealie · Drafted':'Mealie · Skipped'));
-        if(recipe.status==='drafted' && /^https:\/\/recipes\.ginnungagaps\.xyz\//.test(recipe.url)){
+        if(recipe.status==='drafted' && /^https:\/\//.test(recipe.url)){
           card.append(button(recipe.name || 'Open recipe',()=>{
             if (window.MuninnMobile) window.open(recipe.url,'_blank','noopener,noreferrer');
             else M.invoke('open_external',{url:recipe.url}).catch(M.flashError);
