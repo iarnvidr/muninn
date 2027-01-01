@@ -22,6 +22,7 @@ fn main() {
         "tab_activate",
         "tab_close",
         "tab_go",
+        "tab_cards",
         "tab_back",
         "tab_forward",
         "tab_reload",

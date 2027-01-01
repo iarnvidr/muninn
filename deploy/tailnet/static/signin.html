@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YouTube sign-in · Muninn</title>
+  <link rel="stylesheet" href="/youtube/signin.css">
+  <script type="module" src="/youtube/signin.js"></script>
+</head>
+<body>
+  <header>
+    <div><h1>YouTube sign-in</h1>
+      <p id="status" role="status">Opening Chrome on your Muninn server…</p>
+    </div>
+    <button id="finish" disabled>Done</button>
+  </header>
+  <main id="display" aria-label="Private Chrome sign-in window"></main>
+  <footer>
+    <span>The session stays on this server. This window closes after 10 minutes.</span>
+    <button id="retry" hidden>Open again</button>
+    <button id="back">Back to Muninn</button>
+  </footer>
+</body>
+</html>

@@ -33,30 +33,36 @@
     detail: h('p', { class: 'pv-ov-detail' }),
     bigPlay: h('button', { type: 'button', class: 'pv-bigplay', 'aria-label': 'Play' }),
     retry: h('button', { type: 'button', class: 'primary', text: 'Retry' }),
-    ext: h('button', { type: 'button', text: 'Open on youtube.com' }),
   };
   ov.bigPlay.append(icon('play'));
-  ov.actions = h('div', { class: 'pv-ov-actions' }, ov.retry, ov.ext);
+  ov.actions = h('div', { class: 'pv-ov-actions' }, ov.retry);
   ov.el = h('div', { class: 'pv-overlay', hidden: true }, ov.spinner, ov.text, ov.detail, ov.bigPlay, ov.actions);
 
-  const ctl = {
-    play: h('button', { type: 'button', class: 'pc-btn', title: 'Play (space)', 'aria-label': 'Play' }),
-    time: h('span', { class: 'pc-time', text: '0:00 / --:--' }),
-    avail: h('span', { class: 'pc-avail' }),
-    played: h('span', { class: 'pc-played' }),
-    seek: h('input', { type: 'range', class: 'pc-seek-input', min: '0', max: '1', step: 'any', value: '0', 'aria-label': 'Seek', disabled: true }),
-    mute: h('button', { type: 'button', class: 'pc-btn', title: 'Mute (m)', 'aria-label': 'Mute' }),
-    vol: h('input', { type: 'range', class: 'pc-vol', min: '0', max: '1', step: '0.05', value: '1', 'aria-label': 'Volume' }),
-    speed: h('select', { class: 'pc-speed', 'aria-label': 'Playback speed', title: 'Playback speed' },
-      [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4].map((s) => h('option', { value: String(s), text: s + 'x' }))),
-    fs: h('button', { type: 'button', class: 'pc-btn', title: 'Fullscreen (f)', 'aria-label': 'Fullscreen' }),
-  };
-  ctl.play.append(icon('play'));
-  ctl.mute.append(icon('volume'));
-  ctl.fs.append(icon('fullscreen'));
-  ctl.cleanupPoint = h('span', { id: 'player-cleanup-point', class: 'pc-cleanup-point', role: 'img', hidden: true });
-  ctl.seekWrap = h('div', { class: 'pc-seek' }, h('span', { class: 'pc-track' }, ctl.avail, ctl.played), ctl.cleanupPoint, ctl.seek);
-  ctl.bar = h('div', { class: 'pc-bar' }, ctl.play, ctl.time, ctl.seekWrap, ctl.mute, ctl.vol, ctl.speed, ctl.fs);
+  function playerControls(withCleanup=false) {
+    const ctl = {
+      play: h('button', { type: 'button', class: 'pc-btn', title: 'Play (space)', 'aria-label': 'Play' }),
+      time: h('span', { class: 'pc-time', text: '0:00 / --:--' }),
+      avail: h('span', { class: 'pc-avail' }),
+      played: h('span', { class: 'pc-played' }),
+      seek: h('input', { type: 'range', class: 'pc-seek-input', min: '0', max: '1', step: 'any', value: '0', 'aria-label': 'Seek', disabled: true }),
+      mute: h('button', { type: 'button', class: 'pc-btn', title: 'Mute (m)', 'aria-label': 'Mute' }),
+      vol: h('input', { type: 'range', class: 'pc-vol', min: '0', max: '1', step: '0.05', value: '1', 'aria-label': 'Volume' }),
+      speed: h('select', { class: 'pc-speed', 'aria-label': 'Playback speed', title: 'Playback speed' },
+        [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4].map((s) => h('option', { value: String(s), text: s + 'x' }))),
+      fs: h('button', { type: 'button', class: 'pc-btn', title: 'Fullscreen (f)', 'aria-label': 'Fullscreen' }),
+    };
+    ctl.play.append(icon('play'));
+    ctl.mute.append(icon('volume'));
+    ctl.fs.append(icon('fullscreen'));
+    ctl.seekWrap = h('div', { class: 'pc-seek' }, h('span', { class: 'pc-track' }, ctl.avail, ctl.played), ctl.seek);
+    if(withCleanup){
+      ctl.cleanupPoint = h('span', { id: 'player-cleanup-point', class: 'pc-cleanup-point', role: 'img', hidden: true });
+      ctl.seekWrap.insertBefore(ctl.cleanupPoint,ctl.seek);
+    }
+    ctl.bar = h('div', { class: 'pc-bar' });
+    return ctl;
+  }
+  const ctl = playerControls(true);
 
   const keepPrompt = {
     text: h('p', { class: 'pv-keep-text', role: 'status', 'aria-live': 'polite' }),
@@ -75,9 +81,12 @@
   const loop=actionIcon('Loop video','loop');loop.setAttribute('aria-pressed','false');
   const pip=actionIcon('Picture in picture','pip');
   const theatre=actionIcon('Theatre mode','theatre');theatre.setAttribute('aria-pressed','false');
-  ctl.bar.replaceChildren(ctl.seekWrap,h('div',{class:'pc-control-row'},
-    h('div',{class:'pc-controls-main'},ctl.play,actionIcon('Back 10 seconds','skipBack',()=>seekBy(-10)),actionIcon('Forward 10 seconds','skipForward',()=>seekBy(10)),ctl.mute,ctl.vol,ctl.time),
-    h('div',{class:'pc-controls-options'},sourceChoice,ctl.speed,fit,loop,pip,theatre,ctl.fs)));
+  function assembleControls(c,skip,options){
+    c.bar.replaceChildren(c.seekWrap,h('div',{class:'pc-control-row'},
+      h('div',{class:'pc-controls-main'},c.play,actionIcon('Back 10 seconds','skipBack',()=>skip(-10)),actionIcon('Forward 10 seconds','skipForward',()=>skip(10)),c.mute,c.vol,c.time),
+      h('div',{class:'pc-controls-options'},...options,c.fs)));
+  }
+  assembleControls(ctl,seekBy,[sourceChoice,ctl.speed,fit,loop,pip,theatre]);
   const notes = {
     notice: h('span', { class: 'pn-notice', role: 'status', 'aria-live': 'polite' }),
     engine: h('span', { class: 'pn-engine', title: 'Playback engine' }),
@@ -154,6 +163,7 @@
     cacheBtn('Cache audio', () => cacheQuality('audio')),
     W.save);
 
+  const playerLinks=h('div',{class:'player-links'});
   root.replaceChildren(
     h('div', { class: 'watch-grid' },
       h('div', { class: 'watch-main' },
@@ -161,6 +171,7 @@
         player,
         h('div', { class: 'player-notes' }, notes.notice, notes.engine, notes.stream),
         W.title,
+        playerLinks,
         h('div', { class: 'w-line' }, W.channel, W.views),
         W.metaNote,
         h('div', { class: 'w-descbox' }, W.desc, W.descToggle),
@@ -199,6 +210,89 @@
   ctl.vol.value = String(prefs.volume);
   ctl.speed.value = String(prefs.speed);
   function savePref(k, v) { try { localStorage.setItem('muninn.' + k, String(v)); } catch (e) { /* ignore */ } }
+
+  // Archived posts are plain media files. Share the watch controls and shortcuts,
+  // without attaching the YouTube stream, cache policy or playback reporter.
+  M.postVideo = (media, signal) => {
+    const c=playerControls();
+    media.className='pv-video';
+    media.setAttribute('aria-label','Video');
+    media.volume=prefs.volume;
+    media.muted=prefs.muted;
+    media.defaultPlaybackRate=media.playbackRate=prefs.speed;
+    c.speed.value=String(prefs.speed);
+    const stage=h('div',{class:'pv-stage'},media);
+    const wrap=h('div',{class:'player',tabindex:'-1'},stage,c.bar);
+    const skip=delta=>{
+      if(Number.isFinite(media.duration))media.currentTime=Math.max(0,Math.min(media.duration,media.currentTime+delta));
+    };
+    const play=()=>media.paused?media.play().catch(M.flashError):media.pause();
+    const repeat=actionIcon('Loop video','loop',()=>{
+      media.loop=!media.loop;
+      setAttr(repeat,'aria-pressed',String(media.loop));
+    });
+    const picture=actionIcon('Picture in picture','pip',async()=>{
+      try{
+        if(document.pictureInPictureElement)await document.exitPictureInPicture();
+        else await media.requestPictureInPicture();
+      }catch(e){M.flashError(e);}
+    });
+    picture.hidden=!document.pictureInPictureEnabled || !media.requestPictureInPicture;
+    c.fs.onclick=async()=>{
+      try{
+        if(document.fullscreenElement)await document.exitFullscreen();
+        else if(wrap.requestFullscreen && document.fullscreenEnabled)await wrap.requestFullscreen();
+        else media.webkitEnterFullscreen();
+      }catch(e){M.flashError(e);}
+    };
+    c.fs.hidden=!document.fullscreenEnabled && !media.webkitEnterFullscreen;
+    assembleControls(c,skip,[c.speed,repeat,picture]);
+    media.onclick=c.play.onclick=play;
+    c.mute.onclick=()=>{media.muted=!media.muted;};
+    c.vol.oninput=()=>{media.volume=Number(c.vol.value);media.muted=false;};
+    c.speed.onchange=()=>{media.playbackRate=Number(c.speed.value);};
+    c.seek.oninput=()=>{media.currentTime=Number(c.seek.value);};
+    function progress(){
+      const duration=Number.isFinite(media.duration)?media.duration:0;
+      c.seek.disabled=!duration;
+      c.seek.max=duration||1;
+      c.seek.value=media.currentTime;
+      c.played.style.width=(duration?100*media.currentTime/duration:0)+'%';
+      c.avail.style.width=(duration&&media.buffered.length?100*media.buffered.end(media.buffered.length-1)/duration:0)+'%';
+      setText(c.time,L.fmtClock(media.currentTime)+' / '+(duration?L.fmtClock(duration):'--:--'));
+    }
+    function update(){
+      const muted=media.muted || !media.volume;
+      c.vol.value=media.muted?0:media.volume;
+      c.play.replaceChildren(icon(media.paused?'play':'pause'));
+      c.mute.replaceChildren(icon(muted?'mute':'volume'));
+      for(const [btn,label] of [[c.play,media.paused?'Play':'Pause'],[c.mute,muted?'Unmute':'Mute']]){
+        btn.title=label;setAttr(btn,'aria-label',label);
+      }
+    }
+    for(const event of ['timeupdate','durationchange','progress'])media.addEventListener(event,progress,{signal});
+    for(const event of ['play','pause','volumechange'])media.addEventListener(event,update,{signal});
+    window.addEventListener('keydown',ev=>{
+      if(ev.defaultPrevented || ev.isComposing || !wrap.isConnected || document.querySelector('dialog[open]'))return;
+      const t=ev.target||{};
+      if(t.closest?.('.social-comments'))return;
+      const act=L.playerKeyAction(ev,{tag:t.tagName,type:t.type,editable:t.isContentEditable});
+      if(act==='toggle')play();
+      else if(act==='mute')c.mute.click();
+      else if(act==='fullscreen' && !c.fs.hidden)c.fs.click();
+      else if(act==='pip' && !picture.hidden)picture.click();
+      else if(act?.seek)skip(act.seek);
+      else if(act?.percent!=null)skip(media.duration*act.percent/100-media.currentTime);
+      else if(act==='start')skip(-media.currentTime);
+      else if(act==='end')skip(media.duration);
+      else if(act?.volume){media.volume=Math.max(0,Math.min(1,media.volume+act.volume/100));media.muted=false;}
+      else if(act?.speed){c.speed.selectedIndex=Math.max(0,Math.min(c.speed.options.length-1,c.speed.selectedIndex+act.speed));c.speed.onchange();}
+      else return;
+      ev.preventDefault();
+    },{signal});
+    progress();update();
+    return wrap;
+  };
 
   /* ------------------------------------------------------------------ small helpers */
 
@@ -278,7 +372,8 @@
     setText(ov.text, text);
     setHidden(ov.detail, mode !== 'error');
     setText(ov.detail, detail);
-    setHidden(ov.retry, !!failure && !failure.retryable);
+    setHidden(ov.retry, !!failure && !failure.retryable &&
+      !['auth_restricted','geo_age'].includes(failure.reason));
     setHidden(ov.bigPlay, mode !== 'play');
     setHidden(ov.actions, mode !== 'error');
   }
@@ -316,7 +411,10 @@
         c.lastProgressPosition=position;c.lastProgressAt=Date.now();
         if(c.buffering&&!c.awaitingFrame&&video.readyState>=2&&!video.seeking){c.buffering=false;updateOverlay();}
       }
-      else if(!c.manualSeek?.assignedAt&&!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
+      else if (c.kind === 'hls' && Date.now() - c.lastProgressAt >= 2500) {
+        recoverHlsStall(c);
+      }
+      if(!c.manualSeek?.assignedAt&&!video.ended&&Date.now()-(c.lastProgressAt||Date.now())>10000&&!c.stallReported){
         c.stallReported=true;
         logPlaybackState(c,'stall');
         if(c.kind==='file'&&!c.localAttempted&&c.playbackEntry&&!seekPlaybackFailed(c)){
@@ -604,6 +702,50 @@
     M.api('GET', '/api/entries/' + encodeURIComponent(entryId)).then(finish, () => finish());
   }
 
+  // WebKit can shrink an HLS timeline to the buffered edge after a pause.
+  // It then emits waiting indefinitely, with neither an error nor an EOF.
+  async function recoverHlsStall(c) {
+    const attachment = c.attachment, entry = c.playbackEntry;
+    const position = video.currentTime, progress = c.lastProgressAt;
+    const stalled = () => ownsAttachment(c, attachment) && c.kind === 'hls'
+      && entry && entry === c.playbackEntry && c.started && (c.buffering || video.readyState < 3)
+      && c.resumeDone && !c.resumeFromFallback && !c.resumePending && !c.exactResume
+      && !c.manualSeek && !c.win && !c.localEntry && !c.endSignal && !c.terminal
+      && !c.error && !c.recoveryError && !c.mediaError && !video.error
+      && !video.paused && !video.ended && !video.seeking && c.playIntent !== false
+      && position > 0 && position === video.currentTime && progress === c.lastProgressAt;
+    if (!stalled() || attachment.checkingCopy || Date.now() < attachment.nextCopyCheck) return;
+    attachment.checkingCopy = true;
+    const playback = await completedPlaybackForRetry(c, entry);
+    attachment.checkingCopy = false;
+    attachment.nextCopyCheck = Date.now() + 3000;
+    if (!playback || ['mkv','webm'].includes(playback.ext) || !stalled()) return;
+    logPlaybackState(c, 'stall', 'resume_cached_file');
+    beginExactResume(c, position);
+    reopenAt(c, playback, position);
+  }
+
+  // A short video may finish caching while its playlist or player script
+  // is still loading. Only replace a stalled first frame of the same copy.
+  function recoverHlsStartup(c) {
+    if (!c || c.kind !== 'hls' || c.started || !ownsAttachment(c, c.attachment)
+        || c.localEntry || c.windowOwnershipLost || c.manualSeek || c.exactResume
+        || c.recoveryError || c.error || c.playIntent === false || video.seeking
+        || video.currentTime > 0 || c.resumePending || c.resumeTarget > 0) return;
+    if (!c.mediaError && !video.error && (video.readyState >= 2 || c.needsClick
+        || Date.now() - c.attachment.openedAt < 2200)) return;
+    const pb = c.status?.playback;
+    if (!pb?.ready || pb.kind !== 'file' || pb.state !== 'cached' || !c.playbackEntry
+        || pb.entry_id !== c.playbackEntry || pb.url_path !== '/media/' + c.playbackEntry
+        || !L.mediaUrl(pb, M.origin, M.token)) return;
+    advanceSourceGeneration(c);
+    detachSource(c);
+    c.mediaError = null;
+    c.resumeDone = false;
+    setSource(c, {playback: pb});
+    restartWatchPoll(c);
+  }
+
   function attachCompletedCopyForSeek(c, pending, pb = c.status?.playback, decodeError = false) {
     if (pb && ownsAttachment(c, c.attachment) && !c.error && !c.recoveryError && !c.mediaError && (decodeError || !video.error)
         && !c.attachedFinalFile && !c.localEntry && pb.ready && pb.kind === 'file' && pb.state === 'cached'
@@ -873,7 +1015,7 @@
     c.localEntry=null;c.localAttempted=false;c.localGeneration=null;c.localPreparing=false;c.acceptedWindow=null;c.openingWatch=false;
     c.windowMismatchSince = null; c.windowOwnershipLost = false; c.metadataPollAttempts = 0;
     advanceSourceGeneration(c);
-    clearTimeout(c.pollTimer);clearTimeout(c.seekTimer);c.seekTarget=null;
+    cancelWatchPoll(c);clearTimeout(c.seekTimer);c.seekTarget=null;
     if (replay && c.recoveryPosition == null) c.playIntent = true;
     else if (attached && !c.recoveryError && !c.exactResume) c.playIntent = video.ended ? c.playIntent !== false : !video.paused;
     detachSource(c);
@@ -921,13 +1063,12 @@
   ctl.seek.addEventListener('input', () => { setText(ctl.time, `${L.fmtClock(Number(ctl.seek.value))} / ${displayDuration() > 0 ? L.fmtClock(displayDuration()) : '--:--'}`); });
   ctl.seek.addEventListener('change', () => { commitSeek(Number(ctl.seek.value), Number(ctl.seek.value) === originalDuration(cur)); dragging = false; });
   ov.retry.addEventListener('click', () => retry());
-  ov.ext.addEventListener('click', () => { if (cur) M.invoke('open_external', { url: 'https://www.youtube.com/watch?v=' + cur.videoId }).catch((e) => M.flash('error', M.errText(e))); });
 
   document.addEventListener('fullscreenchange', () => { updateControls(); M.scheduleLayout(); });
 
   // Player keyboard shortcuts: only while the watch view is up and no dialog is open.
   window.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || !cur || cur.background || document.querySelector('dialog[open]') || ev.isComposing) return;
+    if (ev.defaultPrevented || !cur || cur.background || document.querySelector('dialog[open]') || ev.isComposing || ev.target?.closest?.('.comments-sec')) return;
     const t = ev.target || {};
     const act = L.playerKeyAction(ev, { tag: t.tagName, type: t.type, editable: !!t.isContentEditable, tabControl: !!t.closest?.('#tabstrip button.tab-main') });
     if (!act) return;
@@ -1293,6 +1434,7 @@
   onVideo('durationchange', updateControls);
   onVideo('volumechange', updateControls);
   onVideo('loadedmetadata', () => {
+    root.classList.toggle('portrait', video.videoHeight>video.videoWidth);
     video.playbackRate = prefs.speed;
     maybeResume();
     updateControls();
@@ -1380,8 +1522,7 @@
     c.win=null;c.mediaError=null;c.error=null;c.resumeDone=false;
     c.awaitingFrame=true;c.buffering=true;
     c.status=Object.assign({},c.status,{playback:{local:true,state:'resolving',ready:false}});updateOverlay();
-    clearTimeout(c.pollTimer);
-    c.pollTimer = null;
+    cancelWatchPoll(c);
     try {
       await awaitLocalStop(entryId);
       if(c!==cur||c.sourceGeneration!==selection)return;
@@ -1606,7 +1747,7 @@
       && !!pb.entry_id && pb.url_path === '/media/' + pb.entry_id;
     rememberDuration(c, pb);
     c.lastProgressPosition=video.currentTime||0;c.lastProgressAt=Date.now();c.stallReported=false;
-    const attachment = c.attachment = { media: video, url, window: pb.local ? c.acceptedWindow : null };
+    const attachment = c.attachment = { media: video, url, openedAt: Date.now(), window: pb.local ? c.acceptedWindow : null };
     c.sourceInstance = String(++attachmentSequence);
     c.stateEvents = {};
     c.sourceSet = true;
@@ -1820,10 +1961,51 @@
     updateOverlay();
   }
 
+  function cancelWatchPoll(c) {
+    clearTimeout(c.pollTimer);
+    c.pollTimer = null;
+    c.statusRead?.abort();
+    c.statusRead = null;
+  }
+
+  // The service waits up to 1250ms for playable media. A stalled status read
+  // must not strand the player behind that request. Only retry GETs.
+  async function readWatchStatus(c, wait) {
+    const path = '/api/watch/' + c.videoId;
+    if (!wait || typeof AbortController === 'undefined') return M.api('GET', path);
+    const controller = new AbortController();
+    c.statusRead = controller;
+    const timeout = setTimeout(() => controller.abort(), c.readTimeouts ? 4500 : 1800);
+    try {
+      const status = await M.api('GET', path + '?wait=1', undefined, {signal: controller.signal, priority:'high'});
+      if (!status?.playback) throw new Error('Missing playback status');
+      c.readTimeouts = 0;
+      return status;
+    } catch (e) {
+      if (controller.signal.aborted && c.statusRead === controller) c.readTimeouts = (c.readTimeouts || 0) + 1;
+      throw e;
+    } finally {
+      clearTimeout(timeout);
+      if (c.statusRead === controller) c.statusRead = null;
+    }
+  }
+
+  function waitingForStream(c) {
+    const pb = c.status?.playback;
+    return !M.isMock && !c.sourceSet && !c.localEntry && !c.windowOwnershipLost &&
+      pb?.kind === 'hls' && !pb.local && !pb.ready && !c.error &&
+      ['resolving', 'starting', 'caching'].includes(pb.phase);
+  }
   function pollLoop(c) {
     if (c !== cur) return;
-    clearTimeout(c.pollTimer);
+    cancelWatchPoll(c);
     const selection = c.sourceGeneration || 0;
+    const wait = waitingForStream(c);
+    const fastPoll = wait && c.pollDelayMs !== 2000;
+    // Register the first readiness request immediately. Later reads retain
+    // a short delay, including when connected to an older service.
+    const firstRead = fastPoll && !c.waitStarted;
+    if (firstRead) c.waitStarted = true;
     const timer = c.pollTimer = setTimeout(async () => {
       const current = () => c === cur && !c.localPreparing && (c.sourceGeneration || 0) === selection && c.pollTimer === timer;
       if (!current()) return;
@@ -1835,7 +2017,7 @@
         if (metadataOnly) c.metadataPollAttempts = (c.metadataPollAttempts || 0) + 1; // count attempts, not successes
         try {
           const commentsRevision = c.commentsRevision;
-          const st = await M.api('GET', '/api/watch/' + c.videoId);
+          const st = await readWatchStatus(c, wait);
           if (!current()) return;
           if ((c.commentsStatusRecheck || c.commentsStatusUnresolved) && (!st || typeof st.comments_failed !== 'boolean' ||
               (st.video_id != null && st.video_id !== c.videoId))) throw new Error('Invalid comments status');
@@ -1887,14 +2069,14 @@
               if (!c.commentsRetryAction) commentFailure(c, 'status', { reason: 'status_unavailable' });
             }
           }
-          c.pollDelayMs = 2000;
+          c.pollDelayMs = wait && c.readTimeouts === 1 ? 80 : 2000;
         }
       }
       // A transport failure after a mismatch does not give ownership back.
       if (!metadataOnly && c.windowMismatchSince != null && Date.now() - c.windowMismatchSince >= 4000) loseWindowOwnership(c);
       if (needsWatchPoll(c)) pollLoop(c);
       else c.pollTimer = null;
-    }, c.pollDelayMs || 700);
+    }, firstRead ? 0 : fastPoll ? 80 : (c.pollDelayMs || 700));
   }
 
   async function completedPlaybackForRetry(c, entryId) {
@@ -1933,7 +2115,7 @@
         }
       }
       const commentsRevision = c.commentsRevision;
-      const st = await M.api('POST', '/api/watch/' + c.videoId + '?client=' + prepareClient + '&seq=' + seq);
+      const st = await M.api('POST', '/api/watch/' + c.videoId + '?client=' + prepareClient + '&seq=' + seq, undefined, {priority:'high'});
       if (!current()) {
         if (st.playback?.local) stopLocalPlayback(st.playback.entry_id, st.playback.generation);
         return;
@@ -1948,6 +2130,10 @@
       }
       applyMetadataStatus(c, st, commentsRevision);
       applyStatus(c, { playback: st.playback, completion_policy: st.completion_policy });
+      // Overlap loading the player with stream resolution on non-native browsers.
+      if (current() && waitingForStream(c) && !video.canPlayType?.('application/vnd.apple.mpegurl')) {
+        loadHlsJs().catch(() => {}); // Attachment retries on demand.
+      }
       if (current() && needsWatchPoll(c)) pollLoop(c);
     } catch (e) {
       if (!current()) return;
@@ -2235,8 +2421,7 @@
     if (c === cur && !c.openingWatch && !c.localPreparing && !c.pollTimer && needsWatchPoll(c)) { c.pollDelayMs = 700; pollLoop(c); }
   }
   function restartWatchPoll(c) {
-    clearTimeout(c.pollTimer);
-    c.pollTimer = null;
+    cancelWatchPoll(c);
     pollKick(c);
   }
 
@@ -2463,6 +2648,7 @@
     notice('');
     ctl.seek.value = '0';
     setHidden(keepPrompt.el, true); setHidden(ctl.cleanupPoint, true);
+    root.classList.remove('portrait');
     root.scrollTop = 0;
   }
 
@@ -2545,6 +2731,7 @@
   function advanceQueue(direction, ended){const c=cur,q=c&&c.queue;if(!c||!q)return false;const i=window.MuninnQueue.next(q.items,q.index,direction);if(i==null){notice(ended?'End of available playlist items':'No more available playlist items');return false;}selectQueue(i);return true;}
 
   function begin(tab) {
+    playerLinks.replaceChildren(...(tab.video_id && M.mediaLinks ? [M.mediaLinks(tab.video_id)] : []));
     const c = {
       key: tab.id + ':' + tab.video_id, tabId: tab.id, videoId: tab.video_id || null, playlistOnly: !tab.video_id, gen: ++gen,
       status: null, openingWatch: !!tab.video_id, detail: null, detailAt: 0, detailFailed: false, error: null, mediaError: null,
@@ -2560,7 +2747,7 @@
     updateOverlay();
     updateControls();
     clearInterval(uiTimer);
-    uiTimer = setInterval(updateControls, 500);
+    uiTimer = setInterval(() => { recoverHlsStartup(cur); updateControls(); }, 500);
     if(c.videoId){fetchDetail(c);startWatch(c);}
     else {setText(W.title,'Loading playlist…');setText(W.commentsHead,'Playlist');setHidden(W.commentsMore,true);}
     loadQueue(c);
@@ -2581,7 +2768,7 @@
     syncTabPlaybackState();
     exitPip(); updateNowPlaying(); root.classList.remove('in-background');
     if(M.page || M.tabs.list.find(tab=>tab.id===M.tabs.active)?.face!=='watch')root.hidden=true;
-    clearTimeout(c.pollTimer);
+    cancelWatchPoll(c);
     clearInterval(uiTimer); uiTimer = null;
     if (fsEl()) { try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (e) { /* ignore */ } }
     player.classList.remove('expanded');
@@ -2621,6 +2808,7 @@
 
   let appliedPipMode=null;
   M.watch = {
+    loadHlsJs,
     playingTab, errorTab, mediaStateChanged,
     sync(tab) {
       if (cur && !M.tabs.list.some((t) => t.id === cur.tabId)) leave();

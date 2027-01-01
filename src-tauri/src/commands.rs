@@ -95,12 +95,51 @@ pub async fn app_boot(shell: Sh<'_>) -> Result<Value, String> {
     Ok(json!({
         "token": shell.core.token(), "version": muninn_core::VERSION, "platform": std::env::consts::OS,
         "data_dir": shell.core.paths.data_dir, "build": build_provenance(),
+        "public_origin": option_env!("MUNINN_PUBLIC_ORIGIN"),
+        "social_origin": option_env!("MUNINN_SOCIAL_ORIGIN"),
+        "server_youtube": option_env!("MUNINN_SERVER_YOUTUBE") == Some("1")
+            && option_env!("MUNINN_SOCIAL_ORIGIN").is_some(),
+        "local_cards": true,
     }))
+}
+
+/// Read a bounded set of public card fields from this Mac's active browser.
+/// Only Muninn's own UI can request it. No provider-controlled code runs in the UI.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn tab_cards(
+    webview: Webview,
+    shell: Sh<'_>,
+    id: u64,
+    more: bool,
+) -> Result<Value, String> {
+    if webview.label() != crate::shell::CHROME || !shell.card_view_active(id) {
+        return Err("Not the active YouTube tab".into());
+    }
+    let view = shell.native_view(id).ok_or("Browser unavailable")?;
+    let (send, mut receive) = tokio::sync::mpsc::channel(1);
+    let script = format!("{}({more})", include_str!("../cards.js"));
+    view.eval_with_callback(script, move |result| {
+        let _ = send.try_send(result);
+    })
+    .map_err(|e| e.to_string())?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), receive.recv())
+        .await
+        .map_err(|_| "Browser still loading")?
+        .ok_or("Browser closed")?;
+    if result.len() > 1024 * 1024 || !shell.card_view_active(id) {
+        return Err("Invalid or stale card data".into());
+    }
+    serde_json::from_str(&result).map_err(|_| "Invalid card data".into())
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn tabs_state(shell: Sh<'_>) -> Result<Value, String> {
-    Ok(shell.tabs_state())
+    let mut state = shell.tabs_state();
+    let links = shell.take_player_links();
+    if !links.is_empty() {
+        state["player_links"] = json!(links);
+    }
+    Ok(state)
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -166,7 +166,7 @@ fn flush_app_links(app: &tauri::AppHandle) {
 fn open_app_links(app: &tauri::AppHandle, links: impl IntoIterator<Item = impl AsRef<str>>) {
     let targets: Vec<_> = links
         .into_iter()
-        .filter_map(|link| deep_link::youtube_target(link.as_ref()))
+        .filter_map(|link| deep_link::media_target(link.as_ref()))
         .collect();
     if targets.is_empty() {
         return;
@@ -206,6 +206,7 @@ fn main() {
             commands::tab_activate,
             commands::tab_close,
             commands::tab_go,
+            commands::tab_cards,
             commands::tab_back,
             commands::tab_forward,
             commands::tab_reload,

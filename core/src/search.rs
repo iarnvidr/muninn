@@ -87,9 +87,7 @@ pub async fn online(core: Arc<Core>, request: SearchRequest) -> Result<Value> {
             .ytdlp
             .path
             .ok_or_else(|| Error::bad("yt-dlp is not ready. Check Settings and retry."))?;
-        let cookies = core.youtube_cookie_file()?;
         let mut child = tokio::process::Command::new(bin)
-            .args(cookies.as_ref().map(|jar| jar.args()).into_iter().flatten())
             .args([
                 "--ignore-config",
                 "--flat-playlist",

@@ -445,6 +445,30 @@ async function openGrowing(options = {}) {
   return h;
 }
 
+test('a shrinking HLS timeline that waits without EOF continues on disk without advancing the queue', async () => {
+  const h = await openGrowing({entry:exactEntry});
+  const old = h.video, pos = 382.40577;
+  metadata(old, 427.466);
+  queue(h);
+  old.emit('playing');
+  Object.assign(old, {time:pos, duration:382.5, readyState:2, seekable:range(382.5)});
+  old.emit('timeupdate');
+  old.emit('waiting');
+  h.advance(2000);
+  await flush();
+  assert.equal(h.video, old);
+  h.advance(500);
+  await flush();
+  assert.equal(h.video.src, ORIGIN + finishedPath + '?token=TOKEN');
+  metadata(h.video, 427.53);
+  assert.deepEqual(h.video.assignments, [pos]);
+  assert.equal(h.video.paused, true);
+  seeked(h.video);
+  assert.equal(h.video.paused, false);
+  assert.equal(h.queueMoves().length, 0);
+  assert.equal(h.reports().some(r=>r.ended), false);
+});
+
 for (const declared of [undefined, 600.6]) {
   test(`finite growing media is availability, not original duration (${declared ?? 'unknown'})`, async () => {
     const h = await openGrowing({

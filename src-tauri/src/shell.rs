@@ -25,7 +25,11 @@ pub const MAIN: &str = "main";
 pub const CHROME: &str = "chrome";
 /// A clean, current Safari user agent: no Tauri/app token (Google refuses embedded browsers).
 pub const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
-const INJECT_JS: &str = include_str!("../inject.js");
+const INJECT_JS: &str = concat!(
+    include_str!("../youtube-consent.js"),
+    "\n",
+    include_str!("../inject.js")
+);
 /// WKWebsiteDataStore identifier of the YouTube/Google store (macOS 14+): login lives here.
 #[cfg(target_os = "macos")]
 const YT_STORE: [u8; 16] = *b"muninn-yt-store1";
@@ -104,6 +108,7 @@ pub struct Inner {
     pub native_visible: bool,
     /// Last outside-open revision, retained until the chrome has observed it.
     pub handoff_rev: u64,
+    player_links: Vec<String>,
     document_serial: u64,
     documents: HashMap<u64, (u64, u64)>,
     pending_navigation: HashMap<u64, u64>,
@@ -131,6 +136,7 @@ struct TabView {
     title: String,
     saved_title: Option<String>,
     channel: Option<String>,
+    uploads_ref: Option<String>,
     url: String,
     face: Face,
     video_id: Option<String>,
@@ -273,6 +279,10 @@ impl Shell {
 
     // --- state for the chrome -----------------------------------------------------------------
 
+    pub fn take_player_links(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().player_links)
+    }
+
     pub fn tabs_state(&self) -> Value {
         let settings = self.core.video.settings();
         let inner = self.lock();
@@ -290,9 +300,13 @@ impl Shell {
             .iter()
             .map(|t| {
                 let (_, query) = t.kind();
+                let uploads_ref = Self::uploads_ref(t);
+                let catalogue = uploads_ref.is_some() && inner.active == Some(t.id);
                 let state = if t.face() == Face::Watch {
                     // The watch player has no browser webview; it is not a hibernated tab.
                     "watch"
+                } else if catalogue {
+                    "live"
                 } else if t.restoring {
                     "restoring"
                 } else if !t.live {
@@ -332,6 +346,7 @@ impl Shell {
                         .map(str::to_owned),
                     saved_title: (t.face() == Face::Watch && !t.title.trim().is_empty())
                         .then(|| t.title.trim().to_owned()),
+                    uploads_ref,
                     url: t.shown_url(),
                     face: t.face(),
                     video_id: t.video_id.clone(),
@@ -342,7 +357,7 @@ impl Shell {
                     } else {
                         None
                     },
-                    live: t.live && !t.restoring,
+                    live: catalogue || (t.live && !t.restoring),
                     kind: t.kind_str(),
                     query,
                     can_back: t.can_back(),
@@ -465,7 +480,7 @@ impl Shell {
                 }
                 // This explicit user intent acquires a device-local copy without
                 // activating the tab, creating a webview, or reporting a play.
-                // Native cookie reads must not block the main thread.
+                // Background downloads must not block the main thread.
                 let client = self.client.clone();
                 let core = self.core.clone();
                 tauri::async_runtime::spawn_blocking(move || {
@@ -484,7 +499,7 @@ impl Shell {
         id
     }
 
-    /// Load through the existing persistent YouTube session without switching away
+    /// Refresh the anonymous browser without switching away
     /// from the feed page or the video playing in picture-in-picture.
     fn refresh_feed(self: &Arc<Self>, kind: &str) {
         if self.core.is_offline() {
@@ -535,6 +550,10 @@ impl Shell {
     /// The chrome may still show Library/Settings, or may not have loaded yet.
     /// Retain the focus request in polled state instead of a one-shot JS event.
     pub fn open_from_link(self: &Arc<Self>, target: &Url) {
+        if crate::deep_link::is_player_link(target) {
+            self.lock().player_links.push(target.as_str().to_owned());
+            return;
+        }
         let id = self.new_tab(Some(target.as_str()));
         let mut inner = self.lock();
         Self::bump(&mut inner);
@@ -550,7 +569,7 @@ impl Shell {
                 return;
             };
             tab.last_active_ms = now_ms();
-            let need = tab.face() == Face::Yt && !tab.live;
+            let need = tab.face() == Face::Yt && !tab.live && Self::uploads_ref(tab).is_none();
             if need {
                 tab.restoring = tab.scroll_y > 0.0 || !tab.title.is_empty();
                 tab.loading = true;
@@ -995,7 +1014,7 @@ impl Shell {
             return false;
         }
         // The scroll position of a tab whose view is hidden behind the player is still worth keeping.
-        let bounce = {
+        let (bounce, entered_channel) = {
             let mut inner = self.lock();
             if inner.view_instances.get(&tab_id) != Some(&instance) {
                 return false;
@@ -1050,11 +1069,11 @@ impl Shell {
                 inner.load_attempts.remove(&tab_id);
                 inner.early_loads.remove(&tab_id);
                 self.persist(&tab, "hidden");
-                Some(keep)
+                (Some(keep), false)
             } else {
                 inner.confirmed_urls.insert(tab_id, url.to_string());
                 self.persist(&tab, "open");
-                None
+                (None, moved && tab.kind_str() == "channel")
             }
         };
         if let Some(keep) = bounce {
@@ -1063,6 +1082,11 @@ impl Shell {
             }
             self.activate(keep);
             return false;
+        }
+        // A YouTube SPA transition can change the renderer without a load
+        // event. Hide the source as soon as the document reports the move.
+        if entered_channel {
+            self.sync_native();
         }
         true
     }
@@ -1319,6 +1343,19 @@ impl Shell {
         self.sync_native();
     }
 
+    fn uploads_ref(tab: &Tab) -> Option<String> {
+        if tab.face() != Face::Yt || tab.kind_str() != "channel" {
+            return None;
+        }
+        muninn_core::channel_catalog::uploads_reference(&tab.yt_url)
+    }
+
+    // The chrome's visibility request may still belong to the previous tab.
+    // Channel source views must stay hidden even before the next UI poll.
+    fn native_surface(tab: &Tab) -> bool {
+        tab.face() == Face::Yt && tab.kind_str() != "channel"
+    }
+
     /// Shows the active tab's web view over the content area, hides all others.
     pub fn sync_native(self: &Arc<Self>) {
         let online = !self.core.is_offline();
@@ -1336,7 +1373,7 @@ impl Shell {
                         online
                             && !inner.pending_navigation.contains_key(&t.id)
                             && inner.active == Some(t.id)
-                            && t.face() == Face::Yt
+                            && Self::native_surface(t)
                             && !t.restoring
                             && inner.native_visible,
                     ))
@@ -1382,6 +1419,17 @@ impl Shell {
 
     // --- native views --------------------------------------------------------------------------------------
 
+    pub(crate) fn card_view_active(&self, id: u64) -> bool {
+        let inner = self.lock();
+        inner.active == Some(id)
+            && inner.tabs.iter().any(|t| {
+                t.id == id
+                    && t.live
+                    && t.face() == Face::Yt
+                    && (!inner.native_visible || !Self::native_surface(t))
+            })
+    }
+
     pub(crate) fn native_view(&self, id: u64) -> Option<tauri::Webview> {
         let instance = *self.lock().view_instances.get(&id)?;
         self.app.get_webview(&label(id, instance))
@@ -1407,7 +1455,12 @@ impl Shell {
     }
 
     fn create_view_at(self: &Arc<Self>, id: u64, target: Option<(String, Url)>) {
-        if self.core.is_offline() {
+        let catalogue = self
+            .lock()
+            .tabs
+            .iter()
+            .any(|t| t.id == id && Self::uploads_ref(t).is_some());
+        if catalogue || self.core.is_offline() {
             let mut inner = self.lock();
             if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) {
                 tab.restoring = false;
@@ -1479,6 +1532,12 @@ impl Shell {
             .user_agent(SAFARI_UA)
             .initialization_script(init)
             .on_navigation(move |u| {
+                if matches!(
+                    u.host_str(),
+                    Some("accounts.google.com" | "accounts.youtube.com")
+                ) {
+                    return false;
+                }
                 if u.host_str().is_some_and(tabs::is_youtube_host) {
                     if let Some(v) = tabs::video_id_of_url(u.as_str()) {
                         // A full page load of a video (typed link, redirect): Muninn's player takes it.
@@ -1524,15 +1583,9 @@ impl Shell {
                 }
                 NewWindowResponse::Deny
             });
-        builder = builder.proxy_url(proxy);
-        #[cfg(target_os = "macos")]
-        {
-            builder = builder.data_store_identifier(YT_STORE);
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(dir) = self.app.path().app_data_dir() {
-            builder = builder.data_directory(dir.join("webdata-youtube"));
-        }
+        // A tab can navigate from Home to any other page without a reload.
+        // Never attach the saved login to the interactive browsing surface.
+        builder = builder.proxy_url(proxy).incognito(true);
         match window.add_child(
             builder,
             LogicalPosition::new(rect.x, rect.y),
@@ -1896,6 +1949,28 @@ pub fn build_chrome(shell: &Arc<Shell>) -> Result<(), Box<dyn std::error::Error>
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn channel_documents_are_sources_even_when_the_previous_tab_was_native() {
+        for path in [
+            "channel/UCabcdefghijklmnopqrstuv",
+            "channel/UCabcdefghijklmnopqrstuv/videos?cbrd=1",
+            "@creator",
+            "@creator/videos",
+            "user/creator",
+            "c/creator",
+        ] {
+            let url = format!("https://www.youtube.com/{path}");
+            let tab = Tab::new(7, Loc::Yt(url), 0);
+            assert!(!Shell::native_surface(&tab), "{path}");
+        }
+        let mut tab = Tab::new(7, Loc::Yt(HOME_URL.into()), 0);
+        assert!(Shell::native_surface(&tab));
+        tab.go_yt("https://www.youtube.com/@creator/videos");
+        assert!(!Shell::native_surface(&tab));
+        tab.go_yt("https://www.youtube.com/results?search_query=creator");
+        assert!(Shell::native_surface(&tab));
+    }
 
     #[test]
     fn replacement_revokes_admission_even_for_the_same_url() {

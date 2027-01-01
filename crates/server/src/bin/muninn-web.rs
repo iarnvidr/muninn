@@ -132,12 +132,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let youtube_cookie_reader = if capture_socket.is_some() {
-        std::env::var_os("MUNINN_BROWSER_COOKIE_FILE")
-            .map(|p| browser_capture::cookie_reader(PathBuf::from(p)))
-    } else {
-        None
-    };
     // ffmpeg reads registered source bytes through the existing feeder. Do
     // not put that token-in-path route on the owner-facing PWA listener.
     let feeder_socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -146,7 +140,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CoreConfig {
             data_dir,
             spawn_workers: true,
-            youtube_cookie_reader,
             ..CoreConfig::default()
         },
         feeder_socket.local_addr()?.port(),

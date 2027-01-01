@@ -1,0 +1,75 @@
+name: muninn-tailnet
+services:
+  web:
+    build: .
+    entrypoint: ["python3", "/tailnet.py"]
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set the exact Tailscale DNS name and port}
+      TAILNET_LOGIN: ${TAILNET_LOGIN:?Set the owner Tailscale login}
+    volumes:
+      - ./tailnet.py:/tailnet.py:ro
+      - ./tabs.py:/tabs.py:ro
+      - ./signin.py:/signin.py:ro
+      - ./social.py:/social.py:ro
+      - ./static:/static:ro
+      - ./src/ui/pwa:/icons:ro
+      - ./state/socket:/socket
+      - library:/var/lib/muninn
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    shm_size: 512m
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./chromium-seccomp.json
+    cap_drop: [ALL]
+    # YouTube plus both persistent social browsers can exceed 512 threads.
+    pids_limit: 1024
+    cpus: 4
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "python3", "/tailnet.py", "--check"]
+      interval: 30s
+      timeout: 6s
+      start_period: 30s
+      retries: 3
+  analysis:
+    image: muninn-analysis:v3
+    build:
+      context: .
+      dockerfile: Dockerfile.analysis
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    # Use the verified CPU path on the virtualized docker host.
+    environment:
+      CT2_FORCE_CPU_ISA: GENERIC
+      OPENBLAS_CORETYPE: Nehalem
+      NPY_DISABLE_CPU_FEATURES: AVX512F,AVX2,FMA3
+      ONEDNN_MAX_CPU_ISA: SSE41
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 3
+    mem_limit: 3g
+    pids_limit: 150
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    volumes:
+      - type: volume
+        source: library
+        target: /library
+        volume:
+          subpath: social
+      - ./worker.py:/worker.py:ro
+      - ./models/whisper-base:/model:ro
+volumes:
+  library:

@@ -53,8 +53,9 @@
     let instance = null,host=null;
     const content = h('div', { class: 'library-section' });
     const nav = h('div', { class: 'library-nav', role: 'group', 'aria-label': 'Library sections' });
-    const sections = [['videos','Videos'],['collections','Collections & tags'],['tabs','Tab groups'],['channels','Channels'],['cleanup','Playback & cleanup']];
+    const sections = [['videos','All media'],['collections','Collections & tags'],['tabs','Tab groups'],['channels','Channels'],['cleanup','Playback & cleanup']];
     function select(key) {
+      if(key==='social')key='videos';
       instance?.unmount(); content.replaceChildren(); M.librarySection = key;
       for (const button of nav.children) button.setAttribute('aria-pressed', String(button.dataset.section === key));
       instance = key === 'videos' ? videosPage() : key === 'channels' ? M.channelsPanel() : key === 'cleanup' ? M.cleanupPanel() : M.organizationPanel(key);
@@ -68,8 +69,8 @@
   }
 
   function videosPage() {
-    let savedMode = 'manage';
-    try { savedMode = localStorage.getItem('muninn.library-mode') === 'browse' ? 'browse' : 'manage'; } catch (e) { /* storage may be disabled */ }
+    let savedMode = 'browse';
+    try { if(localStorage.getItem('muninn.library-mode')==='manage')savedMode='manage'; } catch (e) { /* storage may be disabled */ }
     const S = { entries: [], filter: 'all', text: '', mode: savedMode, limit: 36, rows: new Map(), cards: new Map() };
     const root = h('div', { class: 'library-videos' });
     const modes = h('div', { class: 'library-modes', role: 'group', 'aria-label': 'Library view' });
@@ -81,6 +82,41 @@
       } }, icon(glyph), label));
     }
     const changed = () => { S.limit = 36; renderRows(); };
+    const platforms=new Set();
+    const providers=[['all','All sources','library'],['youtube','YouTube','play'],['instagram','Instagram','instagram'],['tiktok','TikTok','tiktok']];
+    const platformBar=h('div',{class:'library-platforms',role:'group','aria-label':'Filter by platform'},
+      ...providers.map(([key,name,glyph])=>h('button',{type:'button','data-platform':key,
+        onclick:()=>{
+          if(key==='all')platforms.clear();
+          else if(platforms.has(key))platforms.delete(key);
+          else platforms.add(key);
+          if(platforms.size===providers.length-1)platforms.clear();
+          changed();
+        }},icon(glyph),name,h('span',{class:'count'}))),
+      h('small',{class:'muted',text:'Select one or more sources'}));
+    const category=h('select',{'aria-label':'Filter by category',onchange:changed},h('option',{value:'',text:'All categories'}));
+    let socialEntries=[];
+    const social=M.socialLibrary(posts=>{
+      socialEntries=posts;
+      const current=category.value;
+      const names=[...new Set(posts.map(e=>e.post.category).filter(Boolean))].sort();
+      category.replaceChildren(new Option('All categories',''),...names.map(n=>new Option(n,n)));
+      if(names.includes(current))category.value=current;
+      renderRows();
+    });
+    const cleanup=h('p',{text:'Loading the current cleanup policy…'});
+    const rules=h('details',{class:'library-rules'},
+      h('summary',{text:'Saving, cleanup & analysis rules'}),
+      h('div',null,
+        h('section',null,h('strong',{text:'YouTube & Shorts'}),
+          h('p',{text:'The first enabled matching rule controls automatic downloads. Keep protects a copy from automatic removal. Saved links alone contain no media.'}),
+          cleanup,h('p',{text:'Age and disk limits can remove unprotected media earlier. Storage meters cover YouTube only. See Rules and Playback & cleanup for settings.'})),
+        h('section',null,h('strong',{text:'Instagram & TikTok'}),
+          h('p',{text:'Opening a source link or saving from a feed adds the post to the archive. Connected accounts sync saved and liked posts every 12 hours. Scrolling alone saves nothing.'}),
+          h('p',{text:'Archived posts stay permanently, even after an unlike. YouTube cleanup and disk limits do not apply. Keep adds a post to the Kept filter. Removing the mark leaves the archive intact.'})),
+        h('section',null,h('strong',{text:'Transcription, OCR & classification'}),
+          h('p',{text:'The server analyzes downloaded Instagram and TikTok posts. It transcribes available speech, reads text from images and sampled frames, then uses that text and the caption to classify each post.'}),
+          h('p',{text:'Imported transcripts and categories are reused. Failed speech and OCR jobs retry automatically. This processing does not run on YouTube or Shorts.'}))));
     const collection = h('select', { 'aria-label': 'Filter collection', onchange: changed }, h('option', { value: '', text: 'All collections' }));
     const tag = h('select', { 'aria-label': 'Filter tag', onchange: changed }, h('option', { value: '', text: 'All tags' }));
     const sort = h('select', { 'aria-label': 'Sort library', onchange: changed },
@@ -95,7 +131,7 @@
       meters.append(h('div', { class: 'meter', 'data-key': key }, h('div', { class: 'meter-top' }, m.label, m.text), m.bar, m.hint));
     }
     const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter by state' });
-    const chipDefs = [['all', 'All'], ['link', 'Links'], ['speculative', 'Speculative'], ['partial', 'Partial'], ['complete', 'Complete'], ['protected', 'Saved'], ['active', 'Active'], ['failed', 'Failed']];
+    const chipDefs = [['all', 'All'], ['kept', 'Kept'], ['saved','Saved on platform'], ['liked','Liked'], ['links','Added by link'], ['link', 'Link only'], ['speculative', 'Speculative'], ['partial', 'Partial'], ['complete', 'Complete'], ['active', 'Active'], ['failed', 'Failed']];
     const chipEls = {};
     for (const [k, label] of chipDefs) {
       const count = h('span', { class: 'count', text: '0' });
@@ -178,6 +214,12 @@
       return r;
     }
     function updateRow(r, e) {
+      if(e.video_id && e.video_id!==r.entry?.video_id){
+        const links=M.mediaLinks(e.video_id,true);
+        if(r.links)r.links.replaceWith(links);
+        else (r.browse?r.tr:r.tr.children[1]).append(links);
+        r.links=links;
+      }
       r.entry = e;
       const names = Object.keys(M.organization.collections);
       const memberships = names.filter((name) => M.organization.collections[name].includes(e.video_id));
@@ -211,7 +253,7 @@
         setAttr(r.watchedBar, 'title', Math.round(progress * 100) + '% played');
       }
       const watched=e.position_seconds && e.duration_seconds ? Math.min(100,Math.round(e.position_seconds/e.duration_seconds*100))+'% played' : '';
-      setText(r.sub, [e.channel, watched, r.browse && e.copy_count > 1 ? e.copy_count + ' copies' : ''].filter(Boolean).join(' · '));
+      setText(r.sub, ['YouTube', e.channel, watched, r.browse && e.copy_count > 1 ? e.copy_count + ' copies' : ''].filter(Boolean).join(' · '));
       setText(r.q, L.qLabel(e.variant));
       setHidden(r.q, e.state==='link');
       setCls(r.q, 'badge ' + (e.variant === 'audio' ? 'audio' : 'q'));
@@ -279,34 +321,64 @@
       const browsing = S.mode === 'browse';
       root.classList.toggle('is-browsing', browsing);
       for (const b of modes.children) b.setAttribute('aria-pressed', String(b.dataset.mode === S.mode));
-      search.placeholder = browsing ? 'Search your library' : 'Filter by title, channel or video ID';
+      search.placeholder = 'Search titles, creators, tags, speech or screen text';
       setHidden(meters, browsing);
       setHidden(tableWrap, browsing);
       setHidden(cards, !browsing);
       setHidden(results, !browsing);
       setHidden(more, true);
       cards.classList.toggle('search-results', !!S.text);
-      const counts = L.libraryCounts(S.entries);
-      if (browsing) for (const [key] of chipDefs) counts[key] = L.libraryVideos(S.entries.filter(e => L.entryMatches(e, key, ''))).length;
-      for (const [k, e] of Object.entries(chipEls)) setText(e.count, counts[k]);
-      const matched = S.entries.filter((e) => L.entryMatches(e, S.filter, S.text) && (!collection.value || M.organization.collections[collection.value]?.includes(e.video_id)) && (!tag.value || M.organization.tags[tag.value]?.includes(e.video_id)));
+      const candidates=[...S.entries,...socialEntries].filter(e=>
+        (!category.value || e.post?.category===category.value) &&
+        (!collection.value || M.organization.collections[collection.value]?.includes(e.video_id)) &&
+        (!tag.value || (e.post?e.post.tags.split(',').map(t=>t.trim()).includes(tag.value):M.organization.tags[tag.value]?.includes(e.video_id))) &&
+        (!S.text || L.librarySearchScore(e,S.text)>=0));
+      const source=e=>e.post?.platform || 'youtube';
+      const counts={all:0,youtube:0,instagram:0,tiktok:0};
+      const counted=new Set();
+      for(const entry of candidates){
+        if(!L.entryMatches(entry,S.filter,''))continue;
+        const key=entry.video_id || entry.id;
+        if(browsing && counted.has(key))continue;
+        counted.add(key);
+        counts.all++;counts[source(entry)]++;
+      }
+      for(const button of platformBar.querySelectorAll('button')){
+        const key=button.dataset.platform;
+        button.setAttribute('aria-pressed',String(key==='all'?platforms.size===0:platforms.has(key)));
+        setText(button.querySelector('.count'),counts[key].toLocaleString());
+      }
+      const pool=platforms.size?candidates.filter(e=>platforms.has(source(e))):candidates;
+      for (const [k, e] of Object.entries(chipEls)) {
+        const hits=pool.filter(item=>L.entryMatches(item,k,''));
+        setText(e.count, browsing?new Set(hits.map(item=>item.video_id||item.id)).size:hits.length);
+      }
+      const matched = pool.filter(e=>L.entryMatches(e,S.filter,''));
       const shown = browsing ? L.libraryVideos(matched) : matched;
       shown.sort((a, b) => sort.value === 'relevance' && S.text ? L.librarySearchScore(b, S.text) - L.librarySearchScore(a, S.text) : sort.value === 'title' ? (a.title || '').localeCompare(b.title || '') : sort.value === 'channel' ? (a.channel || '').localeCompare(b.channel || '') : sort.value === 'size' ? b.size_bytes - a.size_bytes : sort.value === 'watched' ? L.fraction(b.position_seconds, b.duration_seconds) - L.fraction(a.position_seconds, a.duration_seconds) : b.created_at - a.created_at);
-      setText(results, S.text ? `${shown.length} video${shown.length === 1 ? '' : 's'} for “${S.text}”` : `${shown.length} video${shown.length === 1 ? '' : 's'} in your library`);
+      setText(results, shown.length.toLocaleString()+(shown.length===1?' item':' items')+(S.text?' for “'+S.text+'”':' in your library'));
       const map = browsing ? S.cards : S.rows, parent = browsing ? cards : body;
-      const visible = browsing ? shown.slice(0, S.limit) : shown;
-      setHidden(more, !browsing || visible.length >= shown.length);
+      const visible = shown.slice(0, S.limit);
+      setHidden(more, visible.length >= shown.length);
       const keep = new Set();
       visible.forEach((e, i) => {
         const key = browsing ? e.video_id || e.id : e.id;
         keep.add(key);
         let r = map.get(key);
-        if (!r) { r = buildRow(browsing); map.set(key, r); }
-        updateRow(r, e);
+        if (e.post) {
+          if(r?.post!==e.post){
+            r?.tr.remove();
+            r={post:e.post,tr:M.postCard(e.post,browsing)};
+            map.set(key,r);
+          }
+        } else {
+          if (!r) { r = buildRow(browsing); map.set(key, r); }
+          updateRow(r, e);
+        }
         if (parent.children[i] !== r.tr) parent.insertBefore(r.tr, parent.children[i] || null);
       });
       for (const [id, r] of map) if (!keep.has(id)) { r.tr.remove(); map.delete(id); }
-      setText(empty, S.entries.length ? 'No videos match. Try another search or change your filters.' : 'Your library is empty. Videos you watch, import or save appear here.');
+      setText(empty, S.entries.length || socialEntries.length ? 'No matches. Try another search or change your filters.' : 'Videos you watch, import or save appear here.');
       setHidden(empty, shown.length > 0);
       setHidden(table, shown.length === 0);
     }
@@ -321,7 +393,7 @@
     }
     async function fetchAll() {
       await M.refreshOrganization();
-      const tags = Object.keys(M.organization.tags || {});
+      const tags = [...new Set([...Object.keys(M.organization.tags || {}), ...socialEntries.flatMap(e=>e.post.tags.split(',').map(t=>t.trim()).filter(Boolean))])].sort();
       if (tag.dataset.names !== JSON.stringify(tags)) {
         const value = tag.value; tag.dataset.names = JSON.stringify(tags);
         tag.replaceChildren(h('option', { value: '', text: 'All tags' }), ...tags.map((name) => h('option', { value: name, text: '#' + name })));
@@ -341,14 +413,18 @@
 
     return {
       mount(el) {
-        root.append(h('div', { class: 'library-viewbar' }, searchForm, modes), meters,
-          h('div', { class: 'filters' }, chips, collection, tag, sort), results, cards, more, tableWrap, empty);
+        root.append(platformBar,h('div', { class: 'library-viewbar' }, searchForm, modes));
+        social.mount(root);
+        root.append(rules,meters,h('div', { class: 'filters' }, category,collection,tag,sort,chips), results, cards, tableWrap, more, empty);
+        M.api('GET','/api/automation').then(a=>{
+          cleanup.textContent=a.cleanup_completed?'Played copies become eligible for removal '+a.cleanup_delay_seconds/3600+' hours after reaching '+a.completion_percent+'% watched.':'Automatic removal after playback is off.';
+        }).catch(()=>{cleanup.textContent='Current playback cleanup settings unavailable.';});
         el.append(root);
         renderRows();
         pol = poller(fetchAll, () => (S.entries.some(L.isActiveEntry) ? 2000 : 8000));
         pol.kick();
       },
-      unmount() { if (pol) pol.stop(); },
+      unmount() { social.unmount(); if (pol) pol.stop(); },
     };
   }
 
@@ -452,7 +528,9 @@
       S.attempted.add(feedKind); refreshButton.disabled = true;
       setText(refreshNote, 'Loading ' + feedKind + ' using your signed-in YouTube session…');
       try {
-        const result = await M.api('POST', '/api/feeds/refresh', { kind: feedKind });
+        const result = M.serverYouTube?.connected()
+          ? await M.serverYouTube.refreshFeed(feedKind)
+          : await M.api('POST', '/api/feeds/refresh', { kind: feedKind });
         S.refreshing = { kind: feedKind, since: result.requested_at, deadline: Date.now() + 45000 };
         pol.kick();
       } catch (e) {
@@ -656,6 +734,59 @@
 
   /* ================================================================== Settings */
 
+  function workspacePicker() {
+    const options=[
+      ['side-top','Sidebar','Tabs on top'],
+      ['top-side','Top menu','Tabs on the side'],
+      ['top-top','Two rows','Both on top'],
+      ['side-side','Two columns','Both on the side'],
+      ['joined-top','One top bar','Menu and tabs in a row'],
+      ['joined-side','One sidebar','Menu above tabs']
+    ];
+    const picker=h('div',{id:'menu-layout',role:'group','aria-labelledby':'workspace-heading'});
+    const status=h('span',{class:'muted',role:'status'});
+    const undo=h('button',{type:'button',class:'small',text:'Undo',hidden:true,onclick:()=>apply(previous,true)});
+    let previous=null,busy=false;
+    function highlight(value){
+      for(const b of picker.children)b.setAttribute('aria-pressed',String(b.dataset.layout===value));
+    }
+    async function apply(value,isUndo=false){
+      if(busy || !value || value===M.menuLayout())return;
+      const before=M.menuLayout();
+      busy=true;
+      picker.setAttribute('aria-busy','true');
+      highlight(value);
+      setText(status,'Applying…');
+      try{
+        await M.setMenuLayout(value);
+        previous=isUndo?null:before;
+        setHidden(undo,!previous);
+        setText(status,isUndo?'Previous layout restored':'Layout saved');
+      }catch(error){
+        setText(status,'Could not save this layout');
+        M.flashError(error);
+      }finally{
+        busy=false;
+        picker.removeAttribute('aria-busy');
+        highlight(M.menuLayout());
+      }
+    }
+    for(const [key,name,hint] of options){
+      const block=part=>h('span',{class:'diagram-'+part},h('i'),h('i'),h('i'));
+      const diagram=h('span',{class:'layout-diagram','aria-hidden':'true'},block('menu'),block('tabs'),block('content'));
+      picker.append(h('button',{type:'button','data-layout':key,onclick:()=>apply(key)},
+        diagram,h('span',{class:'layout-name'},name),h('span',{class:'layout-hint'},hint)));
+    }
+    highlight(M.menuLayout());
+    return h('section',{class:'card workspace-picker'},
+      h('div',{class:'layout-heading'},
+        h('h2',{id:'workspace-heading',text:'Workspace & tabs'}),status,undo),
+      h('div',{class:'layout-key'},
+        h('span',{class:'key-menu',text:'Workspace menu'}),h('span',{class:'key-tabs',text:'Open tabs'})),
+      picker,
+      h('p',{class:'muted compact-layout-note',text:'On small screens, top menus move navigation above the content. Tabs stay in the tab switcher.'}));
+  }
+
   function settingsPage() {
     const S = { orig:null, inputs:{}, saving:false, revision:0, timer:null };
     const form=h('form',{class:'settings-form',autocomplete:'off'});
@@ -798,6 +929,19 @@
 
     async function refreshAccount(){
       if(accountBusy)return; accountBusy=true;
+      if(M.serverYouTube?.connected()){
+        try {
+          const state=await M.serverYouTube.accountState();
+          setText(accountLine,state.active?'Sign-in in progress on the server.':
+            state.state==='present'?'Signed in on the Muninn server.':
+            state.state==='absent'?'YouTube is signed out on the server.':'Checking the server session…');
+          setText(accountDetail,'Home and Subscriptions use your server login. Search and browsing stay signed out.');
+          signBtn.textContent=state.state==='present'?'Manage server account':'Sign in on server';
+          signBtn.disabled=!!state.active;
+        }catch{setText(accountLine,'Could not reach the Muninn server. Check your tailnet connection.');}
+        finally{accountBusy=false;}
+        return;
+      }
       try { const [account,session]=await Promise.allSettled([M.api('GET','/api/channels/status'),M.invoke('youtube_session_status')]);
         const observed=L.observedAccountState(account.status==='fulfilled'?account.value?.account:null);
         const saved=session.status==='fulfilled'?session.value:null;
@@ -878,7 +1022,11 @@
     form.addEventListener('submit',event=>{event.preventDefault();flush();});
     const signBtn = h('button', { type: 'button', text: 'Sign in in a separate window', onclick: async () => {
       signBtn.disabled = true;
-      try { await M.invoke('signin_popup'); signMsg.say('Sign-in window opened', 'ok'); }
+      try {
+        if(M.serverYouTube?.connected())await M.serverYouTube.signIn();
+        else await M.invoke('signin_popup');
+        signMsg.say('Sign-in window opened', 'ok');
+      }
       catch (e) { signMsg.say(M.errText(e), 'error', 8000); }
       finally { signBtn.disabled = false; }
     } });
@@ -890,6 +1038,7 @@
         const legend = [['ready', 'Ready / downloaded'], ['missing', 'Not downloaded'],
           ['downloading', 'Downloading'], ['playing', 'Playing'], ['failed', 'Error']];
         el.append(pageHead('Settings', 'Limits, freshness and browsing behaviour.'),
+          workspacePicker(),
           h('section', { class: 'card' }, h('label', { for: 'tab-indicator', text: 'Tab state indicator' }), indicator,
             h('ul', { class: 'tab-indicator-legend', 'aria-label': 'Color legend' },
               legend.map(([state, text]) => h('li', { class: 'tab-indicator-' + state, text })))), form,
@@ -909,7 +1058,9 @@
             h('h2', { class: 'h2', id: 'signin-h', text: 'Google sign-in' }),
 
             accountLine, accountDetail,
-            h('p', { class: 'muted', text: 'Downloads use your saved YouTube login. Open YouTube in Browse to refresh the account used for subscriptions.' }),
+            h('p', { class: 'muted', text: 'Playback and manual downloads start signed out. If a video requires an account, Muninn retries once with the login saved on this device or server.' }),
+            M.serverYouTube?.connected() ? h('button', { type:'button', text:'Manage playback login on this Mac',
+              onclick:()=>M.invoke('signin_popup').catch(e=>signMsg.say(M.errText(e),'error',8000)) }) : null,
             h('div', { class: 'actions' }, signBtn, signMsg)),
           devCard);
         renderUpdate(); renderSetup(); setupPoll.kick(); accountPoll.kick();
@@ -1053,6 +1204,7 @@
   }
 
   M.pages = {
+    ...M.pages,
     library: Object.assign({ title: 'Library' }, wrap(libraryPage)),
     feeds: Object.assign({ title: 'Feeds' }, wrap(feedsPage)),
     rules: Object.assign({ title: 'Rules' }, wrap(rulesPage)),

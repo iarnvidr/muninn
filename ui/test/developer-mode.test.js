@@ -11,6 +11,16 @@ test('Diagnostics is not in the static navigation', () => {
   assert.ok(!html.includes('data-page="diagnostics"'));
 });
 
+test('one Social destination hosts both feeds even with developer mode off', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../index.html'), 'utf8');
+  const sidebar = html.split('id="side-nav"')[1].split('</div>')[0];
+  const pages = Array.from(sidebar.matchAll(/data-page="([^"]+)"/g), m => m[1]);
+  assert.deepEqual(pages, L.sidebarPages({ developer_mode: false }));
+  assert.ok(pages.includes('social'));
+  assert.equal(L.resolvePage('social', {}), 'social');
+  assert.ok(!pages.includes('instagram') && !pages.includes('tiktok'));
+});
+
 test('developer mode defaults off and gates the sidebar', () => {
   for (const settings of [undefined, null, {}, { developer_mode: false }, { developer_mode: 'yes' }]) {
     assert.equal(L.developerMode(settings), false);

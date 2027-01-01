@@ -60,6 +60,8 @@ pub struct Settings {
     pub tab_layout: TabLayout,
     /// Original YouTube webview or Muninn-captured, customisable Browse start page.
     pub browse_mode: BrowseMode,
+    /// Render live desktop YouTube pages with Muninn's own cards.
+    pub youtube_cards: bool,
     /// Saved ordering of visible sources in Muninn Browse; no ranking is invented.
     pub browse_sections: Vec<String>,
     pub pip_mode: PipMode,
@@ -114,6 +116,7 @@ impl Default for Settings {
             accent: Accent::Blue,
             tab_layout: TabLayout::Horizontal,
             browse_mode: BrowseMode::Native,
+            youtube_cards: false,
             browse_sections: vec![
                 "home".into(),
                 "subscriptions".into(),
@@ -291,6 +294,9 @@ mod tests {
     fn browse_mode_and_source_order_round_trip_from_older_settings() {
         let existing: Settings = serde_json::from_str(r#"{"watch_height":720}"#).unwrap();
         assert_eq!(existing.browse_mode, BrowseMode::Native);
+        assert!(!existing.youtube_cards);
+        let cards: Settings = serde_json::from_str(r#"{"youtube_cards":true}"#).unwrap();
+        assert!(cards.youtube_cards);
         assert_eq!(existing.browse_sections.len(), 4);
         let custom:Settings=serde_json::from_str(r#"{"browse_mode":"muninn","browse_sections":["related","home","related","unknown","subscriptions"]}"#).unwrap();
         let sanitized = custom.sanitized();

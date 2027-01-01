@@ -166,7 +166,13 @@
     return tab.url || '';
   }
 
-  function channelUrl(channelId) { return 'https://www.youtube.com/channel/' + encodeURIComponent(channelId); }
+  function channelUrl(ref) {
+    if (typeof ref !== 'string') return null;
+    if (/^UC[\w-]{22}$/.test(ref)) return 'https://www.youtube.com/channel/' + ref + '/videos';
+    if (/^@[\p{L}\p{M}\p{N}._·-]{1,100}$/u.test(ref))
+      return 'https://www.youtube.com/@' + encodeURIComponent(ref.slice(1)) + '/videos';
+    return null;
+  }
 
   function extractVideoId(s) {
     s = (s || '').trim();
@@ -636,9 +642,9 @@
   const FAILURE_TITLE = "Couldn't start this video";
   const FAILURES = {
     unavailable: { detail: 'This video is unavailable. It may have been removed or made private.', retryable: false },
-    auth_restricted: { detail: 'This video needs a signed-in account, or it is private, members-only or restricted by YouTube.', retryable: false },
+    auth_restricted: { detail: 'YouTube restricted access. Check your account in Muninn Settings and retry.', retryable: false },
     geo_age: { detail: 'This video is age-restricted or not available in your region.', retryable: false },
-    live_stream: { detail: "Live streams can't be played here. Open it on youtube.com instead.", retryable: false },
+    live_stream: { detail: "Live streams can't be played here.", retryable: false },
     format_unavailable: { detail: 'YouTube offers no playable format for this video.', retryable: false },
     transport_retryable: { detail: 'The connection to YouTube was interrupted.', retryable: true },
     length_probe_failed: { detail: "Muninn couldn't read the video stream from YouTube.", retryable: true },
@@ -740,6 +746,53 @@
     }
     if (cached.state === 'speculative') return { label: qLabel(cached.variant), cls: 'speculative', progress: cached.progress == null ? 1 : cached.progress };
     return { label: qLabel(cached.variant) + ' ' + pct(cached.progress) + '%', cls: 'partial', progress: cached.progress || 0 };
+  }
+
+  // YouTube gives cards a localized relative age, usually rounded down to
+  // whole units. Do not feed a bare number (old captures can contain a view
+  // count here) into Date.parse or pretend the capture time is the upload.
+  const ageUnits = [
+    ['second',1,/^(?:s|sec|secs|seconds?|sek|sekunder?)$/],
+    ['minute',60,/^(?:m|min|mins|minutes?|minut(?:ter)?)$/],
+    ['hour',3600,/^(?:h|hr|hrs|hours?|t|timer?)$/],
+    ['day',86400,/^(?:d|days?|dage?)$/],
+    ['week',604800,/^(?:w|wk|wks|weeks?|uger?)$/],
+    ['month',2592000,/^(?:mo|mos|months?|md|mdr|måneder|måned)$/],
+    ['year',31536000,/^(?:y|yr|yrs|years?|år)$/],
+  ];
+  function uploadAge(value, now=Date.now()) {
+    const raw=String(value || '').trim();
+    const text=raw.toLowerCase().replace(/\s+/g,' ');
+    if(!text)return null;
+    if(/^(just now|lige nu)$/.test(text))return {seconds:0,label:'Just now'};
+    if(/^(yesterday|i går)$/.test(text))return {seconds:86400,label:'Yesterday'};
+    const match=text.match(/(?:^|\s)(\d+|an?|en|et)\s*([a-zæøå]+)\.?(?: (?:ago|siden))?$/);
+    if(match){
+      const unit=ageUnits.find(u=>u[2].test(match[2]));
+      if(unit){
+        const n=/^\d+$/.test(match[1])?Number(match[1]):1;
+        if(Number.isSafeInteger(n))return {seconds:n*unit[1],label:n+' '+unit[0]+(n===1?'':'s')+' ago'};
+      }
+    }
+    if(/^\d{4}-\d\d-\d\d(?:T|$)/.test(raw)){
+      const date=Date.parse(raw);
+      if(Number.isFinite(date) && date<=now){
+        const seconds=(now-date)/1000;
+        const [name,size]=ageUnits.slice().reverse().find(unit=>seconds>=unit[1]) || ageUnits[0];
+        const n=Math.floor(seconds/size);
+        return {seconds,label:n?n+' '+name+(n===1?'':'s')+' ago':'Just now'};
+      }
+    }
+    return null;
+  }
+  function ageSelection(cards, range, order) {
+    const selected=cards.filter(({age})=>!range || (age && (range==='older'
+      ? age.seconds>=31536000 : age.seconds<Number(range)*86400)));
+    if(order==='new' || order==='old')selected.sort((a,b)=>{
+      if(!a.age || !b.age)return Number(!a.age)-Number(!b.age);
+      return (a.age.seconds-b.age.seconds)*(order==='new'?1:-1);
+    });
+    return selected;
   }
 
   function itemView(it) {
@@ -946,7 +999,7 @@
     { group: 'Downloads', key: 'prefetch_bandwidth_kbps', label: 'Prefetch bandwidth', unit: 'kbps', kind: 'int', min: 0, hint: '0 = unlimited' },
     { group: 'Downloads', key: 'auto_prefetch', label: 'Auto-prefetch by rules', kind: 'bool', hint: 'Cache videos in the background when a rule says so' },
     { group: 'Watching', key: 'watch_height', label: 'Watch quality', kind: 'select', options: [[360, '360p'], [480, '480p'], [720, '720p'], [1080, '1080p']], hint: 'Quality for videos that are not cached yet' },
-    { group: 'Browsing', key: 'browse_mode', label: 'Browse start page', kind: 'choice', options: [['native', 'Original YouTube'], ['muninn', 'Muninn home (customisable)']], hint: 'Choose the original YouTube webview or a configurable Muninn page built from captured feeds; both use the same local player and cache.' },
+    { group: 'Browsing', key: 'browse_mode', label: 'Browse start page', kind: 'choice', options: [['native', 'Live YouTube tabs'], ['muninn', 'Muninn home (customisable)']], hint: 'Live tabs support switching between Muninn cards and the YouTube website on desktop. The custom home collects saved feeds.' },
     { group: 'Browsing', key: 'auto_hibernate_tabs', label: 'Automatically unload background tabs', kind: 'bool', hint: 'Off by default. When enabled, save memory by unloading inactive YouTube webviews while tabs stay open. Cached pages and downloaded videos are retained (offline mode still suspends remote pages).' },
     { group: 'Browsing', key: 'warm_tabs', label: 'Warm tabs', kind: 'int', min: 1, max: 12, hint: 'Maximum live webviews when automatic unloading is enabled' },
     { group: 'Browsing', key: 'hibernate_after_secs', label: 'Hibernate after', unit: 'seconds', kind: 'int', min: 5, hint: 'Background time before a tab may sleep' },
@@ -967,7 +1020,7 @@
   function resolvePage(page, settings) { return page && !pageAllowed(page, settings) ? 'settings' : page; }
   /** Sidebar pages in order; developer pages are absent unless the mode is on. */
   function sidebarPages(settings) {
-    const pages = ['browse', 'player', 'library', 'feeds', 'rules'];
+    const pages = ['browse', 'social', 'player', 'library', 'feeds', 'rules'];
 
     pages.push('settings');
     return pages;
@@ -1031,6 +1084,44 @@
   function isActiveEntry(e) { return e.status === 'queued' || e.status === 'downloading'; }
 
   /** All search words must match; prefer titles over channels and identifiers. */
+  function mediaLink(value, origins = []) {
+    if (/^(?:(?:www|m|vm|vt)\.)?(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com)\//i.test(value))
+      value='https://'+value;
+    let url;
+    try { url = new URL(value); } catch { return null; }
+    if (url.username || url.password) return null;
+    const id = /^[\w-]{11}$/;
+    if (origins.includes(url.origin) && /^\/ui\/?$/.test(url.pathname)) {
+      const post = url.searchParams.get('post'), video = url.searchParams.get('video');
+      if (/^[0-9a-f]{32}$/.test(post || '')) return {post};
+      if (id.test(video || '')) return {video};
+    }
+    if (url.protocol !== 'https:' || url.port) return null;
+    const host = url.hostname.replace(/^(www|m)\./,'');
+    const path = url.pathname;
+    if (['youtube.com','youtu.be','music.youtube.com'].includes(host)) {
+      const video = host === 'youtu.be' ? path.slice(1).replace(/\/$/,'') :
+        path === '/watch' ? url.searchParams.get('v') : path.match(/^\/(?:shorts|embed|live)\/([\w-]{11})\/?$/)?.[1];
+      if (id.test(video || '')) return {video};
+    }
+    if (host === 'instagram.com' && /^\/(?:[^/]+\/)?(?:p|reels?|tv)\/[\w-]{4,64}\/?$/.test(path))
+      return {platform:'instagram',url:url.href};
+    if ((host === 'tiktok.com' && /^\/(?:@[\w.-]+\/(?:video|photo)\/\d{10,24}|t\/[\w-]+)\/?$/.test(path)) ||
+        (/^v[mt]\.tiktok\.com$/.test(host) && /^\/[\w-]+\/?$/.test(path)))
+      return {platform:'tiktok',url:url.href};
+    return null;
+  }
+
+  function socialEntry(post) {
+    const key = post.platform + ':' + post.id;
+    const title = post.caption || post.author || post.url;
+    return { id:key, video_id:key, title, channel:post.author, created_at:post.created*1000,
+      size_bytes:post.size_bytes || 0, protected:true, state:'protected', post,
+      status:post.state==='pending'?'queued':post.files.length?'complete':post.error?'failed':'link',
+      searchable:[post.tags,post.transcript,post.ocr,post.category,post.subcategory,post.url,
+        post.mealie?.name,post.mealie && 'Mealie '+post.mealie.status].join(' ').toLowerCase() };
+  }
+
   function librarySearchScore(e, text) {
     const query = String(text || '').trim().toLowerCase();
     if (!query) return 0;
@@ -1041,6 +1132,7 @@
       if (title.includes(word)) score += 8;
       else if (channel.includes(word)) score += 4;
       else if (identifiers.toLowerCase().includes(word)) score += 1;
+      else if (e.searchable?.includes(word)) score += 1;
       else return -1;
     }
     return score;
@@ -1060,6 +1152,12 @@
   }
 
   function entryMatches(e, filter, text) {
+    if (filter === 'kept')
+      return (e.post ? !!e.post.kept : e.state === 'protected') && librarySearchScore(e,text)>=0;
+    if (filter === 'saved' || filter === 'liked' || filter === 'links')
+      return !!e.post?.labels.includes(filter) && librarySearchScore(e,text)>=0;
+    if (e.post && ['complete','link','failed'].includes(filter))
+      return e.status===filter && librarySearchScore(e,text)>=0;
     if (filter === 'active' && !isActiveEntry(e)) return false;
     if (filter === 'failed' && e.status !== 'failed') return false;
     if (['speculative', 'partial', 'complete', 'protected', 'link'].includes(filter) && e.state !== filter) return false;
@@ -1099,8 +1197,8 @@
   }
 
   function youtubeSessionLabel(session) {
-    if (session?.state === 'present') return 'Saved YouTube login detected. Downloads use this browser session.';
-    if (session?.state === 'absent') return 'No saved YouTube login detected. Open YouTube in Browse to sign in.';
+    if (session?.state === 'present') return 'Saved YouTube login detected. Account-restricted playback and downloads can retry with this login.';
+    if (session?.state === 'absent') return 'No saved YouTube login detected.';
     return 'Saved YouTube login could not be checked. This does not mean you are signed out.';
   }
 
@@ -1177,7 +1275,7 @@
   return {
     playbackStallSample,
     observedAccountState, youtubeSessionLabel, settingsReadiness,
-    fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, pct, qLabel, fraction, asArray,
+    fmtClock, fmtDuration, fmtBytes, fmtBytesBin, fmtCount, relTime, uploadAge, ageSelection, pct, qLabel, fraction, asArray,
     chooseView, tabTitle, tabTitleBackfill, addressText, channelUrl, extractVideoId, feedProvenance, feedCapturedAt, canHibernate, tabLeadKind, tabMediaIndicator, tabTooltip, tabMediaFingerprint, offscreenTabDirection, watchLeavePolicy, miniVideoVisible, shortcutAction,
     SEEK_STEP, SEEK_MARGIN, SEEK_DEBOUNCE_MS, MAX_LOCAL_RESTARTS, seekDue, mayRestartLocal, frameSettled, showSpinner, stopBarrier, windowOffset, toOriginal, toWindow, windowLimit, seekPlan, localFits, localReady, isTypingTarget, playerKeyAction, mediaUrl, withToken, effectiveDuration, mediaRanges, manualSeekReadiness, seekLimit, clampSeek, clampNoticeText,
     resumePosition, streamLabel, overlayMessage, playbackError, failureView, playbackFailure, classifyFailureText, redactDetail, startStalled, START_WATCHDOG_MS, watchSettled, pollDelay,
@@ -1185,6 +1283,6 @@
     statusBanner, roundRect, sameRect,
     TRIGGERS, QUALITIES, splitList, ruleToModel, newRuleModel, rulesSnapshot, rulesValidate,
     SETTINGS_FIELDS, developerMode, pageAllowed, resolvePage, sidebarPages, exportOutcome, settingToInput, settingsPatch, gbStr,
-    isActiveEntry, entryMatches, librarySearchScore, libraryVideos, libraryCounts, diskMeters,
+    isActiveEntry, entryMatches, librarySearchScore, libraryVideos, libraryCounts, diskMeters, mediaLink, socialEntry,
   };
 });

@@ -691,16 +691,17 @@ fn item_from_lockup(r: &Value) -> Option<Item> {
             }
         }
     }
-    let mut channel: Option<String> = None;
-    let mut stats_row: Option<&Vec<String>> = None;
-    if parsed_rows.len() >= 2 {
-        channel = parsed_rows[0].first().cloned();
-        stats_row = Some(&parsed_rows[1]);
-    } else if parsed_rows.len() == 1 {
-        stats_row = Some(&parsed_rows[0]);
-    }
-    let view_text = stats_row.and_then(|s| s.first().cloned());
-    let published = stats_row.and_then(|s| s.get(1).cloned());
+    // Compact Home and Subscriptions cards put the channel, optional
+    // collaborators, views and age on one line. Channel pages can omit
+    // the channel entirely. The older layout uses a separate stats row.
+    let (channel, stats): (_, &[String]) = match parsed_rows.as_slice() {
+        [names, stats, ..] => (names.first().cloned(), stats),
+        [line] if line.len() >= 3 => (line.first().cloned(), &line[line.len() - 2..]),
+        [line] => (None, line),
+        [] => (None, &[]),
+    };
+    let view_text = stats.first().cloned();
+    let published = stats.get(1).cloned();
 
     let mut channel_id: Option<String> = None;
     if let Some(meta) = meta {
@@ -2333,6 +2334,30 @@ mod tests {
             it.thumbnail.as_deref(),
             Some(format!("https://i.ytimg.com/vi/{ID1}/hq720.jpg").as_str())
         );
+    }
+
+    #[test]
+    fn compact_lockups_keep_the_age_separate_from_channel_and_views() {
+        for (fields, channel) in [
+            (vec!["Creator", "1,3 mio.", "2 uger siden"], Some("Creator")),
+            (
+                vec!["Creator", "and Guest", "1,3 mio.", "2 uger siden"],
+                Some("Creator"),
+            ),
+            (vec!["1,3 mio.", "2 uger siden"], None),
+        ] {
+            let mut l = video_lockup(ID1);
+            let parts: Vec<_> = fields
+                .iter()
+                .map(|s| json!({"text":{"content":s}}))
+                .collect();
+            *l.pointer_mut("/lockupViewModel/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+                .unwrap() = json!([{"metadataParts":parts}]);
+            let items = feed(&l);
+            assert_eq!(items[0].channel.as_deref(), channel);
+            assert_eq!(items[0].view_text.as_deref(), Some("1,3 mio."));
+            assert_eq!(items[0].published_text.as_deref(), Some("2 uger siden"));
+        }
     }
 
     #[test]

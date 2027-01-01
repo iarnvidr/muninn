@@ -14,6 +14,29 @@ mod tests {
     use super::*;
     use crate::engine::testutil::test_core;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn public_channel_references_are_only_ids_and_handles() {
+        let reference = |path: &str| uploads_reference(&format!("https://www.youtube.com/{path}"));
+        let id = "UCabcdefghijklmnopqrstuv";
+        assert_eq!(
+            reference(&format!("channel/{id}/videos?cbrd=1")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(reference("@%C3%98ster/videos/").as_deref(), Some("@Øster"));
+        assert_eq!(reference("@name").as_deref(), Some("@name"));
+        for path in [
+            "@foo/shorts",
+            "@foo%2Fvideos",
+            "@",
+            "channel/bad",
+            "results",
+        ] {
+            assert!(reference(path).is_none());
+        }
+        assert!(uploads_reference("https://example.org/@name").is_none());
+    }
+
     #[test]
     fn persistent_pages_refresh_without_duplicate_fetches_or_losing_stale_data() {
         let (dir, core) = test_core(None, None);
@@ -86,6 +109,39 @@ fn valid_channel(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn valid_handle(reference: &str) -> bool {
+    reference.strip_prefix('@').is_some_and(|handle| {
+        !handle.is_empty()
+            && handle.chars().count() <= 100
+            && handle
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '·'))
+    })
+}
+
+/// Only landing and uploads pages map to a channel's public videos.
+pub fn uploads_reference(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    if !matches!(
+        url.host_str(),
+        Some("www.youtube.com" | "youtube.com" | "m.youtube.com")
+    ) {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    let path = path.strip_suffix("/videos").unwrap_or(path);
+    if let Some(id) = path.strip_prefix("/channel/") {
+        return valid_channel(id).then(|| id.to_owned());
+    }
+    let handle = path.strip_prefix("/@")?;
+    if handle.contains(['&', '=', '+', '/']) {
+        return None;
+    }
+    let encoded = format!("handle=@{handle}");
+    let (_, reference) = url::form_urlencoded::parse(encoded.as_bytes()).next()?;
+    valid_handle(&reference).then(|| reference.into_owned())
+}
+
 pub fn upload_items(data: &Value, id: &str) -> Vec<Value> {
     data["entries"].as_array().into_iter().flatten().filter_map(|v|{
         let video=v["id"].as_str().filter(|s|crate::util::valid_video_id(s))?;
@@ -135,7 +191,7 @@ impl Core {
         offset: usize,
         refresh: bool,
     ) -> Result<Value> {
-        if !valid_channel(id) || offset > 10000 {
+        if !(valid_channel(id) || valid_handle(id)) || offset > 10000 {
             return Err(Error::bad("invalid channel or page"));
         }
         let key = format!("channel-videos:{id}:{offset}");
@@ -228,7 +284,7 @@ impl Core {
                             let _ = self.ingest_video(crate::model::VideoIngest {
                                 video_id: video.into(),
                                 title: item["title"].as_str().unwrap_or(video).into(),
-                                channel_id: Some(id.into()),
+                                channel_id: item["channel_id"].as_str().map(str::to_owned),
                                 channel: item["channel"].as_str().map(str::to_owned),
                                 thumbnail: item["thumbnail"].as_str().map(str::to_owned),
                                 duration_seconds: item["duration_seconds"]
@@ -274,9 +330,7 @@ impl Core {
             .ytdlp
             .path
             .ok_or_else(|| Error::other("yt-dlp is not ready"))?;
-        let cookies = self.youtube_cookie_file()?;
         let mut child = Command::new(tool)
-            .args(cookies.as_ref().map(|jar| jar.args()).into_iter().flatten())
             .args([
                 "--ignore-config",
                 "--flat-playlist",
@@ -288,7 +342,11 @@ impl Core {
             .arg((offset + 1).to_string())
             .arg("--playlist-end")
             .arg((offset + 25).to_string())
-            .arg(format!("https://www.youtube.com/channel/{id}/videos"))
+            .arg(if valid_handle(id) {
+                format!("https://www.youtube.com/{id}/videos")
+            } else {
+                format!("https://www.youtube.com/channel/{id}/videos")
+            })
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -338,6 +396,14 @@ impl Core {
             ));
         }
         let data: Value = serde_json::from_slice(&bytes)?;
-        Ok(upload_items(&data, id))
+        let owner = if valid_channel(id) {
+            id
+        } else {
+            data["channel_id"]
+                .as_str()
+                .filter(|s| valid_channel(s))
+                .ok_or_else(|| Error::other("missing channel ID in uploads"))?
+        };
+        Ok(upload_items(&data, owner))
     }
 }

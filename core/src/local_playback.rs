@@ -571,11 +571,14 @@ impl Core {
         let playlist = local_manifest(&job.dir, web).unwrap_or_default();
         let state = window_state(&playlist, job.offset, target);
         let prepared_until = job.offset + state.prepared_seconds;
-        json!({"state":if error.is_some(){"error"}else if state.finished{"cached"}else if state.segments>0{"streaming"}else{"resolving"},
+        // ffmpeg writes ENDLIST before exiting. Keep ready segments playable,
+        // but only advertise a reusable window once the worker committed it.
+        let complete = state.finished && job.done.load(Ordering::SeqCst) && job.alive();
+        json!({"state":if error.is_some(){"error"}else if complete{"cached"}else if state.segments>0{"streaming"}else{"resolving"},
             "kind":"hls","local":true,"entry_id":job.entry_id,"ready":error.is_none()&&state.ready,
-            "progress":if state.finished{1.0}else{0.0},"prepared_seconds":state.prepared_seconds,"error":error,
+            "progress":if complete{1.0}else{0.0},"prepared_seconds":state.prepared_seconds,"error":error,
             "mode":job.mode.name(),"job_id":job.id,"generation":job.generation.load(Ordering::SeqCst),
-            "offset_seconds":job.offset,"prepared_until":prepared_until,"window_complete":state.finished,
+            "offset_seconds":job.offset,"prepared_until":prepared_until,"window_complete":complete,
             "target_seconds":target,"duration_seconds":job.duration,
             "url_path":format!("/h/{}/{}/index.m3u8",self.token(),job.dir_name)})
     }
@@ -800,6 +803,38 @@ impl CachedMedia {
     }
 }
 
+/// A successful mux may still have ended one track at an upstream disconnect.
+/// Decode both ends with every requested stream mapped explicitly. FFmpeg's
+/// empty_output_stream check then fails if even one has no packets at the tail.
+#[cfg(unix)]
+pub(crate) fn verify_stream_output(
+    ffmpeg: &str,
+    source: &str,
+    expected: Option<f64>,
+    video: bool,
+    audio: bool,
+) -> bool {
+    let mut tracks = Vec::new();
+    if video {
+        tracks.extend(["-map", "0:V:0", "-fps_mode:v", "passthrough"]);
+    }
+    if audio {
+        tracks.extend(["-map", "0:a:0"]);
+    }
+    let Some((probe, _)) = decode_cached_sample(ffmpeg, source, 0.0, "1", &tracks) else {
+        return false;
+    };
+    let Some(duration) = probe.duration.filter(|d| d.is_finite() && *d > 0.0) else {
+        return false;
+    };
+    // Provider metadata is often rounded up to whole seconds.
+    if expected.is_some_and(|d| d > duration + 2.0) {
+        return false;
+    }
+    duration <= 1.0
+        || decode_cached_sample(ffmpeg, source, (duration - 1.5).max(0.0), "1.5", &tracks).is_some()
+}
+
 fn decode_cached_sample(
     ffmpeg: &str,
     source: &str,
@@ -822,6 +857,16 @@ fn decode_cached_sample(
     .args(tracks)
     .args(["-t", length, "-f", "null", "-"]);
     let (output, success) = run_web_probe(&mut cmd, PROBE_TIMEOUT)?;
+    // FFmpeg 9 rejects the legacy -1 spelling. Only retry this specific
+    // option error, never a corrupt file, timeout or failed decode.
+    if !success
+        && tracks.ends_with(&["-enc_time_base:v", "-1"])
+        && output.contains("Invalid time base: -1")
+    {
+        let mut modern = tracks.to_vec();
+        *modern.last_mut()? = "demux";
+        return decode_cached_sample(ffmpeg, source, start, length, &modern);
+    }
     if !success {
         return None;
     }
